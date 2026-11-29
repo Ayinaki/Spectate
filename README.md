@@ -2,7 +2,7 @@
 
 A desktop Twitch viewer in Rust and GPUI. One window, native video, chat beside it with 7TV emotes, no browser.
 
-Status: M0 shell. The window opens, settings round-trip, a channel name can be typed, and the log goes to a file. Video is M1.
+Status: M1 in progress. The shell resolves a live channel anonymously and reports the variants Twitch serves. Video needs mpv and is not wired yet.
 
 ## Why this exists
 

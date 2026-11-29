@@ -7,6 +7,7 @@ use gpui::{
     WindowOptions, div, px, rgb, size,
 };
 use spectate_store::{Settings, WindowSize};
+use spectate_twitch::Client;
 
 use crate::placement::{self, PlacementMode};
 
@@ -56,6 +57,7 @@ struct SpectateApp {
     channel_input: String,
     status: SharedString,
     status_is_error: bool,
+    resolve_generation: u64,
     focus_handle: FocusHandle,
     bounds_subscription: Option<Subscription>,
 }
@@ -83,6 +85,7 @@ impl SpectateApp {
             channel_input,
             status,
             status_is_error: false,
+            resolve_generation: 0,
             focus_handle: cx.focus_handle(),
             bounds_subscription: None,
         };
@@ -167,13 +170,16 @@ impl SpectateApp {
     }
 
     fn commit(&mut self, cx: &mut Context<Self>) {
-        let channel = normalize_channel(&self.channel_input);
-        if channel.is_empty() {
-            self.status = SharedString::from("Enter a channel name.");
-            self.status_is_error = true;
-            cx.notify();
-            return;
-        }
+        let channel = match spectate_twitch::normalize_channel(&self.channel_input) {
+            Ok(channel) => channel,
+            Err(_) => {
+                self.status =
+                    SharedString::from("Channel names use 1-25 letters, numbers, or underscores.");
+                self.status_is_error = true;
+                cx.notify();
+                return;
+            }
+        };
 
         self.channel_input = channel.clone();
         self.settings.channel = channel.clone();
@@ -181,18 +187,68 @@ impl SpectateApp {
         match spectate_store::save(&self.settings_path, &self.settings) {
             Ok(()) => {
                 tracing::info!(channel = %channel, "settings saved");
-                self.status =
-                    SharedString::from(format!("Saved {channel}. Playback arrives in M1."));
+                self.status = SharedString::from(format!("Resolving {channel}..."));
                 self.status_is_error = false;
             }
             Err(err) => {
                 tracing::error!(error = %err, "could not save settings");
                 self.status = SharedString::from(format!("Could not save settings: {err}"));
                 self.status_is_error = true;
+                cx.notify();
+                return;
             }
         }
 
+        self.start_resolve(channel, cx);
         cx.notify();
+    }
+
+    fn start_resolve(&mut self, channel: String, cx: &mut Context<Self>) {
+        self.resolve_generation += 1;
+        let generation = self.resolve_generation;
+
+        cx.spawn(async move |this, cx| {
+            // Blocking HTTP runs on GPUI's background pool, never the UI thread.
+            let resolved = cx
+                .background_executor()
+                .spawn(async move { Client::new().resolve(&channel) })
+                .await;
+
+            this.update(cx, |this, cx| {
+                if this.resolve_generation != generation {
+                    return;
+                }
+
+                match resolved {
+                    Ok(resolved) => {
+                        tracing::info!(
+                            channel = %resolved.channel,
+                            variants = resolved.master.variants.len(),
+                            selected = %resolved.selected.id,
+                            bitrate_kbps = resolved.selected.bitrate_kbps,
+                            "channel resolved"
+                        );
+                        this.status = SharedString::from(format!(
+                            "{}: {} variants, best {} at {} kbps",
+                            resolved.channel,
+                            resolved.master.variants.len(),
+                            resolved.selected.id,
+                            resolved.selected.bitrate_kbps,
+                        ));
+                        this.status_is_error = false;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "could not resolve channel");
+                        this.status = SharedString::from(format!("Could not resolve: {err}"));
+                        this.status_is_error = true;
+                    }
+                }
+
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 }
 
@@ -313,27 +369,5 @@ impl Render for SpectateApp {
                     .child(format!("settings  {}", self.settings_path.display()))
                     .child(log_line),
             )
-    }
-}
-
-fn normalize_channel(raw: &str) -> String {
-    raw.trim()
-        .trim_start_matches('#')
-        .trim()
-        .to_ascii_lowercase()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::normalize_channel;
-
-    #[test]
-    fn trims_whitespace_and_a_leading_hash() {
-        assert_eq!(normalize_channel("  #TwitchPresents "), "twitchpresents");
-    }
-
-    #[test]
-    fn empty_input_stays_empty() {
-        assert_eq!(normalize_channel(" # "), "");
     }
 }

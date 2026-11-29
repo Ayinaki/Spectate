@@ -1,7 +1,7 @@
 # Spectate: plan
 
 Last updated: 2026-11-29.
-Status: M0 done. M1 next.
+Status: M0 done. M1 in progress: anonymous resolution and playlist selection work; mpv playback and embedding are next.
 
 ## What v1 is
 

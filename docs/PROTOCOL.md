@@ -237,9 +237,9 @@ Helix remains useful for followed channels, because that needs a user token and 
 
 | Piece | Browser dependency | Rust plan |
 | --- | --- | --- |
-| Playback token query | `fetch` only | `reqwest` |
-| Usher URL | `fetch` only | `reqwest` |
-| Master and media playlist parsing | strings | `m3u8-rs` or 200 lines |
+| Playback token query | `fetch` only | `ureq` |
+| Usher URL | `fetch` only | `ureq` |
+| Master and media playlist parsing | strings | hand-written parser |
 | Ad predicate and list switch | strings | same logic, pure functions |
 | Segment download | `XMLHttpRequest` | mpv |
 | MPEG-TS to fMP4 remux | Web Worker plus WASM | delete it |
@@ -247,19 +247,20 @@ Helix remains useful for followed channels, because that needs a user token and 
 | Integrity token | KPSDK JavaScript | not portable; avoid or keep a WebView |
 | Chat | Twitch iframe | IRC client |
 | Chat rendering | DOM | GPUI |
-| 7TV emotes and badges | plain HTTP | `reqwest` plus a bounded cache |
+| 7TV emotes and badges | plain HTTP | `ureq` plus a bounded cache |
 
 The remuxer and the MSE buffer are the hardest parts of the old codebase. A native client that hands HLS to mpv deletes both.
+
+The core uses blocking `ureq`, not `reqwest`. It has no async runtime of its own, and reqwest would pull tokio into a crate that only does request/response. The app runs resolution on GPUI's background executor, so the UI thread never blocks.
 
 ## Minimal Rust surface
 
 ```rust
-// spectate-twitch
-pub async fn playback_token(channel: &str, ad_free: bool, viewer: Option<&str>) -> Result<Token>;
-pub async fn master_playlist(channel: &str, token: &Token) -> Result<Master>;
-pub fn pick_variant(master: &Master, saved: Option<&str>) -> Variant;
-pub async fn media_playlist(url: &Url) -> Result<Media>;
-pub fn ad_segments(media: &Media) -> impl Iterator<Item = &Segment>;
+// spectate-twitch (blocking; the app runs it on GPUI's background executor)
+pub fn resolve(channel: &str) -> Result<Resolved>;
+pub fn pick_variant(master: &MasterPlaylist, saved: Option<&str>) -> Option<&Variant>;
+pub fn parse_master(text: &str, base: &Url) -> Result<MasterPlaylist>;
+pub fn parse_media(text: &str, base: &Url) -> Result<MediaPlaylist>;
 
 // spectate-player
 pub trait VideoBackend { /* load, pause, volume, stop, stats */ }
