@@ -10,7 +10,7 @@ What was inspected, what the options cost, and what to test before committing.
 - Read the 7TV API v3 docs and the EventAPI subscription syntax on 2026-11-29.
 - Compared the two extension builds to see which parts of the pipeline are stable and which are moving.
 
-No code was run. This is source reading and documentation, so every claim below is either a line in a file or a published version number.
+Except for the M1 playback spike below, this is source reading and documentation, so every claim is either a line in a file or a published version number.
 
 ## The extension lineage
 
@@ -42,13 +42,27 @@ GPUI is the UI framework behind Zed. It is published as `gpui` 0.2.2, last updat
 
 On Windows it renders through DirectX 11. A GPUI `Window` implements `raw-window-handle::HasWindowHandle`, so the HWND is reachable for embedding. That is the hook the mpv route depends on.
 
-`Window::toggle_fullscreen()` exists and is expected to give a borderless window on Windows, which is what the plan wants; confirm the platform behavior in the M1 spike. The child HWND is a separate window, so it can take keyboard focus when clicked. The fix worth trying is `WS_EX_NOACTIVATE` on mpv's child window, set once after spawn, so clicks never move focus off GPUI and every command still goes through IPC.
+`Window::toggle_fullscreen()` exists and is expected to give a borderless window on Windows, which is what the plan wants; confirm the platform behavior in the M1 spike. The child HWND is a separate window, so it can take keyboard focus when clicked. The app sets `WS_EX_NOACTIVATE` on mpv's child after spawn and reads the style back; the live run reported `no_activate=true`. Every command still goes through IPC.
 
 The limitation that shapes the design: GPUI has no way to import an external GPU texture. Its surface path (`paint_surface`) takes 8-bit BGRA pixel buffers, is macOS-oriented, and draws with a fixed BT.601 matrix. On the wgpu backends there is no zero-copy video path. A video frame therefore has to be converted and uploaded through the CPU, at roughly 8.3 MB per 1080p frame, or 500 MB/s at 60 fps.
 
 `gpui-component` 0.11.0 provides the usual widget set, but it depends on `gpui-pre` 0.3.14 rather than `gpui` 0.2.2, so it cannot be mixed with the published GPUI. M0 uses plain GPUI elements and a small hand-rolled single-line input. Revisit the widget set when the dependency lines up.
 
 The practical reading: GPUI is a good shell and a bad video surface. Build the shell in it and put the video somewhere else until an integration crate earns its place.
+
+## M1 playback spike
+
+The backend and the embedding were tested on 2026-11-29 against a live channel.
+
+**Pinned build.** mpv `v0.42.0-38-gbcde6b93c`, shinchiro release `20261111`, archive `mpv-x86_64-20261111-git-bcde6b93cc.7z`, SHA-256 `f259b5fd4b5c395617c948a4fadcdf55bba1c5282fb7c13e88626b3f71072baf`. `scripts/fetch-mpv.sh` downloads and verifies it into `tools/mpv`, which is gitignored. The extracted binary reports FFmpeg `N-128766-gcd4e96eb3`.
+
+**Flag drift.** `--no-focus-on-open` no longer exists in this build. mpv exits with `Option --focus-on-open was removed: Replaced by --focus-on`. The replacement is `--focus-on=never`.
+
+**Headless probe.** `cargo run -p spectate-player --example probe -- ohnepixel` resolved 1080p60 at 8042 kbps and played live HLS with `--vo=null --ao=null`. mpv reported 1920x1080, H.264, 59.94 fps, a 4.9 second demuxer cache, and volume 100. This proves the pipe protocol, load, and stats without a window.
+
+**Embedded run.** The app resolved the same channel, spawned mpv with `--wid`, and found the child by class `mpv`. It set `WS_EX_NOACTIVATE` (readback true) and fitted the child to 1080x872 at y=60 in a 1080x960 client, leaving the 60px top bar and 28px status bar visible. mpv again reported 1920x1080 at 59.94 fps. A graceful window close removed both the app and its mpv process.
+
+The layout was checked from the reported rectangle, not from a screenshot. Click focus, DPI changes, and fullscreen are still unverified.
 
 ## Chat and 7TV
 
@@ -68,7 +82,7 @@ Fullscreen is the layout question next to chat. The plan hides chat in fullscree
 
 | Route | Wins | Costs | Verdict |
 | --- | --- | --- | --- |
-| mpv child window (`--wid`) | Every codec, hardware decode, HLS, cache tuning, one process, JSON IPC | Separate HWND; GPUI cannot draw over it; focus and DPI need testing; URL visible in the process list | v1 |
+| mpv child window (`--wid`) | Every codec, hardware decode, HLS, cache tuning, one process, JSON IPC | Separate HWND; GPUI cannot draw over it; focus and DPI need testing; URL crosses local IPC | v1 |
 | alhazen-gpui | One surface, GPUI-native element, HLS live, Media Foundation, VA-API, NVDEC, audio clock | 0.7.3, about 200 downloads, young API, no ad-list switching, codec coverage depends on platform decoders | v5 experiment |
 | libmpv render API | Same engine as v1, frames in-process | Needs GPU interop GPUI does not expose; per-frame readback and upload | Rejected for now |
 | GStreamer (`gpui-video-player` 0.1.3) | Mature pipeline, plugins for everything | Plugin shipping on Windows, larger install, bindings churn | Rejected |

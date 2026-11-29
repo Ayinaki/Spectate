@@ -4965,10 +4965,24 @@ name = "spectate-app"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "raw-window-handle",
+ "spectate-player",
  "spectate-store",
  "spectate-twitch",
  "tracing",
  "tracing-subscriber",
+ "windows 0.57.0",
+]
+
+[[package]]
+name = "spectate-player"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "spectate-twitch",
+ "thiserror 2.0.21",
+ "tracing",
+ "url",
 ]
 
 [[package]]

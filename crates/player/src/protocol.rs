@@ -1,0 +1,149 @@
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    LoadFile(String),
+    SetPaused(bool),
+    SetVolume(f32),
+    Stop,
+    Quit,
+    ObserveProperty { id: u64, name: &'static str },
+}
+
+impl Command {
+    pub fn to_line(&self) -> String {
+        let command = match self {
+            Self::LoadFile(url) => json!(["loadfile", url, "replace"]),
+            Self::SetPaused(paused) => json!(["set_property", "pause", paused]),
+            Self::SetVolume(volume) => json!(["set_property", "volume", volume]),
+            Self::Stop => json!(["stop"]),
+            Self::Quit => json!(["quit"]),
+            Self::ObserveProperty { id, name } => json!(["observe_property", id, name]),
+        };
+
+        format!("{}\n", json!({ "command": command }))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    FileLoaded,
+    EndFile {
+        reason: String,
+    },
+    PropertyChange {
+        name: String,
+        value: Value,
+    },
+    Reply {
+        request_id: Option<u64>,
+        error: String,
+        data: Value,
+    },
+    Other(String),
+}
+
+/// Parse one JSON object from mpv. Unknown events stay intact for logging.
+pub fn parse_line(line: &str) -> Option<Event> {
+    let value: Value = serde_json::from_str(line).ok()?;
+
+    if let Some(event) = value.get("event").and_then(Value::as_str) {
+        return Some(match event {
+            "file-loaded" => Event::FileLoaded,
+            "end-file" => Event::EndFile {
+                reason: value
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            },
+            "property-change" => Event::PropertyChange {
+                name: value
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                value: value.get("data").cloned().unwrap_or(Value::Null),
+            },
+            other => Event::Other(other.to_string()),
+        });
+    }
+
+    if let Some(error) = value.get("error").and_then(Value::as_str) {
+        return Some(Event::Reply {
+            request_id: value.get("request_id").and_then(Value::as_u64),
+            error: error.to_string(),
+            data: value.get("data").cloned().unwrap_or(Value::Null),
+        });
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{Command, Event, parse_line};
+
+    #[test]
+    fn serializes_commands_as_one_json_line() {
+        let line = Command::LoadFile("https://example.test/stream.m3u8".to_string()).to_line();
+        assert!(line.ends_with('\n'));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(line.trim()).unwrap(),
+            json!({"command": ["loadfile", "https://example.test/stream.m3u8", "replace"]})
+        );
+
+        assert_eq!(
+            Command::SetPaused(true).to_line(),
+            "{\"command\":[\"set_property\",\"pause\",true]}\n"
+        );
+        assert_eq!(
+            Command::ObserveProperty {
+                id: 3,
+                name: "width"
+            }
+            .to_line(),
+            "{\"command\":[\"observe_property\",3,\"width\"]}\n"
+        );
+    }
+
+    #[test]
+    fn parses_mpv_events() {
+        assert_eq!(
+            parse_line(r#"{"event":"file-loaded"}"#),
+            Some(Event::FileLoaded)
+        );
+        assert_eq!(
+            parse_line(r#"{"event":"end-file","reason":"eof"}"#),
+            Some(Event::EndFile {
+                reason: "eof".to_string()
+            })
+        );
+        assert_eq!(
+            parse_line(r#"{"event":"property-change","name":"width","data":1920}"#),
+            Some(Event::PropertyChange {
+                name: "width".to_string(),
+                value: json!(1920)
+            })
+        );
+    }
+
+    #[test]
+    fn parses_replies_and_ignores_noise() {
+        assert_eq!(
+            parse_line(r#"{"request_id":4,"error":"success","data":1920}"#),
+            Some(Event::Reply {
+                request_id: Some(4),
+                error: "success".to_string(),
+                data: json!(1920)
+            })
+        );
+        assert_eq!(parse_line("not json"), None);
+        assert_eq!(
+            parse_line(r#"{"event":"audio-reconfig"}"#),
+            Some(Event::Other("audio-reconfig".to_string()))
+        );
+    }
+}

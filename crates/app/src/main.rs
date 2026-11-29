@@ -3,11 +3,12 @@
 mod logging;
 mod placement;
 mod ui;
+mod win32;
 
 use spectate_store::{LoadError, Settings};
 
 fn main() {
-    let log_path = logging::init();
+    logging::init();
     let settings_path = spectate_store::settings_path();
 
     let settings = match spectate_store::load(&settings_path) {
@@ -26,5 +27,5 @@ fn main() {
     };
 
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "spectate starting");
-    ui::run(settings, settings_path, log_path);
+    ui::run(settings, settings_path);
 }

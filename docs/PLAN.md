@@ -1,7 +1,7 @@
 # Spectate: plan
 
 Last updated: 2026-11-29.
-Status: M0 done. M1 in progress: anonymous resolution and playlist selection work; mpv playback and embedding are next.
+Status: M0 done. M1 in progress: anonymous resolution, playlist selection, and mpv child-window playback work. Quality switching, fullscreen, the three-channel 10-minute runs, and token-expiry recovery are next.
 
 ## What v1 is
 
@@ -36,6 +36,8 @@ That is the whole product. Everything else is later.
 mpv gets a window handle with `--wid=<HWND>` and draws into it. It already handles live HLS, MPEG-TS, fMP4, H.264, HEVC, AV1, hardware decode, and cache tuning on Windows. That deletes the two hardest parts of the extension: the MPEG-TS-to-fMP4 remuxer and the MediaSource buffer manager.
 
 The cost is real: the video is a separate native window. GPUI cannot paint on top of it. The v1 controls live in a strip outside the video rectangle or use mpv's own OSC. A transparent always-on-top overlay window is possible later if the strip feels wrong.
+
+The app now spawns mpv with `--wid`, finds the child by its `mpv` window class, sets `WS_EX_NOACTIVATE` and reads it back, and fits the child between a 60px top bar and a 28px status bar. The fit is retried from the event pump until mpv creates the window. A live run played 1920x1080 at 59.94 fps in a 1080x872 child.
 
 The alternative, `libmpv` render API into a GPUI texture, needs a GPU interop path GPUI does not expose on the DirectX 11 backend. Per-frame BGRA upload at 1080p60 is about 500 MB/s of copying, which is the cost alhazen pays and why it is the v5 experiment rather than the foundation.
 
@@ -203,11 +205,12 @@ The resolver takes the message plus the cached sets and returns fragments. No ne
 Spawn a bundled `mpv.exe`:
 
 ```
-mpv.exe --wid=<hwnd> --no-border --no-osc --no-input-default-bindings --no-focus-on-open
-       --input-ipc-server=\\.\pipe\spectate-mpv
+mpv.exe --wid=<hwnd> --no-config --no-border --no-osc --no-input-default-bindings
+       --focus-on=never --idle=yes --input-ipc-server=\\.\pipe\spectate-mpv-<id>
        --cache=yes --demuxer-max-bytes=64MiB --network-timeout=10
-       <playlist-url>
 ```
+
+mpv starts idle, then the app sends `loadfile <playlist-url> replace` over the pipe. The URL is not in the process command line. mpv 0.42 removed `--focus-on-open`; `--focus-on=never` replaces it.
 
 Talk JSON IPC over the named pipe: `loadfile`, `set_property pause`, `set_property volume`, `get_property`, and observe `file-loaded`, `end-file`, `property-change`. Parse one JSON object per line. No libmpv linking, no C build step, and the player can be replaced without recompiling the core.
 
@@ -237,6 +240,8 @@ Exit: window opens at the saved size, settings round-trip, `cargo clippy` clean.
 Resolve a public channel anonymously, fetch the master playlist, pick the best variant at or below the saved quality, hand the URL to mpv in the child window. Quality switch reloads mpv at the new variant.
 
 Exit: three channels play for 10 minutes each; quality switch works; borderless fullscreen tracks a monitor change; token expiry is handled by re-resolving.
+
+The embedding part is verified: a live app run resolved a channel, fitted the mpv child to the video rect, kept focus off it, and cleaned up both processes on close. The exit criteria above are not met yet.
 
 This is the go/no-go milestone. If embedding mpv in GPUI is miserable, stop and rethink before building chrome around it.
 
@@ -285,7 +290,7 @@ Exit: a written comparison. Adopt alhazen only if it is within 10% CPU of mpv at
 
 **GPUI is pre-1.0.** The 0.2.2 crate was last updated 2026-10-30. APIs move. Pin the version and keep GPUI types out of the core crates.
 
-**Token leakage.** Logs, crash reports, and the mpv command line can all expose a stream token. mpv takes the URL as an argument; other users on the machine can read it from the process list. The local proxy in M4 fixes this by giving mpv a tokenless localhost URL.
+**Token leakage.** Logs, crash reports, and the mpv command line can all expose a stream token. The current build sends the URL over the named pipe instead of argv, so it is not in the process list. The pipe is local and per-user. The local proxy in M4 still gives mpv a tokenless localhost URL, which is the stronger boundary.
 
 ## Fallbacks
 

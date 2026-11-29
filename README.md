@@ -2,7 +2,7 @@
 
 A desktop Twitch viewer in Rust and GPUI. One window, native video, chat beside it with 7TV emotes, no browser.
 
-Status: M1 in progress. The shell resolves a live channel anonymously and reports the variants Twitch serves. Video needs mpv and is not wired yet.
+Status: M1 in progress. The shell resolves a live channel anonymously and plays it through mpv in the GPUI window. Quality switching, fullscreen, and the 10-minute runs still need verification.
 
 ## Why this exists
 
@@ -24,10 +24,11 @@ The core does not know which renderer is attached. That is the one architectural
 ## Run
 
 ```
+bash scripts/fetch-mpv.sh
 cargo run -p spectate-app
 ```
 
-Debug builds open on the bottom half of the secondary monitor. Set `SPECTATE_WINDOW_PLACEMENT=saved` for a normal window, or `secondary-bottom` to force the dev placement in a release build. Settings and the log live in `%APPDATA%\Spectate`.
+mpv is not committed. The script fetches the pinned build into `tools/mpv`; set `SEVEN_ZIP` if 7-Zip is not on `PATH`, or point `SPECTATE_MPV` at another `mpv.exe`. Debug builds open on the bottom half of the secondary monitor. Set `SPECTATE_WINDOW_PLACEMENT=saved` for a normal window, or `secondary-bottom` to force the dev placement in a release build. Settings and `spectate.log` live in `%APPDATA%\Spectate`. `SPECTATE_AUTOPLAY=1` plays the saved channel on launch for the dev loop.
 
 ## Documents
 

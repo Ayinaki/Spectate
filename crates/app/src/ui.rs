@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
@@ -6,14 +7,18 @@ use gpui::{
     MouseDownEvent, Render, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
     WindowOptions, div, px, rgb, size,
 };
+use spectate_player::{Event, Mpv, MpvOptions, VideoBackend};
 use spectate_store::{Settings, WindowSize};
 use spectate_twitch::Client;
 
 use crate::placement::{self, PlacementMode};
+use crate::win32;
 
 const CHANNEL_MAX_LEN: usize = 25;
+const TOP_BAR_HEIGHT: f32 = 60.0;
+const STATUS_BAR_HEIGHT: f32 = 28.0;
 
-pub fn run(settings: Settings, settings_path: PathBuf, log_path: Option<PathBuf>) {
+pub fn run(settings: Settings, settings_path: PathBuf) {
     Application::new().run(move |cx: &mut App| {
         let mode = placement::mode();
         let placed = placement::initial_bounds(cx, mode, settings.window);
@@ -34,7 +39,7 @@ pub fn run(settings: Settings, settings_path: PathBuf, log_path: Option<PathBuf>
         };
 
         let opened = cx.open_window(options, |window, cx| {
-            cx.new(|cx| SpectateApp::new(settings, settings_path, log_path, mode, window, cx))
+            cx.new(|cx| SpectateApp::new(settings, settings_path, mode, window, cx))
         });
 
         match opened {
@@ -53,20 +58,23 @@ pub fn run(settings: Settings, settings_path: PathBuf, log_path: Option<PathBuf>
 struct SpectateApp {
     settings: Settings,
     settings_path: PathBuf,
-    log_path: Option<PathBuf>,
     channel_input: String,
     status: SharedString,
     status_is_error: bool,
     resolve_generation: u64,
     focus_handle: FocusHandle,
     bounds_subscription: Option<Subscription>,
+    mpv: Option<Mpv>,
+    mpv_path: PathBuf,
+    hwnd: Option<isize>,
+    video_fitted: bool,
+    playing_channel: Option<String>,
 }
 
 impl SpectateApp {
     fn new(
         settings: Settings,
         settings_path: PathBuf,
-        log_path: Option<PathBuf>,
         placement: PlacementMode,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -78,25 +86,59 @@ impl SpectateApp {
             SharedString::from(format!("Saved channel: {}", settings.channel))
         };
 
+        let hwnd = win32::window_handle(window);
+        if hwnd.is_none() {
+            tracing::warn!("GPUI window has no Win32 handle");
+        }
+
+        let mpv_path = mpv_path();
+        tracing::debug!(path = %mpv_path.display(), "mpv executable");
+
         let mut app = Self {
             settings,
             settings_path,
-            log_path,
             channel_input,
             status,
             status_is_error: false,
             resolve_generation: 0,
             focus_handle: cx.focus_handle(),
             bounds_subscription: None,
+            mpv: None,
+            mpv_path,
+            hwnd,
+            video_fitted: false,
+            playing_channel: None,
         };
 
-        // The forced placement is a development aid, so its size must never
-        // become the saved release size.
-        if placement == PlacementMode::Saved {
-            app.bounds_subscription =
-                Some(cx.observe_window_bounds(window, |this, window, _cx| {
+        app.bounds_subscription =
+            Some(cx.observe_window_bounds(window, move |this, window, _cx| {
+                // The forced placement is a development aid, so its size must never
+                // become the saved release size.
+                if placement == PlacementMode::Saved {
                     this.record_window_size(window);
-                }));
+                }
+                this.fit_video();
+            }));
+
+        // Keeps mpv events and the child-window fit off the render path.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                if this.update(cx, |this, cx| this.poll_mpv(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        if std::env::var_os("SPECTATE_AUTOPLAY").is_some() {
+            let channel = app.settings.channel.clone();
+            if !channel.is_empty() {
+                app.status = SharedString::from(format!("Resolving {channel}..."));
+                app.start_resolve(channel, cx);
+            }
         }
 
         let bounds = window.bounds();
@@ -199,6 +241,7 @@ impl SpectateApp {
             }
         }
 
+        self.stop_playback();
         self.start_resolve(channel, cx);
         cx.notify();
     }
@@ -228,14 +271,7 @@ impl SpectateApp {
                             bitrate_kbps = resolved.selected.bitrate_kbps,
                             "channel resolved"
                         );
-                        this.status = SharedString::from(format!(
-                            "{}: {} variants, best {} at {} kbps",
-                            resolved.channel,
-                            resolved.master.variants.len(),
-                            resolved.selected.id,
-                            resolved.selected.bitrate_kbps,
-                        ));
-                        this.status_is_error = false;
+                        this.start_playback(&resolved.selected.url, &resolved.channel, cx);
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "could not resolve channel");
@@ -249,6 +285,169 @@ impl SpectateApp {
             .ok();
         })
         .detach();
+    }
+
+    fn start_playback(
+        &mut self,
+        url: &spectate_player::Url,
+        channel: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.playing_channel = Some(channel.to_string());
+        self.status = SharedString::from(format!("Tuning {channel}..."));
+        self.status_is_error = false;
+
+        let Some(hwnd) = self.hwnd else {
+            self.status = SharedString::from("No native window handle for video.");
+            self.status_is_error = true;
+            cx.notify();
+            return;
+        };
+
+        let load = self.mpv.as_mut().map(|mpv| mpv.load(url, false));
+        match load {
+            Some(Ok(())) => {
+                self.fit_video();
+                cx.notify();
+                return;
+            }
+            Some(Err(err)) => {
+                tracing::warn!(error = %err, "mpv load failed, restarting");
+                self.mpv = None;
+                self.video_fitted = false;
+            }
+            None => {}
+        }
+
+        let mut options = MpvOptions::new(self.mpv_path.clone());
+        options.wid = Some(hwnd as u64);
+
+        match Mpv::spawn(options) {
+            Ok(mut mpv) => {
+                if let Err(err) = mpv.load(url, false) {
+                    tracing::error!(error = %err, "could not load stream after starting mpv");
+                    self.status = SharedString::from(format!("Could not load stream: {err}"));
+                    self.status_is_error = true;
+                    self.mpv = None;
+                    self.video_fitted = false;
+                    cx.notify();
+                    return;
+                }
+
+                self.mpv = Some(mpv);
+                self.video_fitted = false;
+                self.fit_video();
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "could not start mpv");
+                self.status = SharedString::from(format!("Could not start mpv: {err}"));
+                self.status_is_error = true;
+            }
+        }
+
+        cx.notify();
+    }
+
+    fn stop_playback(&mut self) {
+        if let Some(mpv) = self.mpv.as_mut()
+            && let Err(err) = mpv.stop()
+        {
+            tracing::warn!(error = %err, "could not stop mpv");
+        }
+
+        self.playing_channel = None;
+        self.video_fitted = false;
+    }
+
+    fn fit_video(&mut self) {
+        let Some(hwnd) = self.hwnd else {
+            return;
+        };
+        if self.mpv.is_none() {
+            return;
+        }
+
+        if let Some(rect) = win32::fit_mpv_child(hwnd, TOP_BAR_HEIGHT, STATUS_BAR_HEIGHT) {
+            if !self.video_fitted {
+                tracing::info!(
+                    width = rect.width,
+                    height = rect.height,
+                    top = rect.top,
+                    no_activate = rect.no_activate,
+                    "mpv video fitted"
+                );
+            }
+            self.video_fitted = true;
+        }
+    }
+
+    fn poll_mpv(&mut self, cx: &mut Context<Self>) {
+        let mut events = Vec::new();
+        if let Some(mpv) = self.mpv.as_ref() {
+            while let Some(event) = mpv.try_event() {
+                events.push(event);
+            }
+        }
+
+        let mut notify = false;
+
+        for event in events {
+            match event {
+                Event::FileLoaded => {
+                    let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
+                    let detail = match (stats.width, stats.height) {
+                        (Some(width), Some(height)) => format!("{width}x{height}"),
+                        _ => "playing".to_string(),
+                    };
+
+                    if let Some(channel) = self.playing_channel.as_deref() {
+                        self.status = SharedString::from(format!("{channel}: {detail}"));
+                    }
+                    self.status_is_error = false;
+
+                    tracing::info!(
+                        channel = self.playing_channel.as_deref().unwrap_or("?"),
+                        width = ?stats.width,
+                        height = ?stats.height,
+                        fps = ?stats.fps,
+                        codec = ?stats.video_codec,
+                        "playback started"
+                    );
+
+                    self.fit_video();
+                    notify = true;
+                }
+                Event::EndFile { reason } => {
+                    if reason != "stop" && reason != "quit" {
+                        tracing::warn!(reason = %reason, "mpv ended the file");
+                        self.status = if reason == "eof" {
+                            SharedString::from("Stream ended.")
+                        } else {
+                            SharedString::from(format!("Playback stopped: {reason}"))
+                        };
+                        self.status_is_error = reason != "eof";
+                        notify = true;
+                    }
+                }
+                Event::PropertyChange { .. } => {}
+                Event::Reply { error, .. } => {
+                    if error != "success" {
+                        tracing::debug!(error = %error, "mpv reply");
+                    }
+                }
+                Event::Other(name) => {
+                    tracing::debug!(event = %name, "mpv event");
+                }
+            }
+        }
+
+        if self.mpv.is_some() && !self.video_fitted {
+            self.fit_video();
+        }
+
+        if notify {
+            cx.notify();
+        }
     }
 }
 
@@ -274,41 +473,26 @@ impl Render for SpectateApp {
             field = field.child(div().w(px(1.0)).h(px(18.0)).bg(rgb(0xefeff1)));
         }
 
-        let log_line = match &self.log_path {
-            Some(path) => format!("log       {}", path.display()),
-            None => "log       disabled".to_string(),
-        };
-
         div()
             .size_full()
             .flex()
             .flex_col()
-            .gap(px(18.0))
-            .p(px(24.0))
             .bg(rgb(0x0e0e10))
             .text_color(rgb(0xefeff1))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
+                    .items_center()
+                    .gap(px(10.0))
+                    .h(px(TOP_BAR_HEIGHT))
+                    .px(px(16.0))
+                    .bg(rgb(0x18181b))
                     .child(
                         div()
-                            .text_size(px(22.0))
+                            .text_size(px(18.0))
                             .font_weight(FontWeight::BOLD)
                             .child("Spectate"),
                     )
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(rgb(0x8a8a8f))
-                            .child("One channel. Native video. No browser."),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.0))
                     .child(
                         div()
                             .id("channel-input")
@@ -324,7 +508,7 @@ impl Render for SpectateApp {
                             .flex()
                             .flex_1()
                             .items_center()
-                            .h(px(40.0))
+                            .h(px(36.0))
                             .px(px(12.0))
                             .text_size(px(14.0))
                             .rounded(px(6.0))
@@ -334,7 +518,7 @@ impl Render for SpectateApp {
                             } else {
                                 rgb(0x3a3a3d)
                             })
-                            .bg(rgb(0x18181b))
+                            .bg(rgb(0x0e0e10))
                             .child(field),
                     )
                     .child(
@@ -343,7 +527,7 @@ impl Render for SpectateApp {
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.commit(cx)))
                             .flex()
                             .items_center()
-                            .h(px(40.0))
+                            .h(px(36.0))
                             .px(px(16.0))
                             .text_size(px(14.0))
                             .rounded(px(6.0))
@@ -352,22 +536,30 @@ impl Render for SpectateApp {
                             .child("Save"),
                     ),
             )
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(status_color)
-                    .child(self.status.clone()),
-            )
-            .child(div().flex_1())
+            .child(div().flex_1().bg(rgb(0x000000)))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .text_size(px(11.0))
-                    .text_color(rgb(0x5c5c61))
-                    .child(format!("settings  {}", self.settings_path.display()))
-                    .child(log_line),
+                    .items_center()
+                    .h(px(STATUS_BAR_HEIGHT))
+                    .px(px(16.0))
+                    .bg(rgb(0x18181b))
+                    .text_size(px(12.0))
+                    .text_color(status_color)
+                    .child(self.status.clone()),
             )
     }
+}
+
+fn mpv_path() -> PathBuf {
+    std::env::var_os("SPECTATE_MPV")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let local = PathBuf::from("tools/mpv/mpv.exe");
+            if local.exists() {
+                local
+            } else {
+                PathBuf::from("mpv.exe")
+            }
+        })
 }
