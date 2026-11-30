@@ -1,5 +1,7 @@
 # Spectate
 
+[![CI](https://github.com/Ayinaki/Spectate/actions/workflows/ci.yml/badge.svg)](https://github.com/Ayinaki/Spectate/actions/workflows/ci.yml)
+
 A native Windows Twitch viewer in Rust and GPUI. One window for the stream, the chat, and the channels you follow. No browser.
 
 Spectate plays live channels through mpv, with hardware decode on by default, and reads chat over IRC with native Twitch and 7TV emotes. It also switches quality without a restart, plays VODs, and opens a fresh full-quality session when an ad break takes over the current one.
