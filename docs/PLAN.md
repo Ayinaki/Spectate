@@ -1,7 +1,7 @@
 # Spectate: plan
 
-Last updated: 2026-11-29.
-Status: M0 done. M1 in progress: anonymous resolution, playlist selection, and mpv child-window playback work. Quality switching, fullscreen, the three-channel 10-minute runs, and token-expiry recovery are next.
+Last updated: 2026-11-30.
+Status: v1 implemented. M0 to M3 are in the tree: anonymous playback, top-bar stream metadata, quality switching, fullscreen, read-only chat with native and 7TV emotes, full-quality ad-session switching with a labelled 360p preview fallback, stats, settings, and reconnect. The identity slice pulled forward from v2 is also in: a Twitch pairing-code login (the device code grant), a pasted session token as fallback, rotating refresh tokens, DPAPI-sealed storage, an account row, and a followed-channel sidebar. A live run verified metadata, resolution, playback, quality switching, F11/Esc, chat transport, 7TV set loading, ad-session switching, the window rectangles, invalid-token handling, and the public GQL profile query. The pairing login has not completed against a real Twitch account. Long-duration runs, DPI movement between monitors, a busy animated-emote pass, and refresh recovery still need checking. The chrome is borderless with its own top bar, and settings remember the sidebar state, each channel's quality and volume, and VOD positions. M4 and M5 remain later work.
 
 ## What v1 is
 
@@ -13,7 +13,7 @@ v1 is done when all of these are true on a normal Windows machine:
 2. The quality picker lists what Twitch reports for that channel and switching does not restart the app.
 3. Chat scrolls in a side panel, with native and 7TV emotes.
 4. F11 gives a borderless fullscreen video on the current monitor, and Esc returns.
-5. An ad break does not interrupt playback when the clean playlist is available.
+5. An ad break does not interrupt playback when a clean full-quality session is available.
 6. Settings survive a restart.
 7. A 30 minute session does not drift into buffering.
 
@@ -23,21 +23,25 @@ That is the whole product. Everything else is later.
 
 | Version | In |
 | --- | --- |
-| v1 | One stream, quality picker, play/pause, volume, mute, borderless fullscreen, chat read with native and 7TV emotes, ad break handling, settings, stats overlay |
-| v2 | Auth token paste, chat send, followed channels, channel search, low-latency mode, audio-only |
+| v1 | One stream or one VOD, quality picker, play/pause, volume, mute, VOD seek bar with muted ranges, borderless fullscreen, chat read with native and 7TV emotes, ad break handling, settings, stats overlay |
+| v2 | Chat send, channel search, low-latency mode, audio-only. Pairing login, token paste fallback, and followed channels shipped early and are in the tree. |
 | v3 | Local HLS proxy for clean ad transitions, short DVR window, 7TV badges, paints, and personal emotes |
 | v4 | Multi-stream grid, per-stream audio, chat target picker |
 | Never | Browsing the directory as a full site, VOD library, clips management, moderation tools, mobile |
 
+VOD playback is pulled forward from the backlog. The top bar's VODs button opens the watch history: the last 50 VODs that actually started, newest first, each row showing its channel and saved position, and a click resumes it in the same mpv window. Right-clicking a row offers Remove from watch history; it drops the row but leaves the saved position, so the channel's archive list still resumes that video. The player bar's VODs button and an offline followed row open the channel's archive list, up to 100 newest archives, newest first. It is a list, not a library: chat is hidden for the whole VOD session and the chat toggle disappears with it. Clicking the video surface toggles pause, as does the player bar button. Hovering the seek bar opens a preview popup above it: the app asks the web player for the VOD's `seekPreviewsURL`, reads the storyboard info JSON, and lazily loads the high-quality sheets. The popup is a non-activating window because mpv covers the main window; it shows the tile and the hovered time, follows the pointer, and closes when the pointer leaves the bar. A VOD's position is saved every five seconds while it plays and again on stop, keyed by video id in settings, and resumed after mpv reports the file loaded. A position within ten seconds of the end is discarded, so a finished VOD starts at the beginning next time. The player bar under the video has play/pause, 10 second jumps, a Skip muted toggle, a seek bar, and volume. Skip muted is saved in settings; while it is on and a VOD is playing, the 250ms poll seeks to the end of the Twitch muted range under the playhead, with a one second cooldown so the stale position cannot issue the same seek twice. On a VOD the seek bar paints Twitch's muted ranges red. A VOD session skips live chat, 7TV, ad polling, and live-end recovery. The list is a right-column panel that replaces chat.
+
 ## Decisions
 
-### 1. mpv child window before an integrated surface
+### 1. mpv window before an integrated surface
 
-mpv gets a window handle with `--wid=<HWND>` and draws into it. It already handles live HLS, MPEG-TS, fMP4, H.264, HEVC, AV1, hardware decode, and cache tuning on Windows. That deletes the two hardest parts of the extension: the MPEG-TS-to-fMP4 remuxer and the MediaSource buffer manager.
+mpv gets a window handle with `--wid=<HWND>` and draws into it. It already handles live HLS, MPEG-TS, fMP4, H.264, HEVC, AV1, hardware decode, and cache tuning on Windows. The player requests `--hwdec=auto-safe` by default; the Quality panel has a Hardware decode switch that sets the property to `no` at runtime for comparison, and the choice is saved. That deletes the two hardest parts of the extension: the MPEG-TS-to-fMP4 remuxer and the MediaSource buffer manager.
 
-The cost is real: the video is a separate native window. GPUI cannot paint on top of it. The v1 controls live in a strip outside the video rectangle or use mpv's own OSC. A transparent always-on-top overlay window is possible later if the strip feels wrong.
+The cost is real: the video is a separate native window. GPUI cannot paint on top of it. The v1 player bar lives in a reserved strip at the bottom of the video area, and the mpv window is fitted above it. mpv's OSC and a transparent always-on-top overlay window remain later options if the reserved strip feels wrong.
 
-The app now spawns mpv with `--wid`, finds the child by its `mpv` window class, sets `WS_EX_NOACTIVATE` and reads it back, and fits the child between a 60px top bar and a 28px status bar. The fit is retried from the event pump until mpv creates the window. A live run played 1920x1080 at 59.94 fps in a 1080x872 child.
+The app gives mpv an owned, click-through video window with `--wid` and positions it inside the GPUI shell: a 220px Following sidebar, a 56px top bar, a 300px chat panel, a 76px player bar inside the video area, and three rows under the video (52px info, 72px channel card, 30px tags). GPUI renders through DirectComposition on a window without a redirection bitmap, so a child HWND is not composited and the video was invisible; the separate owned window is above the GPUI window and mpv creates its `mpv` child inside it. The z-order is explicit: `SetWindowPos` treats `hWndInsertAfter` as below, so passing the owner left the video under the opaque GPUI window and the video looked black until the app was clicked. The video is now inserted above its owner, after the window currently above the owner. The video window stays visible while Spectate is in the background, so the app can be watched on a second monitor; it hides only while the owning window is minimized. The host is shown before mpv spawns, because mpv does not paint when its child is created in a hidden host, and a same-size show does not fix it. A FileLoaded refresh resizes the host by two pixels and restores it to force the first frame. A live run played 1920x1080 at 59.94 fps in a 620x840 area.
+
+The shell is Twitch-shaped but not a clone: the left column lists the saved channel and, when signed in, every fetched followed channel in a scrolling column with avatars, live state, game, and viewers. Offline followed channels are dimmed and labelled VODs; clicking one opens its archive list instead of starting a stream. Hovering a live row shows a card with its preview thumbnail, title, game, and viewers. In the expanded sidebar the card is drawn inside it, because the mpv window sits above the GPUI window and would hide anything painted over the video. With the sidebar collapsed to avatars, the card opens in its own non-activating popup window beside the rail, which can sit above the video; it closes when the pointer leaves the row, another row is hovered, playback starts, a VOD opens, or the sidebar or fullscreen state changes. The sidebar's collapsed state is saved in settings, and each channel's quality and volume are remembered with the global values as the fallback. The top bar has the logo, channel search, a VODs button, a Watch button, the signed-in account, and window controls. The video sits above the player bar, the info strip, a channel card, and a tag row; the right column shows live IRC with native and 7TV emotes, or the current channel's VOD list when toggled. Chat send is still absent and says so. Because the video window is separate, no GPUI element can overlay it; the player bar owns a reserved row at the bottom of the video area and the mpv window is fitted above it. Seek previews use the same popup-window workaround as the collapsed follow card.
 
 The alternative, `libmpv` render API into a GPUI texture, needs a GPU interop path GPUI does not expose on the DirectX 11 backend. Per-frame BGRA upload at 1080p60 is about 500 MB/s of copying, which is the cost alhazen pays and why it is the v5 experiment rather than the foundation.
 
@@ -49,20 +53,24 @@ This is what makes the alhazen experiment cheap: a second backend, not a second 
 
 ### 3. Ad handling: switch lists, do not watch or fake
 
-Twitch marks ad segments in the media playlist. The extension never enqueues them, and during a break it opens a second session with `playerType: "picture-by-picture"`, which returns a playlist with the break removed. Spectate does the same at the playlist level.
+Twitch marks ad segments in the media playlist. The extension never enqueues them, and during a break it opens a second session with `playerType: "picture-by-picture"`, which returns a 360p playlist. Spectate keeps full quality by opening fresh `popout`, `mobile_web`, and `embed` sessions and validating their live tails before switching.
 
 Two rules:
 
 - Never enqueue a segment whose `#EXTINF` title says it is an ad.
 - Never send ad impression or quartile events for an ad that was not shown.
 
+The implementation polls the selected media playlist every second. When the tail is an ad it opens fresh full-quality sessions as `popout`, `mobile_web`, and `embed`, fetches each candidate's selected media playlist, and switches only when the live edge is content. A live probe during a pge4 break found four Amazon ad segments on the `site` list while `popout`, `mobile_web`, and `embed` all returned 1080p with clean `live` tails at the same moment. The `picture-by-picture` list was also clean, but only at 360p. The app promotes the first clean full-quality session to current playback and retries every five seconds if none is available. If every full-quality session carries the break, it falls back to a clean `picture-by-picture` preview, labels the lower resolution in the status bar, and keeps retrying the full-quality lists so it can upgrade during the break. No ad events are sent. A channel-wide break can still include the preview list; in that case the current stream keeps playing the break until a clean session exists. The network path for the preview is covered by an ignored live test.
+
 The second rule is a deliberate departure from the extension. It fires impression, four quartiles, and pod-complete events three seconds after a break begins, for ads it skipped. That misreports delivery. If the streamer should be paid, the honest paths are watching the ad or subscribing.
 
-### 4. Credentials: anonymous first, paste second, import third
+### 4. Credentials: anonymous playback, Twitch pairing login for identity
 
-Most public streams resolve a playback token without any login. Start there. If a stream needs auth, accept a pasted `auth_token` and `unique_id` from the user's own browser session. Browser cookie import is a later convenience, not a v1 requirement.
+Public streams resolve a playback token without any login, and playback stays anonymous. Login only powers followed channels and the account row.
 
-Never store a password. Never log a token. Keep tokens in memory and, if persisted, in Windows Credential Manager rather than a config file.
+Login uses Twitch's device code grant, the flow a public desktop client can run without a secret. The viewer creates one app in the Twitch developer console, sets the client type to Public, and pastes the app's Client ID into the login panel. That id is public, so it lives in `settings.json`; no secret is shipped, embedded, or written to disk. Spectate calls `POST https://id.twitch.tv/oauth2/device` with `scopes=user:read:follows`, shows the returned code, and polls `POST https://id.twitch.tv/oauth2/token` with the device grant until the viewer approves it at `twitch.tv/activate`. Twitch's 400 `authorization_pending` response means keep polling; `slow_down` adds five seconds to the interval. The access token and the rotating refresh token are sealed with Windows DPAPI in `%APPDATA%\Spectate\auth.bin`. They never go into `settings.json`, a log line, or an error string. The access token lasts four hours, so a 401 from validate is retried once through the refresh grant and the new refresh token is saved. A failed refresh sends the viewer back to the pairing panel. Refreshes also run when the 60 second follows poll hits a 401. Logging out deletes the file.
+
+Pasting the website `auth-token` stays as a fallback, but Twitch does not guarantee that token's scopes. The missing-scope error from that path is why pairing is primary: it requests `user:read:follows` up front, and a pairing login always arrives with it. The fetch stops after five pages of 100, and the sidebar renders every fetched channel in a scrolling column. Chat sending needs a separate chat-scoped token, so it stays out.
 
 ### 5. Chat over IRC, read-only in v1
 
@@ -70,9 +78,11 @@ Never store a password. Never log a token. Keep tokens in memory and, if persist
 
 EventSub is the fallback if Twitch retires IRC. It needs an app token and subscriptions, so it is more setup for the same messages.
 
+`spectate-chat` owns the socket thread, IRC parsing, and the emote resolver. The thread sends `CAP REQ :twitch.tv/tags twitch.tv/commands`, uses a `justinfan` nick, joins the channel, answers `PING`, and reconnects after a close or a transport error. The UI keeps a bounded deque of 200 messages and renders the newest 80. Native ranges and 7TV words resolve into text and emote fragments on the paint path without network work. The channel's numeric id comes from the playback token, with `room-id` from chat as the fallback.
+
 ### 6. No Helix dependency for playback
 
-Helix has no playback URL. Playback comes from GQL plus usher. Use GQL anonymously for channel and stream metadata. Add Helix only when followed channels need a user token.
+Helix has no playback URL. Playback comes from GQL plus usher. Use GQL anonymously for channel and stream metadata, including the public profile fields (avatar, join date, partner role, tags). Helix is used only for the viewer row and followed channels, which need the user token. Anonymous Helix calls with the site client id return 401, so the profile query must not use them.
 
 ### 7. 7TV is the first third-party emote source
 
@@ -82,15 +92,23 @@ Resolution is client-side and pure: message text plus two emote sets in, fragmen
 
 Badges, paints, and personal emotes need per-user lookups, so they are v3. The EventAPI is not needed until a mid-stream set change has to appear live.
 
+The implementation uses `ureq` on GPUI's background executor, with a 15 second deadline and one retry for timeouts, I/O failures, and 5xx responses. It prefers 2x WebP for still emotes and 2x GIF for animated ones, downloads images per emote id, decodes GIF frames with the `image` crate, and hands a multi-frame `gpui::RenderImage` to the image element. The cache holds at most 400 decoded images; a failed download stays failed for the session and the resolver renders the emote name as text.
+
 The protocol section has the endpoints and the field shapes.
 
 ### 8. Fullscreen is a borderless window
 
-F11 calls `Window::toggle_fullscreen()` on the GPUI window; Esc leaves. On Windows this is expected to cover the monitor without decorations rather than switch display modes, so alt-tab, the taskbar, and multi-monitor behavior stay normal. Confirm in the M1 spike.
+F11 calls `Window::toggle_fullscreen()` on the GPUI window; Esc leaves. On Windows this covers the monitor without decorations rather than switching display modes, so alt-tab, the taskbar, and multi-monitor behavior stay normal. There is no exclusive display-mode switch.
 
-The mpv child resizes with the parent. Because GPUI cannot paint over it, the controls do not overlay the video: on mouse move the video rect shrinks by the height of the control strip, and it grows back when the pointer leaves. Chat hides in fullscreen and returns with the controls. A transparent topmost overlay window is the later alternative if the resize feels wrong.
+F12 is the windowed fill mode: the video takes the whole client area of the current window without resizing, maximizing, or moving it, so a snapped or dev-sized window becomes a big video with the chrome hidden. The player bar's Fill button toggles the same state, and Esc or the button leaves it. Both modes share one layout predicate: the top bar, sidebar, chat, and the info stack hide, the video rect spans the window, and the controls strip still shrinks the video while it is visible. The two states are exclusive, so entering either leaves the other.
 
-Keyboard focus is the trap. A click on the video gives focus to mpv's child window, and GPUI shortcuts stop arriving. Set `WS_EX_NOACTIVATE` on the child after spawn so clicks never take focus, keep `--no-input-default-bindings` on mpv, and drive everything over IPC. This is the one place a small `unsafe` Win32 call is justified.
+The native Windows frame is removed with `TitlebarOptions.appears_transparent`. The app draws its own 56px top bar. The logo and the empty bar are `WindowControlArea::Drag` regions, so the shell sees the bar as a caption and shows the Windows 11 snap layouts while the pointer rests on maximize. On the first move of a caption press the app posts `SC_MOVE` to the shell, which is the only way to enter its modal move loop and get the native edge snap previews. GPUI 0.2.2 does not reliably enter that loop for this frame, so the same press also arms a fallback: if the window origin has not changed within 120ms, the app moves the window by the pointer delta. The fallback has no preview and no snap; the layouts grid on maximize and Win+Arrow remain the snap paths. The app never snaps on its own, and no anchor runs on bounds changes to pull a drag back. The minimize, maximize, and close glyphs are `WindowControlArea::Min`, `Max`, and `Close` regions, so the shell sees them as caption buttons and shows the layouts grid. The app's own click handlers perform the three actions and stop propagation so the shell does not repeat them, and a caption double click toggles maximize through the app. The shell's Win+Left and Win+Right work because the window keeps `WS_THICKFRAME` and `WS_MAXIMIZEBOX`. Minimize, maximize or restore, and close are app-drawn buttons that call the native window actions, and their glyphs are drawn as lines rather than font characters. GPUI still handles the resize border and the maximized work-area insets.
+
+The mpv video window resizes with the parent. Because GPUI cannot paint over it, the controls do not overlay the video: while the controls are visible the video rect shrinks by the 64px control strip, and after 2.5 seconds without a mouse move the strip disappears and the video grows back. Chat and the top bar hide in fullscreen and in windowed fill. A transparent topmost overlay window is the later alternative if the resize feels wrong.
+
+A live run on the secondary display confirmed the behavior: F11 produced an owner rectangle of the full display and a video rectangle of the same bounds; a mouse move shrank the video to display height minus 64; Esc restored the normal window and the 620x840 video rect. The keyboard path uses a second focus handle on the shell root because the channel input is unmounted in fullscreen.
+
+Keyboard focus is the trap. The video window is created with `WS_EX_NOACTIVATE` and `WS_EX_TRANSPARENT`, so clicks and keys stay with GPUI, and `--no-input-default-bindings` keeps mpv from handling input. Drive everything over IPC. This is the one place a small `unsafe` Win32 call is justified.
 
 ## Architecture
 
@@ -99,7 +117,7 @@ Keyboard focus is the trap. A click on the video gives focus to mpv's child wind
 | GPUI window                                      |
 |  +----------+  +---------------------+  +------+ |
 |  | channels |  | video surface       |  | chat | |
-|  | sidebar  |  | v1: mpv child HWND  |  |      | |
+|  | sidebar  |  | v1: mpv video win  |  |      | |
 |  +----------+  +---------------------+  +------+ |
 |                | controls / stats    |           |
 +--------------------------------------------------+
@@ -237,11 +255,11 @@ Exit: window opens at the saved size, settings round-trip, `cargo clippy` clean.
 
 ### M1: play a stream
 
-Resolve a public channel anonymously, fetch the master playlist, pick the best variant at or below the saved quality, hand the URL to mpv in the child window. Quality switch reloads mpv at the new variant.
+Resolve a public channel anonymously, fetch the master playlist, pick the best variant at or below the saved quality, hand the URL to mpv in the video window. Quality switch reloads mpv at the new variant.
 
 Exit: three channels play for 10 minutes each; quality switch works; borderless fullscreen tracks a monitor change; token expiry is handled by re-resolving.
 
-The embedding part is verified: a live app run resolved a channel, fitted the mpv child to the video rect, kept focus off it, and cleaned up both processes on close. The exit criteria above are not met yet.
+Embedding, one quality switch, and one fullscreen pass are verified. A live app run resolved a channel, created the video window over the GPUI window, kept focus off it, switched from source to 720p60 without restarting, filled the secondary display on F11, and restored on Esc. A later unfocused launch proved the video stays above the owner from the first frame; the earlier run had it below the owner and black until a click. The three-channel run, monitor movement, and token-expiry recovery are still open.
 
 This is the go/no-go milestone. If embedding mpv in GPUI is miserable, stop and rethink before building chrome around it.
 
@@ -251,11 +269,17 @@ Top bar with channel, title, game, viewers. Bottom controls outside the video re
 
 Exit: a full session is usable without touching a terminal, and 7TV emotes render correctly in a channel that leans on them.
 
+Chat is live: anonymous IRC delivered messages, the channel and global 7TV sets loaded for a busy channel, and native and 7TV fragments share one resolver. The top bar shows the stream state and the channel card shows the title, game, join date, partner state, and tags. Settings are still an inline panel rather than a separate window, so M2 is partial.
+
+The identity slice pulled forward from v2 is in: pairing-code login, DPAPI-sealed session with refresh, account row, and a followed-channel sidebar fed by Helix. Invalid-token handling and the public profile query have live tests. The pairing login has not completed against a real Twitch account yet.
+
 ### M3: clean playback
 
 Ad predicate, ad-free second session, list switching at segment boundaries. Stats overlay with resolution, codec, bitrate, buffer, dropped frames, delay. Reconnect handling.
 
 Exit: a two hour stream with at least three ad breaks plays through without a visible ad and without a permanent stall.
+
+Full-quality ad-session switching, the stats panel, and reconnect are implemented. A live break was detected, and the app moved to a clean `popout` session at the same 720p60 rendition. A clean 360p `picture-by-picture` preview path is implemented for breaks that cover every full-quality session; the network path is tested, but the automatic switch has not been observed because the sampled breaks also covered the preview. The two-hour, three-break run has not been done.
 
 ### M4: local HLS proxy
 
@@ -268,7 +292,7 @@ Exit: switching into and out of a break costs less than 500 ms of playback, meas
 Two spikes, no commitment:
 
 - alhazen-gpui backend playing the same resolved URL, measured for CPU, A/V sync, and latency.
-- Multi-stream grid with two mpv child windows and per-window volume.
+- Multi-stream grid with two mpv video windows and per-window volume.
 
 Exit: a written comparison. Adopt alhazen only if it is within 10% CPU of mpv at 1080p60 and holds sync for an hour.
 
@@ -276,21 +300,21 @@ Exit: a written comparison. Adopt alhazen only if it is within 10% CPU of mpv at
 
 **The private path can close.** Playback tokens come from an internal GQL query, and usher is not in the public API. Twitch can require `Client-Integrity` on that query, change the ad-free player type, or retire the endpoint. The extension already had to add an integrity token for other GQL calls; the playback query currently does not send one.
 
-**Ad-free may require a viewer session.** The clean playlist uses the same web auth token as the normal one. Whether `picture-by-picture` works anonymously is untested. If it does not, ad handling needs credentials or does not ship.
+**Ad-free may require a viewer session.** Full-quality backup sessions worked anonymously in one live break, but ads are decided per session and can be channel-wide. The 360p `picture-by-picture` preview is tried as a last resort, but a break can include that list too; when it does, the remaining options are waiting or credentials.
 
 **Encryption and DRM.** Live HLS is currently clear. If Twitch moves to Widevine or AES-128 keys, mpv can handle AES-128 but not Widevine. Native playback would be over.
 
 **Terms of service.** The developer agreement expects the embeddable player and does not authorize a third-party client. This is a personal-use project; do not distribute it with credentials, and do not market ad skipping. That is a legal risk, not a technical one to hide.
 
-**Window compositing.** A child HWND cannot be painted over by GPUI. Controls must live outside the video or in a second window. Test DPI changes, fullscreen, and focus before building the control layout.
+**Window compositing.** GPUI cannot paint over the video window. Controls live outside the video and shrink it while visible. The video window is placed above its owner explicitly, because `SetWindowPos` with the owner as `hWndInsertAfter` puts it below and the opaque shell makes it look black. Fullscreen and the keyboard focus path are verified; DPI movement between monitors is not. The chat list uses a zero minimum height so a busy channel cannot push the video-info bar below the window. The development window anchors its client bottom to the monitor work area once at startup, because the title bar otherwise puts the last rows under the taskbar.
 
 **7TV is another dependency.** The v3 user endpoint can return a null inline emote set and force a second request, per-user badge and paint lookups multiply on a large channel, and the API sits outside Twitch's uptime. Treat emote resolution as best-effort: cache sets, bound the image cache, and render plain text when a lookup fails.
 
-**Fullscreen focus.** A child HWND can take keyboard focus from GPUI, which silently breaks shortcuts after a click on the video. The `WS_EX_NOACTIVATE` fix is small but platform-specific; test it before the control layout depends on it.
+**Fullscreen focus.** A separate video window can take keyboard focus from GPUI, which silently breaks shortcuts after a click on the video. `WS_EX_NOACTIVATE` and `WS_EX_TRANSPARENT` keep focus and clicks with GPUI; test this before the control layout depends on it.
 
 **GPUI is pre-1.0.** The 0.2.2 crate was last updated 2026-10-30. APIs move. Pin the version and keep GPUI types out of the core crates.
 
-**Token leakage.** Logs, crash reports, and the mpv command line can all expose a stream token. The current build sends the URL over the named pipe instead of argv, so it is not in the process list. The pipe is local and per-user. The local proxy in M4 still gives mpv a tokenless localhost URL, which is the stronger boundary.
+**Token leakage.** Logs, crash reports, and the mpv command line can all expose a stream token. The current build sends the URL over the named pipe instead of argv, so it is not in the process list. The pipe is local and per-user. The local proxy in M4 still gives mpv a tokenless localhost URL, which is the stronger boundary. The pasted viewer token is a full account session, not a scoped chat token. It is encrypted at rest with DPAPI, which ties the file to the Windows user and machine, and it is never logged. A DPAPI failure falls back to asking for the token again rather than writing it in the clear.
 
 ## Fallbacks
 
@@ -302,21 +326,21 @@ Exit: a written comparison. Adopt alhazen only if it is within 10% CPU of mpv at
 ## Open questions
 
 1. Does `streamPlaybackAccessToken` ever return `failed integrity check` for anonymous callers? Test with 50 calls across a week.
-2. Does the `picture-by-picture` playlist return segments without a viewer token?
-3. Is `justinfan` anonymous chat still accepted?
+2. Does the `picture-by-picture` playlist return segments without a viewer token? One anonymous run resolved it clean at 360p while the normal list carried ads. A later break also covered the preview list, so the fallback needs another live pass when only the full-quality lists are in the break.
+3. Is `justinfan` anonymous chat still accepted? Yes, one live run received a tagged message and loaded both 7TV sets.
 4. Can the web `authToken` authenticate IRC send, or does it need a separate chat token?
 5. Does mpv reload a local playlist cleanly across `#EXT-X-DISCONTINUITY` with a changing media sequence?
-6. What is the real startup time from process launch to first frame with mpv? Measure before promising anything.
-7. How often does 7TV return a null inline emote set and force the split fetch?
-8. What do animated 7TV emotes cost in GPUI on a channel with heavy chat? Measure decode, paint, and memory.
+6. What is the real startup time from process launch to first frame with mpv? The live run resolved at 0.86 seconds after process start, reached `file-loaded` about 0.76 seconds later, and logged the first 1920x1080 frame at 1.62 seconds.
+7. How often does 7TV return a null inline emote set and force the split fetch? The split fetch is implemented but was not exercised by the live channel.
+8. What do animated 7TV emotes cost in GPUI on a channel with heavy chat? Not measured. GPUI animates multi-frame `RenderImage` frames, and the cache is capped at 400 decoded images.
 9. Do 7TV badges and paints stay affordable with a per-user cache on a channel with thousands of chatters?
-10. Does `Window::toggle_fullscreen()` on Windows give a borderless window, and does the child HWND follow a monitor move?
+10. Does `Window::toggle_fullscreen()` on Windows give a borderless window, and does the video window follow a monitor move? The borderless display fill and video follow are verified on one monitor; moving between monitors is not.
+11. Does the website `auth-token` always carry `user:read:follows`? Pairing requests the scope explicitly, so only the fallback path depends on this. The code handles a token without it.
 
 ## Backlog
 
 Near:
 
-- Remember per-channel quality and volume.
 - Audio-only mode.
 - Mini player: always-on-top, video only.
 - Global mute hotkey.
@@ -330,7 +354,6 @@ Later:
 - Per-channel audio compressor and EQ (the traumvogel fork has a 5-band EQ worth copying).
 - Multi-stream grid with independent audio.
 - Clip creation through GQL.
-- VOD playback, if the same token path works for videos.
 - Chat-only mode for background listening.
 - Latency slider backed by mpv cache settings.
 

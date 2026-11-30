@@ -1,13 +1,20 @@
-//! The only place in the app that calls Win32 directly: find mpv's child
+//! The only place in the app that calls Win32 directly: create the video
 //! window, keep it from taking keyboard focus, and fit it to the video area.
+//!
+//! GPUI draws through DirectComposition on a window without a redirection
+//! bitmap. A child HWND is not part of that composition tree, so mpv's video
+//! was invisible when embedded as a child. The video therefore gets its own
+//! owned top-level window, positioned over GPUI's client area.
 
 use gpui::Window;
 
 #[derive(Debug, Clone, Copy)]
 pub struct VideoRect {
+    pub x: i32,
+    pub y: i32,
     pub width: i32,
     pub height: i32,
-    pub top: i32,
+    pub visible: bool,
     pub no_activate: bool,
 }
 
@@ -28,82 +35,649 @@ pub fn window_handle(_: &Window) -> Option<isize> {
 }
 
 #[cfg(windows)]
-pub fn fit_mpv_child(parent: isize, top: f32, bottom: f32) -> Option<VideoRect> {
-    use windows::Win32::Foundation::{HWND, RECT};
-    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+pub fn create_video_window(owner: isize) -> Option<isize> {
+    use windows::Win32::Foundation::{HINSTANCE, HWND};
+    use windows::Win32::System::SystemServices::SS_BLACKRECT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetClientRect, GetWindowLongPtrW, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-        SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE,
+        CreateWindowExW, HMENU, WINDOW_STYLE, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    };
+    use windows::core::w;
+
+    let style = WINDOW_STYLE(WS_POPUP.0 | WS_CLIPCHILDREN.0 | WS_CLIPSIBLINGS.0 | SS_BLACKRECT.0);
+    let ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            ex_style,
+            w!("STATIC"),
+            w!("Spectate video"),
+            style,
+            0,
+            0,
+            0,
+            0,
+            HWND(owner),
+            HMENU(0),
+            HINSTANCE(0),
+            None,
+        )
     };
 
-    let parent = HWND(parent);
-    let child = find_mpv_child(parent)?;
+    if hwnd.0 == 0 {
+        tracing::warn!("could not create the video window");
+        None
+    } else {
+        Some(hwnd.0)
+    }
+}
 
-    let dpi = unsafe { GetDpiForWindow(parent) };
+#[cfg(not(windows))]
+pub fn create_video_window(_: isize) -> Option<isize> {
+    None
+}
+
+#[cfg(windows)]
+pub fn make_preview_window(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+
+    let hwnd = HWND(hwnd);
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let style = style | (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0 as isize;
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND(0),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOOWNERZORDER
+                | SWP_NOACTIVATE
+                | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn make_preview_window(_: isize) {}
+
+/// The video window is created first and owned by the app window, so Windows
+/// keeps every later popup below it and the opaque video covers the card.
+/// Raise the preview to the top of the non-topmost band, without activating.
+#[cfg(windows)]
+pub fn raise_preview_window(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos,
+    };
+
+    unsafe {
+        let _ = SetWindowPos(
+            HWND(hwnd),
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn raise_preview_window(_: isize) {}
+
+/// GPUI 0.2.2 never reads `WindowOptions::focus` on Windows, so a new window
+/// activates itself while it is created. The hover card remembers who had the
+/// foreground and hands it back once the card is up.
+#[cfg(windows)]
+pub fn foreground_window() -> Option<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let hwnd = unsafe { GetForegroundWindow() };
+    (hwnd.0 != 0).then_some(hwnd.0)
+}
+
+#[cfg(not(windows))]
+pub fn foreground_window() -> Option<isize> {
+    None
+}
+
+#[cfg(windows)]
+pub fn restore_foreground_window(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+
+    if hwnd != 0 {
+        unsafe {
+            let _ = SetForegroundWindow(HWND(hwnd));
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn restore_foreground_window(_: isize) {}
+
+#[cfg(windows)]
+pub fn toggle_maximize(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsZoomed, SW_MAXIMIZE, SW_RESTORE, ShowWindowAsync,
+    };
+
+    let hwnd = HWND(hwnd);
+    let restore = unsafe { IsZoomed(hwnd) }.as_bool();
+    unsafe {
+        let _ = ShowWindowAsync(hwnd, if restore { SW_RESTORE } else { SW_MAXIMIZE });
+    }
+}
+
+#[cfg(not(windows))]
+pub fn toggle_maximize(_: isize) {}
+
+#[cfg(windows)]
+pub fn minimize_window(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindowAsync};
+
+    unsafe {
+        let _ = ShowWindowAsync(HWND(hwnd), SW_MINIMIZE);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn minimize_window(_: isize) {}
+
+#[cfg(windows)]
+pub fn close_window(hwnd: isize) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+    unsafe {
+        let _ = PostMessageW(HWND(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+#[cfg(not(windows))]
+pub fn close_window(_: isize) {}
+
+#[cfg(windows)]
+pub fn window_origin(hwnd: isize) -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(HWND(hwnd), &mut rect).ok()? };
+    Some((rect.left, rect.top))
+}
+
+#[cfg(not(windows))]
+pub fn window_origin(_: isize) -> Option<(i32, i32)> {
+    None
+}
+
+#[cfg(windows)]
+pub fn cursor_position() -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point).ok()? };
+    Some((point.x, point.y))
+}
+
+#[cfg(not(windows))]
+pub fn cursor_position() -> Option<(i32, i32)> {
+    None
+}
+
+#[cfg(windows)]
+pub fn left_button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+
+    unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 }
+}
+
+#[cfg(not(windows))]
+pub fn left_button_down() -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn move_window(hwnd: isize, x: i32, y: i32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    };
+
+    unsafe {
+        let _ = SetWindowPos(
+            HWND(hwnd),
+            HWND(0),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn move_window(_: isize, _: i32, _: i32) {}
+
+/// Ask the shell to run its own move loop, which is what shows the snap
+/// previews. Posted rather than sent, because the modal loop cannot run inside
+/// the event dispatch that reports the press.
+#[cfg(windows)]
+pub fn post_move_loop(hwnd: isize) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_MOVE, WM_SYSCOMMAND};
+
+    unsafe {
+        let _ = PostMessageW(
+            HWND(hwnd),
+            WM_SYSCOMMAND,
+            WPARAM(SC_MOVE as usize | 2),
+            LPARAM(0),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn post_move_loop(_: isize) {}
+
+#[cfg(windows)]
+pub fn fit_video_window(
+    owner: isize,
+    video: isize,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+) -> Option<VideoRect> {
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetClientRect, GetWindowLongPtrW, IsWindowVisible, SWP_NOACTIVATE,
+        SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos, WS_EX_NOACTIVATE,
+    };
+
+    let owner = HWND(owner);
+    let video = HWND(video);
+
+    let dpi = unsafe { GetDpiForWindow(owner) };
     let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
 
     let mut client = RECT::default();
-    unsafe { GetClientRect(parent, &mut client).ok()? };
+    unsafe { GetClientRect(owner, &mut client).ok()? };
 
+    let left = (left * scale).round() as i32;
     let top = (top * scale).round() as i32;
+    let right = (right * scale).round() as i32;
     let bottom = (bottom * scale).round() as i32;
-    let width = client.right - client.left;
+    let width = (client.right - client.left - left - right).max(0);
     let height = (client.bottom - client.top - top - bottom).max(0);
 
-    let no_activate = unsafe {
-        let style = GetWindowLongPtrW(child, GWL_EXSTYLE);
-        SetWindowLongPtrW(child, GWL_EXSTYLE, style | WS_EX_NOACTIVATE.0 as isize);
-        let no_activate = GetWindowLongPtrW(child, GWL_EXSTYLE) & WS_EX_NOACTIVATE.0 as isize != 0;
+    let mut origin = POINT { x: left, y: top };
+    if !unsafe { ClientToScreen(owner, &mut origin) }.as_bool() {
+        return None;
+    }
+
+    unsafe {
         SetWindowPos(
-            child,
-            None,
-            0,
-            top,
+            video,
+            HWND(0),
+            origin.x,
+            origin.y,
             width,
             height,
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         )
         .ok()?;
-        no_activate
-    };
+    }
+
+    let visible = unsafe { IsWindowVisible(video) }.as_bool();
+    let no_activate =
+        unsafe { GetWindowLongPtrW(video, GWL_EXSTYLE) & WS_EX_NOACTIVATE.0 as isize != 0 };
 
     Some(VideoRect {
+        x: origin.x,
+        y: origin.y,
         width,
         height,
-        top,
+        visible,
         no_activate,
     })
 }
 
 #[cfg(not(windows))]
-pub fn fit_mpv_child(_: isize, _: f32, _: f32) -> Option<VideoRect> {
+pub fn fit_video_window(_: isize, _: isize, _: f32, _: f32, _: f32, _: f32) -> Option<VideoRect> {
     None
 }
 
 #[cfg(windows)]
-fn find_mpv_child(
-    parent: windows::Win32::Foundation::HWND,
-) -> Option<windows::Win32::Foundation::HWND> {
+pub fn show_video_window(owner: isize, video: isize, show: bool) {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetClassNameW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GW_HWNDPREV, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, HWND_TOP, SW_HIDE,
+        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos,
+        ShowWindow, WS_EX_TOPMOST,
+    };
 
-    let mut after = HWND(0);
+    let owner = HWND(owner);
+    let video = HWND(video);
 
-    loop {
-        let child = unsafe { FindWindowExW(parent, after, None, None) };
-        if child.0 == 0 {
-            return None;
-        }
+    unsafe {
+        let _ = ShowWindow(video, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
 
-        let mut class = [0u16; 64];
-        let len = unsafe { GetClassNameW(child, &mut class) };
-        if len > 0 {
-            let name = String::from_utf16_lossy(&class[..len as usize]);
-            if name.eq_ignore_ascii_case("mpv") {
-                return Some(child);
+        if show {
+            // The video is owned by the app window, but SetWindowPos treats
+            // hWndInsertAfter as "below" and the opaque GPUI window would then
+            // cover it. Place the video directly above its owner instead.
+            let above = GetWindow(owner, GW_HWNDPREV);
+            if above != video {
+                let above_is_topmost = above.0 != 0
+                    && GetWindowLongPtrW(above, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0;
+                let insert_after = if above.0 == 0 || above_is_topmost {
+                    HWND_TOP
+                } else {
+                    above
+                };
+                let _ = SetWindowPos(
+                    video,
+                    insert_after,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
             }
         }
+    }
+}
 
-        after = child;
+#[cfg(not(windows))]
+pub fn show_video_window(_: isize, _: isize, _: bool) {}
+
+#[cfg(windows)]
+pub fn is_window_minimized(owner: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+
+    unsafe { IsIconic(HWND(owner)).as_bool() }
+}
+
+#[cfg(not(windows))]
+pub fn is_window_minimized(_: isize) -> bool {
+    false
+}
+
+/// Put the bottom of the window's client area on the monitor work area. The
+/// development placement uses client bounds, but Windows adds a title bar and
+/// frame above them, so the frame otherwise ends below the display edge and
+/// clips the bottom of the playback strip.
+#[cfg(windows)]
+pub fn anchor_window_bottom(owner: isize) {
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowRect, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+        SetWindowPos,
+    };
+
+    let owner = HWND(owner);
+    let mut client = RECT::default();
+    let mut outer = RECT::default();
+    unsafe {
+        if GetClientRect(owner, &mut client).is_err() || GetWindowRect(owner, &mut outer).is_err() {
+            return;
+        }
+    }
+
+    let mut origin = POINT { x: 0, y: 0 };
+    if !unsafe { ClientToScreen(owner, &mut origin) }.as_bool() {
+        return;
+    }
+
+    let monitor = unsafe { MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return;
+    }
+
+    let frame_top = origin.y - outer.top;
+    let wanted_client_top = info.rcWork.bottom - client.bottom;
+    let wanted_outer_top = wanted_client_top - frame_top;
+    if (outer.top - wanted_outer_top).abs() <= 1 {
+        return;
+    }
+
+    unsafe {
+        let _ = SetWindowPos(
+            owner,
+            HWND(0),
+            outer.left,
+            wanted_outer_top,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn anchor_window_bottom(_: isize) {}
+
+#[cfg(windows)]
+pub fn refresh_video_window(video: isize) {
+    use std::thread::sleep;
+    use std::time::Duration;
+
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+    };
+
+    let video = HWND(video);
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(video, &mut rect) }.is_err() {
+        return;
+    }
+
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width < 3 || height < 3 {
+        return;
+    }
+
+    // A same-size show leaves mpv's child unpainted. Change the size by two
+    // pixels, give mpv a moment to handle the resize, then restore it and
+    // force a redraw of the video window and its child.
+    unsafe {
+        let _ = SetWindowPos(
+            video,
+            HWND(0),
+            0,
+            0,
+            width - 2,
+            height,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    sleep(Duration::from_millis(40));
+    unsafe {
+        let _ = SetWindowPos(
+            video,
+            HWND(0),
+            0,
+            0,
+            width,
+            height,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let _ = RedrawWindow(
+            video,
+            None,
+            None,
+            RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn refresh_video_window(_: isize) {}
+
+/// Seal bytes for the current Windows user. There is no password to manage
+/// and another user on the same machine cannot read the result.
+#[cfg(windows)]
+pub fn protect(bytes: &[u8]) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+    };
+    use windows::core::PCWSTR;
+
+    if bytes.is_empty() {
+        return None;
+    }
+
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: bytes.len() as u32,
+        pbData: bytes.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+
+    unsafe {
+        CryptProtectData(
+            &input,
+            PCWSTR::null(),
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+        .ok()?;
+
+        let sealed = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        let _ = LocalFree(HLOCAL(output.pbData as *mut _));
+        Some(sealed)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn protect(_: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(windows)]
+pub fn unprotect(bytes: &[u8]) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
+    };
+
+    if bytes.is_empty() {
+        return None;
+    }
+
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: bytes.len() as u32,
+        pbData: bytes.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+
+    unsafe {
+        CryptUnprotectData(
+            &input,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+        .ok()?;
+
+        let plain = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        let _ = LocalFree(HLOCAL(output.pbData as *mut _));
+        Some(plain)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn unprotect(_: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
+/// Open a URL in the user's default browser. Used for the login instructions;
+/// Spectate never embeds a browser.
+///
+/// ShellExecuteW pumps the Windows message loop, which can re-enter GPUI while
+/// a click listener still holds the app state. Launch it on its own thread so
+/// the UI thread only queues the request.
+#[cfg(windows)]
+pub fn open_url(url: &str) -> bool {
+    let url = url.to_string();
+    std::thread::Builder::new()
+        .name("open-url".to_string())
+        .spawn(move || {
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            use windows::core::{PCWSTR, w};
+
+            let wide: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
+            // SAFETY: the buffer is NUL-terminated and outlives the call.
+            let result = unsafe {
+                ShellExecuteW(
+                    None,
+                    w!("open"),
+                    PCWSTR(wide.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if result.0 as isize <= 32 {
+                tracing::warn!("could not open the browser");
+            }
+        })
+        .is_ok()
+}
+
+#[cfg(not(windows))]
+pub fn open_url(_: &str) -> bool {
+    false
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn dpapi_round_trips_bytes() {
+        let plain = b"spectate login";
+        let sealed = super::protect(plain).unwrap();
+        assert_ne!(sealed, plain);
+        assert_eq!(super::unprotect(&sealed).unwrap(), plain);
     }
 }

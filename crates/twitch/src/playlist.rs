@@ -38,6 +38,12 @@ impl MediaPlaylist {
     pub fn ends_with_ad(&self) -> bool {
         self.segments.last().is_some_and(|segment| segment.is_ad)
     }
+
+    /// A fresh backup session is usable only when it has segments and the live
+    /// edge is content, not a stitched ad.
+    pub fn has_clean_tail(&self) -> bool {
+        !self.segments.is_empty() && !self.ends_with_ad()
+    }
 }
 
 /// An empty title, or exactly `live`, is content. Anything else is an ad.
@@ -95,6 +101,7 @@ pub fn parse_media(text: &str, base: &Url) -> Result<MediaPlaylist, Error> {
     let mut has_endlist = false;
     let mut pending: Option<(f32, String)> = None;
     let mut segments = Vec::new();
+    let mut in_cue_out = false;
 
     for line in text.lines() {
         let line = line.trim();
@@ -115,6 +122,10 @@ pub fn parse_media(text: &str, base: &Url) -> Result<MediaPlaylist, Error> {
                 Error::Playlist(format!("bad segment duration: {}", duration.trim()))
             })?;
             pending = Some((duration, title.trim().to_string()));
+        } else if line.starts_with("#EXT-X-CUE-OUT") {
+            in_cue_out = true;
+        } else if line.starts_with("#EXT-X-CUE-IN") {
+            in_cue_out = false;
         } else if line == "#EXT-X-ENDLIST" {
             has_endlist = true;
         } else if line.starts_with('#') {
@@ -126,7 +137,7 @@ pub fn parse_media(text: &str, base: &Url) -> Result<MediaPlaylist, Error> {
 
             segments.push(Segment {
                 duration,
-                is_ad: is_ad_title(&title),
+                is_ad: in_cue_out || is_ad_title(&title),
                 title,
                 url,
             });
@@ -308,6 +319,19 @@ https://video-edge.example/2.ts
 
         let media = super::MediaPlaylist { segments, ..media };
         assert!(!media.ends_with_ad());
+        assert!(media.has_clean_tail());
+    }
+
+    #[test]
+    fn cue_out_marks_live_titled_segments_as_ads() {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-CUE-OUT:30\n#EXTINF:2.000,live\nhttps://video-edge.example/a.ts\n#EXTINF:2.000,live\nhttps://video-edge.example/b.ts\n#EXT-X-CUE-IN\n#EXTINF:2.000,live\nhttps://video-edge.example/c.ts\n";
+        let media = parse_media(text, &base()).unwrap();
+
+        assert!(media.segments[0].is_ad);
+        assert!(media.segments[1].is_ad);
+        assert!(!media.segments[2].is_ad);
+        assert!(!media.ends_with_ad());
+        assert!(media.has_clean_tail());
     }
 
     #[test]

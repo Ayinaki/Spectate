@@ -1,9 +1,10 @@
 use rand::Rng;
 use url::Url;
 
-use crate::{Error, PlaybackToken, normalize_channel};
+use crate::{Error, PlaybackToken, normalize_channel, vod::normalize_video_id};
 
 const USHER_BASE: &str = "https://usher.ttvnw.net/api/channel/hls";
+const VOD_USHER_BASE: &str = "https://usher.ttvnw.net/vod";
 
 /// Build the usher URL. `ad_free` is the `picture-by-picture` list, which
 /// omits `play_session_id`.
@@ -40,6 +41,24 @@ pub fn usher_url(channel: &str, token: &PlaybackToken, ad_free: bool) -> Result<
     Ok(url)
 }
 
+/// The VOD usher takes the video id in the path and a smaller parameter set
+/// than a live channel.
+pub fn vod_usher_url(video_id: &str, token: &PlaybackToken) -> Result<Url, Error> {
+    let video_id = normalize_video_id(video_id)?;
+    let mut url = Url::parse(&format!("{VOD_USHER_BASE}/{video_id}.m3u8"))?;
+
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("allow_source", "true");
+        query.append_pair("allow_audio_only", "true");
+        query.append_pair("p", &random_number());
+        query.append_pair("token", &token.value);
+        query.append_pair("sig", &token.signature);
+    }
+
+    Ok(url)
+}
+
 fn random_number() -> String {
     rand::rng().random_range(0..10_000_000u32).to_string()
 }
@@ -57,7 +76,7 @@ fn random_session_id() -> String {
 mod tests {
     use std::collections::HashMap;
 
-    use super::usher_url;
+    use super::{usher_url, vod_usher_url};
     use crate::PlaybackToken;
 
     fn token() -> PlaybackToken {
@@ -92,5 +111,19 @@ mod tests {
 
         assert!(!query.contains_key("play_session_id"));
         assert_eq!(query["token"], "v+al/ue=");
+    }
+
+    #[test]
+    fn builds_the_vod_usher_url() {
+        let url = vod_usher_url("2943617316", &token()).unwrap();
+        let query = query(&url);
+
+        assert_eq!(url.path(), "/vod/2943617316.m3u8");
+        assert_eq!(query["allow_source"], "true");
+        assert_eq!(query["allow_audio_only"], "true");
+        assert_eq!(query["token"], "v+al/ue=");
+        assert_eq!(query["sig"], "s+ig=");
+        assert!(!query.contains_key("play_session_id"));
+        assert!(query["p"].parse::<u32>().is_ok());
     }
 }

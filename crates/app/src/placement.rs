@@ -79,10 +79,9 @@ fn centered_in(area: Bounds<Pixels>, wanted: Size<Pixels>) -> Bounds<Pixels> {
 
 /// Full width, half height, anchored to the bottom edge of the display.
 ///
-/// GPUI treats these as client bounds and places the frame at the requested
-/// origin, so the title bar pushes the client one bar height lower and the
-/// frame bottom ends slightly below the display edge. The difference is a
-/// dozen pixels at 100% scaling.
+/// This GPUI version exposes only full display bounds, not a work area. The
+/// platform layer aligns the client bottom to the monitor work area so the
+/// title bar and taskbar cannot push the playback strip off screen.
 pub fn bottom_half(area: Bounds<Pixels>) -> Bounds<Pixels> {
     Bounds::new(
         point(area.origin.x, area.origin.y + area.size.height * 0.5),

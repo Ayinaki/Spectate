@@ -5,6 +5,8 @@ pub enum Command {
     LoadFile(String),
     SetPaused(bool),
     SetVolume(f32),
+    Seek(f64),
+    SetHardwareDecode(bool),
     Stop,
     Quit,
     ObserveProperty { id: u64, name: &'static str },
@@ -16,6 +18,14 @@ impl Command {
             Self::LoadFile(url) => json!(["loadfile", url, "replace"]),
             Self::SetPaused(paused) => json!(["set_property", "pause", paused]),
             Self::SetVolume(volume) => json!(["set_property", "volume", volume]),
+            Self::Seek(seconds) => json!(["seek", seconds, "absolute"]),
+            Self::SetHardwareDecode(enabled) => {
+                json!([
+                    "set_property",
+                    "hwdec",
+                    if *enabled { "auto-safe" } else { "no" }
+                ])
+            }
             Self::Stop => json!(["stop"]),
             Self::Quit => json!(["quit"]),
             Self::ObserveProperty { id, name } => json!(["observe_property", id, name]),
@@ -98,6 +108,14 @@ mod tests {
         assert_eq!(
             Command::SetPaused(true).to_line(),
             "{\"command\":[\"set_property\",\"pause\",true]}\n"
+        );
+        assert_eq!(
+            Command::Seek(91.5).to_line(),
+            "{\"command\":[\"seek\",91.5,\"absolute\"]}\n"
+        );
+        assert_eq!(
+            Command::SetHardwareDecode(false).to_line(),
+            "{\"command\":[\"set_property\",\"hwdec\",\"no\"]}\n"
         );
         assert_eq!(
             Command::ObserveProperty {

@@ -12,16 +12,25 @@ pub struct BackendStats {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
     pub fps: Option<f32>,
     pub cache_duration: Option<f64>,
+    pub video_bitrate_kbps: Option<f64>,
+    pub dropped_frames: Option<u64>,
+    pub decoder_dropped_frames: Option<u64>,
+    pub hwdec: Option<String>,
     pub paused: Option<bool>,
     pub volume: Option<f32>,
+    pub time_pos: Option<f64>,
+    pub duration: Option<f64>,
 }
 
 pub trait VideoBackend {
     fn load(&mut self, url: &Url, start_paused: bool) -> Result<()>;
     fn set_paused(&mut self, paused: bool) -> Result<()>;
     fn set_volume(&mut self, volume: f32) -> Result<()>;
+    fn set_hardware_decode(&mut self, enabled: bool) -> Result<()>;
+    fn seek(&mut self, seconds: f64) -> Result<()>;
     fn stop(&mut self) -> Result<()>;
     fn stats(&self) -> BackendStats;
 }

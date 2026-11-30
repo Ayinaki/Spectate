@@ -1,0 +1,204 @@
+use std::collections::HashMap;
+
+use crate::NativeEmote;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Emote {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub zero_width: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Emote {
+    pub fn twitch(id: &str, name: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            name: name.to_string(),
+            url: format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/2.0"),
+            zero_width: false,
+            width: 28,
+            height: 28,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EmoteSet {
+    emotes: HashMap<String, Emote>,
+}
+
+impl EmoteSet {
+    pub fn insert(&mut self, emote: Emote) {
+        self.emotes.insert(emote.name.clone(), emote);
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Emote> {
+        self.emotes.get(name)
+    }
+
+    pub fn len(&self) -> usize {
+        self.emotes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.emotes.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Emote> {
+        self.emotes.values()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fragment {
+    Text(String),
+    Emote(Emote),
+}
+
+/// Resolve native Twitch ranges first, then 7TV words. The channel set wins
+/// over the global set. Missing images are a rendering problem, not a reason
+/// to drop the text.
+pub fn resolve(
+    text: &str,
+    native: &[NativeEmote],
+    channel: &EmoteSet,
+    global: &EmoteSet,
+) -> Vec<Fragment> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut natives: Vec<&NativeEmote> = native
+        .iter()
+        .filter(|emote| emote.start <= emote.end && emote.end < chars.len())
+        .collect();
+    natives.sort_by_key(|emote| emote.start);
+
+    let mut fragments = Vec::new();
+    let mut cursor = 0;
+    let mut plain = String::new();
+
+    for emote in natives {
+        if emote.start < cursor {
+            continue;
+        }
+        plain.extend(chars[cursor..emote.start].iter());
+        flush_text(&mut fragments, &plain, channel, global);
+        plain.clear();
+        fragments.push(Fragment::Emote(Emote::twitch(&emote.id, &emote.name)));
+        cursor = emote.end + 1;
+    }
+
+    plain.extend(chars[cursor..].iter());
+    flush_text(&mut fragments, &plain, channel, global);
+    fragments
+}
+
+fn flush_text(out: &mut Vec<Fragment>, text: &str, channel: &EmoteSet, global: &EmoteSet) {
+    let mut word = String::new();
+
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            push_word(out, &word, channel, global);
+            word.clear();
+            push_text(out, &ch.to_string());
+        } else {
+            word.push(ch);
+        }
+    }
+
+    push_word(out, &word, channel, global);
+}
+
+fn push_word(out: &mut Vec<Fragment>, word: &str, channel: &EmoteSet, global: &EmoteSet) {
+    if word.is_empty() {
+        return;
+    }
+
+    if let Some(emote) = channel.get(word).or_else(|| global.get(word)) {
+        out.push(Fragment::Emote(emote.clone()));
+    } else {
+        push_text(out, word);
+    }
+}
+
+fn push_text(out: &mut Vec<Fragment>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(Fragment::Text(last)) = out.last_mut() {
+        last.push_str(text);
+    } else {
+        out.push(Fragment::Text(text.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Emote, EmoteSet, Fragment, resolve};
+    use crate::NativeEmote;
+
+    fn set(emotes: &[(&str, &str)]) -> EmoteSet {
+        let mut set = EmoteSet::default();
+        for (id, name) in emotes {
+            let mut emote = Emote::twitch(id, name);
+            emote.id = (*id).to_string();
+            emote.url = format!("https://cdn.example/{id}.webp");
+            set.insert(emote);
+        }
+        set
+    }
+
+    #[test]
+    fn resolves_native_ranges_before_words() {
+        let native = NativeEmote {
+            id: "25".to_string(),
+            name: "Kappa".to_string(),
+            start: 0,
+            end: 4,
+        };
+        let fragments = resolve(
+            "Kappa hello",
+            &[native],
+            &EmoteSet::default(),
+            &EmoteSet::default(),
+        );
+
+        assert!(matches!(&fragments[0], Fragment::Emote(emote) if emote.id == "25"));
+        assert!(matches!(&fragments[1], Fragment::Text(text) if text == " hello"));
+    }
+
+    #[test]
+    fn channel_set_wins_and_spaces_survive() {
+        let channel = set(&[("one", "Wave")]);
+        let global = set(&[("two", "Wave"), ("three", "Global")]);
+        let fragments = resolve("Hi  Wave Global", &[], &channel, &global);
+
+        assert!(matches!(&fragments[0], Fragment::Text(text) if text == "Hi  "));
+        assert!(matches!(&fragments[1], Fragment::Emote(emote) if emote.id == "one"));
+        assert!(matches!(&fragments[2], Fragment::Text(text) if text == " "));
+        assert!(matches!(&fragments[3], Fragment::Emote(emote) if emote.id == "three"));
+    }
+
+    #[test]
+    fn unknown_words_stay_text() {
+        let fragments = resolve(
+            "hello unknown",
+            &[],
+            &EmoteSet::default(),
+            &EmoteSet::default(),
+        );
+        assert_eq!(fragments, vec![Fragment::Text("hello unknown".to_string())]);
+    }
+
+    #[test]
+    fn zero_width_flag_is_kept() {
+        let mut emote = Emote::twitch("1", "Stack");
+        emote.zero_width = true;
+        let mut set = EmoteSet::default();
+        set.insert(emote);
+
+        let fragments = resolve("Stack", &[], &set, &EmoteSet::default());
+        assert!(matches!(&fragments[0], Fragment::Emote(emote) if emote.zero_width));
+    }
+}

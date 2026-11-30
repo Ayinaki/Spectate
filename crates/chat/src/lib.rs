@@ -1,0 +1,38 @@
+//! Read-only Twitch chat, IRC parsing, and 7TV emote resolution.
+
+mod client;
+mod emotes;
+mod irc;
+mod seven_tv;
+
+pub const USER_AGENT: &str = concat!("Spectate/", env!("CARGO_PKG_VERSION"));
+
+pub use client::{ChatConnection, ChatEvent};
+pub use emotes::{Emote, EmoteSet, Fragment, resolve};
+pub use irc::{Author, Badge, ChatMessage, NativeEmote, ParsedLine, parse_line};
+pub use seven_tv::{EmoteLookup, SevenTv, download, parse_global, parse_set, parse_user_response};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("invalid channel name")]
+    InvalidChannel,
+    #[error("chat websocket failed: {0}")]
+    WebSocket(#[from] tungstenite::Error),
+    #[error("chat socket failed: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("http request failed: {0}")]
+    Http(String),
+    #[error("could not parse the response: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("7TV returned a user without an emote set")]
+    MissingEmoteSet,
+}
+
+impl From<ureq::Error> for Error {
+    fn from(err: ureq::Error) -> Self {
+        match err {
+            ureq::Error::BadUri(_) => Error::Http("invalid request url".to_string()),
+            other => Error::Http(other.to_string()),
+        }
+    }
+}

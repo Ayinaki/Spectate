@@ -1,0 +1,320 @@
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub id: String,
+    pub author: Author,
+    pub text: String,
+    pub emotes: Vec<NativeEmote>,
+    pub sent_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Author {
+    pub name: String,
+    pub color: Option<String>,
+    pub badges: Vec<Badge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Badge {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeEmote {
+    pub id: String,
+    pub name: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedLine {
+    Message {
+        room_id: Option<String>,
+        message: ChatMessage,
+    },
+    RoomId(String),
+    Ping(String),
+    Reconnect,
+    Ignore,
+}
+
+pub fn parse_line(line: &str) -> ParsedLine {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let mut rest = line;
+
+    let tags = if let Some(after) = rest.strip_prefix('@') {
+        let Some((tag_text, tail)) = after.split_once(' ') else {
+            return ParsedLine::Ignore;
+        };
+        rest = tail;
+        parse_tags(tag_text)
+    } else {
+        HashMap::new()
+    };
+
+    if let Some(after) = rest.strip_prefix(':') {
+        let Some((_prefix, tail)) = after.split_once(' ') else {
+            return ParsedLine::Ignore;
+        };
+        rest = tail;
+    }
+
+    let (command, tail) = rest.split_once(' ').unwrap_or((rest, ""));
+    let command = command.to_ascii_uppercase();
+
+    match command.as_str() {
+        "PING" => ParsedLine::Ping(tail.trim_start_matches(':').to_string()),
+        "RECONNECT" => ParsedLine::Reconnect,
+        "ROOMSTATE" => tags
+            .get("room-id")
+            .filter(|id| !id.is_empty())
+            .map(|id| ParsedLine::RoomId(id.clone()))
+            .unwrap_or(ParsedLine::Ignore),
+        "PRIVMSG" => {
+            if tags.is_empty() {
+                return ParsedLine::Ignore;
+            }
+            let (middle, trailing) = split_trailing(tail);
+            let Some(text) = trailing else {
+                return ParsedLine::Ignore;
+            };
+            if !middle
+                .split_whitespace()
+                .any(|param| param.starts_with('#'))
+            {
+                return ParsedLine::Ignore;
+            }
+
+            let room_id = tags.get("room-id").filter(|id| !id.is_empty()).cloned();
+            ParsedLine::Message {
+                room_id,
+                message: message_from_tags(&tags, &text),
+            }
+        }
+        _ => ParsedLine::Ignore,
+    }
+}
+
+fn split_trailing(input: &str) -> (&str, Option<String>) {
+    match input.find(" :") {
+        Some(index) => (&input[..index], Some(input[index + 2..].to_string())),
+        None => (input, None),
+    }
+}
+
+fn message_from_tags(tags: &HashMap<String, String>, raw_text: &str) -> ChatMessage {
+    let text = strip_action(raw_text);
+    let name = tags
+        .get("display-name")
+        .filter(|name| !name.is_empty())
+        .cloned()
+        .or_else(|| tags.get("login").cloned())
+        .unwrap_or_else(|| "anonymous".to_string());
+
+    let mut badges: Vec<Badge> = tags
+        .get("badges")
+        .map(|value| {
+            value
+                .split(',')
+                .filter_map(|badge| {
+                    let (name, version) = badge.split_once('/').unwrap_or((badge, ""));
+                    (!name.is_empty()).then(|| Badge {
+                        name: name.to_string(),
+                        version: version.to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if tags.get("mod").is_some_and(|value| value == "1")
+        && !badges.iter().any(|badge| badge.name == "moderator")
+    {
+        badges.push(Badge {
+            name: "moderator".to_string(),
+            version: "1".to_string(),
+        });
+    }
+
+    ChatMessage {
+        id: tags.get("id").cloned().unwrap_or_default(),
+        author: Author {
+            name,
+            color: tags.get("color").filter(|color| !color.is_empty()).cloned(),
+            badges,
+        },
+        emotes: parse_emotes(tags.get("emotes").map(String::as_str).unwrap_or(""), &text),
+        sent_at: tags
+            .get("tmi-sent-ts")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0),
+        text,
+    }
+}
+
+fn strip_action(text: &str) -> String {
+    text.strip_prefix('\u{1}')
+        .and_then(|text| text.strip_prefix("ACTION "))
+        .and_then(|text| text.strip_suffix('\u{1}'))
+        .map(str::to_string)
+        .unwrap_or_else(|| text.to_string())
+}
+
+fn parse_emotes(value: &str, text: &str) -> Vec<NativeEmote> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut emotes = Vec::new();
+
+    for entry in value.split('/') {
+        let Some((id, ranges)) = entry.split_once(':') else {
+            continue;
+        };
+        for range in ranges.split(',') {
+            let Some((start, end)) = range.split_once('-') else {
+                continue;
+            };
+            let (Ok(start), Ok(end)) = (start.parse::<usize>(), end.parse::<usize>()) else {
+                continue;
+            };
+            if start > end || end >= chars.len() {
+                continue;
+            }
+            emotes.push(NativeEmote {
+                id: id.to_string(),
+                name: chars[start..=end].iter().collect(),
+                start,
+                end,
+            });
+        }
+    }
+
+    emotes.sort_by_key(|emote| emote.start);
+    emotes
+}
+
+fn parse_tags(input: &str) -> HashMap<String, String> {
+    input
+        .split(';')
+        .filter_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            Some((key.to_string(), unescape_tag(value)))
+        })
+        .collect()
+}
+
+fn unescape_tag(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push(' '),
+            Some(':') => out.push(';'),
+            Some('r') => out.push('\r'),
+            Some('n') => out.push('\n'),
+            Some('\\') => out.push('\\'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ParsedLine, parse_line};
+
+    const PRIVMSG: &str = "@badge-info=subscriber/12;badges=moderator/1,subscriber/12;color=#FF0000;\
+display-name=TheUser;emotes=25:0-4,12-16/1902:6-10;id=abc;mod=1;room-id=12345;\
+tmi-sent-ts=1760000000000 :theuser!theuser@theuser.tmi.twitch.tv PRIVMSG #monstercat :Kappa Hello Keepo";
+
+    #[test]
+    fn parses_a_tagged_privmsg() {
+        let ParsedLine::Message { room_id, message } = parse_line(PRIVMSG) else {
+            panic!("expected a message");
+        };
+
+        assert_eq!(room_id.as_deref(), Some("12345"));
+        assert_eq!(message.id, "abc");
+        assert_eq!(message.author.name, "TheUser");
+        assert_eq!(message.author.color.as_deref(), Some("#FF0000"));
+        assert_eq!(message.author.badges.len(), 2);
+        assert_eq!(message.author.badges[0].name, "moderator");
+        assert_eq!(message.text, "Kappa Hello Keepo");
+        assert_eq!(message.sent_at, 1_760_000_000_000);
+        assert_eq!(message.emotes.len(), 3);
+        assert_eq!(message.emotes[0].id, "25");
+        assert_eq!(message.emotes[0].name, "Kappa");
+        assert_eq!(message.emotes[1].name, "Hello");
+        assert_eq!(message.emotes[2].name, "Keepo");
+    }
+
+    #[test]
+    fn unescapes_tag_values() {
+        let line = "@display-name=two\\sthings;color=;id=x;room-id=1;emotes=;tmi-sent-ts=1 \
+:two!two@two.tmi.twitch.tv PRIVMSG #c :hello";
+        let ParsedLine::Message { message, .. } = parse_line(line) else {
+            panic!("expected a message");
+        };
+
+        assert_eq!(message.author.name, "two things");
+        assert_eq!(message.author.color, None);
+        assert!(message.emotes.is_empty());
+    }
+
+    #[test]
+    fn parses_roomstate_and_ping() {
+        assert_eq!(
+            parse_line("@room-id=999 :tmi.twitch.tv ROOMSTATE #monstercat"),
+            ParsedLine::RoomId("999".to_string())
+        );
+        assert_eq!(
+            parse_line("PING :tmi.twitch.tv"),
+            ParsedLine::Ping("tmi.twitch.tv".to_string())
+        );
+        assert_eq!(
+            parse_line(":tmi.twitch.tv RECONNECT"),
+            ParsedLine::Reconnect
+        );
+    }
+
+    #[test]
+    fn ignores_unrelated_lines() {
+        assert_eq!(
+            parse_line(":tmi.twitch.tv 001 justinfan123 :Welcome"),
+            ParsedLine::Ignore
+        );
+        assert_eq!(
+            parse_line(":x!x@x PRIVMSG #chan :missing tags"),
+            ParsedLine::Ignore
+        );
+    }
+
+    #[test]
+    fn strips_action_markers() {
+        let line = "@display-name=A;id=x;room-id=1;emotes=;tmi-sent-ts=1 \
+:a!a@a PRIVMSG #c :\u{1}ACTION waves\u{1}";
+        let ParsedLine::Message { message, .. } = parse_line(line) else {
+            panic!("expected a message");
+        };
+        assert_eq!(message.text, "waves");
+    }
+
+    #[test]
+    fn emote_ranges_use_characters_not_bytes() {
+        let line = "@display-name=A;id=x;room-id=1;emotes=25:2-6;tmi-sent-ts=1 \
+:a!a@a PRIVMSG #c :é Kappa";
+        let ParsedLine::Message { message, .. } = parse_line(line) else {
+            panic!("expected a message");
+        };
+        assert_eq!(message.emotes[0].name, "Kappa");
+    }
+}

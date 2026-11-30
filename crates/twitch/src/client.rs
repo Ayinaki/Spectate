@@ -4,9 +4,17 @@ use rand::Rng;
 use url::Url;
 
 use crate::{
-    CLIENT_ID, Error, GQL_URL, MasterPlaylist, MediaPlaylist, PlaybackToken, PlayerType, TokenInfo,
-    USER_AGENT, Variant, normalize_channel, parse_master, parse_media, parse_token_response,
-    parse_token_value, pick_variant, token_request, usher_url,
+    AccessToken, CLIENT_ID, ChannelProfile, Credentials, DEVICE_URL, DeviceCode, DevicePoll,
+    DeviceToken, Error, FollowedChannel, GQL_URL, HELIX_URL, MasterPlaylist, MediaPlaylist,
+    MutedSegment, OAUTH_TOKEN_URL, PlaybackToken, PlayerType, Storyboard, StreamMetadata,
+    TokenInfo, TokenValidation, USER_AGENT, User, VALIDATE_URL, Variant, Vod, device_request,
+    device_token_request, merge_followed, metadata_request, normalize_channel, parse_device_code,
+    parse_device_poll, parse_device_token, parse_followed, parse_master, parse_media,
+    parse_metadata, parse_profile, parse_seek_previews, parse_storyboard_info, parse_streams,
+    parse_token_response, parse_token_value, parse_users, parse_validation, parse_vod_muted,
+    parse_vod_token_response, parse_vods, pick_matching_variant, pick_variant, profile_request,
+    refresh_request, storyboard_request, token_request, usher_url, vod_muted_request,
+    vod_token_request, vod_usher_url, vods_request,
 };
 
 #[derive(Debug, Clone)]
@@ -27,11 +35,172 @@ impl Client {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(20)))
             .timeout_connect(Some(Duration::from_secs(5)))
+            // Statuses are handled in one place so the body reaches the error.
+            .http_status_as_error(false)
             .build();
 
         Self {
             agent: config.into(),
         }
+    }
+
+    /// Anonymous channel and stream metadata. This is separate from playback:
+    /// a failure here must not take the video down.
+    pub fn stream_metadata(&self, channel: &str) -> Result<StreamMetadata, Error> {
+        let channel = normalize_channel(channel)?;
+        let body = metadata_request(&channel)?;
+        let text = self.post_text(GQL_URL, &body)?;
+
+        parse_metadata(&text, &channel)
+    }
+
+    /// Check a viewer token with Twitch. The response carries the client id
+    /// that issued it, which is the one Helix expects alongside it.
+    pub fn validate_token(&self, token: &AccessToken) -> Result<TokenValidation, Error> {
+        let result = self.with_retry(|| {
+            self.agent
+                .get(VALIDATE_URL)
+                .header("Authorization", format!("OAuth {}", token.as_str()))
+                .header("User-Agent", USER_AGENT)
+                .call()
+                .map_err(Error::from)
+                .and_then(read_body)
+        });
+
+        match result {
+            Ok(text) => parse_validation(&text),
+            Err(err) => Err(auth_error(err)),
+        }
+    }
+
+    /// Begin the device code grant. The response carries the code the viewer
+    /// types at `twitch.tv/activate`.
+    pub fn device_login_start(&self, client_id: &str) -> Result<DeviceCode, Error> {
+        let text = self.post_form(DEVICE_URL, &device_request(client_id))?;
+
+        parse_device_code(&text)
+    }
+
+    /// One poll of the device code grant. Twitch answers 400 until the viewer
+    /// approves, so the body decides between pending, slow down, and failure.
+    pub fn device_login_poll(
+        &self,
+        client_id: &str,
+        device_code: &str,
+    ) -> Result<DevicePoll, Error> {
+        let (status, text) = self.post_form_raw(
+            OAUTH_TOKEN_URL,
+            &device_token_request(client_id, device_code),
+        )?;
+
+        if status != 200 && status != 400 {
+            return Err(Error::Status(status, snippet(&text)));
+        }
+
+        parse_device_poll(&text)
+    }
+
+    /// Public clients refresh without a secret. Twitch rotates the refresh
+    /// token, so the caller must save the returned one.
+    pub fn refresh_token(
+        &self,
+        refresh: &AccessToken,
+        client_id: &str,
+    ) -> Result<DeviceToken, Error> {
+        let text = self.post_form(
+            OAUTH_TOKEN_URL,
+            &refresh_request(client_id, refresh.as_str()),
+        )?;
+
+        parse_device_token(&text)
+    }
+
+    pub fn viewer(&self, token: &AccessToken, client_id: &str) -> Result<User, Error> {
+        let url = Url::parse(&format!("{HELIX_URL}/users"))?;
+        let text = self.helix_get(&url, Some(token), client_id)?;
+
+        parse_users(&text)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Twitch("the login did not resolve to a Twitch user".to_string()))
+    }
+
+    /// The viewer's followed channels joined with their profile images and
+    /// live streams. Helix pages follows 100 at a time; five pages is a
+    /// deliberate cap, not a claim to every follow on a huge account.
+    pub fn followed_channels(&self, creds: &Credentials) -> Result<Vec<FollowedChannel>, Error> {
+        let mut followed = Vec::new();
+        let mut cursor: Option<String> = None;
+
+        for _ in 0..5 {
+            let mut url = Url::parse(&format!("{HELIX_URL}/channels/followed"))?;
+            {
+                let mut query = url.query_pairs_mut();
+                query.append_pair("user_id", &creds.user_id);
+                query.append_pair("first", "100");
+                if let Some(cursor) = cursor.as_deref() {
+                    query.append_pair("after", cursor);
+                }
+            }
+
+            let text = self.helix_get(&url, Some(&creds.token), &creds.client_id)?;
+            let (page, next) = parse_followed(&text)?;
+            followed.extend(page);
+            match next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+
+        if followed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut users = Vec::new();
+        for chunk in followed.chunks(100) {
+            let mut url = Url::parse(&format!("{HELIX_URL}/users"))?;
+            {
+                let mut query = url.query_pairs_mut();
+                for entry in chunk {
+                    query.append_pair("id", &entry.id);
+                }
+            }
+            users.extend(parse_users(&self.helix_get(
+                &url,
+                Some(&creds.token),
+                &creds.client_id,
+            )?)?);
+        }
+
+        let mut streams = Vec::new();
+        for chunk in followed.chunks(100) {
+            let mut url = Url::parse(&format!("{HELIX_URL}/streams"))?;
+            {
+                let mut query = url.query_pairs_mut();
+                for entry in chunk {
+                    query.append_pair("user_id", &entry.id);
+                }
+                query.append_pair("first", "100");
+            }
+            streams.extend(parse_streams(&self.helix_get(
+                &url,
+                Some(&creds.token),
+                &creds.client_id,
+            )?)?);
+        }
+
+        Ok(merge_followed(followed, users, streams))
+    }
+
+    /// Avatar, join date, partner state, and stream tags for the channel page.
+    /// Twitch's public GQL serves this without a viewer token; anonymous Helix
+    /// calls with the site client id are rejected.
+    pub fn channel_profile(&self, channel: &str) -> Result<ChannelProfile, Error> {
+        let login = normalize_channel(channel)?;
+        let body = profile_request(&login)?;
+        let text = self.post_text(GQL_URL, &body)?;
+
+        parse_profile(&text, &login)
     }
 
     pub fn playback_token(
@@ -43,6 +212,40 @@ impl Client {
         let text = self.post_text(GQL_URL, &body)?;
 
         parse_token_response(&text)
+    }
+
+    pub fn vod_playback_token(&self, video_id: &str) -> Result<PlaybackToken, Error> {
+        let body = vod_token_request(video_id, PlayerType::Site)?;
+        let text = self.post_text(GQL_URL, &body)?;
+
+        parse_vod_token_response(&text)
+    }
+
+    /// Up to 100 recent archived broadcasts for a channel, newest first.
+    pub fn channel_vods(&self, channel: &str) -> Result<Vec<Vod>, Error> {
+        let body = vods_request(channel)?;
+        let text = self.post_text(GQL_URL, &body)?;
+
+        parse_vods(&text)
+    }
+
+    /// Muted ranges for the VOD seek bar. This is separate from playback:
+    /// a failure here leaves the video playing without red ranges.
+    pub fn vod_muted_segments(&self, video_id: &str) -> Result<Vec<MutedSegment>, Error> {
+        let body = vod_muted_request(video_id)?;
+        let text = self.post_text(GQL_URL, &body)?;
+
+        parse_vod_muted(&text, video_id)
+    }
+
+    /// Seek preview sheets for a VOD. Preview failures never block playback.
+    pub fn vod_storyboard(&self, video_id: &str) -> Result<Storyboard, Error> {
+        let body = storyboard_request(video_id)?;
+        let text = self.post_text(GQL_URL, &body)?;
+        let info_url = parse_seek_previews(&text)?;
+        let info = self.get_text(&info_url)?;
+
+        parse_storyboard_info(&info, &info_url)
     }
 
     pub fn master_playlist(&self, url: &Url) -> Result<MasterPlaylist, Error> {
@@ -59,12 +262,22 @@ impl Client {
 
     /// Resolve a channel through GQL, usher, and the master playlist.
     pub fn resolve(&self, channel: &str) -> Result<Resolved, Error> {
+        self.resolve_quality(channel, None)
+    }
+
+    /// Resolve with a saved rendition. An id that is gone falls back to the
+    /// highest bitrate, which keeps a channel usable after Twitch changes it.
+    pub fn resolve_quality(
+        &self,
+        channel: &str,
+        saved_quality: Option<&str>,
+    ) -> Result<Resolved, Error> {
         let channel = normalize_channel(channel)?;
         let token = self.playback_token(&channel, PlayerType::Site)?;
         let info = parse_token_value(&token.value)?;
         let master_url = usher_url(&channel, &token, false)?;
         let master = self.master_playlist(&master_url)?;
-        let selected = pick_variant(&master, None)
+        let selected = pick_variant(&master, saved_quality)
             .cloned()
             .ok_or(Error::NoVariants)?;
 
@@ -76,6 +289,106 @@ impl Client {
         })
     }
 
+    /// Resolve a VOD through its own token and usher endpoint. The channel is
+    /// only needed for the UI and the saved channel; the token carries the
+    /// video id.
+    pub fn resolve_vod(
+        &self,
+        video_id: &str,
+        channel: &str,
+        saved_quality: Option<&str>,
+    ) -> Result<Resolved, Error> {
+        let channel = normalize_channel(channel)?;
+        let token = self.vod_playback_token(video_id)?;
+        let master_url = vod_usher_url(video_id, &token)?;
+        let master = self.master_playlist(&master_url)?;
+        let selected = pick_variant(&master, saved_quality)
+            .cloned()
+            .ok_or(Error::NoVariants)?;
+
+        Ok(Resolved {
+            info: TokenInfo {
+                channel: channel.clone(),
+                channel_id: None,
+            },
+            channel,
+            master,
+            selected,
+        })
+    }
+
+    /// Resolve a fresh session with another player type. Ad decisions are per
+    /// session, so a new session can be clean while the current one carries a
+    /// break. The caller must check its media playlist before switching.
+    pub fn resolve_backup(
+        &self,
+        channel: &str,
+        wanted: &Variant,
+        player_type: PlayerType,
+    ) -> Result<Resolved, Error> {
+        let channel = normalize_channel(channel)?;
+        let token = self.playback_token(&channel, player_type)?;
+        let info = parse_token_value(&token.value)?;
+        let master_url = usher_url(&channel, &token, false)?;
+        let master = self.master_playlist(&master_url)?;
+        let selected = pick_matching_variant(&master, wanted)
+            .cloned()
+            .ok_or(Error::NoVariants)?;
+
+        Ok(Resolved {
+            channel,
+            info,
+            master,
+            selected,
+        })
+    }
+
+    /// Resolve the picture-by-picture master. Kept for the low-quality
+    /// fallback path; it omits `play_session_id`.
+    pub fn resolve_clean(&self, channel: &str, wanted: &Variant) -> Result<Resolved, Error> {
+        let channel = normalize_channel(channel)?;
+        let token = self.playback_token(&channel, PlayerType::PictureInPicture)?;
+        let info = parse_token_value(&token.value)?;
+        let master_url = usher_url(&channel, &token, true)?;
+        let master = self.master_playlist(&master_url)?;
+        let selected = pick_matching_variant(&master, wanted)
+            .cloned()
+            .ok_or(Error::NoVariants)?;
+
+        Ok(Resolved {
+            channel,
+            info,
+            master,
+            selected,
+        })
+    }
+
+    fn post_form(&self, url: &str, body: &str) -> Result<String, Error> {
+        self.with_retry(|| {
+            self.agent
+                .post(url)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .header("User-Agent", USER_AGENT)
+                .send(body)
+                .map_err(Error::from)
+                .and_then(read_body)
+        })
+    }
+
+    fn post_form_raw(&self, url: &str, body: &str) -> Result<(u16, String), Error> {
+        let mut response = self
+            .agent
+            .post(url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("User-Agent", USER_AGENT)
+            .send(body)
+            .map_err(Error::from)?;
+        let status = response.status().as_u16();
+        let text = response.body_mut().read_to_string()?;
+
+        Ok((status, text))
+    }
+
     fn post_text(&self, url: &str, body: &str) -> Result<String, Error> {
         self.with_retry(|| {
             self.agent
@@ -84,6 +397,7 @@ impl Client {
                 .header("Content-Type", "text/plain; charset=UTF-8")
                 .header("User-Agent", USER_AGENT)
                 .send(body)
+                .map_err(Error::from)
                 .and_then(read_body)
         })
     }
@@ -94,15 +408,34 @@ impl Client {
                 .get(url.as_str())
                 .header("User-Agent", USER_AGENT)
                 .call()
+                .map_err(Error::from)
                 .and_then(read_body)
         })
     }
 
-    /// One retry on transport errors and 5xx, with a short jittered pause.
-    fn with_retry(
+    fn helix_get(
         &self,
-        attempt: impl Fn() -> Result<String, ureq::Error>,
+        url: &Url,
+        token: Option<&AccessToken>,
+        client_id: &str,
     ) -> Result<String, Error> {
+        let result = self.with_retry(|| {
+            let mut request = self
+                .agent
+                .get(url.as_str())
+                .header("Client-ID", client_id)
+                .header("User-Agent", USER_AGENT);
+            if let Some(token) = token {
+                request = request.header("Authorization", format!("Bearer {}", token.as_str()));
+            }
+            request.call().map_err(Error::from).and_then(read_body)
+        });
+
+        result.map_err(auth_error)
+    }
+
+    /// One retry on transport errors and 5xx, with a short jittered pause.
+    fn with_retry(&self, attempt: impl Fn() -> Result<String, Error>) -> Result<String, Error> {
         let mut retried = false;
 
         loop {
@@ -112,7 +445,7 @@ impl Client {
                     retried = true;
                     backoff();
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => return Err(err),
             }
         }
     }
@@ -124,14 +457,41 @@ impl Default for Client {
     }
 }
 
-fn read_body(mut response: ureq::http::Response<ureq::Body>) -> Result<String, ureq::Error> {
-    response.body_mut().read_to_string()
+fn read_body(mut response: ureq::http::Response<ureq::Body>) -> Result<String, Error> {
+    let status = response.status().as_u16();
+    let text = response.body_mut().read_to_string()?;
+
+    if (200..300).contains(&status) {
+        Ok(text)
+    } else {
+        Err(Error::Status(status, snippet(&text)))
+    }
 }
 
-fn retryable(err: &ureq::Error) -> bool {
+/// Error bodies are short JSON, but a misrouted host can answer with a whole
+/// HTML page. Keep one line and cap it so it fits a status label.
+fn snippet(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= 160 {
+        return collapsed;
+    }
+
+    let mut short: String = collapsed.chars().take(160).collect();
+    short.push_str("...");
+    short
+}
+
+fn auth_error(err: Error) -> Error {
     match err {
-        ureq::Error::Timeout(_) | ureq::Error::Io(_) => true,
-        ureq::Error::StatusCode(status) => *status >= 500,
+        Error::Status(401, _) => Error::Unauthorized,
+        other => other,
+    }
+}
+
+fn retryable(err: &Error) -> bool {
+    match err {
+        Error::Status(status, _) => *status >= 500,
+        Error::Http(_) => true,
         _ => false,
     }
 }
@@ -139,4 +499,36 @@ fn retryable(err: &ureq::Error) -> bool {
 fn backoff() {
     let millis = 250 + rand::rng().random_range(0..250u64);
     std::thread::sleep(Duration::from_millis(millis));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unauthorized_status_maps_to_the_login_error() {
+        assert!(matches!(
+            auth_error(Error::Status(401, "no".to_string())),
+            Error::Unauthorized
+        ));
+        assert!(!matches!(
+            auth_error(Error::Status(404, "no".to_string())),
+            Error::Unauthorized
+        ));
+    }
+
+    #[test]
+    fn error_bodies_are_collapsed_and_capped() {
+        assert_eq!(snippet("a\n b\t c"), "a b c");
+        let long = snippet(&"x".repeat(400));
+        assert_eq!(long.chars().count(), 163);
+        assert!(long.ends_with("..."));
+    }
+
+    #[test]
+    fn only_transport_and_server_errors_retry() {
+        assert!(retryable(&Error::Http("connection reset".to_string())));
+        assert!(retryable(&Error::Status(503, String::new())));
+        assert!(!retryable(&Error::Status(404, String::new())));
+    }
 }

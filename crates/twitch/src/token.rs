@@ -3,11 +3,27 @@ use std::fmt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Error, normalize_channel};
+use crate::{Error, normalize_channel, vod::normalize_video_id};
 
 pub const GQL_URL: &str = "https://gql.twitch.tv/gql";
 pub const CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 pub const USER_AGENT: &str = concat!("Spectate/", env!("CARGO_PKG_VERSION"));
+
+const VOD_TOKEN_QUERY: &str = r#"
+query($id: ID!, $playerType: String!) {
+  videoPlaybackAccessToken(
+    id: $id
+    params: {
+      platform: "web"
+      playerBackend: "mediaplayer"
+      playerType: $playerType
+    }
+  ) {
+    value
+    signature
+  }
+}
+"#;
 
 const PLAYBACK_TOKEN_QUERY: &str = r#"
 query($login: String!, $playerType: String!, $disableHTTPS: Boolean!) {
@@ -30,6 +46,9 @@ query($login: String!, $playerType: String!, $disableHTTPS: Boolean!) {
 pub enum PlayerType {
     #[default]
     Site,
+    Popout,
+    MobileWeb,
+    Embed,
     PictureInPicture,
 }
 
@@ -37,6 +56,9 @@ impl PlayerType {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Site => "site",
+            Self::Popout => "popout",
+            Self::MobileWeb => "mobile_web",
+            Self::Embed => "embed",
             Self::PictureInPicture => "picture-by-picture",
         }
     }
@@ -76,6 +98,20 @@ pub fn token_request(channel: &str, player_type: PlayerType) -> Result<String, E
     .to_string())
 }
 
+/// Build the JSON body for a VOD playback access token.
+pub fn vod_token_request(video_id: &str, player_type: PlayerType) -> Result<String, Error> {
+    let id = normalize_video_id(video_id)?;
+
+    Ok(json!({
+        "query": VOD_TOKEN_QUERY,
+        "variables": {
+            "id": id,
+            "playerType": player_type.as_str(),
+        }
+    })
+    .to_string())
+}
+
 #[derive(Deserialize)]
 struct GqlResponse {
     #[serde(default)]
@@ -88,6 +124,8 @@ struct GqlResponse {
 struct GqlData {
     #[serde(default, rename = "streamPlaybackAccessToken")]
     token: Option<RawToken>,
+    #[serde(default, rename = "videoPlaybackAccessToken")]
+    vod_token: Option<RawToken>,
 }
 
 #[derive(Deserialize)]
@@ -103,21 +141,35 @@ struct GqlError {
 }
 
 pub fn parse_token_response(text: &str) -> Result<PlaybackToken, Error> {
-    let response: GqlResponse = serde_json::from_str(text)?;
+    parse_token_response_for(text, false)
+}
 
-    if let Some(token) = response.data.and_then(|data| data.token) {
+pub fn parse_vod_token_response(text: &str) -> Result<PlaybackToken, Error> {
+    parse_token_response_for(text, true)
+}
+
+fn parse_token_response_for(text: &str, vod: bool) -> Result<PlaybackToken, Error> {
+    let response: GqlResponse = serde_json::from_str(text)?;
+    let GqlResponse { data, errors } = response;
+
+    let token = data.and_then(|data| if vod { data.vod_token } else { data.token });
+    if let Some(token) = token {
         return Ok(PlaybackToken {
             value: token.value,
             signature: token.signature,
         });
     }
 
-    let message = response
-        .errors
+    let fallback = if vod {
+        "no VOD playback token in the response"
+    } else {
+        "no playback token in the response"
+    };
+    let message = errors
         .and_then(|errors| errors.into_iter().next())
         .map(|error| error.message)
         .filter(|message| !message.is_empty())
-        .unwrap_or_else(|| "no playback token in the response".to_string());
+        .unwrap_or_else(|| fallback.to_string());
 
     Err(Error::Twitch(message))
 }
@@ -143,7 +195,10 @@ pub fn parse_token_value(raw: &str) -> Result<TokenInfo, Error> {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{PlayerType, parse_token_response, parse_token_value, token_request};
+    use super::{
+        PlayerType, parse_token_response, parse_token_value, parse_vod_token_response,
+        token_request, vod_token_request,
+    };
 
     #[test]
     fn request_carries_channel_and_player_type() {
@@ -167,6 +222,20 @@ mod tests {
         let value: Value = serde_json::from_str(&body).unwrap();
 
         assert_eq!(value["variables"]["playerType"], "picture-by-picture");
+    }
+
+    #[test]
+    fn request_can_open_full_quality_backup_sessions() {
+        for (player_type, name) in [
+            (PlayerType::Popout, "popout"),
+            (PlayerType::MobileWeb, "mobile_web"),
+            (PlayerType::Embed, "embed"),
+        ] {
+            let body = token_request("monstercat", player_type).unwrap();
+            let value: Value = serde_json::from_str(&body).unwrap();
+
+            assert_eq!(value["variables"]["playerType"], name);
+        }
     }
 
     #[test]
@@ -210,6 +279,44 @@ mod tests {
 
         assert_eq!(info.channel, "monstercat");
         assert_eq!(info.channel_id.as_deref(), Some("12345"));
+    }
+
+    #[test]
+    fn vod_request_carries_the_video_and_player_type() {
+        let body = vod_token_request(" 2943617316 ", PlayerType::Site).unwrap();
+        let value: Value = serde_json::from_str(&body).unwrap();
+
+        assert_eq!(value["variables"]["id"], "2943617316");
+        assert_eq!(value["variables"]["playerType"], "site");
+        assert!(
+            value["query"]
+                .as_str()
+                .unwrap()
+                .contains("videoPlaybackAccessToken")
+        );
+    }
+
+    #[test]
+    fn parses_a_vod_token_response() {
+        let text = json!({
+            "data": {
+                "videoPlaybackAccessToken": {
+                    "value": "{\"vod_id\":2943617316}",
+                    "signature": "vod-sig",
+                }
+            }
+        })
+        .to_string();
+
+        let token = parse_vod_token_response(&text).unwrap();
+        assert_eq!(token.signature, "vod-sig");
+        assert!(token.value.contains("vod_id"));
+    }
+
+    #[test]
+    fn vod_request_rejects_a_non_numeric_id() {
+        assert!(vod_token_request("abc", PlayerType::Site).is_err());
+        assert!(vod_token_request("", PlayerType::Site).is_err());
     }
 
     #[test]

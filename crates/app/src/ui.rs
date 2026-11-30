@@ -1,22 +1,66 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Cursor;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    App, Application, ClickEvent, Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, Render, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, div, px, rgb, size,
+    App, Application, Bounds, ClickEvent, ClipboardItem, Context, Div, FocusHandle, FontWeight,
+    ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, PathBuilder, Pixels, Point, Render, RenderImage, SharedString,
+    StatefulInteractiveElement, Subscription, TitlebarOptions, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowControlArea, WindowDecorations, WindowHandle, WindowKind, WindowOptions,
+    canvas, div, img, point, px, rgb, size,
 };
-use spectate_player::{Event, Mpv, MpvOptions, VideoBackend};
-use spectate_store::{Settings, WindowSize};
-use spectate_twitch::Client;
+use spectate_chat::{ChatConnection, ChatEvent, ChatMessage, EmoteSet, Fragment, SevenTv, resolve};
+use spectate_player::{Event, Mpv, MpvOptions, Url, VideoBackend};
+use spectate_store::{Settings, VodHistoryEntry, WindowSize};
+use spectate_twitch::{
+    AccessToken, ChannelProfile, Client, Credentials, DevicePoll, FollowedChannel, MasterPlaylist,
+    MediaPlaylist, MutedSegment, Resolved, Storyboard, StoryboardTile, StreamMetadata,
+    TokenValidation, Variant, Vod,
+};
 
+use crate::auth::StoredAuth;
 use crate::placement::{self, PlacementMode};
 use crate::win32;
 
 const CHANNEL_MAX_LEN: usize = 25;
-const TOP_BAR_HEIGHT: f32 = 60.0;
-const STATUS_BAR_HEIGHT: f32 = 28.0;
+const TOKEN_MAX_LEN: usize = 200;
+const CLIENT_ID_MAX_LEN: usize = 64;
+const TOP_BAR_HEIGHT: f32 = 56.0;
+const SIDEBAR_WIDTH: f32 = 220.0;
+const CHAT_WIDTH: f32 = 300.0;
+const VIDEO_INFO_HEIGHT: f32 = 52.0;
+const CHANNEL_BAR_HEIGHT: f32 = 72.0;
+const TAGS_HEIGHT: f32 = 30.0;
+const PLAYER_BAR_HEIGHT: f32 = 76.0;
+const PLAYER_BAR_PADDING: f32 = 12.0;
+const SCRUB_PREVIEW_WIDTH: f32 = 220.0;
+const SCRUB_PREVIEW_IMAGE_HEIGHT: f32 = 124.0;
+const SCRUB_PREVIEW_LABEL_HEIGHT: f32 = 18.0;
+const SCRUB_PREVIEW_HEIGHT: f32 = SCRUB_PREVIEW_IMAGE_HEIGHT + SCRUB_PREVIEW_LABEL_HEIGHT;
+const STACK_BELOW_VIDEO: f32 = VIDEO_INFO_HEIGHT + CHANNEL_BAR_HEIGHT + TAGS_HEIGHT;
+const SIDEBAR_COLLAPSED_WIDTH: f32 = 60.0;
+const CHAT_LIMIT: usize = 200;
+const CHAT_RENDER_LIMIT: usize = 80;
+const IMAGE_CACHE_LIMIT: usize = 400;
+const CONTROLS_IDLE: Duration = Duration::from_millis(2500);
+const FOLLOW_CARD_DELAY: Duration = Duration::from_millis(300);
+const VOD_HISTORY_LIMIT: usize = 50;
+
+const BG: u32 = 0x0e0e10;
+const PANEL: u32 = 0x18181b;
+const RAISED: u32 = 0x1f1f23;
+const CHAT_ALT: u32 = 0x1e1e22;
+const BORDER: u32 = 0x2f2f35;
+const TEXT: u32 = 0xefeff1;
+const MUTED: u32 = 0xadadb8;
+const DIM: u32 = 0x6b6b70;
+const PURPLE: u32 = 0x9147ff;
+const RED: u32 = 0xeb0400;
+const CHAT_ACCENT: u32 = 0x00c8af;
 
 pub fn run(settings: Settings, settings_path: PathBuf) {
     Application::new().run(move |cx: &mut App| {
@@ -30,9 +74,13 @@ pub fn run(settings: Settings, settings_path: PathBuf) {
         let options = WindowOptions {
             window_bounds,
             display_id,
+            // A development run opens on the secondary display without taking
+            // focus from whatever the user is doing.
+            focus: mode == PlacementMode::Saved,
             window_min_size: Some(size(px(640.0), px(480.0))),
             titlebar: Some(TitlebarOptions {
                 title: Some("Spectate".into()),
+                appears_transparent: true,
                 ..Default::default()
             }),
             ..Default::default()
@@ -45,7 +93,9 @@ pub fn run(settings: Settings, settings_path: PathBuf) {
         match opened {
             Ok(_) => {
                 tracing::info!(?mode, "window opened");
-                cx.activate(true);
+                if mode == PlacementMode::Saved {
+                    cx.activate(true);
+                }
             }
             Err(err) => {
                 tracing::error!(error = %err, "could not open window");
@@ -53,6 +103,96 @@ pub fn run(settings: Settings, settings_path: PathBuf) {
             }
         }
     });
+}
+
+#[derive(Clone)]
+struct AuthState {
+    token: AccessToken,
+    refresh_token: Option<AccessToken>,
+    client_id: String,
+    user_id: String,
+    login: String,
+    display_name: String,
+    avatar_url: String,
+    can_follow: bool,
+}
+
+struct AuthRefresh {
+    refresh_token: AccessToken,
+    client_id: String,
+}
+
+struct AuthSuccess {
+    token: AccessToken,
+    refresh_token: Option<AccessToken>,
+    validation: TokenValidation,
+    viewer: ChannelProfile,
+    follows: Result<Vec<FollowedChannel>, String>,
+}
+
+type AuthOutcome = Result<AuthSuccess, spectate_twitch::Error>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoginMethod {
+    Pairing,
+    Token,
+}
+
+struct DeviceLogin {
+    user_code: String,
+    verification_uri: String,
+    expires_in: u64,
+}
+
+impl AuthState {
+    fn credentials(&self) -> Credentials {
+        Credentials {
+            token: self.token.clone(),
+            client_id: self.client_id.clone(),
+            user_id: self.user_id.clone(),
+        }
+    }
+
+    fn from_stored(stored: StoredAuth) -> Self {
+        Self {
+            token: stored.token,
+            refresh_token: stored.refresh_token,
+            client_id: stored.client_id,
+            user_id: stored.user_id,
+            login: stored.login,
+            display_name: stored.display_name,
+            avatar_url: stored.avatar_url,
+            can_follow: false,
+        }
+    }
+
+    fn stored(&self) -> StoredAuth {
+        StoredAuth {
+            token: self.token.clone(),
+            refresh_token: self.refresh_token.clone(),
+            client_id: self.client_id.clone(),
+            user_id: self.user_id.clone(),
+            login: self.login.clone(),
+            display_name: self.display_name.clone(),
+            avatar_url: self.avatar_url.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PlaybackSession {
+    channel: String,
+    master: MasterPlaylist,
+    selected: String,
+    normal_url: Url,
+    in_break: bool,
+    low_quality: bool,
+    clean_pending: bool,
+    clean_retry_at: Option<Instant>,
+    ad_generation: u64,
+    ad_errors: u32,
+    vod: bool,
+    muted: Vec<MutedSegment>,
 }
 
 struct SpectateApp {
@@ -63,12 +203,185 @@ struct SpectateApp {
     status_is_error: bool,
     resolve_generation: u64,
     focus_handle: FocusHandle,
+    screen_focus: FocusHandle,
     bounds_subscription: Option<Subscription>,
     mpv: Option<Mpv>,
     mpv_path: PathBuf,
     hwnd: Option<isize>,
+    video_hwnd: Option<isize>,
     video_fitted: bool,
+    video_ready: bool,
+    video_visible: bool,
+    loading: bool,
+    recovering: bool,
     playing_channel: Option<String>,
+    stream_info: Option<StreamMetadata>,
+    stream_info_error: Option<SharedString>,
+    stream_info_generation: u64,
+    session: Option<PlaybackSession>,
+    last_volume: f32,
+    muted: bool,
+    fullscreen: bool,
+    /// Windowed fill: the video takes the current window without changing it.
+    fill_window: bool,
+    controls_visible: bool,
+    seek_preview: Option<f64>,
+    pending_seek: Option<f64>,
+    last_vod_save: Instant,
+    /// Rate limit for automatic muted-range skips.
+    muted_skip_at: Option<Instant>,
+    last_mouse_move: Instant,
+    /// Window origin and pointer position during a title bar drag.
+    window_drag: Option<(i32, i32, i32, i32)>,
+    /// A caption press that Windows has not taken over yet.
+    pending_drag: Option<(i32, i32, i32, i32)>,
+    /// When the shell move loop was requested for the pending press.
+    move_requested_at: Option<Instant>,
+    quality_open: bool,
+    stats_open: bool,
+    chat: Option<ChatConnection>,
+    chat_channel: Option<String>,
+    chat_status: SharedString,
+    chat_messages: VecDeque<ChatMessage>,
+    /// Messages received since the last clear, used for stable row stripes.
+    chat_sequence: u64,
+    chat_collapsed: bool,
+    vods_open: bool,
+    vods: Vec<Vod>,
+    vods_loading: bool,
+    vods_error: Option<SharedString>,
+    vods_channel: String,
+    vods_generation: u64,
+    /// The open right panel is the watch history, not the channel's archives.
+    vods_history: bool,
+    /// Video id whose history row has a context menu open.
+    vod_menu: Option<String>,
+    current_vod: Option<Vod>,
+    chat_room_id: Option<String>,
+    seven_tv_channel_id: Option<String>,
+    seven_tv_channel: EmoteSet,
+    seven_tv_global: EmoteSet,
+    seven_tv_generation: u64,
+    images: HashMap<String, Arc<RenderImage>>,
+    image_loading: HashSet<String>,
+    image_failed: HashSet<String>,
+    auth: Option<AuthState>,
+    auth_generation: u64,
+    login_open: bool,
+    login_method: LoginMethod,
+    device_login: Option<DeviceLogin>,
+    login_generation: u64,
+    token_input: String,
+    client_id_input: String,
+    login_busy: bool,
+    login_error: bool,
+    login_status: SharedString,
+    followed: Vec<FollowedChannel>,
+    followed_loading: bool,
+    followed_error: Option<SharedString>,
+    followed_generation: u64,
+    sidebar_collapsed: bool,
+    channel_profile: Option<ChannelProfile>,
+    follow_hover: Option<FollowHover>,
+    follow_card: Option<WindowHandle<FollowCardView>>,
+    storyboard: Option<Storyboard>,
+    scrub_hover: Option<ScrubHover>,
+    scrub_preview: Option<WindowHandle<ScrubPreviewView>>,
+    scrub_hwnd: Option<isize>,
+    window_bounds: Bounds<Pixels>,
+}
+
+struct FollowHover {
+    login: String,
+    y: f32,
+    since: Instant,
+    shown: bool,
+}
+
+struct FollowCardView {
+    channel: FollowedChannel,
+    preview: Option<Arc<RenderImage>>,
+    width: f32,
+}
+
+struct ScrubHover {
+    time: f64,
+    tile: StoryboardTile,
+    image_key: String,
+}
+
+struct ScrubPreviewView {
+    image: Option<Arc<RenderImage>>,
+    sprite_width: f32,
+    sprite_height: f32,
+    tile: StoryboardTile,
+    time: f64,
+}
+
+impl Render for ScrubPreviewView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let mut frame = div()
+            .w(px(SCRUB_PREVIEW_WIDTH))
+            .h(px(SCRUB_PREVIEW_IMAGE_HEIGHT))
+            .relative()
+            .overflow_hidden()
+            .bg(rgb(0x000000));
+
+        if let Some(image) = self.image.clone() {
+            frame = frame.child(
+                img(ImageSource::Render(image))
+                    .absolute()
+                    .left(px(-self.tile.x))
+                    .top(px(-self.tile.y))
+                    .w(px(self.sprite_width))
+                    .h(px(self.sprite_height)),
+            );
+        } else {
+            frame = frame.child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .w_full()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.0))
+                    .text_color(rgb(MUTED))
+                    .child("Loading preview"),
+            );
+        }
+
+        div()
+            .w(px(SCRUB_PREVIEW_WIDTH))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(4.0))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(frame)
+            .child(
+                div()
+                    .h(px(SCRUB_PREVIEW_LABEL_HEIGHT))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .text_size(px(10.0))
+                    .text_color(rgb(TEXT))
+                    .child(SharedString::from(format_duration(
+                        self.time.max(0.0) as u64
+                    ))),
+            )
+    }
+}
+
+impl Render for FollowCardView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        follow_card(&self.channel, self.preview.clone(), self.width)
+    }
 }
 
 impl SpectateApp {
@@ -90,9 +403,15 @@ impl SpectateApp {
         if hwnd.is_none() {
             tracing::warn!("GPUI window has no Win32 handle");
         }
+        let window_bounds = window.bounds();
 
         let mpv_path = mpv_path();
         tracing::debug!(path = %mpv_path.display(), "mpv executable");
+
+        let volume = settings.sane_volume();
+        let muted = settings.muted || volume == 0.0;
+        let last_volume = if volume > 0.0 { volume } else { 100.0 };
+        let sidebar_collapsed = settings.sidebar_collapsed;
 
         let mut app = Self {
             settings,
@@ -102,31 +421,109 @@ impl SpectateApp {
             status_is_error: false,
             resolve_generation: 0,
             focus_handle: cx.focus_handle(),
+            screen_focus: cx.focus_handle(),
             bounds_subscription: None,
             mpv: None,
             mpv_path,
             hwnd,
+            video_hwnd: None,
             video_fitted: false,
+            video_ready: false,
+            video_visible: false,
+            loading: false,
+            recovering: false,
             playing_channel: None,
+            stream_info: None,
+            stream_info_error: None,
+            stream_info_generation: 0,
+            session: None,
+            last_volume,
+            muted,
+            fullscreen: false,
+            fill_window: false,
+            controls_visible: true,
+            seek_preview: None,
+            pending_seek: None,
+            last_vod_save: Instant::now(),
+            muted_skip_at: None,
+            last_mouse_move: Instant::now(),
+            window_drag: None,
+            pending_drag: None,
+            move_requested_at: None,
+            quality_open: false,
+            stats_open: false,
+            chat: None,
+            chat_channel: None,
+            chat_status: SharedString::from("Chat offline"),
+            chat_messages: VecDeque::new(),
+            chat_sequence: 0,
+            chat_collapsed: false,
+            vods_open: false,
+            vods: Vec::new(),
+            vods_loading: false,
+            vods_error: None,
+            vods_channel: String::new(),
+            vods_generation: 0,
+            vods_history: false,
+            vod_menu: None,
+            current_vod: None,
+            chat_room_id: None,
+            seven_tv_channel_id: None,
+            seven_tv_channel: EmoteSet::default(),
+            seven_tv_global: EmoteSet::default(),
+            seven_tv_generation: 0,
+            images: HashMap::new(),
+            image_loading: HashSet::new(),
+            image_failed: HashSet::new(),
+            auth: None,
+            auth_generation: 0,
+            login_open: false,
+            login_method: LoginMethod::Pairing,
+            device_login: None,
+            login_generation: 0,
+            token_input: String::new(),
+            client_id_input: String::new(),
+            login_busy: false,
+            login_error: false,
+            login_status: SharedString::from("Get a pairing code, then approve it on Twitch."),
+            followed: Vec::new(),
+            followed_loading: false,
+            followed_error: None,
+            followed_generation: 0,
+            sidebar_collapsed,
+            channel_profile: None,
+            follow_hover: None,
+            follow_card: None,
+            storyboard: None,
+            scrub_hover: None,
+            scrub_preview: None,
+            scrub_hwnd: None,
+            window_bounds,
         };
+
+        app.restore_auth(cx);
+        app.start_follow_refresh(cx);
 
         app.bounds_subscription =
             Some(cx.observe_window_bounds(window, move |this, window, _cx| {
                 // The forced placement is a development aid, so its size must never
                 // become the saved release size.
-                if placement == PlacementMode::Saved {
+                if placement == PlacementMode::Saved && !window.is_fullscreen() {
                     this.record_window_size(window);
                 }
                 this.fit_video();
             }));
 
-        // Keeps mpv events and the child-window fit off the render path.
+        // Keeps mpv events, chat events, and the video-window fit off the render path.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(250))
                     .await;
-                if this.update(cx, |this, cx| this.poll_mpv(cx)).is_err() {
+                if this
+                    .update(cx, |this, cx| this.poll_background(cx))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -150,6 +547,12 @@ impl SpectateApp {
             "window bounds"
         );
 
+        if placement::mode() == PlacementMode::SecondaryBottom
+            && let Some(hwnd) = app.hwnd
+        {
+            win32::anchor_window_bottom(hwnd);
+        }
+
         app.focus_handle.focus(window);
         app
     }
@@ -169,13 +572,795 @@ impl SpectateApp {
         }
 
         self.settings.window = Some(size);
+        self.persist_settings("window size");
+    }
+
+    fn persist_settings(&self, what: &str) {
         if let Err(err) = spectate_store::save(&self.settings_path, &self.settings) {
-            tracing::warn!(error = %err, "could not save window size");
+            tracing::warn!(error = %err, what, "could not save settings");
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn sidebar_width(&self) -> f32 {
+        if self.sidebar_collapsed && self.auth.is_some() {
+            SIDEBAR_COLLAPSED_WIDTH
+        } else {
+            SIDEBAR_WIDTH
+        }
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        self.follow_hover = None;
+        self.close_follow_card(cx);
+        self.settings.sidebar_collapsed = self.sidebar_collapsed;
+        self.persist_settings("sidebar");
+        self.fit_video();
+        cx.notify();
+    }
+
+    fn toggle_chat(&mut self, cx: &mut Context<Self>) {
+        self.chat_collapsed = !self.chat_collapsed;
+        self.fit_video();
+        cx.notify();
+    }
+
+    fn restore_auth(&mut self, cx: &mut Context<Self>) {
+        let Some(stored) = StoredAuth::load() else {
+            return;
+        };
+
+        let auth = AuthState::from_stored(stored);
+        tracing::info!(login = %auth.login, "restoring the saved Twitch login");
+        let refresh = auth.refresh_token.clone().map(|refresh_token| AuthRefresh {
+            refresh_token,
+            client_id: auth.client_id.clone(),
+        });
+        self.auth = Some(auth.clone());
+        self.authenticate(auth.token, refresh, false, cx);
+    }
+
+    fn authenticate(
+        &mut self,
+        token: AccessToken,
+        refresh: Option<AuthRefresh>,
+        from_modal: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.auth_generation += 1;
+        let generation = self.auth_generation;
+        self.login_busy = true;
+        self.login_error = false;
+        self.login_status = SharedString::from("Checking the token with Twitch...");
+        self.followed_loading = true;
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let client = Client::new();
+                    let mut token = token;
+                    let mut refresh = refresh;
+                    let validation = match client.validate_token(&token) {
+                        Ok(validation) => validation,
+                        Err(spectate_twitch::Error::Unauthorized) => {
+                            let Some(saved) = refresh.take() else {
+                                return Err(spectate_twitch::Error::Unauthorized);
+                            };
+                            tracing::info!("refreshing the saved Twitch login");
+                            let renewed = client
+                                .refresh_token(&saved.refresh_token, &saved.client_id)
+                                .map_err(|err| {
+                                    tracing::warn!(
+                                        step = "token refresh",
+                                        error = %err,
+                                        "Twitch login step failed"
+                                    );
+                                    spectate_twitch::Error::Unauthorized
+                                })?;
+                            token = renewed.access_token;
+                            refresh = Some(AuthRefresh {
+                                refresh_token: renewed
+                                    .refresh_token
+                                    .unwrap_or(saved.refresh_token),
+                                client_id: saved.client_id,
+                            });
+                            client.validate_token(&token).map_err(|err| {
+                                tracing::warn!(
+                                    step = "token recheck",
+                                    error = %err,
+                                    "Twitch login step failed"
+                                );
+                                err
+                            })?
+                        }
+                        Err(err) => {
+                            tracing::warn!(step = "token check", error = %err, "Twitch login step failed");
+                            return Err(err);
+                        }
+                    };
+                    // One public profile query supplies the display name and
+                    // avatar, the same path channel cards already use. The token
+                    // itself was proved by validate, so login does not need a
+                    // second Helix lookup for the viewer.
+                    let viewer = client.channel_profile(&validation.login).map_err(|err| {
+                        tracing::warn!(step = "viewer profile", error = %err, "Twitch login step failed");
+                        err
+                    })?;
+                    let follows = if validation
+                        .scopes
+                        .iter()
+                        .any(|scope| scope == "user:read:follows")
+                    {
+                        client
+                            .followed_channels(&Credentials {
+                                token: token.clone(),
+                                client_id: validation.client_id.clone(),
+                                user_id: validation.user_id.clone(),
+                            })
+                            .map_err(|err| match err {
+                                spectate_twitch::Error::Unauthorized => {
+                                    "This login cannot read followed channels. Twitch may not \
+                                     include the user:read:follows scope."
+                                        .to_string()
+                                }
+                                other => format!("Could not load followed channels: {other}"),
+                            })
+                    } else {
+                        Err(
+                            "This login is missing the user:read:follows scope, so followed \
+                             channels cannot load."
+                                .to_string(),
+                        )
+                    };
+                    let refresh_token = refresh.map(|refresh| refresh.refresh_token);
+
+                    Ok::<_, spectate_twitch::Error>(AuthSuccess {
+                        token,
+                        refresh_token,
+                        validation,
+                        viewer,
+                        follows,
+                    })
+                })
+                .await;
+
+            this.update(cx, |this, cx| {
+                this.handle_auth(generation, result, from_modal, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn handle_auth(
+        &mut self,
+        generation: u64,
+        result: AuthOutcome,
+        from_modal: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.auth_generation != generation {
+            return;
+        }
+
+        self.login_busy = false;
+        self.followed_loading = false;
+
+        match result {
+            Ok(success) => {
+                let AuthSuccess {
+                    token,
+                    refresh_token,
+                    validation,
+                    viewer,
+                    follows,
+                } = success;
+                let can_follow = validation
+                    .scopes
+                    .iter()
+                    .any(|scope| scope == "user:read:follows");
+                let (followed, follow_error) = match follows {
+                    Ok(followed) => (followed, None),
+                    Err(note) => (Vec::new(), Some(SharedString::from(note))),
+                };
+                let auth = AuthState {
+                    token,
+                    refresh_token,
+                    client_id: validation.client_id,
+                    user_id: validation.user_id,
+                    login: viewer.login,
+                    display_name: viewer.display_name,
+                    avatar_url: viewer.avatar_url,
+                    can_follow,
+                };
+
+                if let Err(err) = auth.stored().save() {
+                    tracing::warn!(error = %err, "could not save the Twitch login");
+                }
+
+                tracing::info!(
+                    login = %auth.login,
+                    followed = followed.len(),
+                    live = followed.iter().filter(|channel| channel.live).count(),
+                    previews = followed
+                        .iter()
+                        .filter(|channel| channel.thumbnail_url.is_some())
+                        .count(),
+                    "Twitch login ready"
+                );
+
+                self.followed_generation += 1;
+                self.auth = Some(auth);
+                self.followed = followed;
+                self.followed_error = follow_error;
+                self.login_error = false;
+                self.login_status = SharedString::from("Logged in.");
+                self.queue_avatar_images(cx);
+
+                if from_modal {
+                    self.login_open = false;
+                    self.token_input.clear();
+                    self.restore_video();
+                }
+            }
+            Err(err) => {
+                let unauthorized = matches!(err, spectate_twitch::Error::Unauthorized);
+                if unauthorized {
+                    self.auth = None;
+                    self.followed.clear();
+                    StoredAuth::clear();
+                    self.followed_error =
+                        Some(SharedString::from("Twitch session expired. Log in again."));
+                }
+
+                if from_modal {
+                    self.login_error = true;
+                    self.login_status = SharedString::from(format!("{err}"));
+                } else {
+                    self.followed_error = Some(SharedString::from(format!(
+                        "Could not load followed channels: {err}"
+                    )));
+                }
+                tracing::warn!(error = %err, "could not load the Twitch login");
+            }
+        }
+
+        cx.notify();
+    }
+
+    fn active_login_field(&mut self) -> &mut String {
+        if self.login_method == LoginMethod::Pairing
+            && self.settings.twitch_client_id.trim().is_empty()
+        {
+            &mut self.client_id_input
+        } else {
+            &mut self.token_input
+        }
+    }
+
+    fn login_field_max(&self) -> usize {
+        if self.login_method == LoginMethod::Pairing
+            && self.settings.twitch_client_id.trim().is_empty()
+        {
+            CLIENT_ID_MAX_LEN
+        } else {
+            TOKEN_MAX_LEN
+        }
+    }
+
+    fn login_has_field(&self) -> bool {
+        self.login_method == LoginMethod::Token || self.settings.twitch_client_id.trim().is_empty()
+    }
+
+    fn save_client_id(&mut self, cx: &mut Context<Self>) {
+        let client_id: String = self
+            .client_id_input
+            .trim()
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-')
+            .collect();
+
+        if client_id.chars().count() < 10 {
+            self.login_error = true;
+            self.login_status =
+                SharedString::from("That client id looks too short. Paste the whole value.");
+            cx.notify();
+            return;
+        }
+
+        self.settings.twitch_client_id = client_id;
+        self.persist_settings("twitch client id");
+        self.client_id_input.clear();
+        self.start_device_login(cx);
+    }
+
+    fn change_client_id(&mut self, cx: &mut Context<Self>) {
+        self.login_generation += 1;
+        self.login_busy = false;
+        self.device_login = None;
+        self.login_error = false;
+        self.settings.twitch_client_id.clear();
+        self.persist_settings("twitch client id");
+        self.client_id_input.clear();
+        self.login_status = SharedString::from("Paste the client id of your Twitch app.");
+        cx.notify();
+    }
+
+    fn set_login_method(&mut self, method: LoginMethod, cx: &mut Context<Self>) {
+        if self.login_method == method {
+            return;
+        }
+
+        self.login_generation += 1;
+        self.login_method = method;
+        self.device_login = None;
+        self.login_busy = false;
+        self.login_error = false;
+        self.token_input.clear();
+        self.client_id_input.clear();
+        self.login_status = SharedString::from(match method {
+            LoginMethod::Pairing => "Get a pairing code, then approve it on Twitch.",
+            LoginMethod::Token => "Paste the auth-token value from your Twitch session.",
+        });
+        cx.notify();
+    }
+
+    fn start_device_login(&mut self, cx: &mut Context<Self>) {
+        let client_id = self.settings.twitch_client_id.trim().to_string();
+        if client_id.is_empty() {
+            self.login_error = true;
+            self.login_status = SharedString::from("Add the client id of your Twitch app first.");
+            cx.notify();
+            return;
+        }
+
+        self.login_generation += 1;
+        let generation = self.login_generation;
+        self.login_busy = true;
+        self.login_error = false;
+        self.device_login = None;
+        self.login_status = SharedString::from("Requesting a pairing code from Twitch...");
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let started = cx
+                .background_executor()
+                .spawn({
+                    let client_id = client_id.clone();
+                    async move { Client::new().device_login_start(&client_id) }
+                })
+                .await;
+
+            let code = match started {
+                Ok(code) => code,
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not start the Twitch pairing login");
+                    this.update(cx, |this, cx| {
+                        this.finish_device_login(
+                            generation,
+                            SharedString::from(format!("{err}")),
+                            cx,
+                        );
+                    })
+                    .ok();
+                    return;
+                }
+            };
+
+            let device_code = code.device_code;
+            let expires_in = code.expires_in;
+            let user_code = code.user_code;
+            let verification_uri = code.verification_uri;
+            let deadline = Instant::now() + Duration::from_secs(expires_in);
+            let mut interval = code.interval;
+
+            let shown = this
+                .update(cx, |this, cx| {
+                    if this.login_generation != generation {
+                        return false;
+                    }
+                    this.login_busy = false;
+                    this.device_login = Some(DeviceLogin {
+                        user_code,
+                        verification_uri,
+                        expires_in,
+                    });
+                    this.login_status =
+                        SharedString::from("Waiting for you to approve the code on Twitch...");
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !shown {
+                return;
+            }
+
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(interval))
+                    .await;
+
+                let alive = this
+                    .update(cx, |this, _| this.login_generation == generation)
+                    .unwrap_or(false);
+                if !alive {
+                    return;
+                }
+
+                if Instant::now() >= deadline {
+                    this.update(cx, |this, cx| {
+                        this.finish_device_login(
+                            generation,
+                            SharedString::from("The pairing code expired. Get a new code."),
+                            cx,
+                        );
+                    })
+                    .ok();
+                    return;
+                }
+
+                let polled = cx
+                    .background_executor()
+                    .spawn({
+                        let client_id = client_id.clone();
+                        let device_code = device_code.clone();
+                        async move { Client::new().device_login_poll(&client_id, &device_code) }
+                    })
+                    .await;
+
+                match polled {
+                    Ok(DevicePoll::Pending) => {}
+                    Ok(DevicePoll::SlowDown) => interval += 5,
+                    Ok(DevicePoll::Approved(token)) => {
+                        tracing::info!("Twitch pairing approved");
+                        this.update(cx, |this, cx| {
+                            if this.login_generation != generation {
+                                return;
+                            }
+                            this.device_login = None;
+                            this.authenticate(
+                                token.access_token,
+                                token.refresh_token.map(|refresh_token| AuthRefresh {
+                                    refresh_token,
+                                    client_id: client_id.clone(),
+                                }),
+                                true,
+                                cx,
+                            );
+                        })
+                        .ok();
+                        return;
+                    }
+                    Ok(DevicePoll::Expired) => {
+                        this.update(cx, |this, cx| {
+                            this.finish_device_login(
+                                generation,
+                                SharedString::from("The pairing code expired. Get a new code."),
+                                cx,
+                            );
+                        })
+                        .ok();
+                        return;
+                    }
+                    Ok(DevicePoll::Denied) => {
+                        this.update(cx, |this, cx| {
+                            this.finish_device_login(
+                                generation,
+                                SharedString::from("Login was denied on Twitch."),
+                                cx,
+                            );
+                        })
+                        .ok();
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "the Twitch pairing poll failed");
+                        this.update(cx, |this, cx| {
+                            this.finish_device_login(
+                                generation,
+                                SharedString::from(format!("{err}")),
+                                cx,
+                            );
+                        })
+                        .ok();
+                        return;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn finish_device_login(
+        &mut self,
+        generation: u64,
+        message: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        if self.login_generation != generation {
+            return;
+        }
+        self.login_busy = false;
+        self.device_login = None;
+        self.login_error = true;
+        self.login_status = message;
+        cx.notify();
+    }
+
+    fn submit_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.login_method == LoginMethod::Pairing {
+            if self.settings.twitch_client_id.trim().is_empty() {
+                self.save_client_id(cx);
+            } else if let Some(device) = self.device_login.as_ref() {
+                let code = device.user_code.clone();
+                cx.write_to_clipboard(ClipboardItem::new_string(code));
+                self.login_status =
+                    SharedString::from("Code copied. Enter it at twitch.tv/activate.");
+                cx.notify();
+            } else if !self.login_busy {
+                self.start_device_login(cx);
+            }
+            self.screen_focus.focus(window);
+            cx.notify();
+            return;
+        }
+
+        let token = AccessToken::new(&self.token_input);
+        if token.is_empty() {
+            self.login_error = true;
+            self.login_status = SharedString::from("Paste a token first.");
+            cx.notify();
+            return;
+        }
+        if self.login_busy {
+            return;
+        }
+
+        tracing::info!("checking a pasted Twitch token");
+        self.authenticate(token, None, true, cx);
+        self.screen_focus.focus(window);
+        cx.notify();
+    }
+
+    fn paste_login(&mut self, cx: &mut Context<Self>) {
+        if !self.login_has_field() {
+            return;
+        }
+
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.login_error = true;
+            self.login_status = SharedString::from("The clipboard is empty.");
+            cx.notify();
+            return;
+        };
+
+        let limit = self.login_field_max();
+        let value: String = AccessToken::new(&text)
+            .as_str()
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-')
+            .take(limit)
+            .collect();
+
+        if value.is_empty() {
+            self.login_error = true;
+            self.login_status = SharedString::from("The clipboard did not contain a value.");
+            cx.notify();
+            return;
+        }
+
+        let length = value.chars().count();
+        let client_id_mode = self.login_method == LoginMethod::Pairing;
+        if client_id_mode {
+            self.client_id_input = value;
+        } else {
+            self.token_input = value;
+        }
+        self.login_error = false;
+        self.login_status = SharedString::from(if client_id_mode {
+            format!("Pasted {length} characters. Press Enter to save the client id.")
+        } else {
+            format!("Pasted {length} characters. Press Enter or Log in.")
+        });
+        cx.notify();
+    }
+
+    fn open_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.login_open = true;
+        self.login_method = LoginMethod::Pairing;
+        self.token_input.clear();
+        self.client_id_input.clear();
+        self.device_login = None;
+        self.login_busy = false;
+        self.login_error = false;
+        self.show_video(false);
+        self.screen_focus.focus(window);
+        if self.settings.twitch_client_id.trim().is_empty() {
+            self.login_status =
+                SharedString::from("Add the client id of your Twitch app to start.");
+            cx.notify();
+        } else {
+            self.start_device_login(cx);
+        }
+    }
+
+    fn close_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.login_open = false;
+        self.login_generation += 1;
+        self.device_login = None;
+        self.token_input.clear();
+        self.client_id_input.clear();
+        self.login_busy = false;
+        self.focus_handle.focus(window);
+        self.restore_video();
+        cx.notify();
+    }
+
+    fn logout(&mut self, cx: &mut Context<Self>) {
+        StoredAuth::clear();
+        self.auth_generation += 1;
+        self.followed_generation += 1;
+        self.login_generation += 1;
+        self.device_login = None;
+        self.auth = None;
+        self.followed.clear();
+        self.followed_error = None;
+        self.followed_loading = false;
+        self.login_status = SharedString::from("Logged out.");
+        tracing::info!("Twitch login removed");
+        cx.notify();
+    }
+
+    fn restore_video(&mut self) {
+        if !self.video_ready || self.login_open {
+            return;
+        }
+        if let (Some(owner), Some(video)) = (self.hwnd, self.video_hwnd)
+            && !win32::is_window_minimized(owner)
+        {
+            self.fit_video();
+            self.show_video(true);
+            win32::refresh_video_window(video);
+        }
+    }
+
+    fn start_follow_refresh(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if this.auth.as_ref().is_some_and(|auth| auth.can_follow) {
+                            this.refresh_follows(cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn refresh_follows(&mut self, cx: &mut Context<Self>) {
+        if self.followed_loading {
+            return;
+        }
+        let Some(auth) = self.auth.clone() else {
+            return;
+        };
+        if !auth.can_follow {
+            return;
+        }
+
+        self.followed_generation += 1;
+        let generation = self.followed_generation;
+        self.followed_loading = true;
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { Client::new().followed_channels(&auth.credentials()) })
+                .await;
+
+            this.update(cx, |this, cx| {
+                this.handle_follow_refresh(generation, result, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn handle_follow_refresh(
+        &mut self,
+        generation: u64,
+        result: Result<Vec<FollowedChannel>, spectate_twitch::Error>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.followed_generation != generation {
+            return;
+        }
+        self.followed_loading = false;
+
+        match result {
+            Ok(followed) => {
+                self.followed = followed;
+                self.followed_error = None;
+                self.queue_avatar_images(cx);
+            }
+            Err(spectate_twitch::Error::Unauthorized) => {
+                if let Some(auth) = self.auth.clone()
+                    && let Some(refresh_token) = auth.refresh_token.clone()
+                {
+                    tracing::info!("refreshing the expired Twitch login");
+                    self.authenticate(
+                        auth.token,
+                        Some(AuthRefresh {
+                            refresh_token,
+                            client_id: auth.client_id,
+                        }),
+                        false,
+                        cx,
+                    );
+                    return;
+                }
+                StoredAuth::clear();
+                self.auth = None;
+                self.followed.clear();
+                self.followed_error =
+                    Some(SharedString::from("Twitch session expired. Log in again."));
+                tracing::warn!("the saved Twitch login expired");
+            }
+            Err(err) => {
+                self.followed_error = Some(SharedString::from(format!(
+                    "Could not refresh followed channels: {err}"
+                )));
+                tracing::warn!(error = %err, "could not refresh followed channels");
+            }
+        }
+
+        cx.notify();
+    }
+
+    fn queue_avatar_images(&mut self, cx: &mut Context<Self>) {
+        let mut urls = Vec::new();
+        if let Some(auth) = self.auth.as_ref() {
+            urls.push(auth.avatar_url.clone());
+        }
+        urls.extend(
+            self.followed
+                .iter()
+                .map(|channel| channel.avatar_url.clone()),
+        );
+
+        for url in urls {
+            self.ensure_image(avatar_key(&url), small_avatar_url(&url), cx);
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.login_open {
+            return;
+        }
         let keystroke = &event.keystroke;
+
+        if keystroke.key.eq_ignore_ascii_case("f11") {
+            self.toggle_fullscreen(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if keystroke.key.eq_ignore_ascii_case("f12") {
+            self.toggle_fill_window(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         match keystroke.key.as_str() {
             "backspace" => {
                 if self.channel_input.pop().is_some() {
@@ -184,8 +1369,19 @@ impl SpectateApp {
             }
             "enter" => self.commit(cx),
             "escape" => {
-                self.channel_input = self.settings.channel.clone();
-                cx.notify();
+                if self.fill_window {
+                    self.toggle_fill_window(window, cx);
+                } else if self.fullscreen {
+                    self.toggle_fullscreen(window, cx);
+                } else if self.quality_open || self.stats_open {
+                    self.quality_open = false;
+                    self.stats_open = false;
+                    cx.notify();
+                } else {
+                    self.channel_input = self.settings.channel.clone();
+                    cx.notify();
+                }
+                cx.stop_propagation();
             }
             _ => {
                 if keystroke.modifiers.control
@@ -211,6 +1407,197 @@ impl SpectateApp {
         }
     }
 
+    fn on_global_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.login_open {
+            let keystroke = &event.keystroke;
+            match keystroke.key.as_str() {
+                "escape" => self.close_login(window, cx),
+                "enter" => self.submit_login(window, cx),
+                "backspace" => {
+                    if self.login_has_field() && self.active_login_field().pop().is_some() {
+                        self.login_error = false;
+                        cx.notify();
+                    }
+                }
+                _ => {
+                    if keystroke.modifiers.control && keystroke.key.eq_ignore_ascii_case("v") {
+                        self.paste_login(cx);
+                    } else if self.login_has_field()
+                        && !keystroke.modifiers.control
+                        && !keystroke.modifiers.alt
+                        && !keystroke.modifiers.platform
+                        && let Some(text) = keystroke.key_char.as_deref()
+                    {
+                        let max = self.login_field_max();
+                        for ch in text.chars() {
+                            if !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
+                                continue;
+                            }
+                            if self.active_login_field().chars().count() >= max {
+                                break;
+                            }
+                            self.active_login_field().push(ch);
+                        }
+                        self.login_error = false;
+                    }
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        let keystroke = &event.keystroke;
+        if keystroke.key.eq_ignore_ascii_case("f11") {
+            self.toggle_fullscreen(window, cx);
+            cx.stop_propagation();
+        } else if keystroke.key.eq_ignore_ascii_case("f12")
+            || (keystroke.key == "escape" && self.fill_window)
+        {
+            self.toggle_fill_window(window, cx);
+            cx.stop_propagation();
+        } else if keystroke.key == "escape" && self.fullscreen {
+            self.toggle_fullscreen(window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_titlebar_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.window_drag = None;
+        self.pending_drag = None;
+        self.move_requested_at = None;
+        if event.click_count >= 2 {
+            // The system also toggles maximize on a caption double click, so
+            // consume this one to keep it from toggling twice.
+            if let Some(hwnd) = self.hwnd {
+                win32::toggle_maximize(hwnd);
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if let (Some(hwnd), Some(cursor)) = (self.hwnd, win32::cursor_position())
+            && let Some(origin) = win32::window_origin(hwnd)
+        {
+            self.pending_drag = Some((origin.0, origin.1, cursor.0, cursor.1));
+        }
+    }
+
+    fn end_titlebar_drag(&mut self, _: &MouseUpEvent, _: &mut Window, _cx: &mut Context<Self>) {
+        self.window_drag = None;
+        self.pending_drag = None;
+        self.move_requested_at = None;
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        _event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((win_x, win_y, cursor_x, cursor_y)) = self.pending_drag {
+            if !win32::left_button_down() {
+                self.pending_drag = None;
+                self.move_requested_at = None;
+            } else if let Some(requested) = self.move_requested_at {
+                let moved = self
+                    .hwnd
+                    .and_then(win32::window_origin)
+                    .is_some_and(|origin| origin != (win_x, win_y));
+                if moved {
+                    // Windows owns the drag now.
+                    self.pending_drag = None;
+                    self.move_requested_at = None;
+                } else if requested.elapsed() > Duration::from_millis(120) {
+                    // The shell refused its move loop, so drag it ourselves.
+                    self.pending_drag = None;
+                    self.move_requested_at = None;
+                    self.window_drag = Some((win_x, win_y, cursor_x, cursor_y));
+                }
+            } else if let Some(hwnd) = self.hwnd {
+                win32::post_move_loop(hwnd);
+                self.move_requested_at = Some(Instant::now());
+            }
+        }
+        if let Some((win_x, win_y, cursor_x, cursor_y)) = self.window_drag {
+            if win32::left_button_down() {
+                if let (Some(hwnd), Some(cursor)) = (self.hwnd, win32::cursor_position()) {
+                    win32::move_window(
+                        hwnd,
+                        win_x + cursor.0 - cursor_x,
+                        win_y + cursor.1 - cursor_y,
+                    );
+                }
+            } else {
+                self.window_drag = None;
+            }
+        }
+        self.last_mouse_move = Instant::now();
+        if self.video_fills_window() && !self.controls_visible {
+            self.controls_visible = true;
+            self.fit_video();
+            cx.notify();
+        }
+    }
+
+    /// True when the video takes the whole window: real fullscreen or the
+    /// windowed fill. Both hide the top bar, sidebar, chat, and the info stack.
+    fn video_fills_window(&self) -> bool {
+        self.fullscreen || self.fill_window
+    }
+
+    fn toggle_fill_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fullscreen {
+            window.toggle_fullscreen();
+            self.fullscreen = false;
+        }
+        self.fill_window = !self.fill_window;
+        self.follow_hover = None;
+        self.close_follow_card(cx);
+        self.close_scrub_preview(cx);
+        self.controls_visible = true;
+        self.last_mouse_move = Instant::now();
+        if self.fill_window {
+            self.screen_focus.focus(window);
+        } else {
+            self.focus_handle.focus(window);
+        }
+        tracing::info!(fill_window = self.fill_window, "window fill toggled");
+        self.fit_video();
+        cx.notify();
+    }
+
+    fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fill_window = false;
+        let entering = !self.fullscreen;
+        window.toggle_fullscreen();
+        self.fullscreen = entering;
+        self.follow_hover = None;
+        self.close_follow_card(cx);
+        self.close_scrub_preview(cx);
+        self.controls_visible = true;
+        self.last_mouse_move = Instant::now();
+        if entering {
+            self.screen_focus.focus(window);
+        } else {
+            self.focus_handle.focus(window);
+        }
+        tracing::info!(fullscreen = self.fullscreen, "fullscreen toggled");
+        self.fit_video();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            this.update(cx, |this, _| this.fit_video()).ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn commit(&mut self, cx: &mut Context<Self>) {
         let channel = match spectate_twitch::normalize_channel(&self.channel_input) {
             Ok(channel) => channel,
@@ -223,39 +1610,88 @@ impl SpectateApp {
             }
         };
 
+        self.watch_channel(channel, cx);
+    }
+
+    fn watch_channel(&mut self, channel: String, cx: &mut Context<Self>) {
         self.channel_input = channel.clone();
         self.settings.channel = channel.clone();
 
-        match spectate_store::save(&self.settings_path, &self.settings) {
-            Ok(()) => {
-                tracing::info!(channel = %channel, "settings saved");
-                self.status = SharedString::from(format!("Resolving {channel}..."));
-                self.status_is_error = false;
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "could not save settings");
-                self.status = SharedString::from(format!("Could not save settings: {err}"));
-                self.status_is_error = true;
-                cx.notify();
-                return;
-            }
+        if let Err(err) = spectate_store::save(&self.settings_path, &self.settings) {
+            tracing::error!(error = %err, "could not save settings");
+            self.status = SharedString::from(format!("Could not save settings: {err}"));
+            self.status_is_error = true;
+            cx.notify();
+            return;
         }
 
+        tracing::info!(channel = %channel, "watching channel");
+        self.status = SharedString::from(format!("Resolving {channel}..."));
+        self.status_is_error = false;
         self.stop_playback();
+        self.session = None;
+        self.stop_chat();
+        self.vods_open = false;
+        self.vods_loading = false;
+        self.vods_generation += 1;
+        self.fit_video();
+        self.quality_open = false;
+        self.stats_open = false;
         self.start_resolve(channel, cx);
         cx.notify();
     }
 
-    fn start_resolve(&mut self, channel: String, cx: &mut Context<Self>) {
+    fn play_followed(&mut self, channel: String, cx: &mut Context<Self>) {
+        self.follow_hover = None;
+        self.close_follow_card(cx);
+        self.watch_channel(channel, cx);
+    }
+
+    fn play_vod(&mut self, vod: Vod, cx: &mut Context<Self>) {
+        let channel = if self.vods_channel.is_empty() {
+            self.playing_channel
+                .clone()
+                .unwrap_or_else(|| self.settings.channel.clone())
+        } else {
+            self.vods_channel.clone()
+        };
+        if channel.is_empty() {
+            self.status = SharedString::from("Open a channel before playing a VOD.");
+            self.status_is_error = true;
+            cx.notify();
+            return;
+        }
+
         self.resolve_generation += 1;
         let generation = self.resolve_generation;
+        let quality = self.quality_for(&channel);
+        let video_id = vod.id.clone();
+
+        self.channel_input = channel.clone();
+        self.settings.channel = channel.clone();
+        self.persist_settings("channel");
+        self.stop_playback();
+        self.session = None;
+        self.stop_chat();
+        self.chat_status = SharedString::from("Loading VOD...");
+        self.vods_open = false;
+        self.vods_loading = false;
+        self.vods_generation += 1;
+        self.quality_open = false;
+        self.stats_open = false;
+        self.status = SharedString::from("Resolving VOD...");
+        self.status_is_error = false;
+        self.start_metadata(channel.clone(), cx);
+        self.fit_video();
+        cx.notify();
 
         cx.spawn(async move |this, cx| {
-            // Blocking HTTP runs on GPUI's background pool, never the UI thread.
-            let resolved = cx
-                .background_executor()
-                .spawn(async move { Client::new().resolve(&channel) })
-                .await;
+            let resolved =
+                cx.background_executor()
+                    .spawn(async move {
+                        Client::new().resolve_vod(&video_id, &channel, quality.as_deref())
+                    })
+                    .await;
 
             this.update(cx, |this, cx| {
                 if this.resolve_generation != generation {
@@ -268,10 +1704,551 @@ impl SpectateApp {
                             channel = %resolved.channel,
                             variants = resolved.master.variants.len(),
                             selected = %resolved.selected.id,
+                            "VOD resolved"
+                        );
+                        this.begin_session(resolved, Some(vod), cx);
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "could not resolve VOD");
+                        this.status = SharedString::from(format!("Could not resolve VOD: {err}"));
+                        this.status_is_error = true;
+                        this.chat_status = SharedString::from("Chat offline");
+                    }
+                }
+
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn vod_channel(&self) -> Option<String> {
+        spectate_twitch::normalize_channel(&self.channel_input)
+            .ok()
+            .or_else(|| self.playing_channel.clone())
+            .or_else(|| (!self.settings.channel.is_empty()).then(|| self.settings.channel.clone()))
+    }
+
+    fn open_vods(&mut self, cx: &mut Context<Self>) {
+        let Some(channel) = self.vod_channel() else {
+            self.status = SharedString::from("Open a channel before browsing VODs.");
+            self.status_is_error = true;
+            cx.notify();
+            return;
+        };
+
+        self.open_vods_for(channel, cx);
+    }
+
+    fn open_vods_for(&mut self, channel: String, cx: &mut Context<Self>) {
+        self.follow_hover = None;
+        self.close_follow_card(cx);
+        let channel = match spectate_twitch::normalize_channel(&channel) {
+            Ok(channel) => channel,
+            Err(_) => {
+                self.status =
+                    SharedString::from("Channel names use 1-25 letters, numbers, or underscores.");
+                self.status_is_error = true;
+                cx.notify();
+                return;
+            }
+        };
+
+        self.channel_input = channel.clone();
+        self.vods_open = true;
+        self.vods_history = false;
+        self.vod_menu = None;
+        self.vods_channel = channel.clone();
+        self.vods.clear();
+        self.vods_error = None;
+        self.vods_loading = true;
+        self.vods_generation += 1;
+        let generation = self.vods_generation;
+        self.fit_video();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { Client::new().channel_vods(&channel) })
+                .await;
+
+            this.update(cx, |this, cx| {
+                if this.vods_generation != generation {
+                    return;
+                }
+
+                this.vods_loading = false;
+                match result {
+                    Ok(vods) => {
+                        for vod in &vods {
+                            this.ensure_image(
+                                format!("vod:{}", vod.id),
+                                vod.thumbnail_url.clone(),
+                                cx,
+                            );
+                        }
+                        this.vods = vods;
+                        this.vods_error = None;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "could not load VODs");
+                        this.vods_error =
+                            Some(SharedString::from(format!("Could not load VODs: {err}")));
+                    }
+                }
+
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_vods(&mut self, cx: &mut Context<Self>) {
+        if self.vods_open && !self.vods_history {
+            self.vods_open = false;
+            self.vod_menu = None;
+            self.vods_loading = false;
+            self.vods_generation += 1;
+            self.fit_video();
+            cx.notify();
+            return;
+        }
+
+        self.open_vods(cx);
+    }
+
+    fn toggle_vod_history(&mut self, cx: &mut Context<Self>) {
+        if self.vods_open && self.vods_history {
+            self.vods_open = false;
+            self.vod_menu = None;
+            self.fit_video();
+            cx.notify();
+            return;
+        }
+
+        self.open_vod_history(cx);
+    }
+
+    fn open_vod_history(&mut self, cx: &mut Context<Self>) {
+        self.follow_hover = None;
+        self.close_follow_card(cx);
+        self.vods_open = true;
+        self.vods_history = true;
+        self.vods_loading = false;
+        self.vods_error = None;
+        self.vod_menu = None;
+        self.vods_generation += 1;
+        self.fit_video();
+        cx.notify();
+
+        let entries = self.settings.vod_history.clone();
+        for entry in entries {
+            self.ensure_image(format!("vod:{}", entry.id), entry.thumbnail_url.clone(), cx);
+        }
+    }
+
+    fn remove_history_vod(&mut self, video_id: &str, cx: &mut Context<Self>) {
+        self.settings
+            .vod_history
+            .retain(|entry| entry.id != video_id);
+        self.vod_menu = None;
+        self.persist_settings("watch history");
+        cx.notify();
+    }
+
+    fn render_vods(&self, cx: &mut Context<Self>) -> Div {
+        let history = self.vods_history;
+        let rows: Vec<(Vod, String)> = if history {
+            self.settings
+                .vod_history
+                .iter()
+                .map(|entry| (vod_from_history(entry), entry.channel.clone()))
+                .collect()
+        } else {
+            self.vods
+                .iter()
+                .map(|vod| (vod.clone(), self.vods_channel.clone()))
+                .collect()
+        };
+
+        let mut list = div()
+            .id("vod-list")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .gap(px(6.0))
+            .p(px(8.0))
+            .overflow_y_scroll();
+
+        if !history && self.vods_loading {
+            list = list.child(
+                div()
+                    .p(px(8.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(MUTED))
+                    .child("Loading VODs..."),
+            );
+        } else if !history && let Some(err) = self.vods_error.as_ref() {
+            list = list.child(
+                div()
+                    .p(px(8.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(0xff7a7a))
+                    .child(err.clone()),
+            );
+        } else if rows.is_empty() {
+            list = list.child(
+                div()
+                    .p(px(8.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(MUTED))
+                    .child(if history {
+                        "No VODs started yet."
+                    } else {
+                        "No recent VODs."
+                    }),
+            );
+        } else {
+            for (vod, channel) in rows {
+                let id = vod.id.clone();
+                let title = vod.title.clone();
+                let game = vod.game.clone();
+                let thumbnail = self.images.get(&format!("vod:{id}")).cloned();
+                let meta = if history {
+                    match resume_position(
+                        vod.length_seconds,
+                        self.settings.vod_positions.get(&id).copied(),
+                    ) {
+                        Some(position) => {
+                            format!("Resume {}  ·  {channel}", format_duration(position as u64))
+                        }
+                        None => format!("{channel}  ·  {}", format_duration(vod.length_seconds)),
+                    }
+                } else {
+                    let mut meta = format_duration(vod.length_seconds);
+                    if let Some(date) = short_date(&vod.published_at) {
+                        meta.push_str("  ");
+                        meta.push_str(&date);
+                    }
+                    meta
+                };
+
+                let vod_for_click = vod.clone();
+                let channel_for_click = channel.clone();
+                let mut row = div()
+                    .id(SharedString::from(format!("vod-{id}")))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.vods_channel = channel_for_click.clone();
+                        this.play_vod(vod_for_click.clone(), cx)
+                    }))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .p(px(6.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(RAISED))
+                    .hover(|style| style.bg(rgb(0x26262c)));
+
+                if history {
+                    let menu_id = id.clone();
+                    row = row.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            this.vod_menu = if this.vod_menu.as_deref() == Some(menu_id.as_str()) {
+                                None
+                            } else {
+                                Some(menu_id.clone())
+                            };
+                            cx.notify();
+                        }),
+                    );
+                }
+
+                row = match thumbnail {
+                    Some(image) => row.child(
+                        img(ImageSource::Render(image))
+                            .w(px(96.0))
+                            .h(px(54.0))
+                            .rounded(px(3.0))
+                            .object_fit(ObjectFit::Cover),
+                    ),
+                    None => row.child(
+                        div()
+                            .w(px(96.0))
+                            .h(px(54.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(BORDER)),
+                    ),
+                };
+
+                let mut details = div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .truncate()
+                            .child(SharedString::from(title)),
+                    )
+                    .child(div().text_size(px(9.0)).text_color(rgb(MUTED)).child(meta));
+                if let Some(game) = game {
+                    details = details.child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(rgb(DIM))
+                            .truncate()
+                            .child(SharedString::from(game)),
+                    );
+                }
+
+                list = list.child(row.child(details));
+            }
+        }
+
+        let header_title = if history { "Watch history" } else { "VODs" };
+        let header_detail = if history {
+            format!("{} started", self.settings.vod_history.len())
+        } else {
+            self.vods_channel.clone()
+        };
+
+        let mut panel = div()
+            .relative()
+            .w(px(CHAT_WIDTH))
+            .min_h(px(0.0))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .h(px(40.0))
+                    .px(px(12.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(header_title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .text_color(rgb(MUTED))
+                                    .child(SharedString::from(header_detail)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("close-vods")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                if this.vods_history {
+                                    this.toggle_vod_history(cx);
+                                } else {
+                                    this.toggle_vods(cx);
+                                }
+                            }))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .text_size(px(12.0))
+                            .text_color(rgb(MUTED))
+                            .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                            .child("x"),
+                    ),
+            )
+            .child(list);
+
+        if history
+            && let Some(menu_id) = self.vod_menu.as_ref()
+            && let Some(entry) = self
+                .settings
+                .vod_history
+                .iter()
+                .find(|entry| &entry.id == menu_id)
+        {
+            let title = entry.title.clone();
+            let menu_id = menu_id.clone();
+            panel = panel
+                .child(
+                    div()
+                        .id("vod-menu-backdrop")
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .w_full()
+                        .h_full()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                this.vod_menu = None;
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("vod-menu")
+                        .absolute()
+                        .top(px(44.0))
+                        .right(px(8.0))
+                        .w(px(210.0))
+                        .p(px(6.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(RAISED))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .text_size(px(9.0))
+                                .text_color(rgb(DIM))
+                                .truncate()
+                                .child(SharedString::from(title)),
+                        )
+                        .child(
+                            div()
+                                .id("remove-vod-history")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.remove_history_vod(&menu_id, cx);
+                                }))
+                                .px(px(6.0))
+                                .py(px(4.0))
+                                .rounded(px(3.0))
+                                .text_size(px(11.0))
+                                .text_color(rgb(0xff7a7a))
+                                .hover(|style| style.bg(rgb(0x26262c)))
+                                .child("Remove from watch history"),
+                        ),
+                );
+        }
+
+        panel
+    }
+
+    fn start_metadata(&mut self, channel: String, cx: &mut Context<Self>) {
+        self.stream_info_generation += 1;
+        let generation = self.stream_info_generation;
+        self.stream_info = None;
+        self.stream_info_error = None;
+        self.channel_profile = None;
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let client = Client::new();
+                    let metadata = client.stream_metadata(&channel);
+                    let profile = client.channel_profile(&channel);
+                    (metadata, profile)
+                })
+                .await;
+
+            this.update(cx, |this, cx| {
+                if this.stream_info_generation != generation {
+                    return;
+                }
+
+                match result.0 {
+                    Ok(info) => {
+                        tracing::debug!(
+                            channel = %info.channel,
+                            live = info.live,
+                            title = ?info.title,
+                            game = ?info.game,
+                            viewers = ?info.viewers,
+                            "stream metadata loaded"
+                        );
+                        this.stream_info = Some(info);
+                        this.stream_info_error = None;
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "could not load stream metadata");
+                        this.stream_info = None;
+                        this.stream_info_error =
+                            Some(SharedString::from("Stream info unavailable."));
+                    }
+                }
+
+                match result.1 {
+                    Ok(profile) => {
+                        tracing::debug!(
+                            channel = %profile.login,
+                            partner = profile.is_partner(),
+                            tags = profile.tags.len(),
+                            "channel profile loaded"
+                        );
+                        this.ensure_image(
+                            avatar_key(&profile.avatar_url),
+                            small_avatar_url(&profile.avatar_url),
+                            cx,
+                        );
+                        this.channel_profile = Some(profile);
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "could not load the channel profile");
+                        this.channel_profile = None;
+                    }
+                }
+
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn start_resolve(&mut self, channel: String, cx: &mut Context<Self>) {
+        self.resolve_generation += 1;
+        let generation = self.resolve_generation;
+        let quality = self.quality_for(&channel);
+        self.start_metadata(channel.clone(), cx);
+
+        cx.spawn(async move |this, cx| {
+            // Blocking HTTP runs on GPUI's background pool, never the UI thread.
+            let resolved = cx
+                .background_executor()
+                .spawn(async move { Client::new().resolve_quality(&channel, quality.as_deref()) })
+                .await;
+
+            this.update(cx, |this, cx| {
+                if this.resolve_generation != generation {
+                    return;
+                }
+
+                this.recovering = false;
+                match resolved {
+                    Ok(resolved) => {
+                        tracing::info!(
+                            channel = %resolved.channel,
+                            variants = resolved.master.variants.len(),
+                            selected = %resolved.selected.id,
                             bitrate_kbps = resolved.selected.bitrate_kbps,
                             "channel resolved"
                         );
-                        this.start_playback(&resolved.selected.url, &resolved.channel, cx);
+                        this.begin_session(resolved, None, cx);
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "could not resolve channel");
@@ -287,40 +2264,638 @@ impl SpectateApp {
         .detach();
     }
 
-    fn start_playback(
-        &mut self,
-        url: &spectate_player::Url,
-        channel: &str,
-        cx: &mut Context<Self>,
-    ) {
-        self.playing_channel = Some(channel.to_string());
-        self.status = SharedString::from(format!("Tuning {channel}..."));
-        self.status_is_error = false;
+    fn hover_follow(&mut self, login: &str, y: f32, cx: &mut Context<Self>) {
+        if let Some(hover) = self.follow_hover.as_mut()
+            && hover.login == login
+        {
+            if (hover.y - y).abs() >= 4.0 {
+                hover.y = y;
+                cx.notify();
+            }
+            return;
+        }
 
-        let Some(hwnd) = self.hwnd else {
+        self.close_follow_card(cx);
+        self.follow_hover = Some(FollowHover {
+            login: login.to_string(),
+            y,
+            since: Instant::now(),
+            shown: false,
+        });
+        cx.notify();
+    }
+
+    fn clear_follow_hover(&mut self, login: &str, cx: &mut Context<Self>) {
+        if self
+            .follow_hover
+            .as_ref()
+            .is_some_and(|hover| hover.login == login)
+        {
+            self.follow_hover = None;
+            self.close_follow_card(cx);
+            cx.notify();
+        }
+    }
+
+    fn open_follow_card(&mut self, channel: &FollowedChannel, y: f32, cx: &mut Context<Self>) {
+        self.close_follow_card(cx);
+
+        let width = 240.0;
+        let image_height = width * 9.0 / 16.0;
+        let card_height = image_height + 78.0;
+        let window_top = f32::from(self.window_bounds.origin.y);
+        let floor = window_top + TOP_BAR_HEIGHT + 8.0;
+        let ceiling =
+            (window_top + f32::from(self.window_bounds.size.height) - card_height - 8.0).max(floor);
+        let top = (window_top + y - image_height * 0.35).clamp(floor, ceiling);
+        let left = f32::from(self.window_bounds.origin.x) + SIDEBAR_COLLAPSED_WIDTH + 4.0;
+        let bounds = Bounds {
+            origin: point(px(left), px(top)),
+            size: size(px(width), px(card_height)),
+        };
+
+        let preview = channel
+            .thumbnail_url
+            .as_deref()
+            .map(|url| preview_key(&preview_url(url)))
+            .and_then(|key| self.images.get(&key).cloned());
+        let card_channel = channel.clone();
+
+        let origin = self.window_bounds.origin;
+        let display_id = cx
+            .displays()
+            .into_iter()
+            .find(|display| {
+                let display_bounds = display.bounds();
+                origin.x >= display_bounds.origin.x
+                    && origin.x < display_bounds.origin.x + display_bounds.size.width
+                    && origin.y >= display_bounds.origin.y
+                    && origin.y < display_bounds.origin.y + display_bounds.size.height
+            })
+            .map(|display| display.id());
+
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
+            focus: false,
+            show: true,
+            kind: WindowKind::PopUp,
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_decorations: Some(WindowDecorations::Client),
+            titlebar: None,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        };
+
+        let previous_foreground = win32::foreground_window();
+        let opened = cx.open_window(options, move |window, cx| {
+            if let Some(hwnd) = win32::window_handle(window) {
+                win32::make_preview_window(hwnd);
+            }
+            window.set_window_title("Spectate preview");
+            cx.new(|_| FollowCardView {
+                channel: card_channel,
+                preview,
+                width,
+            })
+        });
+
+        match opened {
+            Ok(handle) => {
+                if let Some(previous) = previous_foreground {
+                    win32::restore_foreground_window(previous);
+                }
+                if let Some(hwnd) = handle
+                    .update(cx, |_, window, _| win32::window_handle(window))
+                    .ok()
+                    .flatten()
+                {
+                    win32::raise_preview_window(hwnd);
+                }
+                tracing::debug!(login = %channel.login, left, top, "preview window opened");
+                self.follow_card = Some(handle);
+            }
+            Err(err) => tracing::warn!(error = %err, "could not open the preview window"),
+        }
+    }
+
+    fn close_follow_card(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.follow_card.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+        let paused = self
+            .mpv
+            .as_ref()
+            .and_then(|mpv| mpv.stats().paused)
+            .unwrap_or(false);
+        if let Some(mpv) = self.mpv.as_mut()
+            && let Err(err) = mpv.set_paused(!paused)
+        {
+            tracing::warn!(error = %err, "could not toggle pause");
+        }
+        cx.notify();
+    }
+
+    /// The player bar sits on the bottom of the video pane, and the seek track
+    /// is its first row. The preview window is placed just above that row.
+    fn seek_track_top(&self, window: &Window) -> f32 {
+        let below = if self.video_fills_window() {
+            if self.controls_visible {
+                VIDEO_INFO_HEIGHT
+            } else {
+                0.0
+            }
+        } else {
+            STACK_BELOW_VIDEO
+        };
+        f32::from(window.bounds().size.height) - below - PLAYER_BAR_HEIGHT + 10.0
+    }
+
+    fn close_scrub_preview(&mut self, cx: &mut Context<Self>) {
+        self.scrub_hover = None;
+        self.scrub_hwnd = None;
+        if let Some(handle) = self.scrub_preview.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    fn update_scrub_preview(&mut self, pointer_x: f32, window: &Window, cx: &mut Context<Self>) {
+        let Some(time) = self.seek_preview_at(pointer_x, window) else {
+            return;
+        };
+        let Some(video_id) = self.current_vod.as_ref().map(|vod| vod.id.clone()) else {
+            return;
+        };
+        let Some(storyboard) = self.storyboard.as_ref() else {
+            return;
+        };
+        let Some(tile) = storyboard.tile_at(time) else {
+            return;
+        };
+        let Some(url) = storyboard.images.get(tile.image).cloned() else {
+            return;
+        };
+        let (cols, rows, tile_width, tile_height) = (
+            storyboard.cols,
+            storyboard.rows,
+            storyboard.tile_width,
+            storyboard.tile_height,
+        );
+
+        let image_key = format!("storyboard:{video_id}:{}", tile.image);
+        let image = self.images.get(&image_key).cloned();
+        self.ensure_image(image_key.clone(), url.to_string(), cx);
+        self.scrub_hover = Some(ScrubHover {
+            time,
+            tile,
+            image_key,
+        });
+
+        let origin = window.bounds().origin;
+        let display = cx.displays().into_iter().find(|display| {
+            let bounds = display.bounds();
+            origin.x >= bounds.origin.x
+                && origin.x < bounds.origin.x + bounds.size.width
+                && origin.y >= bounds.origin.y
+                && origin.y < bounds.origin.y + bounds.size.height
+        });
+        let display_id = display.as_ref().map(|display| display.id());
+        let display_bounds = display.map(|display| display.bounds());
+
+        let pane_left = f32::from(origin.x)
+            + if self.video_fills_window() {
+                0.0
+            } else {
+                self.sidebar_width()
+            };
+        let pane_right = pane_left + self.video_pane_width(window);
+
+        let mut left = f32::from(origin.x) + pointer_x - SCRUB_PREVIEW_WIDTH * 0.5;
+        left = left.clamp(
+            pane_left + 4.0,
+            (pane_right - SCRUB_PREVIEW_WIDTH - 4.0).max(pane_left + 4.0),
+        );
+        let mut top =
+            f32::from(origin.y) + self.seek_track_top(window) - SCRUB_PREVIEW_HEIGHT - 6.0;
+        if let Some(display) = display_bounds {
+            let min_left = f32::from(display.origin.x) + 6.0;
+            let max_left = f32::from(display.origin.x) + f32::from(display.size.width)
+                - SCRUB_PREVIEW_WIDTH
+                - 6.0;
+            left = left.clamp(min_left, max_left.max(min_left));
+            top = top.max(f32::from(display.origin.y) + 6.0);
+        }
+
+        if let Some(handle) = self.scrub_preview.as_ref() {
+            let _ = handle.update(cx, |view, _, cx| {
+                view.image = image;
+                view.sprite_width = cols as f32 * tile_width;
+                view.sprite_height = rows as f32 * tile_height;
+                view.tile = tile;
+                view.time = time;
+                cx.notify();
+            });
+            if let Some(hwnd) = self.scrub_hwnd {
+                // SetWindowPos takes physical pixels; GPUI bounds are logical.
+                let scale = window.scale_factor();
+                win32::move_window(
+                    hwnd,
+                    (left * scale).round() as i32,
+                    (top * scale).round() as i32,
+                );
+            }
+            return;
+        }
+
+        let bounds = Bounds {
+            origin: point(px(left), px(top)),
+            size: size(px(SCRUB_PREVIEW_WIDTH), px(SCRUB_PREVIEW_HEIGHT)),
+        };
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
+            focus: false,
+            show: true,
+            kind: WindowKind::PopUp,
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_decorations: Some(WindowDecorations::Client),
+            titlebar: None,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        };
+
+        let sprite_width = cols as f32 * tile_width;
+        let sprite_height = rows as f32 * tile_height;
+        let previous_foreground = win32::foreground_window();
+        let opened = cx.open_window(options, move |window, cx| {
+            if let Some(hwnd) = win32::window_handle(window) {
+                win32::make_preview_window(hwnd);
+            }
+            window.set_window_title("Spectate preview");
+            cx.new(|_| ScrubPreviewView {
+                image,
+                sprite_width,
+                sprite_height,
+                tile,
+                time,
+            })
+        });
+
+        match opened {
+            Ok(handle) => {
+                if let Some(previous) = previous_foreground {
+                    win32::restore_foreground_window(previous);
+                }
+                let hwnd = handle
+                    .update(cx, |_, window, _| win32::window_handle(window))
+                    .ok()
+                    .flatten();
+                if let Some(hwnd) = hwnd {
+                    win32::raise_preview_window(hwnd);
+                }
+                self.scrub_hwnd = hwnd;
+                self.scrub_preview = Some(handle);
+            }
+            Err(err) => tracing::warn!(error = %err, "could not open the preview window"),
+        }
+    }
+
+    /// The popup renders on its own window, so an image that was still loading
+    /// when it opened is wired in once the fetch finishes.
+    fn sync_scrub_preview(&mut self, cx: &mut Context<Self>) {
+        if self.current_vod.is_none() || self.scrub_hover.is_none() {
+            if self.scrub_preview.is_some() {
+                self.close_scrub_preview(cx);
+            }
+            return;
+        }
+
+        let Some(hover) = self.scrub_hover.as_ref() else {
+            return;
+        };
+        let Some(image) = self.images.get(&hover.image_key).cloned() else {
+            return;
+        };
+        let Some(handle) = self.scrub_preview.as_ref() else {
+            return;
+        };
+        let tile = hover.tile;
+        let time = hover.time;
+
+        let _ = handle.update(cx, |view, _, cx| {
+            if view.image.is_none() {
+                view.image = Some(image);
+                view.tile = tile;
+                view.time = time;
+                cx.notify();
+            }
+        });
+    }
+
+    fn hovered_preview(&self) -> Option<(String, String)> {
+        let hover = self.follow_hover.as_ref()?;
+        if !hover.shown {
+            return None;
+        }
+        let channel = self
+            .followed
+            .iter()
+            .find(|channel| channel.login == hover.login && channel.live)?;
+        let url = preview_url(channel.thumbnail_url.as_deref()?);
+        Some((preview_key(&url), url))
+    }
+
+    /// The inline card for the expanded sidebar. The collapsed rail uses a
+    /// popup window instead, because the mpv window sits above GPUI.
+    fn render_follow_card(&self) -> Option<Div> {
+        let hover = self.follow_hover.as_ref()?;
+        if !hover.shown || self.sidebar_collapsed {
+            return None;
+        }
+        let channel = self
+            .followed
+            .iter()
+            .find(|channel| channel.login == hover.login && channel.live)?;
+
+        let width = (self.sidebar_width() - 16.0).max(160.0);
+        let image_height = width * 9.0 / 16.0;
+        let card_height = image_height + 78.0;
+        let floor = TOP_BAR_HEIGHT + 8.0;
+        let ceiling = (f32::from(self.window_bounds.size.height) - card_height - 8.0).max(floor);
+        let top = (hover.y - image_height * 0.35).clamp(floor, ceiling);
+
+        let preview = channel
+            .thumbnail_url
+            .as_deref()
+            .map(|url| preview_key(&preview_url(url)))
+            .and_then(|key| self.images.get(&key).cloned());
+
+        Some(
+            div()
+                .absolute()
+                .left(px(8.0))
+                .top(px(top))
+                .child(follow_card(channel, preview, width)),
+        )
+    }
+
+    fn quality_for(&self, channel: &str) -> Option<String> {
+        self.settings
+            .channel_prefs
+            .get(&spectate_store::channel_key(channel))
+            .and_then(|prefs| prefs.quality.clone())
+            .or_else(|| self.settings.quality.clone())
+    }
+
+    fn remember_channel_quality(&mut self, channel: &str, quality: &str) {
+        let prefs = self
+            .settings
+            .channel_prefs
+            .entry(spectate_store::channel_key(channel))
+            .or_default();
+        prefs.quality = Some(quality.to_string());
+    }
+
+    /// Restores the channel's saved volume without touching the global mute flag.
+    fn apply_channel_volume(&mut self, channel: &str) {
+        let Some(volume) = self
+            .settings
+            .channel_prefs
+            .get(&spectate_store::channel_key(channel))
+            .and_then(|prefs| prefs.volume)
+        else {
+            return;
+        };
+        if !volume.is_finite() {
+            return;
+        }
+        let volume = volume.clamp(0.0, 130.0);
+        self.muted = volume <= 0.0;
+        if volume > 0.0 {
+            self.last_volume = volume;
+            self.settings.volume = volume;
+        }
+    }
+
+    fn vod_resume_position(&self, vod: &Vod) -> Option<f64> {
+        resume_position(
+            vod.length_seconds,
+            self.settings.vod_positions.get(&vod.id).copied(),
+        )
+    }
+
+    fn save_vod_position(&mut self) {
+        if !self.video_ready {
+            return;
+        }
+        let Some(vod) = self.current_vod.as_ref() else {
+            return;
+        };
+        let video_id = vod.id.clone();
+        let duration = vod.length_seconds as f64;
+        let Some(position) = self.mpv.as_ref().and_then(|mpv| mpv.stats().time_pos) else {
+            return;
+        };
+        if !position.is_finite() {
+            return;
+        }
+
+        let changed = if position < 1.0 || (duration > 0.0 && position >= duration - 10.0) {
+            self.settings.vod_positions.remove(&video_id).is_some()
+        } else {
+            let previous = self.settings.vod_positions.get(&video_id).copied();
+            if previous.is_some_and(|previous| (previous - position).abs() < 1.0) {
+                false
+            } else {
+                self.settings.vod_positions.insert(video_id, position);
+                true
+            }
+        };
+
+        if changed {
+            self.persist_settings("VOD position");
+        }
+    }
+
+    fn begin_session(&mut self, resolved: Resolved, vod: Option<Vod>, cx: &mut Context<Self>) {
+        let channel = resolved.channel.clone();
+        let selected = resolved.selected.clone();
+        let is_vod = vod.is_some();
+        let resume_at = vod.as_ref().and_then(|vod| self.vod_resume_position(vod));
+        self.apply_channel_volume(&channel);
+        if let Some(vod) = vod.as_ref() {
+            remember_vod(
+                &mut self.settings.vod_history,
+                VodHistoryEntry {
+                    id: vod.id.clone(),
+                    channel: channel.clone(),
+                    title: vod.title.clone(),
+                    length_seconds: vod.length_seconds,
+                    published_at: vod.published_at.clone(),
+                    thumbnail_url: vod.thumbnail_url.clone(),
+                    game: vod.game.clone(),
+                },
+            );
+            self.persist_settings("watch history");
+        }
+        self.close_scrub_preview(cx);
+        self.images.retain(|key, _| !key.starts_with("storyboard:"));
+        self.storyboard = None;
+        self.current_vod = vod;
+        self.pending_seek = resume_at;
+        self.last_vod_save = Instant::now();
+
+        if self.settings.quality.as_deref() != Some(selected.id.as_str()) {
+            self.settings.quality = Some(selected.id.clone());
+            self.persist_settings("quality");
+        }
+
+        let generation = self
+            .session
+            .as_ref()
+            .map(|session| session.ad_generation)
+            .unwrap_or(0)
+            + 1;
+        let channel_id = resolved.info.channel_id.clone();
+
+        self.session = Some(PlaybackSession {
+            channel: channel.clone(),
+            master: resolved.master,
+            selected: selected.id.clone(),
+            normal_url: selected.url.clone(),
+            in_break: false,
+            low_quality: false,
+            clean_pending: false,
+            clean_retry_at: None,
+            ad_generation: generation,
+            ad_errors: 0,
+            vod: is_vod,
+            muted: Vec::new(),
+        });
+
+        self.start_playback(&selected.url, &channel, cx);
+        if is_vod {
+            self.stop_chat();
+            self.chat_status = SharedString::from("VOD playback. Chat replay is not available.");
+            self.vods_open = false;
+            self.fit_video();
+
+            // The seek bar is useful without mute metadata, so this runs after
+            // playback starts and never blocks the VOD from opening.
+            if let Some(video_id) = self.current_vod.as_ref().map(|vod| vod.id.clone()) {
+                let generation = self.resolve_generation;
+                let selected_id = video_id.clone();
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let client = Client::new();
+                            let muted = client.vod_muted_segments(&video_id);
+                            let storyboard = client.vod_storyboard(&video_id);
+                            (muted, storyboard)
+                        })
+                        .await;
+
+                    this.update(cx, |this, cx| {
+                        if this.resolve_generation != generation {
+                            return;
+                        }
+                        let (muted, storyboard) = result;
+                        let still_playing = this
+                            .current_vod
+                            .as_ref()
+                            .is_some_and(|vod| vod.id == selected_id);
+                        if still_playing {
+                            match storyboard {
+                                Ok(storyboard) => {
+                                    tracing::info!(
+                                        sheets = storyboard.images.len(),
+                                        "VOD storyboard loaded"
+                                    );
+                                    this.storyboard = Some(storyboard);
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "could not load the VOD storyboard");
+                                }
+                            }
+                        }
+                        if let Some(session) = this.session.as_mut() {
+                            match muted {
+                                Ok(segments) => {
+                                    tracing::info!(
+                                        segments = segments.len(),
+                                        "VOD muted ranges loaded"
+                                    );
+                                    session.muted = segments;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "could not load VOD muted ranges");
+                                }
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        } else {
+            self.start_chat(&channel, cx);
+            if let Some(channel_id) = channel_id {
+                self.start_seven_tv(channel_id, cx);
+            }
+            self.watch_ads(cx);
+        }
+    }
+
+    fn start_playback(&mut self, url: &Url, channel: &str, cx: &mut Context<Self>) {
+        self.playing_channel = Some(channel.to_string());
+        self.status = if self.current_vod.is_some() {
+            SharedString::from("Tuning VOD...")
+        } else {
+            SharedString::from(format!("Tuning {channel}..."))
+        };
+        self.status_is_error = false;
+        self.video_ready = false;
+        self.loading = true;
+        self.muted_skip_at = None;
+        self.show_video(false);
+
+        if self.hwnd.is_none() {
             self.status = SharedString::from("No native window handle for video.");
             self.status_is_error = true;
+            self.loading = false;
+            cx.notify();
+            return;
+        }
+
+        let Some(video) = self.ensure_video_window() else {
+            self.status = SharedString::from("Could not create the video window.");
+            self.status_is_error = true;
+            self.loading = false;
             cx.notify();
             return;
         };
 
-        let load = self.mpv.as_mut().map(|mpv| mpv.load(url, false));
-        match load {
-            Some(Ok(())) => {
-                self.fit_video();
-                cx.notify();
-                return;
-            }
-            Some(Err(err)) => {
-                tracing::warn!(error = %err, "mpv load failed, restarting");
-                self.mpv = None;
-                self.video_fitted = false;
-            }
-            None => {}
-        }
+        // Show the host before mpv creates its child. An embedded video that
+        // is created in a hidden host does not paint until the host resizes.
+        self.fit_video();
+        self.show_video(true);
+
+        // Always start a fresh mpv. Reusing a stopped process can leave its
+        // control pipe unread, which blocks the UI thread on the next write.
+        self.mpv = None;
 
         let mut options = MpvOptions::new(self.mpv_path.clone());
-        options.wid = Some(hwnd as u64);
+        options.wid = Some(video as u64);
+        options.hardware_decode = self.settings.hardware_decode;
 
         match Mpv::spawn(options) {
             Ok(mut mpv) => {
@@ -330,8 +2905,19 @@ impl SpectateApp {
                     self.status_is_error = true;
                     self.mpv = None;
                     self.video_fitted = false;
+                    self.loading = false;
+                    self.show_video(false);
                     cx.notify();
                     return;
+                }
+
+                let volume = if self.muted {
+                    0.0
+                } else {
+                    self.last_volume.max(1.0)
+                };
+                if let Err(err) = mpv.set_volume(volume) {
+                    tracing::warn!(error = %err, "could not restore volume");
                 }
 
                 self.mpv = Some(mpv);
@@ -342,46 +2928,147 @@ impl SpectateApp {
                 tracing::error!(error = %err, "could not start mpv");
                 self.status = SharedString::from(format!("Could not start mpv: {err}"));
                 self.status_is_error = true;
+                self.loading = false;
+                self.show_video(false);
             }
         }
 
         cx.notify();
     }
 
+    fn stop_stream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.resolve_generation += 1;
+        self.stream_info_generation += 1;
+        self.session = None;
+        self.stop_playback();
+        self.stop_chat();
+        self.vods_open = false;
+        self.vods_loading = false;
+        self.vods_generation += 1;
+        self.fit_video();
+        self.stream_info = None;
+        self.stream_info_error = None;
+        self.channel_profile = None;
+        self.quality_open = false;
+        self.stats_open = false;
+        self.status = SharedString::from("Stopped.");
+        self.status_is_error = false;
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
     fn stop_playback(&mut self) {
-        if let Some(mpv) = self.mpv.as_mut()
-            && let Err(err) = mpv.stop()
-        {
-            tracing::warn!(error = %err, "could not stop mpv");
+        self.save_vod_position();
+        if self.mpv.take().is_some() {
+            tracing::info!("playback stopped");
         }
 
         self.playing_channel = None;
+        self.current_vod = None;
+        self.seek_preview = None;
+        self.pending_seek = None;
+        self.storyboard = None;
+        self.scrub_hover = None;
+        self.scrub_hwnd = None;
+        self.images.retain(|key, _| !key.starts_with("storyboard:"));
         self.video_fitted = false;
+        self.video_ready = false;
+        self.loading = false;
+        self.show_video(false);
+    }
+
+    fn load_url(&mut self, url: &Url, label: &str, cx: &mut Context<Self>) {
+        if let Some(mpv) = self.mpv.as_mut() {
+            match mpv.load(url, false) {
+                Ok(()) => {
+                    self.loading = true;
+                    self.status = SharedString::from(label.to_string());
+                    self.status_is_error = false;
+                    cx.notify();
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not switch playlist");
+                    self.status = SharedString::from(format!("Could not switch playlist: {err}"));
+                    self.status_is_error = true;
+                    cx.notify();
+                }
+            }
+        } else if let Some(channel) = self.playing_channel.clone() {
+            self.start_playback(url, &channel, cx);
+        }
+    }
+
+    fn ensure_video_window(&mut self) -> Option<isize> {
+        if let Some(video) = self.video_hwnd {
+            return Some(video);
+        }
+
+        let owner = self.hwnd?;
+        let video = win32::create_video_window(owner)?;
+        tracing::info!(video, owner, "video window created");
+        self.video_hwnd = Some(video);
+        self.fit_video();
+        Some(video)
+    }
+
+    fn show_video(&mut self, show: bool) {
+        if self.video_visible == show {
+            return;
+        }
+        self.video_visible = show;
+
+        if let (Some(owner), Some(video)) = (self.hwnd, self.video_hwnd) {
+            win32::show_video_window(owner, video, show);
+            tracing::info!(show, "video window visibility");
+        }
     }
 
     fn fit_video(&mut self) {
-        let Some(hwnd) = self.hwnd else {
+        let (Some(owner), Some(video)) = (self.hwnd, self.video_hwnd) else {
             return;
         };
-        if self.mpv.is_none() {
-            return;
-        }
 
-        if let Some(rect) = win32::fit_mpv_child(hwnd, TOP_BAR_HEIGHT, STATUS_BAR_HEIGHT) {
+        let (left, top, right, bottom) = if self.video_fills_window() {
+            (
+                0.0,
+                0.0,
+                0.0,
+                if self.controls_visible {
+                    VIDEO_INFO_HEIGHT + PLAYER_BAR_HEIGHT
+                } else {
+                    0.0
+                },
+            )
+        } else {
+            (
+                self.sidebar_width(),
+                TOP_BAR_HEIGHT,
+                if !self.vods_open && (self.chat_collapsed || self.current_vod.is_some()) {
+                    0.0
+                } else {
+                    CHAT_WIDTH
+                },
+                STACK_BELOW_VIDEO + PLAYER_BAR_HEIGHT,
+            )
+        };
+
+        if let Some(rect) = win32::fit_video_window(owner, video, left, top, right, bottom) {
             if !self.video_fitted {
                 tracing::info!(
+                    x = rect.x,
+                    y = rect.y,
                     width = rect.width,
                     height = rect.height,
-                    top = rect.top,
+                    visible = rect.visible,
                     no_activate = rect.no_activate,
-                    "mpv video fitted"
+                    "video window fitted"
                 );
             }
             self.video_fitted = true;
         }
     }
 
-    fn poll_mpv(&mut self, cx: &mut Context<Self>) {
+    fn poll_background(&mut self, cx: &mut Context<Self>) {
         let mut events = Vec::new();
         if let Some(mpv) = self.mpv.as_ref() {
             while let Some(event) = mpv.try_event() {
@@ -389,11 +3076,79 @@ impl SpectateApp {
             }
         }
 
+        let mut chat_events = Vec::new();
+        if let Some(chat) = self.chat.as_ref() {
+            while let Some(event) = chat.try_recv() {
+                chat_events.push(event);
+            }
+        }
+
         let mut notify = false;
+
+        let promote = self
+            .follow_hover
+            .as_ref()
+            .is_some_and(|hover| !hover.shown && hover.since.elapsed() >= FOLLOW_CARD_DELAY);
+        if promote {
+            let hover = self.follow_hover.as_mut().map(|hover| {
+                hover.shown = true;
+                (hover.login.clone(), hover.y)
+            });
+            if let Some((login, y)) = hover {
+                if let Some((key, url)) = self.hovered_preview() {
+                    self.ensure_image(key, url, cx);
+                }
+                if self.sidebar_collapsed
+                    && let Some(channel) = self
+                        .followed
+                        .iter()
+                        .find(|channel| channel.login == login && channel.live)
+                        .cloned()
+                {
+                    self.open_follow_card(&channel, y, cx);
+                }
+            }
+            notify = true;
+        } else if let Some(handle) = self.follow_card.as_ref()
+            && let Some((key, _)) = self.hovered_preview()
+            && let Some(image) = self.images.get(&key).cloned()
+        {
+            let _ = handle.update(cx, |view, _, cx| {
+                if view.preview.is_none() {
+                    view.preview = Some(image);
+                    cx.notify();
+                }
+            });
+        }
+
+        if self.video_fills_window()
+            && self.controls_visible
+            && self.last_mouse_move.elapsed() >= CONTROLS_IDLE
+        {
+            self.controls_visible = false;
+            self.fit_video();
+            notify = true;
+        }
+
+        // Keep the video visible while Spectate is in the background. The
+        // owned window is only hidden while its owner is minimized.
+        if let (Some(owner), Some(video)) = (self.hwnd, self.video_hwnd) {
+            let minimized = win32::is_window_minimized(owner);
+            if minimized && self.video_visible {
+                self.show_video(false);
+                notify = true;
+            } else if !minimized && !self.login_open && self.video_ready && !self.video_visible {
+                self.fit_video();
+                self.show_video(true);
+                win32::refresh_video_window(video);
+                notify = true;
+            }
+        }
 
         for event in events {
             match event {
                 Event::FileLoaded => {
+                    self.loading = false;
                     let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
                     let detail = match (stats.width, stats.height) {
                         (Some(width), Some(height)) => format!("{width}x{height}"),
@@ -401,7 +3156,17 @@ impl SpectateApp {
                     };
 
                     if let Some(channel) = self.playing_channel.as_deref() {
-                        self.status = SharedString::from(format!("{channel}: {detail}"));
+                        let preview = self
+                            .session
+                            .as_ref()
+                            .is_some_and(|session| session.low_quality);
+                        self.status = SharedString::from(if self.current_vod.is_some() {
+                            format!("VOD: {detail}")
+                        } else if preview {
+                            format!("{channel}: {detail} (low-quality ad preview)")
+                        } else {
+                            format!("{channel}: {detail}")
+                        });
                     }
                     self.status_is_error = false;
 
@@ -411,25 +3176,74 @@ impl SpectateApp {
                         height = ?stats.height,
                         fps = ?stats.fps,
                         codec = ?stats.video_codec,
+                        bitrate = ?stats.video_bitrate_kbps,
                         "playback started"
                     );
 
+                    self.video_ready = true;
+                    self.last_vod_save = Instant::now();
                     self.fit_video();
+                    if let Some(seconds) = self.pending_seek.take()
+                        && let Some(mpv) = self.mpv.as_mut()
+                    {
+                        match mpv.seek(seconds) {
+                            Ok(()) => tracing::info!(seconds, "resuming VOD"),
+                            Err(err) => tracing::warn!(error = %err, "could not resume VOD"),
+                        }
+                    }
+                    if let (Some(owner), Some(video)) = (self.hwnd, self.video_hwnd)
+                        && !win32::is_window_minimized(owner)
+                        && !self.login_open
+                    {
+                        self.show_video(true);
+                        win32::refresh_video_window(video);
+                    }
                     notify = true;
                 }
                 Event::EndFile { reason } => {
+                    if self.loading && (reason == "stop" || reason == "eof") {
+                        continue;
+                    }
+
+                    self.loading = false;
+                    self.video_ready = false;
+                    self.show_video(false);
+
                     if reason != "stop" && reason != "quit" {
                         tracing::warn!(reason = %reason, "mpv ended the file");
-                        self.status = if reason == "eof" {
-                            SharedString::from("Stream ended.")
+                        if self.session.as_ref().is_some_and(|session| session.vod) {
+                            if reason == "eof"
+                                && let Some(vod) = self.current_vod.as_ref()
+                                && self.settings.vod_positions.remove(&vod.id).is_some()
+                            {
+                                self.persist_settings("VOD finished");
+                            }
+                            self.session = None;
+                            self.stop_playback();
+                            self.status = SharedString::from("VOD ended.");
+                            self.status_is_error = false;
                         } else {
-                            SharedString::from(format!("Playback stopped: {reason}"))
-                        };
-                        self.status_is_error = reason != "eof";
+                            self.status = if reason == "eof" {
+                                SharedString::from("Stream ended. Reconnecting...")
+                            } else {
+                                SharedString::from(format!("Playback stopped: {reason}"))
+                            };
+                            self.status_is_error = reason != "eof";
+                            self.recover(cx);
+                        }
+                    }
+                    notify = true;
+                }
+                Event::PropertyChange { name, .. } => {
+                    if name == "pause"
+                        || name == "volume"
+                        || self.stats_open
+                        || ((name == "time-pos" || name == "duration")
+                            && self.current_vod.is_some())
+                    {
                         notify = true;
                     }
                 }
-                Event::PropertyChange { .. } => {}
                 Event::Reply { error, .. } => {
                     if error != "success" {
                         tracing::debug!(error = %error, "mpv reply");
@@ -441,114 +3255,3665 @@ impl SpectateApp {
             }
         }
 
+        for event in chat_events {
+            match event {
+                ChatEvent::Connected => {
+                    self.chat_status = SharedString::from("Connected");
+                    notify = true;
+                }
+                ChatEvent::Disconnected(reason) => {
+                    self.chat_status = SharedString::from(format!("Reconnecting: {reason}"));
+                    notify = true;
+                }
+                ChatEvent::RoomId(id) => {
+                    if self.chat_room_id.as_deref() != Some(id.as_str()) {
+                        self.chat_room_id = Some(id.clone());
+                        self.start_seven_tv(id, cx);
+                        notify = true;
+                    }
+                }
+                ChatEvent::Message(message) => {
+                    self.chat_sequence = self.chat_sequence.wrapping_add(1);
+                    self.chat_messages.push_back(message.clone());
+                    while self.chat_messages.len() > CHAT_LIMIT {
+                        self.chat_messages.pop_front();
+                    }
+                    if self.chat_messages.len() == 1 {
+                        tracing::info!("chat message received");
+                    }
+                    self.queue_message_images(&message, cx);
+                    notify = true;
+                }
+            }
+        }
+
         if self.mpv.is_some() && !self.video_fitted {
             self.fit_video();
         }
+
+        if self.current_vod.is_some() && self.last_vod_save.elapsed() >= Duration::from_secs(5) {
+            self.save_vod_position();
+            self.last_vod_save = Instant::now();
+        }
+
+        if self.settings.vod_skip_muted
+            && self.current_vod.is_some()
+            && self.video_ready
+            && self.pending_seek.is_none()
+            && self
+                .muted_skip_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+            && let Some(stats) = self.mpv.as_ref().map(|mpv| mpv.stats())
+            && !stats.paused.unwrap_or(false)
+            && let Some(position) = stats.time_pos
+            && let Some(end) = self
+                .session
+                .as_ref()
+                .and_then(|session| muted_end_after(&session.muted, position))
+        {
+            let target = end + 0.25;
+            if let Some(mpv) = self.mpv.as_mut() {
+                match mpv.seek(target) {
+                    Ok(()) => {
+                        tracing::info!(from = position, to = target, "skipped muted VOD range")
+                    }
+                    Err(err) => tracing::warn!(error = %err, "could not skip muted VOD range"),
+                }
+            }
+            self.muted_skip_at = Some(Instant::now());
+            notify = true;
+        }
+
+        self.sync_scrub_preview(cx);
 
         if notify {
             cx.notify();
         }
     }
+
+    fn recover(&mut self, cx: &mut Context<Self>) {
+        if self.recovering || self.session.as_ref().is_some_and(|session| session.vod) {
+            return;
+        }
+        let Some(channel) = self.session.as_ref().map(|session| session.channel.clone()) else {
+            return;
+        };
+
+        self.recovering = true;
+        self.status = SharedString::from("Reconnecting...");
+        self.status_is_error = false;
+        self.start_resolve(channel, cx);
+    }
+
+    fn start_chat(&mut self, channel: &str, cx: &mut Context<Self>) {
+        if self.chat_channel.as_deref() == Some(channel) && self.chat.is_some() {
+            return;
+        }
+
+        self.stop_chat();
+        self.chat_channel = Some(channel.to_string());
+        self.chat_status = SharedString::from("Connecting...");
+
+        match ChatConnection::connect(channel) {
+            Ok(chat) => {
+                self.chat = Some(chat);
+            }
+            Err(err) => {
+                self.chat_status = SharedString::from(format!("Chat unavailable: {err}"));
+            }
+        }
+
+        cx.notify();
+    }
+
+    fn stop_chat(&mut self) {
+        self.chat = None;
+        self.chat_channel = None;
+        self.chat_status = SharedString::from("Chat offline");
+        self.chat_messages.clear();
+        self.chat_sequence = 0;
+        self.chat_room_id = None;
+        self.seven_tv_channel_id = None;
+        self.seven_tv_generation += 1;
+        self.seven_tv_channel = EmoteSet::default();
+        self.seven_tv_global = EmoteSet::default();
+        self.images.retain(|key, _| !key.starts_with("emote:"));
+        self.image_loading.retain(|key| !key.starts_with("emote:"));
+        self.image_failed.retain(|key| !key.starts_with("emote:"));
+    }
+
+    fn start_seven_tv(&mut self, channel_id: String, cx: &mut Context<Self>) {
+        if self.seven_tv_channel_id.as_deref() == Some(channel_id.as_str()) {
+            return;
+        }
+        self.seven_tv_channel_id = Some(channel_id.clone());
+        self.seven_tv_generation += 1;
+        let generation = self.seven_tv_generation;
+        self.seven_tv_channel = EmoteSet::default();
+        self.seven_tv_global = EmoteSet::default();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let client = SevenTv::new();
+                    (client.channel_set(&channel_id), client.global_set())
+                })
+                .await;
+
+            this.update(cx, |this, cx| {
+                if this.seven_tv_generation != generation {
+                    return;
+                }
+
+                match result.0 {
+                    Ok(set) => {
+                        tracing::info!(emotes = set.len(), "7TV channel emotes loaded");
+                        this.seven_tv_channel = set;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "could not load 7TV channel emotes");
+                    }
+                }
+                match result.1 {
+                    Ok(set) => {
+                        tracing::info!(emotes = set.len(), "7TV global emotes loaded");
+                        this.seven_tv_global = set;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "could not load 7TV global emotes");
+                    }
+                }
+
+                this.queue_all_emote_images(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn queue_all_emote_images(&mut self, cx: &mut Context<Self>) {
+        let messages: Vec<ChatMessage> = self.chat_messages.iter().cloned().collect();
+        for message in messages {
+            self.queue_message_images(&message, cx);
+        }
+    }
+
+    fn queue_message_images(&mut self, message: &ChatMessage, cx: &mut Context<Self>) {
+        let fragments = resolve(
+            &message.text,
+            &message.emotes,
+            &self.seven_tv_channel,
+            &self.seven_tv_global,
+        );
+        for fragment in fragments {
+            if let Fragment::Emote(emote) = fragment {
+                self.ensure_emote_image(emote, cx);
+            }
+        }
+    }
+
+    fn ensure_emote_image(&mut self, emote: spectate_chat::Emote, cx: &mut Context<Self>) {
+        self.ensure_image(format!("emote:{}", emote.id), emote.url, cx);
+    }
+
+    fn ensure_image(&mut self, key: String, url: String, cx: &mut Context<Self>) {
+        if url.is_empty()
+            || self.images.contains_key(&key)
+            || self.image_loading.contains(&key)
+            || self.image_failed.contains(&key)
+        {
+            return;
+        }
+        if self.images.len() + self.image_loading.len() >= IMAGE_CACHE_LIMIT {
+            return;
+        }
+
+        self.image_loading.insert(key.clone());
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    spectate_chat::download(&url)
+                        .map_err(|err| err.to_string())
+                        .and_then(|bytes| decode_image(&bytes))
+                })
+                .await;
+
+            this.update(cx, |this, cx| {
+                this.image_loading.remove(&key);
+                match result {
+                    Ok(image) => {
+                        this.images.insert(key, image);
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "could not decode an image");
+                        this.image_failed.insert(key);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn watch_ads(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        if session.vod {
+            return;
+        }
+        let generation = session.ad_generation;
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+
+                let Some((current, url)) = this.update(cx, |this, _| this.ad_url()).ok().flatten()
+                else {
+                    break;
+                };
+                if current != generation {
+                    break;
+                }
+
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { Client::new().media_playlist(&url) })
+                    .await;
+
+                let keep = this
+                    .update(cx, |this, cx| this.handle_ad_poll(generation, result, cx))
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn ad_url(&self) -> Option<(u64, Url)> {
+        let session = self.session.as_ref()?;
+        Some((session.ad_generation, session.normal_url.clone()))
+    }
+
+    fn handle_ad_poll(
+        &mut self,
+        generation: u64,
+        result: Result<MediaPlaylist, spectate_twitch::Error>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session) = self.session.as_ref() else {
+            return false;
+        };
+        if session.ad_generation != generation {
+            return false;
+        }
+
+        match result {
+            Ok(media) => {
+                if let Some(session) = self.session.as_mut() {
+                    session.ad_errors = 0;
+                }
+
+                if media.ends_with_ad() {
+                    let start_break = !self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.in_break);
+                    if start_break {
+                        tracing::info!("ad break detected");
+                        if let Some(session) = self.session.as_mut() {
+                            session.in_break = true;
+                            session.clean_pending = false;
+                            session.clean_retry_at = None;
+                        }
+                        self.status =
+                            SharedString::from("Ad break. Finding a clean full-quality stream...");
+                        self.status_is_error = false;
+                        cx.notify();
+                    }
+
+                    self.start_clean(generation, cx);
+                    return true;
+                }
+
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.low_quality)
+                {
+                    // The preview is clean, but the break may still be active
+                    // on the full-quality lists. Keep trying to upgrade.
+                    self.start_clean(generation, cx);
+                    return true;
+                }
+
+                let was_in_break = self
+                    .session
+                    .as_mut()
+                    .map(|session| {
+                        let was = session.in_break;
+                        session.in_break = false;
+                        session.clean_pending = false;
+                        session.clean_retry_at = None;
+                        was
+                    })
+                    .unwrap_or(false);
+                if was_in_break {
+                    tracing::info!("ad break over");
+                    self.status = SharedString::from("Ad break over.");
+                    self.status_is_error = false;
+                    cx.notify();
+                }
+                true
+            }
+            Err(err) => {
+                let message = err.to_string();
+                tracing::warn!(error = %message, "ad playlist poll failed");
+
+                let fatal = message.contains("404")
+                    || message.contains("403")
+                    || message.contains("401")
+                    || message.contains("token");
+                let errors = self
+                    .session
+                    .as_mut()
+                    .map(|session| {
+                        session.ad_errors += 1;
+                        session.ad_errors
+                    })
+                    .unwrap_or(0);
+
+                if fatal || errors >= 3 {
+                    self.recover(cx);
+                    return false;
+                }
+                true
+            }
+        }
+    }
+
+    fn start_clean(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        if session.clean_pending {
+            return;
+        }
+        if session
+            .clean_retry_at
+            .is_some_and(|retry| Instant::now() < retry)
+        {
+            return;
+        }
+
+        let Some(wanted) = session
+            .master
+            .variants
+            .iter()
+            .find(|variant| variant.id == session.selected)
+            .cloned()
+            .or_else(|| session.master.variants.first().cloned())
+        else {
+            return;
+        };
+        let channel = session.channel.clone();
+        let preview_active = session.low_quality;
+        if let Some(session) = self.session.as_mut() {
+            session.clean_pending = true;
+            session.clean_retry_at = None;
+        }
+
+        self.status = SharedString::from(if preview_active {
+            "Ad break. Trying to restore full quality..."
+        } else {
+            "Ad break. Checking fresh full-quality sessions..."
+        });
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let client = Client::new();
+                    let mut last_error = None;
+
+                    for player_type in [
+                        spectate_twitch::PlayerType::Popout,
+                        spectate_twitch::PlayerType::MobileWeb,
+                        spectate_twitch::PlayerType::Embed,
+                    ] {
+                        let resolved = match client.resolve_backup(
+                            &channel,
+                            &wanted,
+                            player_type,
+                        ) {
+                            Ok(resolved) => resolved,
+                            Err(err) => {
+                                last_error = Some(err);
+                                continue;
+                            }
+                        };
+
+                        if resolved.selected.resolution != wanted.resolution {
+                            tracing::debug!(
+                                ?player_type,
+                                wanted = ?wanted.resolution,
+                                got = ?resolved.selected.resolution,
+                                "backup session has a different rendition"
+                            );
+                            continue;
+                        }
+
+                        match client.media_playlist(&resolved.selected.url) {
+                            Ok(media) if media.has_clean_tail() => {
+                                tracing::info!(
+                                    ?player_type,
+                                    variant = %resolved.selected.id,
+                                    "clean full-quality backup session found"
+                                );
+                                return Ok((resolved, false));
+                            }
+                            Ok(_) => {
+                                tracing::info!(?player_type, "backup session has an ad at its tail");
+                            }
+                            Err(err) => {
+                                tracing::debug!(?player_type, error = %err, "backup playlist failed");
+                                last_error = Some(err);
+                            }
+                        }
+                    }
+
+                    if preview_active {
+                        return Err(last_error.unwrap_or_else(|| {
+                            spectate_twitch::Error::Twitch(
+                                "no clean full-quality session was available".to_string(),
+                            )
+                        }));
+                    }
+
+                    // Every full-quality session can carry the same channel-wide
+                    // break. The picture-by-picture list is the last resort:
+                    // lower resolution, but clean. Keep retrying the full lists
+                    // while this plays.
+                    match client.resolve_clean(&channel, &wanted) {
+                        Ok(resolved) => {
+                            let preview = resolved.selected.resolution != wanted.resolution;
+                            match client.media_playlist(&resolved.selected.url) {
+                                Ok(media) if media.has_clean_tail() => {
+                                    tracing::info!(
+                                        variant = %resolved.selected.id,
+                                        resolution = ?resolved.selected.resolution,
+                                        preview,
+                                        "clean preview session found"
+                                    );
+                                    return Ok((resolved, preview));
+                                }
+                                Ok(_) => {
+                                    tracing::info!("preview session has an ad at its tail");
+                                    last_error = Some(spectate_twitch::Error::Twitch(
+                                        "the preview list was also in an ad".to_string(),
+                                    ));
+                                }
+                                Err(err) => {
+                                    tracing::debug!(error = %err, "preview playlist failed");
+                                    last_error = Some(err);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!(error = %err, "preview session failed to resolve");
+                            last_error = Some(err);
+                        }
+                    }
+
+                    Err(last_error.unwrap_or_else(|| {
+                        spectate_twitch::Error::Twitch(
+                            "no clean full-quality or preview session was available".to_string(),
+                        )
+                    }))
+                })
+                .await;
+
+            this.update(cx, |this, cx| {
+                this.handle_clean_resolve(generation, result, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn handle_clean_resolve(
+        &mut self,
+        generation: u64,
+        result: Result<(Resolved, bool), spectate_twitch::Error>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if session.ad_generation != generation || !session.in_break {
+            return;
+        }
+        session.clean_pending = false;
+
+        match result {
+            Ok((resolved, preview)) => {
+                let url = resolved.selected.url.clone();
+                session.normal_url = url.clone();
+                session.clean_retry_at = None;
+
+                if preview {
+                    session.low_quality = true;
+                    let label = variant_label(&resolved.selected);
+                    self.status = SharedString::from(format!(
+                        "Ad break. Full quality unavailable; playing {label} preview."
+                    ));
+                    tracing::info!(
+                        variant = %resolved.selected.id,
+                        resolution = ?resolved.selected.resolution,
+                        "clean preview resolved"
+                    );
+                    self.load_url(&url, "Ad break. Switching to a low-quality preview...", cx);
+                } else {
+                    tracing::info!(
+                        variant = %resolved.selected.id,
+                        "clean full-quality backup resolved"
+                    );
+                    session.master = resolved.master;
+                    session.selected = resolved.selected.id;
+                    session.in_break = false;
+                    session.low_quality = false;
+                    self.status = SharedString::from("Ad break. Switched to a clean stream.");
+                    self.load_url(&url, "Ad break. Switched to a clean stream...", cx);
+                }
+                self.status_is_error = false;
+            }
+            Err(err) => {
+                session.clean_retry_at = Some(Instant::now() + Duration::from_secs(5));
+                self.status = SharedString::from("Ad break. Still waiting for a clean stream.");
+                self.status_is_error = false;
+                tracing::warn!(error = %err, "could not resolve a clean stream");
+            }
+        }
+
+        cx.notify();
+    }
+
+    fn select_quality(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let Some(variant) = session
+            .master
+            .variants
+            .iter()
+            .find(|variant| variant.id == id)
+            .cloned()
+        else {
+            return;
+        };
+
+        let channel = session.channel.clone();
+        let vod = session.vod;
+        session.selected = variant.id.clone();
+        session.normal_url = variant.url.clone();
+        session.in_break = false;
+        session.low_quality = false;
+        session.clean_pending = false;
+        session.clean_retry_at = None;
+        session.ad_generation += 1;
+        session.ad_errors = 0;
+
+        self.settings.quality = Some(variant.id.clone());
+        self.remember_channel_quality(&channel, &variant.id);
+        self.persist_settings("quality");
+        self.quality_open = false;
+
+        if self.mpv.is_some() {
+            self.load_url(
+                &variant.url,
+                &format!("Switching to {}...", variant_label(&variant)),
+                cx,
+            );
+        } else {
+            self.start_playback(&variant.url, &channel, cx);
+        }
+        if !vod {
+            self.watch_ads(cx);
+        }
+        cx.notify();
+    }
+
+    fn set_volume(&mut self, target: f32, cx: &mut Context<Self>) {
+        let target = target.clamp(0.0, 130.0);
+        if target > 0.0 {
+            self.last_volume = target;
+            self.settings.volume = target;
+            if let Some(channel) = self.playing_channel.clone() {
+                self.settings
+                    .channel_prefs
+                    .entry(spectate_store::channel_key(&channel))
+                    .or_default()
+                    .volume = Some(target);
+            }
+        }
+        self.muted = target <= 0.0;
+        self.settings.muted = self.muted;
+
+        if let Some(mpv) = self.mpv.as_mut()
+            && let Err(err) = mpv.set_volume(target)
+        {
+            tracing::warn!(error = %err, "could not set volume");
+        }
+
+        self.persist_settings("volume");
+        cx.notify();
+    }
+
+    fn adjust_volume(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let base = if self.muted { 0.0 } else { self.last_volume };
+        self.set_volume(base + delta, cx);
+    }
+
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        let target = if self.muted {
+            self.last_volume.max(1.0)
+        } else {
+            0.0
+        };
+        self.set_volume(target, cx);
+    }
+
+    fn video_pane_width(&self, window: &Window) -> f32 {
+        let total = f32::from(window.bounds().size.width);
+        if self.video_fills_window() {
+            total
+        } else {
+            let right = if !self.vods_open && (self.chat_collapsed || self.current_vod.is_some()) {
+                0.0
+            } else {
+                CHAT_WIDTH
+            };
+            (total - self.sidebar_width() - right).max(1.0)
+        }
+    }
+
+    fn duration_seconds(&self) -> f64 {
+        self.mpv
+            .as_ref()
+            .and_then(|mpv| mpv.stats().duration)
+            .filter(|duration| *duration > 0.0)
+            .or_else(|| {
+                self.current_vod
+                    .as_ref()
+                    .map(|vod| vod.length_seconds as f64)
+            })
+            .unwrap_or(0.0)
+    }
+
+    fn seek_preview_at(&self, pointer_x: f32, window: &Window) -> Option<f64> {
+        self.current_vod.as_ref()?;
+        let duration = self.duration_seconds();
+        if duration <= 0.0 {
+            return None;
+        }
+        let pane_left = if self.video_fills_window() {
+            0.0
+        } else {
+            self.sidebar_width()
+        };
+        let track_width = (self.video_pane_width(window) - PLAYER_BAR_PADDING * 2.0).max(1.0);
+        let fraction = seek_fraction(pointer_x, pane_left + PLAYER_BAR_PADDING, track_width);
+        Some(fraction as f64 * duration)
+    }
+
+    fn commit_seek(&mut self, target: f64, cx: &mut Context<Self>) {
+        self.pending_seek = None;
+        let target = target.clamp(0.0, self.duration_seconds().max(0.0));
+        if let Some(mpv) = self.mpv.as_mut()
+            && let Err(err) = mpv.seek(target)
+        {
+            tracing::warn!(error = %err, "could not seek VOD");
+        }
+        cx.notify();
+    }
+
+    fn nudge_seek(&mut self, delta: f64, cx: &mut Context<Self>) {
+        let duration = self.duration_seconds();
+        if duration <= 0.0 {
+            return;
+        }
+        let position = self
+            .mpv
+            .as_ref()
+            .and_then(|mpv| mpv.stats().time_pos)
+            .unwrap_or(0.0);
+        self.commit_seek((position + delta).clamp(0.0, duration), cx);
+    }
+
+    fn render_player_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
+        let paused = stats.paused.unwrap_or(false);
+        let muted = self.muted;
+        let shown_volume = if muted {
+            0.0
+        } else {
+            stats.volume.unwrap_or(self.last_volume)
+        };
+        let is_vod = self.current_vod.is_some();
+        let duration = self.duration_seconds();
+        let position = self
+            .seek_preview
+            .or(stats.time_pos)
+            .unwrap_or(0.0)
+            .clamp(0.0, duration.max(0.0));
+        let track_width = (self.video_pane_width(window) - PLAYER_BAR_PADDING * 2.0).max(1.0);
+        let progress = if duration > 0.0 {
+            (position / duration) as f32
+        } else {
+            0.0
+        };
+
+        let mut rail = div()
+            .absolute()
+            .left(px(0.0))
+            .top(px(7.0))
+            .h(px(6.0))
+            .w_full()
+            .rounded(px(3.0))
+            .bg(rgb(0x3a3a40))
+            .overflow_hidden();
+        if is_vod && duration > 0.0 {
+            rail = rail.child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .h_full()
+                    .w(px(track_width * progress))
+                    .bg(rgb(PURPLE)),
+            );
+            if let Some(session) = self.session.as_ref() {
+                for segment in &session.muted {
+                    let start = (segment.offset / duration).clamp(0.0, 1.0) as f32 * track_width;
+                    let width = (segment.duration / duration).clamp(0.0, 1.0) as f32 * track_width;
+                    if width <= 0.0 {
+                        continue;
+                    }
+                    rail = rail.child(
+                        div()
+                            .absolute()
+                            .left(px(start))
+                            .top(px(0.0))
+                            .h_full()
+                            .w(px(width.max(1.0)))
+                            .bg(rgb(RED)),
+                    );
+                }
+            }
+        } else if !is_vod {
+            rail = rail.child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .h_full()
+                    .w_full()
+                    .bg(rgb(RED)),
+            );
+        }
+
+        let thumb = div()
+            .absolute()
+            .left(px((track_width * progress - 5.0).max(0.0)))
+            .top(px(5.0))
+            .w(px(10.0))
+            .h(px(10.0))
+            .rounded(px(5.0))
+            .bg(rgb(TEXT));
+
+        let seek_track = div()
+            .id("player-seek")
+            .relative()
+            .h(px(20.0))
+            .w_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.seek_preview = this.seek_preview_at(f32::from(event.position.x), window);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                let x = f32::from(event.position.x);
+                if event.dragging() && this.seek_preview.is_some() {
+                    this.seek_preview = this.seek_preview_at(x, window);
+                }
+                this.update_scrub_preview(x, window, cx);
+                cx.notify();
+            }))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered {
+                    this.close_scrub_preview(cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    let target = this
+                        .seek_preview
+                        .take()
+                        .or_else(|| this.seek_preview_at(f32::from(event.position.x), window));
+                    if let Some(target) = target {
+                        this.commit_seek(target, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(rail)
+            .child(thumb);
+
+        let mut buttons = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .h(px(30.0))
+            .w_full()
+            .overflow_hidden()
+            .child(
+                player_button(if paused { "Play" } else { "Pause" })
+                    .id("toggle-pause")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pause(cx))),
+            );
+
+        if is_vod {
+            buttons =
+                buttons
+                    .child(player_button("-10").id("seek-back").on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(-10.0, cx)),
+                    ))
+                    .child(player_button("+10").id("seek-forward").on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(10.0, cx)),
+                    ))
+                    .child(
+                        player_button("Skip muted")
+                            .id("toggle-skip-muted")
+                            .bg(if self.settings.vod_skip_muted {
+                                rgb(PURPLE)
+                            } else {
+                                rgb(RAISED)
+                            })
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.settings.vod_skip_muted = !this.settings.vod_skip_muted;
+                                this.persist_settings("skip muted");
+                                cx.notify();
+                            })),
+                    );
+        }
+
+        buttons =
+            buttons
+                .child(player_button("-").id("volume-down").on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.adjust_volume(-5.0, cx)),
+                ))
+                .child(
+                    div()
+                        .w(px(32.0))
+                        .flex_none()
+                        .text_size(px(10.0))
+                        .text_color(rgb(MUTED))
+                        .text_center()
+                        .child(SharedString::from(format!("{shown_volume:.0}%"))),
+                )
+                .child(player_button("+").id("volume-up").on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.adjust_volume(5.0, cx)),
+                ))
+                .child(
+                    player_button(if muted { "Unmute" } else { "Mute" })
+                        .id("toggle-mute")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_mute(cx))),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.0))
+                        .text_color(if is_vod { rgb(MUTED) } else { rgb(RED) })
+                        .child(SharedString::from(if is_vod {
+                            format!(
+                                "{} / {}",
+                                format_duration(position as u64),
+                                format_duration(duration.round() as u64)
+                            )
+                        } else {
+                            "LIVE".to_string()
+                        })),
+                )
+                .child(
+                    player_button(if self.fullscreen {
+                        "Exit"
+                    } else {
+                        "Fullscreen"
+                    })
+                    .id("fullscreen")
+                    .on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| this.toggle_fullscreen(window, cx),
+                    )),
+                )
+                .child(
+                    player_button(if self.fill_window {
+                        "Exit fill"
+                    } else {
+                        "Fill"
+                    })
+                    .id("fill-window")
+                    .on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| this.toggle_fill_window(window, cx),
+                    )),
+                )
+                .child(player_button("Stop").id("stop").on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.stop_stream(window, cx)),
+                ));
+
+        div()
+            .flex_none()
+            .h(px(PLAYER_BAR_HEIGHT))
+            .w_full()
+            .px(px(PLAYER_BAR_PADDING))
+            .py(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .overflow_hidden()
+            .bg(rgb(0x111114))
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .child(seek_track)
+            .child(buttons)
+    }
 }
 
 impl Render for SpectateApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_bounds = window.bounds();
         let focused = self.focus_handle.is_focused(window);
         let empty = self.channel_input.is_empty();
         let status_color = if self.status_is_error {
             rgb(0xff7a7a)
         } else {
-            rgb(0x8a8a8f)
+            rgb(MUTED)
         };
 
         let mut field = div().flex().items_center().gap(px(2.0));
         if empty {
             if !focused {
-                field = field.child(div().text_color(rgb(0x6b6b70)).child("channel name"));
+                field = field.child(div().text_color(rgb(DIM)).child("Search channels"));
             }
         } else {
             field = field.child(SharedString::from(self.channel_input.clone()));
         }
         if focused {
-            field = field.child(div().w(px(1.0)).h(px(18.0)).bg(rgb(0xefeff1)));
+            field = field.child(div().w(px(1.0)).h(px(18.0)).bg(rgb(TEXT)));
         }
 
-        div()
-            .size_full()
+        let saved_channel = self.settings.channel.clone();
+        let channel_name = self
+            .playing_channel
+            .clone()
+            .unwrap_or_else(|| saved_channel.clone());
+        let channel_label = if channel_name.is_empty() {
+            "No channel".to_string()
+        } else {
+            channel_name.clone()
+        };
+        let avatar = channel_label
+            .chars()
+            .next()
+            .map(|c| c.to_ascii_uppercase())
+            .unwrap_or('?')
+            .to_string();
+        let watching = self.playing_channel.is_some();
+        let current_vod = self.current_vod.as_ref();
+        let live = watching && !self.status_is_error && current_vod.is_none();
+        let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
+        let paused = stats.paused.unwrap_or(false);
+
+        let live_count = self.followed.iter().filter(|channel| channel.live).count();
+        let account = if let Some(auth) = self.auth.as_ref() {
+            let image = self.images.get(&avatar_key(&auth.avatar_url)).cloned();
+            let mut account = div()
+                .id("account")
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(round_avatar(image, initial(&auth.display_name), 28.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::BOLD)
+                                .child(SharedString::from(auth.display_name.clone())),
+                        )
+                        .child(div().text_size(px(9.0)).text_color(rgb(MUTED)).child(
+                            SharedString::from(if self.followed_loading {
+                                "Refreshing follows...".to_string()
+                            } else {
+                                format!("{live_count} live")
+                            }),
+                        )),
+                );
+            // A token without the follows scope can only be fixed by a new
+            // login, so keep that action next to the account instead of
+            // behind Log out.
+            if !auth.can_follow {
+                account = account.child(
+                    div()
+                        .id("re-login")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.logout(cx);
+                            this.open_login(window, cx);
+                        }))
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .rounded(px(3.0))
+                        .text_size(px(10.0))
+                        .text_color(rgb(PURPLE))
+                        .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                        .child("Log in again"),
+                );
+            }
+            account.child(
+                div()
+                    .id("logout")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.logout(cx)))
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(3.0))
+                    .text_size(px(10.0))
+                    .text_color(rgb(MUTED))
+                    .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                    .child("Log out"),
+            )
+        } else {
+            div()
+                .id("open-login")
+                .on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.open_login(window, cx)),
+                )
+                .flex()
+                .items_center()
+                .h(px(30.0))
+                .px(px(12.0))
+                .rounded(px(4.0))
+                .bg(rgb(PURPLE))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::BOLD)
+                .hover(|style| style.bg(rgb(0xa970ff)))
+                .child("Log in")
+        };
+
+        let vods_button = div()
+            .id("watch-vods")
+            .flex_none()
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_vod_history(cx)))
             .flex()
-            .flex_col()
-            .bg(rgb(0x0e0e10))
-            .text_color(rgb(0xefeff1))
+            .items_center()
+            .h(px(36.0))
+            .px(px(12.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(RAISED))
+            .text_size(px(12.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(MUTED))
+            .hover(|style| style.bg(rgb(0x26262c)).text_color(rgb(TEXT)))
+            .child("VODs");
+        let window_controls = if self.hwnd.is_some() {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .child(
+                    window_control(CaptionIcon::Minimize, false)
+                        .id("window-minimize")
+                        .window_control_area(WindowControlArea::Min)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if let Some(hwnd) = this.hwnd {
+                                win32::minimize_window(hwnd);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    window_control(CaptionIcon::Maximize, false)
+                        .id("window-maximize")
+                        .window_control_area(WindowControlArea::Max)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if let Some(hwnd) = this.hwnd {
+                                win32::toggle_maximize(hwnd);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    window_control(CaptionIcon::Close, true)
+                        .id("window-close")
+                        .window_control_area(WindowControlArea::Close)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if let Some(hwnd) = this.hwnd {
+                                win32::close_window(hwnd);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        })),
+                )
+        } else {
+            div()
+        };
+
+        let top_bar = div()
+            .h(px(TOP_BAR_HEIGHT))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(14.0))
+            .px(px(16.0))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
             .child(
                 div()
+                    .id("titlebar-logo")
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_titlebar_mouse_down))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(PURPLE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child("S"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Spectate"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("channel-input")
+                    .track_focus(&self.focus_handle)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                            this.focus_handle.focus(window);
+                            cx.notify();
+                        }),
+                    )
+                    .on_key_down(cx.listener(Self::on_key_down))
+                    .flex()
+                    .flex_1()
+                    .min_w(px(140.0))
+                    .max_w(px(480.0))
+                    .items_center()
+                    .h(px(36.0))
+                    .px(px(12.0))
+                    .text_size(px(14.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if focused { rgb(PURPLE) } else { rgb(BORDER) })
+                    .bg(rgb(BG))
+                    .child(field),
+            )
+            .child(
+                div()
+                    .id("titlebar-drag")
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_titlebar_mouse_down))
+                    .flex_1()
+                    .h_full(),
+            )
+            .child(account)
+            .child(vods_button)
+            .child(
+                div()
+                    .id("watch-channel")
+                    .flex_none()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.commit(cx)))
+                    .flex()
+                    .items_center()
+                    .h(px(36.0))
+                    .px(px(16.0))
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::BOLD)
+                    .rounded(px(6.0))
+                    .bg(rgb(PURPLE))
+                    .hover(|style| style.bg(rgb(0xa970ff)))
+                    .child("Watch"),
+            )
+            .child(window_controls);
+
+        let collapsed = self.sidebar_collapsed && self.auth.is_some();
+        let sidebar_width = self.sidebar_width();
+        let mut sidebar_list = if collapsed {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(2.0))
+                .py(px(4.0))
+                .px(px(4.0))
+        } else {
+            div().flex().flex_col().gap(px(1.0)).px(px(6.0))
+        };
+        if self.auth.is_some() {
+            if self.followed.is_empty() {
+                if !collapsed {
+                    sidebar_list = sidebar_list.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(10.0))
+                            .text_size(px(11.0))
+                            .text_color(rgb(MUTED))
+                            .child(if self.followed_loading {
+                                "Loading followed channels..."
+                            } else {
+                                "No followed channels yet."
+                            }),
+                    );
+                }
+            } else {
+                for channel in &self.followed {
+                    let active = self.playing_channel.as_deref() == Some(channel.login.as_str());
+                    let image = self.images.get(&avatar_key(&channel.avatar_url)).cloned();
+                    let detail = if channel.live {
+                        channel.game.clone().unwrap_or_else(|| "Live".to_string())
+                    } else {
+                        "Offline".to_string()
+                    };
+                    let login = channel.login.clone();
+                    let live = channel.live;
+                    if collapsed {
+                        let hover_login = channel.login.clone();
+                        let move_login = hover_login.clone();
+                        let mut button = div()
+                            .id(SharedString::from(format!("followed-{}", channel.id)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if live {
+                                    this.play_followed(login.clone(), cx);
+                                } else {
+                                    this.open_vods_for(login.clone(), cx);
+                                }
+                            }))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if !*hovered {
+                                    this.clear_follow_hover(&hover_login, cx);
+                                }
+                            }))
+                            .on_mouse_move(cx.listener(
+                                move |this, event: &MouseMoveEvent, _, cx| {
+                                    this.hover_follow(&move_login, f32::from(event.position.y), cx);
+                                },
+                            ))
+                            .relative()
+                            .p(px(3.0))
+                            .rounded(px(8.0))
+                            .bg(if active { rgb(RAISED) } else { rgb(PANEL) })
+                            .hover(|style| style.bg(rgb(0x26262c)))
+                            .child(
+                                round_avatar(image, initial(&channel.name), 36.0)
+                                    .opacity(if live { 1.0 } else { 0.4 }),
+                            );
+                        if channel.live {
+                            button = button.child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(2.0))
+                                    .right(px(2.0))
+                                    .w(px(9.0))
+                                    .h(px(9.0))
+                                    .rounded(px(4.5))
+                                    .bg(rgb(RED))
+                                    .border_2()
+                                    .border_color(rgb(PANEL)),
+                            );
+                        }
+                        sidebar_list = sidebar_list.child(button);
+                        continue;
+                    }
+                    let hover_login = channel.login.clone();
+                    let move_login = hover_login.clone();
+                    let row = div()
+                        .id(SharedString::from(format!("followed-{}", channel.id)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if live {
+                                this.play_followed(login.clone(), cx);
+                            } else {
+                                this.open_vods_for(login.clone(), cx);
+                            }
+                        }))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if !*hovered {
+                                this.clear_follow_hover(&hover_login, cx);
+                            }
+                        }))
+                        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                            this.hover_follow(&move_login, f32::from(event.position.y), cx);
+                        }))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(4.0))
+                        .bg(if active { rgb(RAISED) } else { rgb(PANEL) })
+                        .hover(|style| style.bg(rgb(0x26262c)))
+                        .child(
+                            round_avatar(image, initial(&channel.name), 30.0).opacity(if live {
+                                1.0
+                            } else {
+                                0.4
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(if live { TEXT } else { DIM }))
+                                        .font_weight(if live {
+                                            FontWeight::BOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .truncate()
+                                        .child(SharedString::from(channel.name.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(MUTED))
+                                        .truncate()
+                                        .child(SharedString::from(detail)),
+                                ),
+                        )
+                        .child(if live {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(MUTED))
+                                        .child(SharedString::from(format_viewers(channel.viewers))),
+                                )
+                                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(rgb(RED)))
+                        } else {
+                            div()
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(PURPLE))
+                                .child("VODs")
+                        });
+                    sidebar_list = sidebar_list.child(row);
+                }
+            }
+
+            if !collapsed && let Some(error) = self.followed_error.as_ref() {
+                sidebar_list = sidebar_list.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .text_size(px(9.0))
+                        .text_color(rgb(0xff7a7a))
+                        .child(error.clone()),
+                );
+            }
+        } else if saved_channel.is_empty() {
+            sidebar_list = sidebar_list.child(
+                div()
+                    .id("saved-channel-empty")
+                    .px(px(8.0))
+                    .py(px(10.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(rgb(MUTED))
+                            .child("No saved channel"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(DIM))
+                            .child("Search above to start."),
+                    ),
+            );
+        } else {
+            sidebar_list = sidebar_list.child(
+                div()
+                    .id("saved-channel")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.channel_input = this.settings.channel.clone();
+                        this.commit(cx);
+                    }))
+                    .px(px(8.0))
+                    .py(px(8.0))
+                    .rounded(px(4.0))
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .h(px(TOP_BAR_HEIGHT))
-                    .px(px(16.0))
-                    .bg(rgb(0x18181b))
+                    .bg(rgb(RAISED))
+                    .hover(|style| style.bg(rgb(0x26262c)))
                     .child(
                         div()
-                            .text_size(px(18.0))
+                            .w(px(32.0))
+                            .h(px(32.0))
+                            .rounded(px(16.0))
+                            .bg(rgb(PURPLE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(14.0))
                             .font_weight(FontWeight::BOLD)
-                            .child("Spectate"),
+                            .child(avatar),
                     )
                     .child(
                         div()
-                            .id("channel-input")
-                            .track_focus(&self.focus_handle)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                                    this.focus_handle.focus(window);
-                                    cx.notify();
-                                }),
-                            )
-                            .on_key_down(cx.listener(Self::on_key_down))
                             .flex()
+                            .flex_col()
                             .flex_1()
-                            .items_center()
-                            .h(px(36.0))
-                            .px(px(12.0))
-                            .text_size(px(14.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(if focused {
-                                rgb(0x9147ff)
-                            } else {
-                                rgb(0x3a3a3d)
-                            })
-                            .bg(rgb(0x0e0e10))
-                            .child(field),
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .truncate()
+                                    .child(saved_channel.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(if live { MUTED } else { DIM }))
+                                    .child(if live {
+                                        "Watching now"
+                                    } else {
+                                        "Saved channel"
+                                    }),
+                            ),
+                    ),
+            );
+        }
+
+        if self.auth.is_none()
+            && let Some(error) = self.followed_error.as_ref()
+        {
+            sidebar_list = sidebar_list.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .text_size(px(9.0))
+                    .text_color(rgb(0xff7a7a))
+                    .child(error.clone()),
+            );
+        }
+
+        let sidebar_footer = if let Some(auth) = self.auth.as_ref() {
+            let image = self.images.get(&avatar_key(&auth.avatar_url)).cloned();
+            if collapsed {
+                div()
+                    .p(px(8.0))
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .justify_center()
+                    .child(round_avatar(image, initial(&auth.display_name), 30.0))
+            } else {
+                div()
+                    .p(px(10.0))
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(round_avatar(image, initial(&auth.display_name), 24.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .truncate()
+                                    .child(SharedString::from(auth.display_name.clone())),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .text_color(rgb(DIM))
+                                    .child("Twitch viewer"),
+                            ),
                     )
                     .child(
                         div()
-                            .id("save-channel")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.commit(cx)))
+                            .id("logout-side")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.logout(cx)))
+                            .text_size(px(9.0))
+                            .text_color(rgb(MUTED))
+                            .hover(|style| style.text_color(rgb(TEXT)))
+                            .child("Log out"),
+                    )
+            }
+        } else {
+            div()
+                .p(px(10.0))
+                .border_t_1()
+                .border_color(rgb(BORDER))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("login-side")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.open_login(window, cx)
+                        }))
+                        .h(px(30.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .bg(rgb(PURPLE))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::BOLD)
+                        .hover(|style| style.bg(rgb(0xa970ff)))
+                        .child("Log in with Twitch"),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.0))
+                        .text_color(rgb(DIM))
+                        .child("Follows need a Twitch login."),
+                )
+        };
+
+        let sidebar_toggle = div()
+            .id("sidebar-toggle")
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_sidebar(cx)))
+            .flex_none()
+            .w(px(22.0))
+            .h(px(22.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .text_size(px(11.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(MUTED))
+            .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+            .child(if collapsed { ">" } else { "<" });
+
+        let sidebar_header = if collapsed {
+            div()
+                .p(px(6.0))
+                .flex()
+                .justify_center()
+                .child(sidebar_toggle)
+        } else {
+            let mut header =
+                div()
+                    .px(px(12.0))
+                    .py(px(12.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(MUTED))
+                            .child("FOLLOWED CHANNELS"),
+                    )
+                    .child(div().text_size(px(9.0)).text_color(rgb(DIM)).child(
+                        SharedString::from(if live_count > 0 {
+                            format!("{live_count} live")
+                        } else {
+                            String::new()
+                        }),
+                    ));
+            if self.auth.is_some() {
+                header = header.child(sidebar_toggle);
+            }
+            header
+        };
+
+        let sidebar = div()
+            .w(px(sidebar_width))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(sidebar_header)
+            .child(
+                sidebar_list
+                    .id("followed-list")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll(),
+            )
+            .child(sidebar_footer);
+
+        let placeholder_title = if !watching {
+            "Nothing playing".to_string()
+        } else if paused {
+            format!("{channel_label} is paused")
+        } else {
+            channel_label.clone()
+        };
+        let placeholder_sub = if !watching {
+            if saved_channel.is_empty() {
+                "Search for a Twitch channel above.".to_string()
+            } else {
+                format!("Press Watch to start {saved_channel}.")
+            }
+        } else if paused {
+            "Press Play below to resume.".to_string()
+        } else if self.video_ready {
+            "Playing.".to_string()
+        } else {
+            "Starting playback...".to_string()
+        };
+
+        let video_surface = div()
+            .id("video-surface")
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .bg(rgb(0x000000))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pause(cx)))
+            .child(
+                div()
+                    .text_size(px(20.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(TEXT))
+                    .child(placeholder_title),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(rgb(MUTED))
+                    .child(placeholder_sub),
+            );
+        let player_bar = if self.mpv.is_some() {
+            Some(self.render_player_bar(window, cx))
+        } else {
+            None
+        };
+        let video_area = div()
+            .id("video-area")
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .bg(rgb(0x000000))
+            .child(video_surface)
+            .children(player_bar);
+
+        let mut title_row = div()
+            .min_w(px(0.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::BOLD)
+                    .truncate()
+                    .child(channel_label.clone()),
+            );
+        if live {
+            title_row = title_row.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(RED))
+                    .text_size(px(9.0))
+                    .font_weight(FontWeight::BOLD)
+                    .child("LIVE"),
+            );
+        }
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.in_break)
+        {
+            title_row = title_row.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(RAISED))
+                    .text_size(px(9.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(MUTED))
+                    .child("AD BREAK"),
+            );
+        }
+
+        let vods_toggle = player_button("VODs")
+            .id("toggle-vods")
+            .bg(if self.vods_open {
+                rgb(PURPLE)
+            } else {
+                rgb(RAISED)
+            })
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_vods(cx)));
+        let chat_toggle = player_button(if self.chat_collapsed {
+            "Show chat"
+        } else {
+            "Hide chat"
+        })
+        .id("toggle-chat")
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_chat(cx)));
+        let mut nav = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(vods_toggle);
+        if !self.vods_open && self.current_vod.is_none() {
+            nav = nav.child(chat_toggle);
+        }
+
+        let mut video_info = div()
+            .h(px(VIDEO_INFO_HEIGHT))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(14.0))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(title_row)
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(status_color)
+                            .truncate()
+                            .child(self.status.clone()),
+                    ),
+            );
+        if !self.video_fills_window() {
+            video_info = video_info.child(nav);
+        }
+
+        let profile = self.channel_profile.as_ref();
+        let display_name = profile
+            .map(|profile| profile.display_name.clone())
+            .or_else(|| {
+                self.stream_info
+                    .as_ref()
+                    .and_then(|info| info.display_name.clone())
+            })
+            .unwrap_or_else(|| channel_label.clone());
+        let channel_avatar = profile
+            .map(|profile| profile.avatar_url.clone())
+            .unwrap_or_default();
+        let channel_image = self.images.get(&avatar_key(&channel_avatar)).cloned();
+        let partner = profile.is_some_and(ChannelProfile::is_partner);
+        let joined = profile.and_then(|profile| short_date(&profile.created_at));
+        let channel_title = current_vod.map(|vod| vod.title.clone()).or_else(|| {
+            self.stream_info
+                .as_ref()
+                .and_then(|info| info.title.clone())
+        });
+        let channel_game = current_vod
+            .and_then(|vod| vod.game.clone())
+            .or_else(|| self.stream_info.as_ref().and_then(|info| info.game.clone()));
+        let tags: Vec<String> = profile
+            .map(|profile| profile.tags.clone())
+            .unwrap_or_default();
+        let viewer_count = if let Some(vod) = current_vod {
+            format_duration(vod.length_seconds)
+        } else {
+            self.stream_info
+                .as_ref()
+                .and_then(|info| info.viewers)
+                .map(format_viewers)
+                .unwrap_or_else(|| "-".to_string())
+        };
+        let viewer_caption = if current_vod.is_some() {
+            "VOD"
+        } else {
+            "viewers"
+        };
+
+        let channel_bar = div()
+            .h(px(CHANNEL_BAR_HEIGHT))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .px(px(16.0))
+            .bg(rgb(PANEL))
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .child(round_avatar(channel_image, initial(&display_name), 44.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
                             .flex()
                             .items_center()
-                            .h(px(36.0))
-                            .px(px(16.0))
-                            .text_size(px(14.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(0x9147ff))
-                            .hover(|style| style.bg(rgb(0xa970ff)))
-                            .child("Save"),
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .truncate()
+                                    .child(SharedString::from(display_name)),
+                            )
+                            .child(if partner {
+                                pill("PARTNER", PURPLE)
+                            } else {
+                                div()
+                            })
+                            .child(if live { pill("LIVE", RED) } else { div() }),
+                    )
+                    .child(if let Some(title) = channel_title {
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(TEXT))
+                            .truncate()
+                            .child(SharedString::from(title))
+                    } else {
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(MUTED))
+                            .child("Not streaming right now.")
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(if let Some(game) = channel_game.as_ref() {
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(MUTED))
+                                    .child(SharedString::from(game.clone()))
+                            } else {
+                                div()
+                            })
+                            .child(if let Some(joined) = joined.as_ref() {
+                                div()
+                                    .text_size(px(9.0))
+                                    .text_color(rgb(DIM))
+                                    .child(SharedString::from(format!("Joined {joined}")))
+                            } else {
+                                div()
+                            }),
                     ),
             )
-            .child(div().flex_1().bg(rgb(0x000000)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child(SharedString::from(viewer_count)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(rgb(MUTED))
+                            .child(viewer_caption),
+                    ),
+            );
+
+        let mut tag_row = div()
+            .h(px(TAGS_HEIGHT))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(16.0))
+            .bg(rgb(PANEL))
+            .border_t_1()
+            .border_color(rgb(BORDER));
+        if let Some(game) = channel_game.as_ref() {
+            tag_row = tag_row.child(tag_pill(game.clone()));
+        }
+        for tag in tags.iter().take(8) {
+            tag_row = tag_row.child(tag_pill(tag.clone()));
+        }
+
+        let mut chat_header = div()
+            .h(px(40.0))
+            .px(px(12.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .border_1()
+            .border_color(rgb(BORDER))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .h(px(STATUS_BAR_HEIGHT))
-                    .px(px(16.0))
-                    .bg(rgb(0x18181b))
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Chat"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(rgb(CHAT_ACCENT))
+                            .child(self.chat_status.clone()),
+                    ),
+            );
+
+        let quality_button = div()
+            .id("quality-toggle")
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.quality_open = !this.quality_open;
+                if this.quality_open {
+                    this.stats_open = false;
+                }
+                cx.notify();
+            }))
+            .px(px(6.0))
+            .py(px(3.0))
+            .rounded(px(3.0))
+            .bg(if self.quality_open {
+                rgb(PURPLE)
+            } else {
+                rgb(RAISED)
+            })
+            .text_size(px(10.0))
+            .text_color(rgb(TEXT))
+            .child("Quality");
+
+        let stats_button = div()
+            .id("stats-toggle")
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.stats_open = !this.stats_open;
+                if this.stats_open {
+                    this.quality_open = false;
+                }
+                cx.notify();
+            }))
+            .px(px(6.0))
+            .py(px(3.0))
+            .rounded(px(3.0))
+            .bg(if self.stats_open {
+                rgb(PURPLE)
+            } else {
+                rgb(RAISED)
+            })
+            .text_size(px(10.0))
+            .text_color(rgb(TEXT))
+            .child("Stats");
+
+        chat_header = chat_header.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(quality_button)
+                .child(stats_button),
+        );
+
+        let variants: Vec<Variant> = self
+            .session
+            .as_ref()
+            .map(|session| session.master.variants.clone())
+            .unwrap_or_default();
+        let selected = self
+            .session
+            .as_ref()
+            .map(|session| session.selected.clone())
+            .unwrap_or_default();
+
+        let mut quality_panel = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .px(px(8.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(rgb(BORDER));
+
+        if variants.is_empty() {
+            quality_panel = quality_panel.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(MUTED))
+                    .child("Resolve a channel to see its renditions."),
+            );
+        } else {
+            for variant in variants {
+                let is_selected = variant.id == selected;
+                let variant_id = variant.id.clone();
+                let label = variant_label(&variant);
+                quality_panel = quality_panel.child(
+                    div()
+                        .id(SharedString::from(format!("quality-{}", variant.id)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.select_quality(variant_id.clone(), cx)
+                        }))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(6.0))
+                        .py(px(5.0))
+                        .rounded(px(3.0))
+                        .bg(if is_selected { rgb(RAISED) } else { rgb(PANEL) })
+                        .text_size(px(11.0))
+                        .text_color(if is_selected { rgb(TEXT) } else { rgb(MUTED) })
+                        .hover(|style| style.bg(rgb(0x26262c)))
+                        .child(label)
+                        .child(if is_selected { "selected" } else { "" }),
+                );
+            }
+        }
+
+        let hardware_decode = self.settings.hardware_decode;
+        quality_panel = quality_panel.child(
+            div()
+                .id("toggle-hardware-decode")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.settings.hardware_decode = !this.settings.hardware_decode;
+                    this.persist_settings("hardware decode");
+                    if let Some(mpv) = this.mpv.as_mut()
+                        && let Err(err) = mpv.set_hardware_decode(this.settings.hardware_decode)
+                    {
+                        tracing::warn!(error = %err, "could not change hardware decoding");
+                    }
+                    cx.notify();
+                }))
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(6.0))
+                .py(px(5.0))
+                .rounded(px(3.0))
+                .bg(rgb(PANEL))
+                .text_size(px(11.0))
+                .text_color(rgb(MUTED))
+                .hover(|style| style.bg(rgb(0x26262c)))
+                .child("Hardware decode")
+                .child(if hardware_decode { "on" } else { "off" }),
+        );
+
+        let stats_panel = {
+            let resolution = match (stats.width, stats.height) {
+                (Some(width), Some(height)) => format!("{width}x{height}"),
+                _ => "-".to_string(),
+            };
+            let fps = stats
+                .fps
+                .map(|fps| format!("{fps:.2} fps"))
+                .unwrap_or_else(|| "-".to_string());
+            let codec = stats.video_codec.clone().unwrap_or_else(|| "-".to_string());
+            let audio = stats.audio_codec.clone().unwrap_or_else(|| "-".to_string());
+            let bitrate = stats
+                .video_bitrate_kbps
+                .map(|kbps| format!("{kbps:.0} kbps"))
+                .unwrap_or_else(|| "-".to_string());
+            let buffer = stats
+                .cache_duration
+                .map(|seconds| format!("{seconds:.1} s"))
+                .unwrap_or_else(|| "-".to_string());
+            let dropped =
+                stats.dropped_frames.unwrap_or(0) + stats.decoder_dropped_frames.unwrap_or(0);
+            let hwdec = stats
+                .hwdec
+                .clone()
+                .filter(|value| value != "no")
+                .unwrap_or_else(|| "software".to_string());
+            let quality = if selected.is_empty() {
+                "-".to_string()
+            } else {
+                selected.clone()
+            };
+
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .border_b_1()
+                .border_color(rgb(BORDER))
+                .text_size(px(10.0))
+                .child(stat_row("Resolution", resolution))
+                .child(stat_row("FPS", fps))
+                .child(stat_row("Quality", quality))
+                .child(stat_row("Video", codec))
+                .child(stat_row("Audio", audio))
+                .child(stat_row("Bitrate", bitrate))
+                .child(stat_row("Buffer", buffer))
+                .child(stat_row("Dropped", dropped.to_string()))
+                .child(stat_row("Decode", hwdec))
+        };
+
+        let mut rendered_messages = Vec::new();
+        let start = self.chat_messages.len().saturating_sub(CHAT_RENDER_LIMIT);
+        let first_sequence = self
+            .chat_sequence
+            .saturating_sub(self.chat_messages.len() as u64);
+        for (index, message) in self.chat_messages.iter().skip(start).enumerate() {
+            let mut row = div()
+                .flex()
+                .flex_none()
+                .flex_wrap()
+                .items_center()
+                .gap(px(2.0))
+                .px(px(8.0))
+                .py(px(2.0))
+                .w(px(CHAT_WIDTH - 18.0))
+                .text_size(px(12.0))
+                .line_height(px(17.0));
+            if (first_sequence + (start + index) as u64) % 2 == 1 {
+                row = row.bg(rgb(CHAT_ALT));
+            }
+
+            for badge in &message.author.badges {
+                if let Some(label) = badge_label(&badge.name) {
+                    row = row.child(
+                        div()
+                            .px(px(3.0))
+                            .py(px(1.0))
+                            .rounded(px(2.0))
+                            .bg(rgb(RAISED))
+                            .text_size(px(8.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(MUTED))
+                            .child(label),
+                    );
+                }
+            }
+
+            let color = message
+                .author
+                .color
+                .as_deref()
+                .map(readable_name_color)
+                .unwrap_or(TEXT);
+            row = row.child(
+                div()
+                    .text_color(rgb(color))
+                    .font_weight(FontWeight::BOLD)
+                    .child(SharedString::from(format!("{}:", message.author.name))),
+            );
+
+            let mut previous_emote = false;
+            for fragment in resolve(
+                &message.text,
+                &message.emotes,
+                &self.seven_tv_channel,
+                &self.seven_tv_global,
+            ) {
+                match fragment {
+                    Fragment::Text(text) => {
+                        previous_emote = false;
+                        row = row.child(
+                            div()
+                                .flex_shrink()
+                                .min_w(px(0.0))
+                                .text_color(rgb(TEXT))
+                                .child(SharedString::from(text)),
+                        );
+                    }
+                    Fragment::Emote(emote) => {
+                        let zero_width_offset = if emote.zero_width && previous_emote {
+                            -22.0
+                        } else {
+                            0.0
+                        };
+                        previous_emote = true;
+
+                        if let Some(image) =
+                            self.images.get(&format!("emote:{}", emote.id)).cloned()
+                        {
+                            let width = (26.0 * emote.width as f32 / emote.height.max(1) as f32)
+                                .clamp(12.0, 96.0);
+                            row = row.child(
+                                img(ImageSource::Render(image))
+                                    .ml(px(zero_width_offset))
+                                    .w(px(width))
+                                    .h(px(26.0))
+                                    .object_fit(ObjectFit::Contain),
+                            );
+                        } else {
+                            row = row.child(
+                                div()
+                                    .ml(px(zero_width_offset))
+                                    .text_color(rgb(PURPLE))
+                                    .child(SharedString::from(emote.name)),
+                            );
+                        }
+                    }
+                }
+            }
+
+            rendered_messages.push(row);
+        }
+
+        let chat_list = if rendered_messages.is_empty() {
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .px(px(20.0))
+                .child(div().text_size(px(12.0)).text_color(rgb(MUTED)).child(
+                    if self.chat.is_some() {
+                        "Waiting for chat messages..."
+                    } else {
+                        "Chat is not connected."
+                    },
+                ))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(DIM))
+                        .child("Read-only anonymous chat."),
+                )
+        } else {
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex()
+                .flex_col()
+                .justify_end()
+                .overflow_hidden()
+                .gap(px(1.0))
+                .children(rendered_messages)
+        };
+
+        let mut chat_body = div()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+        if self.quality_open {
+            chat_body = chat_body.child(quality_panel);
+        }
+        if self.stats_open {
+            chat_body = chat_body.child(stats_panel);
+        }
+        chat_body = chat_body.child(chat_list).child(
+            div().px(px(12.0)).pb(px(12.0)).pt(px(6.0)).child(
+                div()
+                    .h(px(30.0))
+                    .flex()
+                    .items_center()
+                    .px(px(10.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_size(px(10.0))
+                    .text_color(rgb(DIM))
+                    .child(if self.auth.is_some() {
+                        "Sending chat is not available yet"
+                    } else {
+                        "Chat is read-only. Sending is not available yet."
+                    }),
+            ),
+        );
+
+        let chat = div()
+            .w(px(CHAT_WIDTH))
+            .min_h(px(0.0))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(chat_header)
+            .child(chat_body);
+
+        let right_panel = if self.vods_open {
+            Some(self.render_vods(cx))
+        } else if !self.chat_collapsed && self.current_vod.is_none() {
+            Some(chat)
+        } else {
+            None
+        };
+
+        let content = if self.video_fills_window() {
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(video_area)
+                .children(if self.controls_visible {
+                    vec![video_info]
+                } else {
+                    Vec::new()
+                })
+        } else {
+            let mut content = div()
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .flex()
+                .flex_row()
+                .child(sidebar)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(video_area)
+                        .child(video_info)
+                        .child(channel_bar)
+                        .child(tag_row),
+                );
+            content = content.children(right_panel);
+            content
+        };
+
+        let login_modal = self.login_open.then(|| {
+            let pairing = self.login_method == LoginMethod::Pairing;
+            let has_client_id = !self.settings.twitch_client_id.trim().is_empty();
+            // The field is the only keyboard target while the modal is open,
+            // so it always reads as focused; errors turn it red.
+            let field_border = if self.login_error { RED } else { PURPLE };
+
+            let pairing_tab = div()
+                .id("pairing-tab")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.set_login_method(LoginMethod::Pairing, cx)
+                }))
+                .h(px(28.0))
+                .px(px(12.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .text_size(px(11.0))
+                .child("Pairing code");
+            let pairing_tab = if pairing {
+                pairing_tab.bg(rgb(RAISED)).text_color(rgb(TEXT))
+            } else {
+                pairing_tab
+                    .text_color(rgb(MUTED))
+                    .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+            };
+
+            let token_tab = div()
+                .id("token-tab")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.set_login_method(LoginMethod::Token, cx)
+                }))
+                .h(px(28.0))
+                .px(px(12.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .text_size(px(11.0))
+                .child("Session token");
+            let token_tab = if pairing {
+                token_tab
+                    .text_color(rgb(MUTED))
+                    .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+            } else {
+                token_tab.bg(rgb(RAISED)).text_color(rgb(TEXT))
+            };
+
+            // Each branch builds in its own closure so the debug build does
+            // not reserve one frame for every temporary in the modal. One
+            // frame overflowed the main thread stack.
+            #[expect(
+                clippy::redundant_closure_call,
+                reason = "each modal branch needs its own stack frame"
+            )]
+            let body = if !pairing {
+                (|| {
+                let count = self.token_input.chars().count();
+                let masked = "\u{2022}".repeat(count.min(48));
+
+                let mut login_button = div()
+                    .id("submit-login")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.submit_login(window, cx)
+                    }))
+                    .h(px(34.0))
+                    .px(px(18.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
                     .text_size(px(12.0))
-                    .text_color(status_color)
-                    .child(self.status.clone()),
-            )
+                    .font_weight(FontWeight::BOLD)
+                    .child(if self.login_busy { "Checking..." } else { "Log in" });
+                login_button = if self.login_busy {
+                    login_button.bg(rgb(RAISED)).text_color(rgb(MUTED))
+                } else {
+                    login_button
+                        .bg(rgb(PURPLE))
+                        .text_color(rgb(TEXT))
+                        .hover(|style| style.bg(rgb(0xa970ff)))
+                };
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(MUTED))
+                            .child("Use the token from a signed-in Twitch session. It is encrypted on this PC and only sent to Twitch. This path depends on the token already carrying user:read:follows."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .text_size(px(11.0))
+                            .text_color(rgb(TEXT))
+                            .child("1. Open twitch.tv and sign in.")
+                            .child("2. Press F12, open Application, then Cookies for https://www.twitch.tv.")
+                            .child("3. Copy the auth-token value and paste it below."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("open-twitch")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        if !win32::open_url("https://www.twitch.tv") {
+                                            this.login_error = true;
+                                            this.login_status =
+                                                SharedString::from("Could not open the browser.");
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .h(px(30.0))
+                                    .px(px(10.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(RAISED))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(MUTED))
+                                    .hover(|style| style.bg(rgb(0x26262c)).text_color(rgb(TEXT)))
+                                    .child("Open twitch.tv"),
+                            )
+                            .child(
+                                div()
+                                    .id("paste-login")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.paste_login(cx)
+                                    }))
+                                    .h(px(30.0))
+                                    .px(px(10.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(RAISED))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(MUTED))
+                                    .hover(|style| style.bg(rgb(0x26262c)).text_color(rgb(TEXT)))
+                                    .child("Paste from clipboard"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(DIM))
+                                    .child("AUTH TOKEN"),
+                            )
+                            .child(
+                                div()
+                                    .h(px(38.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .px(px(10.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(BG))
+                                    .border_1()
+                                    .border_color(rgb(field_border))
+                                    .text_size(px(12.0))
+                                    .child(if count == 0 {
+                                        div()
+                                            .text_color(rgb(DIM))
+                                            .child("Paste with Ctrl+V, or type the token")
+                                    } else {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(2.0))
+                                            .text_color(rgb(TEXT))
+                                            .child(SharedString::from(masked))
+                                            .child(
+                                                div()
+                                                    .w(px(1.0))
+                                                    .h(px(16.0))
+                                                    .bg(rgb(if self.login_error { RED } else { PURPLE })),
+                                            )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(9.0))
+                                            .text_color(rgb(DIM))
+                                            .child(SharedString::from(format!(
+                                                "{count} / {TOKEN_MAX_LEN}"
+                                            ))),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(login_button)
+                            .child(
+                                div()
+                                    .id("use-pairing")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.set_login_method(LoginMethod::Pairing, cx)
+                                    }))
+                                    .h(px(34.0))
+                                    .px(px(8.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(MUTED))
+                                    .hover(|style| style.text_color(rgb(TEXT)))
+                                    .child("Use a pairing code instead"),
+                            ),
+                    )
+                })()
+            } else if !has_client_id {
+                (|| {
+                let client_id_count = self.client_id_input.chars().count();
+
+                let save_button = div()
+                    .id("save-client-id")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.save_client_id(cx)
+                    }))
+                    .h(px(34.0))
+                    .px(px(16.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::BOLD)
+                    .bg(rgb(PURPLE))
+                    .text_color(rgb(TEXT))
+                    .hover(|style| style.bg(rgb(0xa970ff)))
+                    .child("Save and get code");
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(MUTED))
+                            .child("One-time setup. Twitch needs an app id to show a pairing code. The id is public and the app never sees your password."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .text_size(px(11.0))
+                            .text_color(rgb(TEXT))
+                            .child("1. Open the Twitch app console and create an app.")
+                            .child("2. Pick Public as the client type, Application Integration as the category, and http://localhost as the redirect URL.")
+                            .child("3. Paste its Client ID below."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("open-app-console")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        if !win32::open_url("https://dev.twitch.tv/console/apps") {
+                                            this.login_error = true;
+                                            this.login_status =
+                                                SharedString::from("Could not open the browser.");
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .h(px(30.0))
+                                    .px(px(10.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(RAISED))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(MUTED))
+                                    .hover(|style| style.bg(rgb(0x26262c)).text_color(rgb(TEXT)))
+                                    .child("Open app console"),
+                            )
+                            .child(
+                                div()
+                                    .id("paste-client-id")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.paste_login(cx)
+                                    }))
+                                    .h(px(30.0))
+                                    .px(px(10.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(RAISED))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(MUTED))
+                                    .hover(|style| style.bg(rgb(0x26262c)).text_color(rgb(TEXT)))
+                                    .child("Paste client id"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(DIM))
+                                    .child("CLIENT ID"),
+                            )
+                            .child(
+                                div()
+                                    .h(px(38.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .px(px(10.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(BG))
+                                    .border_1()
+                                    .border_color(rgb(field_border))
+                                    .text_size(px(12.0))
+                                    .child(if client_id_count == 0 {
+                                        div()
+                                            .text_color(rgb(DIM))
+                                            .child("Paste the app client id")
+                                    } else {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(2.0))
+                                            .text_color(rgb(TEXT))
+                                            .child(SharedString::from(self.client_id_input.clone()))
+                                            .child(
+                                                div()
+                                                    .w(px(1.0))
+                                                    .h(px(16.0))
+                                                    .bg(rgb(if self.login_error { RED } else { PURPLE })),
+                                            )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(9.0))
+                                            .text_color(rgb(DIM))
+                                            .child(SharedString::from(format!(
+                                                "{client_id_count} / {CLIENT_ID_MAX_LEN}"
+                                            ))),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(save_button)
+                            .child(
+                                div()
+                                    .id("setup-use-token")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.set_login_method(LoginMethod::Token, cx)
+                                    }))
+                                    .h(px(34.0))
+                                    .px(px(8.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(MUTED))
+                                    .hover(|style| style.text_color(rgb(TEXT)))
+                                    .child("Use a session token instead"),
+                            ),
+                    )
+                })()
+            } else if let Some(device) = self.device_login.as_ref() {
+                (|| {
+                let activate_url = device.verification_uri.clone();
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(DIM))
+                                    .child("ENTER THIS CODE AT TWITCH.TV/ACTIVATE"),
+                            )
+                            .child(
+                                div()
+                                    .h(px(64.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(6.0))
+                                    .bg(rgb(BG))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .text_size(px(28.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(TEXT))
+                                    .child(SharedString::from(device.user_code.clone())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("copy-code")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        let Some(code) =
+                                            this.device_login.as_ref().map(|device| device.user_code.clone())
+                                        else {
+                                            return;
+                                        };
+                                        cx.write_to_clipboard(ClipboardItem::new_string(code));
+                                        this.login_error = false;
+                                        this.login_status = SharedString::from(
+                                            "Code copied. Enter it at twitch.tv/activate.",
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(PURPLE))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(TEXT))
+                                    .hover(|style| style.bg(rgb(0xa970ff)))
+                                    .child("Copy code"),
+                            )
+                            .child(
+                                div()
+                                    .id("open-activate")
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        if !win32::open_url(&activate_url) {
+                                            this.login_error = true;
+                                            this.login_status =
+                                                SharedString::from("Could not open the browser.");
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(RAISED))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(MUTED))
+                                    .hover(|style| style.bg(rgb(0x26262c)).text_color(rgb(TEXT)))
+                                    .child("Open twitch.tv/activate"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(MUTED))
+                            .child(SharedString::from(format!(
+                                "This code expires in {} minutes. Approving it grants the user:read:follows scope.",
+                                device.expires_in.div_ceil(60)
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("new-code")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.start_device_login(cx)
+                                    }))
+                                    .h(px(30.0))
+                                    .px(px(10.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(RAISED))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(MUTED))
+                                    .hover(|style| style.bg(rgb(0x26262c)).text_color(rgb(TEXT)))
+                                    .child("Get a new code"),
+                            )
+                            .child(
+                                div()
+                                    .id("change-client-id")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.change_client_id(cx)
+                                    }))
+                                    .h(px(30.0))
+                                    .px(px(8.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(DIM))
+                                    .hover(|style| style.text_color(rgb(TEXT)))
+                                    .child("Change client id"),
+                            ),
+                    )
+                })()
+            } else {
+                (|| {
+                let mut get_code = div()
+                    .id("get-pairing-code")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.start_device_login(cx)
+                    }))
+                    .h(px(34.0))
+                    .px(px(16.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::BOLD)
+                    .child(if self.login_busy {
+                        "Requesting..."
+                    } else {
+                        "Get a pairing code"
+                    });
+                get_code = if self.login_busy {
+                    get_code.bg(rgb(RAISED)).text_color(rgb(MUTED))
+                } else {
+                    get_code
+                        .bg(rgb(PURPLE))
+                        .text_color(rgb(TEXT))
+                        .hover(|style| style.bg(rgb(0xa970ff)))
+                };
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(MUTED))
+                            .child("Twitch shows a short code. Approve it at twitch.tv/activate on a phone or browser; your password never enters Spectate."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(get_code)
+                            .child(
+                                div()
+                                    .id("idle-use-token")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.set_login_method(LoginMethod::Token, cx)
+                                    }))
+                                    .h(px(34.0))
+                                    .px(px(8.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(MUTED))
+                                    .hover(|style| style.text_color(rgb(TEXT)))
+                                    .child("Use a session token instead"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(DIM))
+                                    .child(SharedString::from(format!(
+                                        "App client id: {}",
+                                        self.settings.twitch_client_id
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .id("idle-change-client-id")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.change_client_id(cx)
+                                    }))
+                                    .px(px(4.0))
+                                    .py(px(3.0))
+                                    .rounded(px(3.0))
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(DIM))
+                                    .hover(|style| style.text_color(rgb(TEXT)))
+                                    .child("Change"),
+                            ),
+                    )
+                })()
+            };
+
+            let card = div()
+                .w(px(480.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .p(px(24.0))
+                .rounded(px(8.0))
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(20.0))
+                                .font_weight(FontWeight::BOLD)
+                                .child("Log in with Twitch"),
+                        )
+                        .child(
+                            div()
+                                .id("close-login")
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.close_login(window, cx)
+                                }))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(3.0))
+                                .text_size(px(10.0))
+                                .text_color(rgb(MUTED))
+                                .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                                .child("Esc"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .p(px(3.0))
+                        .rounded(px(5.0))
+                        .bg(rgb(BG))
+                        .child(pairing_tab)
+                        .child(token_tab),
+                )
+                .child(body)
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(if self.login_error { 0xff7a7a } else { MUTED }))
+                        .child(self.login_status.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(rgb(DIM))
+                                .child("Esc closes this panel."),
+                        )
+                        .child(
+                            div()
+                                .id("cancel-login")
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.close_login(window, cx)
+                                }))
+                                .h(px(30.0))
+                                .px(px(12.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .bg(rgb(RAISED))
+                                .text_size(px(11.0))
+                                .text_color(rgb(MUTED))
+                                .hover(|style| style.bg(rgb(0x26262c)).text_color(rgb(TEXT)))
+                                .child("Cancel"),
+                        ),
+                );
+
+            div()
+                .id("login-backdrop")
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(BG))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _: &MouseDownEvent, _, _| {}),
+                )
+                .on_click(cx.listener(|_, _: &ClickEvent, _, _| {}))
+                .child(card)
+        });
+
+        let mut root = div()
+            .id("app-root")
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .track_focus(&self.screen_focus)
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::end_titlebar_drag))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_titlebar_drag))
+            .on_key_down(cx.listener(Self::on_global_key));
+
+        if !self.video_fills_window() {
+            root = root.child(top_bar);
+        }
+
+        root = root.child(content);
+        if !self.video_fills_window()
+            && let Some(card) = self.render_follow_card()
+        {
+            root = root.child(card);
+        }
+        if let Some(modal) = login_modal {
+            root = root.child(modal);
+        }
+
+        root
     }
+}
+
+fn stat_row(label: &'static str, value: String) -> impl IntoElement {
+    div()
+        .flex()
+        .justify_between()
+        .gap(px(8.0))
+        .child(div().text_color(rgb(MUTED)).child(label))
+        .child(
+            div()
+                .text_color(rgb(TEXT))
+                .truncate()
+                .child(SharedString::from(value)),
+        )
+}
+
+fn initial(name: &str) -> SharedString {
+    SharedString::from(
+        name.chars()
+            .next()
+            .map(|ch| ch.to_ascii_uppercase())
+            .unwrap_or('?')
+            .to_string(),
+    )
+}
+
+fn round_avatar(image: Option<Arc<RenderImage>>, initial: SharedString, size: f32) -> Div {
+    // The purple fill is only a placeholder for a missing image. A loaded
+    // avatar keeps its own alpha so transparent art shows the panel behind it.
+    let avatar = div()
+        .flex_none()
+        .w(px(size))
+        .h(px(size))
+        .rounded(px(size / 2.0))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(size * 0.42))
+        .font_weight(FontWeight::BOLD);
+
+    match image {
+        Some(image) => avatar.child(
+            img(ImageSource::Render(image))
+                .w(px(size))
+                .h(px(size))
+                .object_fit(ObjectFit::Cover),
+        ),
+        None => avatar.bg(rgb(PURPLE)).child(initial),
+    }
+}
+
+fn avatar_key(url: &str) -> String {
+    format!("avatar:{url}")
+}
+
+fn preview_url(url: &str) -> String {
+    url.replace("{width}", "320").replace("{height}", "180")
+}
+
+fn preview_key(url: &str) -> String {
+    format!("preview:{url}")
+}
+
+fn small_avatar_url(url: &str) -> String {
+    url.replace("-300x300", "-70x70")
+}
+
+fn short_date(created_at: &str) -> Option<String> {
+    let date = created_at.get(0..10)?;
+    (date.as_bytes().get(4) == Some(&b'-')).then(|| date.to_string())
+}
+
+fn resume_position(length_seconds: u64, saved: Option<f64>) -> Option<f64> {
+    let position = saved?;
+    if !position.is_finite() || position < 1.0 {
+        return None;
+    }
+
+    let duration = length_seconds as f64;
+    if duration > 0.0 && position >= duration - 10.0 {
+        return None;
+    }
+
+    Some(position.min((duration - 1.0).max(0.0)))
+}
+
+fn vod_from_history(entry: &VodHistoryEntry) -> Vod {
+    Vod {
+        id: entry.id.clone(),
+        title: entry.title.clone(),
+        length_seconds: entry.length_seconds,
+        published_at: entry.published_at.clone(),
+        thumbnail_url: entry.thumbnail_url.clone(),
+        game: entry.game.clone(),
+    }
+}
+
+/// Move a started VOD to the front, keeping one row per video and the list bounded.
+fn remember_vod(history: &mut Vec<VodHistoryEntry>, entry: VodHistoryEntry) {
+    history.retain(|existing| existing.id != entry.id);
+    history.insert(0, entry);
+    history.truncate(VOD_HISTORY_LIMIT);
+}
+
+/// End of the muted range the position falls inside. The tail guard keeps a
+/// seek that lands just past a range from being treated as a new entry.
+fn muted_end_after(segments: &[MutedSegment], position: f64) -> Option<f64> {
+    segments.iter().find_map(|segment| {
+        let end = segment.offset + segment.duration;
+        (position >= segment.offset && position < end - 0.25).then_some(end)
+    })
+}
+
+#[derive(Clone, Copy)]
+enum CaptionIcon {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+fn window_control(icon: CaptionIcon, danger: bool) -> Div {
+    div()
+        .flex_none()
+        .w(px(46.0))
+        .h(px(32.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .hover(move |style| style.bg(rgb(if danger { RED } else { RAISED })))
+        .child(caption_icon(icon))
+}
+
+/// Caption glyphs drawn as lines: the font characters for minimize, maximize,
+/// and close sit off centre and change shape between fonts.
+fn caption_icon(icon: CaptionIcon) -> impl IntoElement {
+    canvas(
+        |bounds, _, _| bounds,
+        move |bounds, _, window, _| {
+            if let Ok(path) = caption_path(icon, bounds.origin).build() {
+                window.paint_path(path, rgb(TEXT));
+            }
+        },
+    )
+    .w(px(12.0))
+    .h(px(12.0))
+}
+
+fn caption_path(icon: CaptionIcon, origin: Point<Pixels>) -> PathBuilder {
+    let at = |x: f32, y: f32| point(origin.x + px(x), origin.y + px(y));
+    match icon {
+        CaptionIcon::Minimize => {
+            let mut path = PathBuilder::stroke(px(1.0));
+            path.move_to(at(1.0, 6.5));
+            path.line_to(at(11.0, 6.5));
+            path
+        }
+        CaptionIcon::Maximize => {
+            let mut path = PathBuilder::stroke(px(1.0));
+            path.move_to(at(2.5, 2.5));
+            path.line_to(at(9.5, 2.5));
+            path.line_to(at(9.5, 9.5));
+            path.line_to(at(2.5, 9.5));
+            path.close();
+            path
+        }
+        CaptionIcon::Close => {
+            let mut path = PathBuilder::stroke(px(1.2));
+            path.move_to(at(2.5, 2.5));
+            path.line_to(at(9.5, 9.5));
+            path.move_to(at(9.5, 2.5));
+            path.line_to(at(2.5, 9.5));
+            path
+        }
+    }
+}
+
+fn player_button(label: impl Into<SharedString>) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(30.0))
+        .px(px(6.0))
+        .rounded(px(4.0))
+        .bg(rgb(RAISED))
+        .text_size(px(11.0))
+        .text_color(rgb(TEXT))
+        .hover(|style| style.bg(rgb(0x26262c)))
+        .child(label.into())
+}
+
+fn seek_fraction(pointer_x: f32, track_left: f32, track_width: f32) -> f32 {
+    if track_width <= 0.0 {
+        return 0.0;
+    }
+    ((pointer_x - track_left) / track_width).clamp(0.0, 1.0)
+}
+
+fn follow_card(channel: &FollowedChannel, preview: Option<Arc<RenderImage>>, width: f32) -> Div {
+    let image_height = width * 9.0 / 16.0;
+
+    let mut image_area = div()
+        .relative()
+        .w_full()
+        .h(px(image_height))
+        .bg(rgb(0x0b0b0d))
+        .flex()
+        .items_center()
+        .justify_center();
+    if let Some(image) = preview {
+        image_area = image_area
+            .child(
+                img(ImageSource::Render(image))
+                    .w_full()
+                    .h_full()
+                    .object_fit(ObjectFit::Cover),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(6.0))
+                    .left(px(6.0))
+                    .child(pill("LIVE", RED)),
+            );
+    } else {
+        image_area = image_area.child(
+            div()
+                .text_size(px(10.0))
+                .text_color(rgb(DIM))
+                .child("Loading preview..."),
+        );
+    }
+
+    let title = channel
+        .title
+        .clone()
+        .unwrap_or_else(|| channel.name.clone());
+    let game = channel
+        .game
+        .clone()
+        .unwrap_or_else(|| "No category".to_string());
+
+    div()
+        .w(px(width))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(PANEL))
+        .overflow_hidden()
+        .child(image_area)
+        .child(
+            div()
+                .p(px(8.0))
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(TEXT))
+                        .line_clamp(2)
+                        .child(SharedString::from(title)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(10.0))
+                                .text_color(rgb(MUTED))
+                                .child(SharedString::from(game)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(div().w(px(4.0)).h(px(4.0)).rounded(px(2.0)).bg(rgb(RED)))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(MUTED))
+                                        .child(SharedString::from(format_viewers(channel.viewers))),
+                                ),
+                        ),
+                ),
+        )
+}
+
+fn pill(label: &'static str, bg: u32) -> Div {
+    div()
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(px(2.0))
+        .bg(rgb(bg))
+        .text_size(px(8.0))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(TEXT))
+        .child(label)
+}
+
+fn tag_pill(label: String) -> Div {
+    div()
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(3.0))
+        .bg(rgb(RAISED))
+        .text_size(px(9.0))
+        .text_color(rgb(MUTED))
+        .child(SharedString::from(label))
+}
+
+fn format_duration(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let seconds = seconds % 60;
+
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+fn format_viewers(viewers: u64) -> String {
+    if viewers >= 1_000_000 {
+        format!("{:.1}M", viewers as f64 / 1_000_000.0)
+    } else if viewers >= 1_000 {
+        format!("{:.1}K", viewers as f64 / 1_000.0)
+    } else {
+        viewers.to_string()
+    }
+}
+
+fn variant_label(variant: &Variant) -> String {
+    if variant.id == "audio_only" {
+        return "Audio only".to_string();
+    }
+
+    let mut label = match variant.resolution {
+        Some((width, height)) => format!("{width}x{height}"),
+        None => variant.id.clone(),
+    };
+    if let Some(fps) = variant.frame_rate {
+        label.push_str(&format!(" / {fps:.0} fps"));
+    }
+    label.push_str(&format!(" / {} kbps", variant.bitrate_kbps));
+    label
+}
+
+fn badge_label(name: &str) -> Option<&'static str> {
+    match name {
+        "broadcaster" => Some("HOST"),
+        "moderator" => Some("MOD"),
+        "vip" => Some("VIP"),
+        "subscriber" => Some("SUB"),
+        "turbo" => Some("TURBO"),
+        "prime" => Some("PRIME"),
+        "staff" => Some("STAFF"),
+        "partner" => Some("PARTNER"),
+        _ => None,
+    }
+}
+
+fn color_value(color: &str) -> u32 {
+    color
+        .strip_prefix('#')
+        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        .unwrap_or(TEXT)
+}
+
+/// Twitch sends author colors for its own background. Lift dark ones toward
+/// white until they clear 4.5:1 against the chat stripe, keeping the hue.
+fn readable_name_color(color: &str) -> u32 {
+    let packed = color_value(color);
+    let background = luminance(CHAT_ALT);
+    let mut channels = unpack(packed);
+
+    if contrast(channels, background) >= 4.5 {
+        return packed;
+    }
+
+    for _ in 0..12 {
+        channels = (
+            blend_toward_white(channels.0),
+            blend_toward_white(channels.1),
+            blend_toward_white(channels.2),
+        );
+        if contrast(channels, background) >= 4.5 {
+            break;
+        }
+    }
+
+    pack(channels)
+}
+
+fn unpack(color: u32) -> (u8, u8, u8) {
+    (
+        ((color >> 16) & 0xff) as u8,
+        ((color >> 8) & 0xff) as u8,
+        (color & 0xff) as u8,
+    )
+}
+
+fn pack((r, g, b): (u8, u8, u8)) -> u32 {
+    (r as u32) << 16 | (g as u32) << 8 | b as u32
+}
+
+fn blend_toward_white(channel: u8) -> u8 {
+    (channel as f32 + (255.0 - channel as f32) * 0.12).round() as u8
+}
+
+fn contrast(color: (u8, u8, u8), background: f32) -> f32 {
+    let color = luminance(pack(color));
+    (color.max(background) + 0.05) / (color.min(background) + 0.05)
+}
+
+fn luminance(color: u32) -> f32 {
+    let (r, g, b) = unpack(color);
+    0.2126 * linear_channel(r) + 0.7152 * linear_channel(g) + 0.0722 * linear_channel(b)
+}
+
+fn linear_channel(channel: u8) -> f32 {
+    let channel = channel as f32 / 255.0;
+    if channel <= 0.04045 {
+        channel / 12.92
+    } else {
+        ((channel + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn decode_image(bytes: &[u8]) -> Result<Arc<RenderImage>, String> {
+    use image::AnimationDecoder;
+
+    let format = image::guess_format(bytes).map_err(|err| err.to_string())?;
+    let mut frames: smallvec::SmallVec<[image::Frame; 1]> = match format {
+        image::ImageFormat::Gif => image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
+            .map_err(|err| err.to_string())?
+            .into_frames()
+            .collect_frames()
+            .map_err(|err| err.to_string())?
+            .into_iter()
+            .collect(),
+        _ => {
+            let image = image::load_from_memory(bytes).map_err(|err| err.to_string())?;
+            let mut frames = smallvec::SmallVec::new();
+            frames.push(image::Frame::new(image.to_rgba8()));
+            frames
+        }
+    };
+    // GPUI's RenderImage is BGRA; the image crate decodes RGBA.
+    for frame in &mut frames {
+        for pixel in frame.buffer_mut().chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+    }
+    if frames.is_empty() {
+        return Err("image had no frames".to_string());
+    }
+
+    Ok(Arc::new(RenderImage::new(frames)))
 }
 
 fn mpv_path() -> PathBuf {
@@ -562,4 +6927,139 @@ fn mpv_path() -> PathBuf {
                 PathBuf::from("mpv.exe")
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    #[test]
+    fn decoded_images_are_bgra() {
+        let mut source = image::RgbaImage::new(2, 1);
+        source.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        source.put_pixel(1, 0, image::Rgba([0, 0, 255, 128]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(source)
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        let decoded = super::decode_image(&png).unwrap();
+        assert_eq!(
+            decoded.as_bytes(0).unwrap(),
+            &[0, 0, 255, 255, 255, 0, 0, 128]
+        );
+    }
+
+    #[test]
+    fn formats_vod_durations() {
+        assert_eq!(super::format_duration(0), "0:00");
+        assert_eq!(super::format_duration(65), "1:05");
+        assert_eq!(super::format_duration(19_911), "5:31:51");
+    }
+
+    #[test]
+    fn preview_urls_fill_the_helix_placeholders() {
+        assert_eq!(
+            super::preview_url("https://static-cdn.jtvnw.net/live_user_a-{width}x{height}.jpg"),
+            "https://static-cdn.jtvnw.net/live_user_a-320x180.jpg"
+        );
+    }
+
+    fn history_entry(id: &str) -> super::VodHistoryEntry {
+        super::VodHistoryEntry {
+            id: id.to_string(),
+            channel: "chan".to_string(),
+            title: "title".to_string(),
+            length_seconds: 60,
+            published_at: String::new(),
+            thumbnail_url: String::new(),
+            game: None,
+        }
+    }
+
+    #[test]
+    fn watch_history_is_newest_first_and_bounded() {
+        let mut history = vec![history_entry("a"), history_entry("b")];
+        super::remember_vod(&mut history, history_entry("a"));
+        assert_eq!(
+            history
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+
+        for index in 0..super::VOD_HISTORY_LIMIT + 5 {
+            super::remember_vod(&mut history, history_entry(&format!("v{index}")));
+        }
+        assert_eq!(history.len(), super::VOD_HISTORY_LIMIT);
+        assert_eq!(history[0].id, "v54");
+    }
+
+    #[test]
+    fn muted_ranges_report_the_end_to_skip_to() {
+        let segments = [
+            super::MutedSegment {
+                offset: 10.0,
+                duration: 5.0,
+            },
+            super::MutedSegment {
+                offset: 30.0,
+                duration: 10.0,
+            },
+        ];
+
+        assert_eq!(super::muted_end_after(&segments, 9.0), None);
+        assert_eq!(super::muted_end_after(&segments, 10.0), Some(15.0));
+        assert_eq!(super::muted_end_after(&segments, 14.6), Some(15.0));
+        assert_eq!(super::muted_end_after(&segments, 14.9), None);
+        assert_eq!(super::muted_end_after(&segments, 15.0), None);
+        assert_eq!(super::muted_end_after(&segments, 31.0), Some(40.0));
+    }
+
+    #[test]
+    fn resume_position_skips_the_start_and_the_end() {
+        assert_eq!(super::resume_position(1000, Some(500.0)), Some(500.0));
+        assert_eq!(super::resume_position(1000, Some(0.5)), None);
+        assert_eq!(super::resume_position(1000, Some(995.0)), None);
+        assert_eq!(super::resume_position(1000, Some(f64::NAN)), None);
+        assert_eq!(super::resume_position(0, Some(30.0)), Some(0.0));
+    }
+
+    #[test]
+    fn caption_icon_paths_tessellate() {
+        for icon in [
+            super::CaptionIcon::Minimize,
+            super::CaptionIcon::Maximize,
+            super::CaptionIcon::Close,
+        ] {
+            let path = super::caption_path(icon, gpui::point(gpui::px(0.0), gpui::px(0.0)));
+            assert!(path.build().is_ok());
+        }
+    }
+
+    #[test]
+    fn seek_fraction_clamps_to_the_track() {
+        let near = super::seek_fraction(110.0, 100.0, 200.0);
+        assert!((near - 0.05).abs() < 1e-6);
+        assert_eq!(super::seek_fraction(50.0, 100.0, 200.0), 0.0);
+        assert_eq!(super::seek_fraction(400.0, 100.0, 200.0), 1.0);
+    }
+
+    #[test]
+    fn dark_author_colors_are_lifted_for_contrast() {
+        let background = super::luminance(super::CHAT_ALT);
+        for color in ["#000000", "#00008b", "#191970", "#2b2b2b", "#8b0000"] {
+            let lifted = super::readable_name_color(color);
+            let ratio = super::contrast(super::unpack(lifted), background);
+            assert!(ratio >= 4.5, "{color} became {lifted:06x} at {ratio:.2}:1");
+        }
+    }
+
+    #[test]
+    fn readable_author_colors_are_left_alone() {
+        assert_eq!(super::readable_name_color("#ffffff"), 0xffffff);
+        assert_eq!(super::readable_name_color("#ffff00"), 0xffff00);
+        assert_eq!(super::readable_name_color("not-a-color"), super::TEXT);
+    }
 }

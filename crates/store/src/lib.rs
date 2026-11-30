@@ -1,6 +1,7 @@
 //! Settings persistence for Spectate.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::fs;
@@ -12,11 +13,92 @@ const MIN_WINDOW_WIDTH: f32 = 640.0;
 const MIN_WINDOW_HEIGHT: f32 = 480.0;
 const MAX_WINDOW_SIZE: f32 = 16_384.0;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+fn default_volume() -> f32 {
+    100.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub channel: String,
     pub window: Option<WindowSize>,
+    /// Twitch rendition id, such as `chunked` or `720p60`.
+    pub quality: Option<String>,
+    #[serde(default = "default_volume")]
+    pub volume: f32,
+    pub muted: bool,
+    /// Ask mpv for hardware decoding. Off selects software decode.
+    pub hardware_decode: bool,
+    /// The public client id of the viewer's Twitch app. Not a secret.
+    #[serde(default)]
+    pub twitch_client_id: String,
+    pub sidebar_collapsed: bool,
+    /// Saved playback positions for VODs, keyed by video id.
+    #[serde(default)]
+    pub vod_positions: HashMap<String, f64>,
+    /// VODs the viewer has started, newest first. The app caps the list.
+    #[serde(default)]
+    pub vod_history: Vec<VodHistoryEntry>,
+    /// Seek past Twitch's muted ranges while a VOD plays.
+    pub vod_skip_muted: bool,
+    /// Per-channel choices, keyed by the normalized channel login.
+    #[serde(default)]
+    pub channel_prefs: HashMap<String, ChannelPrefs>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChannelPrefs {
+    /// Twitch rendition id last chosen on this channel.
+    pub quality: Option<String>,
+    /// Last volume above zero, in mpv's 0..=130 range.
+    pub volume: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VodHistoryEntry {
+    pub id: String,
+    pub channel: String,
+    pub title: String,
+    pub length_seconds: u64,
+    pub published_at: String,
+    pub thumbnail_url: String,
+    pub game: Option<String>,
+}
+
+/// Normalized key for per-channel settings.
+pub fn channel_key(channel: &str) -> String {
+    channel.trim().trim_start_matches('#').to_ascii_lowercase()
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            channel: String::new(),
+            window: None,
+            quality: None,
+            volume: default_volume(),
+            muted: false,
+            hardware_decode: true,
+            twitch_client_id: String::new(),
+            sidebar_collapsed: false,
+            vod_positions: HashMap::new(),
+            vod_history: Vec::new(),
+            vod_skip_muted: false,
+            channel_prefs: HashMap::new(),
+        }
+    }
+}
+
+impl Settings {
+    /// mpv accepts 0..=130. A corrupt settings file must not silence playback.
+    pub fn sane_volume(&self) -> f32 {
+        if self.volume.is_finite() && (0.0..=130.0).contains(&self.volume) {
+            self.volume
+        } else {
+            default_volume()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -117,6 +199,30 @@ mod tests {
                 width: 1280.0,
                 height: 720.0,
             }),
+            quality: Some("720p60".to_string()),
+            volume: 35.0,
+            muted: true,
+            hardware_decode: false,
+            twitch_client_id: "abc123".to_string(),
+            sidebar_collapsed: true,
+            vod_positions: HashMap::from([("2943617316".to_string(), 1800.0)]),
+            vod_history: vec![VodHistoryEntry {
+                id: "2943617316".to_string(),
+                channel: "shroud".to_string(),
+                title: "Late night raid".to_string(),
+                length_seconds: 7200,
+                published_at: "2026-11-20T02:00:00Z".to_string(),
+                thumbnail_url: "https://example.test/thumb.jpg".to_string(),
+                game: Some("Escape from Tarkov".to_string()),
+            }],
+            vod_skip_muted: true,
+            channel_prefs: HashMap::from([(
+                "tarik".to_string(),
+                ChannelPrefs {
+                    quality: Some("720p60".to_string()),
+                    volume: Some(55.0),
+                },
+            )]),
         };
 
         save(&path, &settings).unwrap();
@@ -156,8 +262,36 @@ mod tests {
         let settings = load(&path).unwrap();
         assert_eq!(settings.channel, "somebody");
         assert_eq!(settings.window, None);
+        assert_eq!(settings.quality, None);
+        assert_eq!(settings.volume, 100.0);
+        assert!(!settings.muted);
+        assert!(settings.hardware_decode);
+        assert!(settings.twitch_client_id.is_empty());
+        assert!(!settings.sidebar_collapsed);
+        assert!(settings.vod_positions.is_empty());
+        assert!(settings.vod_history.is_empty());
+        assert!(!settings.vod_skip_muted);
+        assert!(settings.channel_prefs.is_empty());
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn channel_keys_are_normalized() {
+        assert_eq!(channel_key(" Tarik "), "tarik");
+        assert_eq!(channel_key("#TARIK"), "tarik");
+    }
+
+    #[test]
+    fn rejects_impossible_volumes() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.sane_volume(), 100.0);
+
+        settings.volume = -2.0;
+        assert_eq!(settings.sane_volume(), 100.0);
+
+        settings.volume = 130.0;
+        assert_eq!(settings.sane_volume(), 130.0);
     }
 
     #[test]

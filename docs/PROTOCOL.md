@@ -4,6 +4,8 @@ Observed from SummaDiaboli's Chrome fork (`main`, checked 2026-11-29) and CoolCm
 
 This is a description of what the clients do, not a supported API. Treat every endpoint as private and every field as optional.
 
+Spectate's v1 implementation covers steps 1 and 2, the master and media parsers, the two-list ad loop as a pair of reloads, the IRC reader, the 7TV set and image path, the anonymous stream metadata query, and the optional viewer identity path for followed channels. It does not run a local proxy or send anything.
+
 ## What Twitch serves
 
 Live video is HLS. There is no DASH endpoint in use.
@@ -31,9 +33,94 @@ The web client uses:
 
 The device ID is an opaque string, taken from the `unique_id` cookie when present and otherwise generated once (32 alphanumeric characters) and kept. The viewer token comes from the `twilight-user` cookie (`authToken` field). Neither is required for public playback.
 
+Spectate logs in with Twitch's device code grant, using the viewer's own public app client id. A pasted `auth-token` cookie value remains as a fallback. Neither path reads `twilight-user`, and neither needs the device ID for identity.
+
 `Client-Integrity` is a token minted by Twitch's KPSDK JavaScript. The Chrome fork fetches it by POSTing to `https://gql.twitch.tv/integrity` with the viewer token, the web build ID, a session ID, and the device ID, then stores the result in a `tw5~gqltoken` cookie. Calls that fail with `failed integrity check` clear the token, request a new one, and retry once (`src/player/twitch.js:129`).
 
 The playback token query does not send `Client-Integrity` (`src/player/twitch.js:387`, arguments `true, false, true`). That is the detail that makes a non-browser client practical today.
+
+## Spectate's viewer identity
+
+Playback never uses a token. Login only feeds the account row and the followed-channel sidebar.
+
+### Device code login
+
+The desktop client uses the device code grant, the only Twitch OAuth flow that fits a public app: no secret, no loopback redirect.
+
+```
+POST https://id.twitch.tv/oauth2/device
+Content-Type: application/x-www-form-urlencoded
+
+client_id=<app client id>&scopes=user%3Aread%3Afollows
+```
+
+The response carries `device_code`, `user_code`, `verification_uri` (`https://www.twitch.tv/activate`), `expires_in`, and `interval`. The app shows `user_code` and polls:
+
+```
+POST https://id.twitch.tv/oauth2/token
+Content-Type: application/x-www-form-urlencoded
+
+client_id=<app client id>&scopes=user%3Aread%3Afollows&device_code=<device_code>&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code
+```
+
+Until approval Twitch answers 400 with `{"status":400,"message":"authorization_pending"}`. `slow_down` means add five seconds to the poll interval. `expired_token` and `access_denied` end the flow. Success returns `access_token`, `refresh_token`, `expires_in`, `scope`, and `token_type`.
+
+The app asks for `user:read:follows` up front, so a pairing login always has the scope the follows endpoint needs. Pasting a website token is the fallback and may lack it.
+
+Refresh a public client without a secret:
+
+```
+POST https://id.twitch.tv/oauth2/token
+Content-Type: application/x-www-form-urlencoded
+
+client_id=<app client id>&refresh_token=<refresh_token>&grant_type=refresh_token
+```
+
+Refresh tokens are single use and expire after 30 days idle. Save the new pair on every refresh.
+
+The access token lasts about four hours. Validate it after login and when restoring a saved session; a 401 on validate is retried once through the refresh grant, and a failed refresh returns the app to pairing.
+
+### Validate
+
+Validate the access token first:
+
+```
+GET https://id.twitch.tv/oauth2/validate
+Authorization: OAuth <token>
+```
+
+The response carries `client_id`, `login`, `user_id`, `scopes`, and `expires_in`. Use the returned `client_id` as `Client-ID` on every Helix request. A 401 means the token is invalid or expired; the app maps it to one `Unauthorized` error and either refreshes the session or clears the saved login.
+
+Follows use Helix with the viewer token:
+
+```
+GET https://api.twitch.tv/helix/channels/followed?user_id={id}&first=100&after={cursor}
+GET https://api.twitch.tv/helix/users?id={id}&id={id}
+GET https://api.twitch.tv/helix/streams?user_id={id}&first=100
+Authorization: Bearer <token>
+Client-ID: <client_id from validate>
+```
+
+The follows endpoint needs the `user:read:follows` scope. Pairing requests it; a pasted token may not include it. The app stops after five pages of 100 and renders every fetched channel in a scrolling column. `/helix/users` supplies avatars and display names for followed broadcaster ids; the viewer's own account row uses the public GQL profile below, so login does not depend on a second Helix lookup. `/helix/streams` supplies live state, game, title, viewers, and the preview thumbnail. The thumbnail URL carries `{width}` and `{height}` placeholders; the app fills them at 320x180 for the sidebar hover card. Merge by broadcaster id, then sort live first, by viewers, then by name.
+
+Public channel profiles do not come from Helix. Anonymous Helix calls with the site `Client-ID` return 401 even for `GET /helix/users?login=`. Use GQL instead:
+
+```graphql
+query($login: String!) {
+  user(login: $login) {
+    id
+    displayName
+    createdAt
+    profileImageURL(width: 70)
+    roles { isPartner }
+    stream { tags { localizedName } }
+  }
+}
+```
+
+`profileImageURL(width: 70)` returns the small avatar directly. `roles.isPartner` gives the partner pill. `stream` is null offline and its `tags` array can be empty even when live. This query works anonymously.
+
+The access token and rotating refresh token are sealed with Windows DPAPI in `%APPDATA%\Spectate\auth.bin`, never in `settings.json`, a log line, or an error string. The public app client id is not a secret, so it lives in settings. Logging out deletes the auth file.
 
 ## Step 1: playback access token
 
@@ -68,12 +155,15 @@ Variables:
 
 `value` is a JSON string, not an object. It contains `channel`, `channel_id`, `expires`, and other fields. Parse it once; the player only needs `channel` and `channel_id`.
 
-`playerType` has two values that matter:
+The player types that matter:
 
-- `"site"` returns the normal playlist.
-- `"picture-by-picture"` returns the ad-free playlist. Used only during an ad break. Whether it needs a viewer session is untested.
+- `"site"` returns the normal full-quality playlist.
+- `"popout"`, `"mobile_web"`, and `"embed"` return other full-quality sessions. They can receive a different ad decision from the same live edge.
+- `"picture-by-picture"` returns a 640x360 preview session. It was clean during a break where `site` carried ads, but it is not full quality.
 
-The normal URL is cached for 15 minutes (`src/player/twitch.js:357`). The ad-free URL is never cached, because it is a separate short-lived session.
+A playback probe during a pge4 break found four Amazon ad segments on `site` while `popout`, `mobile_web`, and `embed` all returned 1080p clean `live` tails. Ads are conditional per session, not guaranteed absent, and a channel-wide break can hit every type.
+
+The normal URL is cached for 15 minutes (`src/player/twitch.js:357`). A backup URL is never cached, because it is a separate short-lived session.
 
 ## Step 2: usher
 
@@ -103,6 +193,104 @@ For the normal list only, add `&play_session_id={32 random alphanumeric chars}`.
 The response is a master playlist. Variants carry `BANDWIDTH`, `CODECS`, `RESOLUTION`, and a `VIDEO` attribute naming a rendition group. `#EXT-X-MEDIA:TYPE=VIDEO` maps group IDs to names such as `chunked` (source) or `720p60`. The client keeps the group name as the variant identifier and the bitrate as the fallback key, so a saved choice survives a bitrate change.
 
 Audio is muxed into each variant. In the playlists these clients see, there are no separate audio renditions, despite `allow_audio_only=true`. `audio_only` appears as a normal variant.
+
+## VOD playback
+
+A VOD uses its own token and usher path. The token query is:
+
+```graphql
+query($id: ID!, $playerType: String!) {
+  videoPlaybackAccessToken(
+    id: $id
+    params: {
+      platform: "web"
+      playerBackend: "mediaplayer"
+      playerType: $playerType
+    }
+  ) {
+    value
+    signature
+  }
+}
+```
+
+`id` is the numeric video id, not a channel login. The `value` string is VOD-shaped: it carries `vod_id`, authorization, and expiry fields, not the live `channel` and `channel_id` object. Do not run the live token-value parser on it for identity; the caller already knows the channel.
+
+The usher URL is shorter than the live one:
+
+```
+https://usher.ttvnw.net/vod/{id}.m3u8
+  ?allow_source=true
+  &allow_audio_only=true
+  &p={random 0..9999999}
+  &token={urlencoded value}
+  &sig={urlencoded signature}
+```
+
+There is no `play_session_id`. The response is a master playlist with the same `#EXT-X-STREAM-INF` and rendition-group shape as live, so the master parser and variant picker work unchanged. VOD media playlists are finite; `end-file` means the VOD reached its end, not that it should reconnect.
+
+The list comes from GQL and needs no viewer token:
+
+```graphql
+query($login: String!) {
+  user(login: $login) {
+    videos(first: 100, type: ARCHIVE, sort: TIME) {
+      edges {
+        node {
+          id
+          title
+          lengthSeconds
+          publishedAt
+          previewThumbnailURL(width: 320)
+          game {
+            displayName
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+`previewThumbnailURL` returns a width and a literal `{height}` placeholder. Replace `{height}` with `180` for a 320x180 thumbnail. A null `user` means the channel does not exist; an empty `edges` array means the channel has no archives.
+
+### Muted ranges
+
+The VOD list does not include mute ranges. The web player reads them from an unauthenticated persisted GQL query with the site client id:
+
+```
+operationName: VideoPlayer_VODSeekbar
+sha256Hash: c67d32eba8f1c93b02e7efa6a278be46009e390ed5195c02dd0621e4c7ca14ac
+variables: { includePrivate: false, vodID: "<numeric video id>" }
+```
+
+The POST body is a one-element JSON array holding that operation. The useful response fields are:
+
+```
+[0].data.video.id
+[0].data.video.lengthSeconds
+[0].data.video.muteInfo.mutedSegmentConnection.nodes[]
+  { offset, duration }
+```
+
+`muteInfo` is null when the VOD has no muted ranges. Offsets and durations are seconds from the start. Treat this as optional metadata: if the query fails, play the VOD and paint no red ranges. The hash belongs to Twitch's web player and can change without notice.
+
+### Seek previews
+
+The storyboard location is public and needs no persisted hash:
+
+```
+query { video(id: "<numeric video id>") { seekPreviewsURL } }
+```
+
+That URL points at a JSON info file. Its array has one entry per quality; the high entry names one or more sheet images and their grid:
+
+```
+[{ "quality": "high", "count": 200, "interval": 154, "cols": 5, "rows": 10,
+   "width": 220, "height": 124, "images": ["<id>-high-0.jpg", "<id>-high-1.jpg"] }]
+```
+
+The tile index is `floor(seconds / interval)`. Divide that index by `cols * rows` to pick the image, then take the remainder: the column is `remainder % cols` and the row is `remainder / cols`. Sheet names resolve against the info file's directory. This is optional metadata: a failed request means no hover previews, and playback is unaffected. The info file and sheets are public; no token is involved.
 
 ## Step 3: media playlist
 
@@ -177,6 +365,8 @@ poll_clean():
 
 Joining the clean list costs a jump, because it is a different session with its own sequence numbers and no shared buffer. In the browser the jump is small: the client appends both lists into one MediaSource buffer. With mpv, changing the URL reloads the stream and loses the cache. That is the reason for the local proxy milestone.
 
+Spectate implements the same idea without a proxy, with a different backup choice. It polls the active media playlist every second and treats the live tail as an ad when `#EXT-X-CUE-OUT` is open or the segment title is not empty and not `live`. On a break it opens fresh full-quality sessions as `popout`, `mobile_web`, and `embed`, fetches each candidate's selected media playlist, and accepts the first one whose live tail is content at the requested rendition. The accepted URL replaces the session's normal URL, so a later clean poll does not restore the ad-laden original. If no candidate is clean, playback stays on the current stream and the app retries after five seconds. A 360p `picture-by-picture` list is available in the core but is not used by the app. The join jump is still visible, roughly one to two seconds after detection.
+
 ## Ad reporting, and why not to copy it
 
 The clients report skipped ads. Three seconds after a break starts they send one GQL mutation containing six `recordAdEvent` calls: `video_ad_impression`, four `video_ad_quartile_complete` events, and `video_ad_pod_complete`. The request uses the viewer token but no integrity token, with a 30 second timeout (`src/player/twitch.js:294`).
@@ -195,7 +385,9 @@ NICK <nick>
 JOIN #<channel>
 ```
 
-Read-only access works with a `justinfan` nick and no PASS, subject to Twitch's tolerance of anonymous readers. Verify this in a spike before designing around it.
+Read-only access works with a `justinfan` nick and no PASS. A live run connected anonymously, joined a channel, and received a tagged `PRIVMSG`, so v1 relies on it.
+
+The reader in `spectate-chat` requests both tags and commands, answers `PING` with `PONG`, parses `ROOMSTATE` for the room id and emote-only mode, and reconnects after a three second delay on a close or a transport error. A missing `@` tag block on `PRIVMSG` causes that line to be skipped rather than rendered with guessed fields.
 
 Tags on `PRIVMSG` carry what the UI needs: `display-name`, `color`, `badges`, `emotes`, `id`, `mod`, `room-id`, `tmi-sent-ts`, `user-id`. `CLEARCHAT`, `USERNOTICE`, and `ROOMSTATE` cover timeouts, subs and raids, and room modes.
 
@@ -207,7 +399,7 @@ EventSub is the fallback if IRC is retired. It needs an app token, a WebSocket c
 
 7TV is independent of Twitch. Nothing in the Twitch protocol changes: emotes arrive as ordinary words in `PRIVMSG`, and the client replaces matching tokens with images. This is the same client-side matching that Chatterino and other third-party clients do.
 
-Channel lookup needs the channel's numeric Twitch ID, available as `room-id` on `ROOMSTATE` and `PRIVMSG` tags. Then:
+Channel lookup needs the channel's numeric Twitch ID. Spectate takes it from the playback token's `channel_id`, then falls back to `room-id` on `ROOMSTATE` and `PRIVMSG` tags. Then:
 
 ```
 GET https://7tv.io/v3/users/twitch/{channel_id}
@@ -227,11 +419,15 @@ For live emote-set changes, the EventAPI at `wss://events.7tv.io/v3` takes subsc
 
 Third-party clients report a rate limit of roughly 10 requests per second. That is generous for set fetches and tight for per-user lookups, so cache sets per channel and images by emote ID.
 
+Spectate fetches the channel and global sets when playback resolves, using `channel_id` from the playback token so the first load does not wait for chat. The split fetch runs when the v3 user response has `emote_set: null`. Images are fetched inside the app with `ureq`: 2x WebP for still emotes, 2x GIF for animated ones, decoded with the `image` crate into multi-frame `gpui::RenderImage` values. The cache is capped at 400 images; a failed image stays failed for the session and the emote name is drawn instead.
+
 ## Metadata
 
 Channel and stream metadata come from GQL, not Helix. The Chrome fork's `updateViewerAndChannelMetadata` (`src/player/twitch.js:522`) is the reference: title, game, viewer count, avatar, follower counts, subscription state. Most of it works without a viewer token.
 
-Helix remains useful for followed channels, because that needs a user token and the `/helix/users/follows` endpoint. It has no playback URL.
+v1 sends one anonymous query per channel with the public `Client-ID`: `user(login:) { displayName stream { title viewersCount game { displayName name } } }`. A null `user` means the channel does not exist. A null `stream` with a user means the channel is offline. The app shows the display name, live or offline state, title, game, and viewer count in the top bar. The query runs independently of playback resolution, so a metadata failure only replaces the info block and never stops the video.
+
+Helix is used only for identity: validate, `/helix/users` for followed profiles, `/helix/channels/followed` for the list, and `/helix/streams` for live state. The viewer's own display name and avatar come from the public GQL profile, not a Helix lookup. The playback path never calls Helix. Anonymous Helix calls with the site client id are rejected, so public channel profiles come from GQL, not `/helix/users?login=`.
 
 ## Portable and browser-bound
 
@@ -258,9 +454,27 @@ The core uses blocking `ureq`, not `reqwest`. It has no async runtime of its own
 ```rust
 // spectate-twitch (blocking; the app runs it on GPUI's background executor)
 pub fn resolve(channel: &str) -> Result<Resolved>;
+pub fn resolve_quality(channel: &str, saved: Option<&str>) -> Result<Resolved>;
+pub fn resolve_backup(channel: &str, player_type: PlayerType, saved: Option<&str>) -> Result<Resolved>;
+pub fn resolve_clean(channel: &str, saved: Option<&str>) -> Result<Resolved>;
+pub fn stream_metadata(channel: &str) -> Result<StreamMetadata>;
+pub struct StreamMetadata { /* channel, exists, live, title, game, viewers */ }
+pub fn validate_token(&self, token: &AccessToken) -> Result<TokenValidation>;
+pub fn viewer(&self, token: &AccessToken, client_id: &str) -> Result<User>;
+pub fn followed_channels(&self, creds: &Credentials) -> Result<Vec<FollowedChannel>>;
+pub fn channel_profile(&self, channel: &str) -> Result<ChannelProfile>;
 pub fn pick_variant(master: &MasterPlaylist, saved: Option<&str>) -> Option<&Variant>;
 pub fn parse_master(text: &str, base: &Url) -> Result<MasterPlaylist>;
 pub fn parse_media(text: &str, base: &Url) -> Result<MediaPlaylist>;
+
+// spectate-chat
+pub struct ChatConnection { /* connect, try_recv */ }
+pub fn parse_line(line: &str) -> ParsedLine;
+pub fn resolve(text: &str, native: &[NativeEmote], channel: &EmoteSet, global: &EmoteSet) -> Vec<Fragment>;
+impl SevenTv {
+    pub fn channel_set(&self, channel_id: &str) -> Result<EmoteSet>;
+    pub fn global_set(&self) -> Result<EmoteSet>;
+}
 
 // spectate-player
 pub trait VideoBackend { /* load, pause, volume, stop, stats */ }
