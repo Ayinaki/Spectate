@@ -6905,7 +6905,7 @@ fn decode_image(bytes: &[u8]) -> Result<Arc<RenderImage>, String> {
     };
     // GPUI's RenderImage is BGRA; the image crate decodes RGBA.
     for frame in &mut frames {
-        for pixel in frame.buffer_mut().chunks_exact_mut(4) {
+        for pixel in frame.buffer_mut().as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
     }
