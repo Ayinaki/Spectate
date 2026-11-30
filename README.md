@@ -1,48 +1,76 @@
 # Spectate
 
-A desktop Twitch viewer in Rust and GPUI. One window, native video, chat beside it with 7TV emotes, no browser.
+A native Windows Twitch viewer in Rust and GPUI. One window for the stream, the chat, and the channels you follow. No browser.
 
-Status: v1 implemented, plus the identity slice pulled forward from v2. The shell plays a live channel anonymously through an mpv video window, shows the channel title, game, and viewers in the top bar, switches quality without restarting, fills a monitor in borderless fullscreen, and shows read-only chat with native and 7TV emotes. Settings, stats, reconnect, and ad-session switching are in, with a labelled 360p preview as the last resort when every full-quality session carries the break. Login with a Twitch pairing code and a followed-channel sidebar are in as well: the device code flow grants `user:read:follows`, the tokens are sealed with DPAPI, and public channel profiles come from GQL. Pasting a session token remains as a fallback. VOD playback is in: the top bar's VODs button lists the last 50 VODs you started, with right-click removal and resume, while the player bar's VODs button or an offline followed row lists up to 100 archives. Both play in the same window with quality switching, a seek bar, Twitch's muted ranges in red, and a Skip muted toggle that seeks past them. Clicking the video pauses or resumes it. Chat is hidden while a VOD plays. Hovering the seek bar shows a storyboard thumbnail and the hovered time in a non-activating popup above the bar. A watch position is saved every five seconds and resumed on the next open. The sidebar remembers whether it was collapsed, and the native Windows frame is replaced by an app-drawn top bar with its own drag region and minimize, maximize, and close controls. Live checks covered metadata, playback, a quality switch to 720p60, F11 and Esc, chat delivery, both 7TV sets, a mid-break switch to a clean 720p60 session, invalid-token handling, and the public profile query. VOD listing, token, master playlist, and the seek bar metadata query were checked against Twitch; the new player bar still needs a real run. The pairing login still needs a live run against a real Twitch account. Long runs, busy animated chat, monitor moves, and token expiry still need checking; M4 and M5 are later work.
+Spectate plays live channels through mpv, with hardware decode on by default, and reads chat over IRC with native Twitch and 7TV emotes. It also switches quality without a restart, plays VODs, and opens a fresh full-quality session when an ad break takes over the current one.
+
+## Status
+
+The v1 feature set is in and has run against live Twitch. Playback, metadata, quality switching, F11 and Esc, chat delivery, both 7TV sets, a mid-break switch to a clean 720p60 session, invalid-token handling, and the public profile query have all been checked live. VODs, seek previews, pairing login, followed channels, and settings are implemented.
+
+Still open: completing the pairing login with a real Twitch account, a full player-bar pass, long-duration runs, monitor-to-monitor DPI movement, a busy animated-emote pass, and refresh recovery. `docs/PLAN.md` tracks the rest.
+
+## What works
+
+- Live playback through an mpv video window, with hardware decode on by default and a switch in the Quality panel.
+- Quality switching without restarting the app, plus a stats panel.
+- Read-only IRC chat with badges, native emotes, and 7TV channel and global sets.
+- Followed channels and an account row after a Twitch pairing-code login. Tokens are sealed with Windows DPAPI.
+- VODs: watch history, channel archives, seek previews, muted ranges in red, and skip-muted.
+- Borderless fullscreen on F11, and a windowed fill mode on F12.
+- Ad breaks: Spectate opens a fresh full-quality session when the current one is in a break. If every full-quality session is in the break, it falls back to a labelled 360p preview and keeps retrying.
+- Settings survive restarts: sidebar state, per-channel quality and volume, and VOD positions.
 
 ## Why this exists
 
-The web player is a browser tab pretending to be a TV. It carries the whole site, the recommendation rails, the ad stack, and a decoder path tuned for compatibility rather than latency. The Alternate Player extension showed that a small client fetching Twitch's HLS directly can start faster, buffer less, and give real control over quality and delay.
+The web player is a browser tab pretending to be a TV. It ships the whole site, the recommendation rails, the ad stack, and a decoder path built for compatibility rather than latency.
 
-Spectate takes that idea out of the extension sandbox and into a native window.
+The Alternate Player extension showed that a small client talking to Twitch's HLS directly can start faster, buffer less, and give real control. Spectate takes that idea out of the extension sandbox and into a native window.
 
-## Shape
+## How it is built
 
-- GPUI 0.2.2 for the shell and chrome.
-- mpv in a separate video window for v1. It plays every codec Twitch serves, with hardware decode on by default and a switch in the Quality panel.
-- alhazen-gpui as the integrated-surface experiment later. It is young, so it does not gate v1.
-- A Rust core that owns tokens, playlist selection, ad handling, chat, and emote resolution.
-- Chat is part of v1: IRC read, badges, native and 7TV emotes. Sending comes in v2.
-- Borderless fullscreen is one key away: F11 fills the monitor, Esc returns, controls hide. F12 fills the current window with the video without resizing it. The normal window is borderless too, with app-drawn window controls.
-
-The core does not know which renderer is attached. That is the one architectural rule worth keeping.
+- GPUI 0.2.2 owns the shell and chrome.
+- mpv owns video in a separate window. It plays every codec Twitch serves and keeps decoder crashes away from the UI.
+- `spectate-twitch` owns tokens, playlist selection, ad handling, and session state.
+- `spectate-chat` owns the IRC socket, parsing, and the native plus 7TV emote resolver.
+- `spectate-player` is the renderer boundary: mpv today, alhazen-gpui later as an experiment.
+- The core never imports mpv types, and the player never parses HLS.
 
 ## Run
+
+Windows, Rust stable, and 7-Zip for the mpv download.
 
 ```
 bash scripts/fetch-mpv.sh
 cargo run -p spectate-app
 ```
 
-mpv is not committed. The script fetches the pinned build into `tools/mpv`; set `SEVEN_ZIP` if 7-Zip is not on `PATH`, or point `SPECTATE_MPV` at another `mpv.exe`. Debug builds open on the bottom half of the secondary monitor. Set `SPECTATE_WINDOW_PLACEMENT=saved` for a normal window, or `secondary-bottom` to force the dev placement in a release build. Settings and `spectate.log` live in `%APPDATA%\Spectate`. `SPECTATE_AUTOPLAY=1` plays the saved channel on launch for the dev loop.
+`scripts/fetch-mpv.sh` downloads the pinned mpv build into `tools/mpv`. Set `SEVEN_ZIP` if 7-Zip is not on `PATH`, or point `SPECTATE_MPV` at another `mpv.exe`. `scripts/run.sh` builds and opens the dev window on the bottom half of the secondary display.
+
+Settings and `spectate.log` live in `%APPDATA%\Spectate`. Debug builds use the secondary-display placement; set `SPECTATE_WINDOW_PLACEMENT=saved` for a normal window, or `secondary-bottom` in a release build. `SPECTATE_AUTOPLAY=1` starts the saved channel on launch.
 
 ## Login
 
-Click Log in and Spectate asks Twitch for a pairing code. The first time, create one app so Twitch knows who is asking:
+Playback is anonymous. Login is only for followed channels and the account row.
 
-1. Open https://dev.twitch.tv/console/apps and create an app. Any name works.
-2. Choose Public as the client type, pick Application Integration as the category, and use `http://localhost` as the redirect URL.
-3. Paste its Client ID into the login panel. The id is public and stored in `settings.json`.
+Spectate uses Twitch's device code grant, which needs a public Client ID from an app you create once:
 
-Spectate then shows a short code. Open https://www.twitch.tv/activate on a phone or browser, enter the code, and approve `user:read:follows`. The app polls Twitch until you approve, with no password or cookie copied into Spectate. Twitch's device code flow is for public clients, so there is no client secret in the build or on disk.
+1. Create an app at https://dev.twitch.tv/console/apps. Any name works.
+2. Set the client type to Public, the category to Application Integration, and the redirect URL to `http://localhost`.
+3. Paste the Client ID into the login panel. It is public and stored in `settings.json`.
 
-The access token and rotating refresh token are sealed with Windows DPAPI at `%APPDATA%\Spectate\auth.bin`, not written to `settings.json` or the log. The access token lasts about four hours; Spectate refreshes it and saves the new pair. Logging out deletes the file.
+Spectate shows a short code. Enter it at https://www.twitch.tv/activate and approve `user:read:follows`. There is no client secret in the build or on disk.
 
-Pasting a session token is still available under the Session token tab. Twitch does not guarantee that a website token carries `user:read:follows`, so follows can be missing on that path; pairing always requests it. The fetch stops after five pages of 100, and the sidebar renders every fetched channel in a scrolling column. Hovering a live row shows a card with the stream preview, title, game, and viewer count, whether the sidebar is expanded or collapsed to avatars; the collapsed rail opens the card beside itself. Chat send is not implemented.
+The access and rotating refresh tokens are sealed with Windows DPAPI in `%APPDATA%\Spectate\auth.bin`. They are not written to `settings.json` or the log. The access token lasts about four hours; Spectate refreshes it and saves the new pair. Logging out deletes the file.
+
+Pasting a website session token is still available under the Session token tab. Twitch does not guarantee that token carries `user:read:follows`, so follows can be missing on that path. Pairing always requests the scope.
+
+## Limits
+
+- Windows only for now. The video window layer uses Win32.
+- Chat is read-only. Sending needs a chat-scoped token.
+- Twitch's private endpoints and its ad-free playlist are undocumented. They can change without notice, and using them may breach the developer agreement. Read the risks section in `docs/PLAN.md` before writing code.
+- Not a Twitch replacement: no browsing, discovery feed, uploads, moderation, or mobile app.
 
 ## Documents
 
@@ -51,15 +79,6 @@ Pasting a session token is still available under the Session token tab. Twitch d
 | `docs/PLAN.md` | Scope, decisions, crate layout, milestones, risks |
 | `docs/PROTOCOL.md` | The Twitch playback pipeline as observed, with port notes |
 | `docs/RESEARCH.md` | What was inspected, what the options cost, what to test first |
-
-## What this is not
-
-- Not a Twitch replacement. No browsing, no discovery feed, no uploads.
-- Not a mobile app.
-- Not a streaming tool.
-- Not something to distribute with credentials or ad-skip branding.
-
-Twitch's private endpoints and its ad-free playlist are undocumented. They can change without notice, and using them may breach the developer agreement. Read the risks section of the plan before writing code.
 
 ## Name
 
