@@ -4,31 +4,66 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build and publish"
+        required: true
+        type: string
 
 permissions:
   contents: write
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   windows-x86_64:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --locked --release -p spectate-app
-      - name: Stage
+      - name: Bundle
         shell: bash
         run: |
-          mkdir -p dist
-          cp target/release/spectate.exe "dist/spectate-${GITHUB_REF_NAME}-windows-x86_64.exe"
+          if command -v 7z >/dev/null 2>&1; then
+            SEVEN_ZIP=7z
+          else
+            SEVEN_ZIP="C:/Program Files/7-Zip/7z.exe"
+          fi
+          SEVEN_ZIP="$SEVEN_ZIP" bash scripts/fetch-mpv.sh
+
+          NAME="spectate-${RELEASE_TAG}-windows-x86_64"
+          mkdir -p "dist/$NAME/tools"
+          cp target/release/spectate.exe "dist/$NAME/spectate.exe"
+          cp -r tools/mpv "dist/$NAME/tools/"
+          rm -f "dist/$NAME/tools/mpv/mpv.7z"
+
+          cat > "dist/$NAME/README.txt" <<EOF
+          Spectate ${RELEASE_TAG}
+
+          Run spectate.exe. mpv is included in tools/mpv.
+
+          Playback is anonymous. Login for followed channels needs a Twitch Client ID
+          from https://dev.twitch.tv/console/apps.
+
+          Windows may warn about the unsigned executable.
+          EOF
+
+          cd dist
+          "$SEVEN_ZIP" a -tzip "$NAME.zip" "$NAME"
       - name: Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/*.exe --clobber
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/*.zip --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/*.exe --generate-notes --title "$GITHUB_REF_NAME"
+            gh release create "$RELEASE_TAG" dist/*.zip --title "Spectate $RELEASE_TAG" --generate-notes
           fi

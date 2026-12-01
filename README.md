@@ -6,6 +6,12 @@ A native Windows Twitch viewer in Rust and GPUI. One window for the stream, the 
 
 Spectate plays live channels through mpv, with hardware decode on by default, and reads chat over IRC with native Twitch and 7TV emotes. It also switches quality without a restart, plays VODs, and opens a fresh full-quality session when an ad break takes over the current one.
 
+## Download
+
+Windows x86_64 builds are on the [releases page](https://github.com/Ayinaki/Spectate/releases/latest). Download the zip, extract it, and run `spectate.exe`. mpv is included.
+
+The build is unsigned, so Windows may show a SmartScreen warning.
+
 ## Status
 
 The v1 feature set is in and has run against live Twitch. Playback, metadata, quality switching, F11 and Esc, chat delivery, both 7TV sets, a mid-break switch to a clean 720p60 session, invalid-token handling, and the public profile query have all been checked live. VODs, seek previews, pairing login, followed channels, and settings are implemented.
