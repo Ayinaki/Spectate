@@ -13,7 +13,7 @@ use crate::protocol::{Command, Event, parse_line};
 use crate::{BackendStats, Result, Url, VideoBackend};
 
 /// A red speaker with an X, drawn as ASS vectors so it does not need an emoji font.
-const MUTED_ICON: &str = r#"{\an9\p1\c&H0000FF&\bord2\3c&H000000&\shad0}m 2 12 l 10 12 l 20 4 l 20 32 l 10 24 l 2 24 m 28 8 l 33 8 l 46 21 l 41 21 m 41 8 l 46 8 l 33 21 l 28 21"#;
+const MUTED_ICON: &str = r#"{\an9\p1\c&H0000FF&\bord2\3c&H000000&\shad0}m 2 12 l 10 12 l 20 4 l 20 32 l 10 24 l 2 24 m 35 22 l 27 30 l 23 26 l 31 18 l 23 10 l 27 6 l 35 14 l 43 6 l 47 10 l 39 18 l 47 26 l 43 30"#;
 
 const OBSERVED: [(u64, &str); 14] = [
     (1, "pause"),
