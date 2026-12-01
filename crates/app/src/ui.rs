@@ -228,8 +228,8 @@ struct SpectateApp {
     fill_window: bool,
     /// 0 is the normal layout, 1 is fill. Every collapsing edge follows this.
     fill_amount: f32,
-    /// Bumped when a fill transition starts so stale frame tasks stop.
-    fill_anim_generation: u64,
+    /// Start time and starting amount of the running fill transition.
+    fill_anim: Option<(Instant, f32)>,
     controls_visible: bool,
     /// 0 hides the fill-mode bottom chrome, 1 shows it.
     controls_amount: f32,
@@ -453,7 +453,7 @@ impl SpectateApp {
             fullscreen: false,
             fill_window: false,
             fill_amount: 0.0,
-            fill_anim_generation: 0,
+            fill_anim: None,
             controls_visible: true,
             controls_amount: 1.0,
             controls_anim_generation: 0,
@@ -1659,53 +1659,27 @@ impl SpectateApp {
         .detach();
     }
 
-    /// Move the video rect and every collapsing edge with one amount. The
-    /// normal tree stays rendered throughout, so the bar and info are the same
-    /// elements at both ends and nothing pops when the mode changes.
+    /// Start a fill transition from the current amount toward the new mode.
+    /// `render` advances it once per painted frame; a 16 ms executor timer
+    /// landed every other vsync and turned the middle of the curve into a few
+    /// large jumps.
+    ///
+    /// The normal tree stays rendered throughout, so the bar and info are the
+    /// same elements at both ends and nothing pops when the mode changes.
     fn animate_fill(&mut self, cx: &mut Context<Self>) {
         let from = self.fill_amount.clamp(0.0, 1.0);
         let to = if self.fill_window { 1.0 } else { 0.0 };
         if (from - to).abs() < 0.001 {
-            // Cancel a stale loop even when this toggle lands on the value the
-            // previous one was already heading for.
-            self.fill_anim_generation = self.fill_anim_generation.wrapping_add(1);
             self.fill_amount = to;
+            self.fill_anim = None;
             self.fit_video();
             cx.notify();
             return;
         }
 
-        self.fill_anim_generation = self.fill_anim_generation.wrapping_add(1);
-        let generation = self.fill_anim_generation;
-        let started = Instant::now();
-        let duration = FILL_ANIMATION;
+        self.fill_anim = Some((Instant::now(), from));
         self.fit_video();
         cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-
-                let mut finished = false;
-                let updated = this.update(cx, |this, cx| {
-                    if this.fill_anim_generation != generation {
-                        finished = true;
-                        return;
-                    }
-                    let t = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0);
-                    let eased = ease_in_out(t);
-                    this.fill_amount = from + (to - from) * eased;
-                    cx.notify();
-                    finished = t >= 1.0;
-                });
-                if updated.is_err() || finished {
-                    break;
-                }
-            }
-        })
-        .detach();
     }
 
     fn toggle_fill_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1742,7 +1716,7 @@ impl SpectateApp {
         let entering = !self.fullscreen;
         window.toggle_fullscreen();
         self.fullscreen = entering;
-        self.fill_anim_generation = self.fill_anim_generation.wrapping_add(1);
+        self.fill_anim = None;
         self.fill_amount = if entering { 1.0 } else { 0.0 };
         self.follow_hover = None;
         self.close_follow_card(cx);
@@ -4412,6 +4386,19 @@ impl SpectateApp {
 
 impl Render for SpectateApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Advance fill once per painted frame and ask for the next one. This is
+        // the same frame clock GPUI's own animation elements use.
+        if let Some((started, from)) = self.fill_anim {
+            let to = if self.fill_window { 1.0 } else { 0.0 };
+            let t = (started.elapsed().as_secs_f32() / FILL_ANIMATION.as_secs_f32()).min(1.0);
+            self.fill_amount = from + (to - from) * ease_in_out(t);
+            if t >= 1.0 {
+                self.fill_amount = to;
+                self.fill_anim = None;
+            } else {
+                window.request_animation_frame();
+            }
+        }
         self.window_bounds = window.bounds();
         // Move the mpv child in the same frame that paints these margins.
         // Moving it from the animation timer let it lead the panels by a frame,
