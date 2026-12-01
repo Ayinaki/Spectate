@@ -2240,17 +2240,15 @@ impl SpectateApp {
                         .left(px(0.0))
                         .w_full()
                         .h_full()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                this.vod_menu = None;
-                                cx.notify();
-                            }),
-                        ),
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.vod_menu = None;
+                            cx.notify();
+                        })),
                 )
                 .child(
                     div()
                         .id("vod-menu")
+                        .occlude()
                         .absolute()
                         .top(px(44.0))
                         .right(px(8.0))
