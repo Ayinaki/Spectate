@@ -71,6 +71,10 @@ impl MpvOptions {
             "--title=Spectate".to_string(),
             "--no-border".to_string(),
             "--no-osc".to_string(),
+            // The app owns the embedded host size. Let mpv letterbox inside
+            // it instead of trying to lock the host to the video aspect.
+            "--keepaspect-window=no".to_string(),
+            "--auto-window-resize=no".to_string(),
             "--no-input-default-bindings".to_string(),
             "--focus-on=never".to_string(),
             "--idle=yes".to_string(),
@@ -387,6 +391,8 @@ mod tests {
         assert!(args.contains(&"--title=Spectate".to_string()));
         assert!(args.contains(&r"--input-ipc-server=\\.\pipe\spectate-test".to_string()));
         assert!(args.contains(&"--no-input-default-bindings".to_string()));
+        assert!(args.contains(&"--keepaspect-window=no".to_string()));
+        assert!(args.contains(&"--auto-window-resize=no".to_string()));
         assert!(args.contains(&"--idle=yes".to_string()));
         assert!(args.contains(&"--hwdec=auto-safe".to_string()));
     }
