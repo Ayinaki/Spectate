@@ -48,6 +48,7 @@ const CHAT_RENDER_LIMIT: usize = 80;
 const IMAGE_CACHE_LIMIT: usize = 400;
 const CONTROLS_IDLE: Duration = Duration::from_millis(2500);
 const CONTROLS_ANIMATION: Duration = Duration::from_millis(240);
+const FILL_ANIMATION: Duration = Duration::from_millis(280);
 const FOLLOW_CARD_DELAY: Duration = Duration::from_millis(300);
 const VOD_HISTORY_LIMIT: usize = 50;
 
@@ -226,6 +227,10 @@ struct SpectateApp {
     fullscreen: bool,
     /// Windowed fill: the video takes the current window without changing it.
     fill_window: bool,
+    /// 0 is the normal layout, 1 is fill. Every collapsing edge follows this.
+    fill_amount: f32,
+    /// Bumped when a fill transition starts so stale frame tasks stop.
+    fill_anim_generation: u64,
     controls_visible: bool,
     /// 0 hides the fill-mode bottom chrome, 1 shows it.
     controls_amount: f32,
@@ -448,6 +453,8 @@ impl SpectateApp {
             muted_badge: false,
             fullscreen: false,
             fill_window: false,
+            fill_amount: 0.0,
+            fill_anim_generation: 0,
             controls_visible: true,
             controls_amount: 1.0,
             controls_anim_generation: 0,
@@ -595,6 +602,14 @@ impl SpectateApp {
             SIDEBAR_COLLAPSED_WIDTH
         } else {
             SIDEBAR_WIDTH
+        }
+    }
+
+    fn right_panel_width(&self) -> f32 {
+        if self.vods_open || (!self.chat_collapsed && self.current_vod.is_none()) {
+            CHAT_WIDTH
+        } else {
+            0.0
         }
     }
 
@@ -1613,8 +1628,58 @@ impl SpectateApp {
                     // Symmetric ease. The old ease-out spent its first frame
                     // jumping a third of the way and then crawled while the
                     // bar was already clipped by the window edge.
-                    let eased = t * t * (3.0 - 2.0 * t);
+                    let eased = ease_in_out(t);
                     this.controls_amount = from + (to - from) * eased;
+                    this.fit_video();
+                    cx.notify();
+                    finished = t >= 1.0;
+                });
+                if updated.is_err() || finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Move the video rect and every collapsing edge with one amount. The
+    /// normal tree stays rendered throughout, so the bar and info are the same
+    /// elements at both ends and nothing pops when the mode changes.
+    fn animate_fill(&mut self, cx: &mut Context<Self>) {
+        let from = self.fill_amount.clamp(0.0, 1.0);
+        let to = if self.fill_window { 1.0 } else { 0.0 };
+        if (from - to).abs() < 0.001 {
+            // Cancel a stale loop even when this toggle lands on the value the
+            // previous one was already heading for.
+            self.fill_anim_generation = self.fill_anim_generation.wrapping_add(1);
+            self.fill_amount = to;
+            self.fit_video();
+            cx.notify();
+            return;
+        }
+
+        self.fill_anim_generation = self.fill_anim_generation.wrapping_add(1);
+        let generation = self.fill_anim_generation;
+        let started = Instant::now();
+        let duration = FILL_ANIMATION;
+        self.fit_video();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+
+                let mut finished = false;
+                let updated = this.update(cx, |this, cx| {
+                    if this.fill_anim_generation != generation {
+                        finished = true;
+                        return;
+                    }
+                    let t = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0);
+                    let eased = ease_in_out(t);
+                    this.fill_amount = from + (to - from) * eased;
                     this.fit_video();
                     cx.notify();
                     finished = t >= 1.0;
@@ -1636,9 +1701,16 @@ impl SpectateApp {
         self.follow_hover = None;
         self.close_follow_card(cx);
         self.close_scrub_preview(cx);
-        self.controls_anim_generation = self.controls_anim_generation.wrapping_add(1);
-        self.controls_amount = 1.0;
-        self.controls_visible = true;
+        if self.fill_window {
+            self.controls_anim_generation = self.controls_anim_generation.wrapping_add(1);
+            self.controls_amount = 1.0;
+            self.controls_visible = true;
+        } else {
+            // The bar may be hidden after the idle delay. Bring it back on the
+            // same clock as the exit; snapping it visible here would drop the
+            // video by a full chrome height before the first frame.
+            self.set_controls_visible(true, cx);
+        }
         self.last_mouse_move = Instant::now();
         if self.fill_window {
             self.screen_focus.focus(window);
@@ -1646,8 +1718,7 @@ impl SpectateApp {
             self.focus_handle.focus(window);
         }
         tracing::info!(fill_window = self.fill_window, "window fill toggled");
-        self.fit_video();
-        cx.notify();
+        self.animate_fill(cx);
     }
 
     fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1655,6 +1726,8 @@ impl SpectateApp {
         let entering = !self.fullscreen;
         window.toggle_fullscreen();
         self.fullscreen = entering;
+        self.fill_anim_generation = self.fill_anim_generation.wrapping_add(1);
+        self.fill_amount = if entering { 1.0 } else { 0.0 };
         self.follow_hover = None;
         self.close_follow_card(cx);
         self.close_scrub_preview(cx);
@@ -2485,12 +2558,20 @@ impl SpectateApp {
     /// The player bar sits on the bottom of the video pane, and the seek track
     /// is its first row. The preview window is placed just above that row.
     fn seek_track_top(&self, window: &Window) -> f32 {
-        let below = if self.video_fills_window() {
-            self.fill_chrome_height() * self.controls_amount.clamp(0.0, 1.0) - PLAYER_BAR_HEIGHT
+        let fill = if self.fullscreen {
+            1.0
         } else {
-            STACK_BELOW_VIDEO
+            self.fill_amount.clamp(0.0, 1.0)
         };
-        f32::from(window.bounds().size.height) - below - PLAYER_BAR_HEIGHT + 10.0
+        let bar_height = if self.mpv.is_some() {
+            PLAYER_BAR_HEIGHT
+        } else {
+            0.0
+        };
+        let normal_bottom = STACK_BELOW_VIDEO + bar_height;
+        let fill_bottom = self.fill_chrome_height() * self.controls_amount.clamp(0.0, 1.0);
+        let bottom = normal_bottom + (fill_bottom - normal_bottom) * fill;
+        f32::from(window.bounds().size.height) - bottom + 10.0
     }
 
     fn close_scrub_preview(&mut self, cx: &mut Context<Self>) {
@@ -3107,25 +3188,22 @@ impl SpectateApp {
             return;
         };
 
-        let (left, top, right, bottom) = if self.video_fills_window() {
-            (
-                0.0,
-                0.0,
-                0.0,
-                self.fill_chrome_height() * self.controls_amount.clamp(0.0, 1.0),
-            )
+        let fill = if self.fullscreen {
+            1.0
         } else {
-            (
-                self.sidebar_width(),
-                TOP_BAR_HEIGHT,
-                if !self.vods_open && (self.chat_collapsed || self.current_vod.is_some()) {
-                    0.0
-                } else {
-                    CHAT_WIDTH
-                },
-                STACK_BELOW_VIDEO + PLAYER_BAR_HEIGHT,
-            )
+            self.fill_amount.clamp(0.0, 1.0)
         };
+        let bar_height = if self.mpv.is_some() {
+            PLAYER_BAR_HEIGHT
+        } else {
+            0.0
+        };
+        let normal_bottom = STACK_BELOW_VIDEO + bar_height;
+        let fill_bottom = self.fill_chrome_height() * self.controls_amount.clamp(0.0, 1.0);
+        let left = self.sidebar_width() * (1.0 - fill);
+        let top = TOP_BAR_HEIGHT * (1.0 - fill);
+        let right = self.right_panel_width() * (1.0 - fill);
+        let bottom = normal_bottom + (fill_bottom - normal_bottom) * fill;
 
         if let Some(rect) = win32::fit_video_window(owner, video, left, top, right, bottom) {
             if !self.video_fitted {
@@ -4340,6 +4418,12 @@ impl SpectateApp {
 impl Render for SpectateApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.window_bounds = window.bounds();
+        let fill = if self.fullscreen {
+            1.0
+        } else {
+            self.fill_amount.clamp(0.0, 1.0)
+        };
+        let visible = 1.0 - fill;
         let focused = self.focus_handle.is_focused(window);
         let empty = self.channel_input.is_empty();
         let status_color = if self.status_is_error {
@@ -4524,7 +4608,8 @@ impl Render for SpectateApp {
         };
 
         let top_bar = div()
-            .h(px(TOP_BAR_HEIGHT))
+            .h(px(TOP_BAR_HEIGHT * visible))
+            .min_h(px(0.0))
             .flex_none()
             .flex()
             .items_center()
@@ -4533,6 +4618,8 @@ impl Render for SpectateApp {
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
+            .opacity(visible)
+            .overflow_hidden()
             .child(
                 div()
                     .id("titlebar-logo")
@@ -5022,13 +5109,16 @@ impl Render for SpectateApp {
         };
 
         let sidebar = div()
-            .w(px(sidebar_width))
+            .w(px(sidebar_width * visible))
+            .min_w(px(0.0))
             .flex_none()
             .flex()
             .flex_col()
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
+            .opacity(visible)
+            .overflow_hidden()
             .child(sidebar_header)
             .child(
                 sidebar_list
@@ -5189,8 +5279,8 @@ impl Render for SpectateApp {
                             .child(self.status.clone()),
                     ),
             );
-        if !self.video_fills_window() {
-            video_info = video_info.child(nav);
+        if fill < 0.999 {
+            video_info = video_info.child(nav.opacity(visible));
         }
 
         let profile = self.channel_profile.as_ref();
@@ -5235,7 +5325,8 @@ impl Render for SpectateApp {
         };
 
         let channel_bar = div()
-            .h(px(CHANNEL_BAR_HEIGHT))
+            .h(px(CHANNEL_BAR_HEIGHT * visible))
+            .min_h(px(0.0))
             .flex_none()
             .flex()
             .items_center()
@@ -5244,6 +5335,8 @@ impl Render for SpectateApp {
             .bg(rgb(PANEL))
             .border_t_1()
             .border_color(rgb(BORDER))
+            .opacity(visible)
+            .overflow_hidden()
             .child(round_avatar(channel_image, initial(&display_name), 44.0))
             .child(
                 div()
@@ -5326,7 +5419,8 @@ impl Render for SpectateApp {
             );
 
         let mut tag_row = div()
-            .h(px(TAGS_HEIGHT))
+            .h(px(TAGS_HEIGHT * visible))
+            .min_h(px(0.0))
             .flex_none()
             .flex()
             .items_center()
@@ -5334,7 +5428,9 @@ impl Render for SpectateApp {
             .px(px(16.0))
             .bg(rgb(PANEL))
             .border_t_1()
-            .border_color(rgb(BORDER));
+            .border_color(rgb(BORDER))
+            .opacity(visible)
+            .overflow_hidden();
         if let Some(game) = channel_game.as_ref() {
             tag_row = tag_row.child(tag_pill(game.clone()));
         }
@@ -5739,6 +5835,7 @@ impl Render for SpectateApp {
             .child(chat_header)
             .child(chat_body);
 
+        let right_width = self.right_panel_width();
         let right_panel = if self.vods_open {
             Some(self.render_vods(cx))
         } else if !self.chat_collapsed && self.current_vod.is_none() {
@@ -5746,43 +5843,57 @@ impl Render for SpectateApp {
         } else {
             None
         };
-
-        let content = if self.video_fills_window() {
-            let amount = self.controls_amount.clamp(0.0, 1.0);
-            let chrome_height = self.fill_chrome_height();
-            let window_height = f32::from(window.bounds().size.height);
-            // The bar stays fully opaque while it has room to slide. Below
-            // this point the window edge is cutting the bar, so fade the
-            // clipped remainder instead of letting it look like it collapsed.
-            let fade_from = (PLAYER_BAR_HEIGHT / chrome_height).clamp(0.01, 1.0);
-            let chrome_opacity = (amount / fade_from).min(1.0);
-            let mut chrome = div()
-                .absolute()
-                .left(px(0.0))
-                .top(px(window_height - chrome_height * amount))
-                .w_full()
-                .h(px(chrome_height))
-                .flex()
-                .flex_col()
-                .opacity(chrome_opacity)
-                .overflow_hidden();
-            if self.mpv.is_some() {
-                chrome = chrome.child(self.render_player_bar(window, cx));
-            }
-            chrome = chrome.child(video_info);
-
-            div()
-                .relative()
-                .flex_1()
-                .min_h(px(0.0))
+        let right_panel = right_panel.map(|panel| {
+            panel
+                .w(px(right_width * visible))
+                .min_w(px(0.0))
+                .opacity(visible)
                 .overflow_hidden()
-                .flex()
-                .flex_col()
-                .child(video_area)
-                .child(div().flex_none().h(px(chrome_height * amount)))
-                .child(chrome)
+        });
+
+        let amount = self.controls_amount.clamp(0.0, 1.0);
+        let chrome_height = self.fill_chrome_height();
+        let window_width = f32::from(window.bounds().size.width);
+        let window_height = f32::from(window.bounds().size.height);
+        let top_bar_height = TOP_BAR_HEIGHT * visible;
+        let content_height = (window_height - top_bar_height).max(0.0);
+        let bar_height = if self.mpv.is_some() {
+            PLAYER_BAR_HEIGHT
         } else {
+            0.0
+        };
+        let normal_bottom = STACK_BELOW_VIDEO + bar_height;
+        let fill_bottom = chrome_height * amount;
+        let bottom = normal_bottom + (fill_bottom - normal_bottom) * fill;
+        let left = self.sidebar_width() * visible;
+        let right = right_width * visible;
+        // The bar stays fully opaque while it has room to slide. Below this
+        // point the window edge is cutting the bar, so fade the clipped
+        // remainder instead of letting it look like it collapsed.
+        let fade_from = if bar_height > 0.0 {
+            (PLAYER_BAR_HEIGHT / chrome_height).clamp(0.01, 1.0)
+        } else {
+            1.0
+        };
+        let chrome_opacity = (amount / fade_from).min(1.0);
+        let mut chrome = div()
+            .absolute()
+            .left(px(left))
+            .top(px(content_height - bottom))
+            .w(px((window_width - left - right).max(0.0)))
+            .h(px(chrome_height))
+            .flex()
+            .flex_col()
+            .opacity(chrome_opacity)
+            .overflow_hidden();
+        if self.mpv.is_some() {
+            chrome = chrome.child(self.render_player_bar(window, cx));
+        }
+        chrome = chrome.child(video_info);
+
+        let content = {
             let mut content = div()
+                .relative()
                 .flex_1()
                 .min_h(px(0.0))
                 .overflow_hidden()
@@ -5798,16 +5909,12 @@ impl Render for SpectateApp {
                         .flex()
                         .flex_col()
                         .child(video_area)
-                        .children(if self.mpv.is_some() {
-                            Some(self.render_player_bar(window, cx))
-                        } else {
-                            None
-                        })
-                        .child(video_info)
+                        .child(div().flex_none().h(px(chrome_height)))
                         .child(channel_bar)
                         .child(tag_row),
                 );
             content = content.children(right_panel);
+            content = content.child(chrome);
             content
         };
 
@@ -6546,10 +6653,7 @@ impl Render for SpectateApp {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_titlebar_drag))
             .on_key_down(cx.listener(Self::on_global_key));
 
-        if !self.video_fills_window() {
-            root = root.child(top_bar);
-        }
-
+        root = root.child(top_bar);
         root = root.child(content);
         if !self.video_fills_window()
             && let Some(card) = self.render_follow_card()
@@ -6890,6 +6994,11 @@ fn tag_pill(label: String) -> Div {
         .text_size(px(9.0))
         .text_color(rgb(MUTED))
         .child(SharedString::from(label))
+}
+
+fn ease_in_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn format_duration(seconds: u64) -> String {
