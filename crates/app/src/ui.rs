@@ -41,7 +41,6 @@ const SCRUB_PREVIEW_WIDTH: f32 = 220.0;
 const SCRUB_PREVIEW_IMAGE_HEIGHT: f32 = 124.0;
 const SCRUB_PREVIEW_LABEL_HEIGHT: f32 = 18.0;
 const SCRUB_PREVIEW_HEIGHT: f32 = SCRUB_PREVIEW_IMAGE_HEIGHT + SCRUB_PREVIEW_LABEL_HEIGHT;
-const STACK_BELOW_VIDEO: f32 = VIDEO_INFO_HEIGHT + CHANNEL_BAR_HEIGHT + TAGS_HEIGHT;
 const SIDEBAR_COLLAPSED_WIDTH: f32 = 60.0;
 const CHAT_LIMIT: usize = 200;
 const CHAT_RENDER_LIMIT: usize = 80;
@@ -1581,6 +1580,25 @@ impl SpectateApp {
             }
     }
 
+    fn fill_progress(&self) -> f32 {
+        if self.fullscreen {
+            1.0
+        } else {
+            self.fill_amount.clamp(0.0, 1.0)
+        }
+    }
+
+    /// Keep the GPUI rows and the mpv child on the same whole-pixel bottom
+    /// edge. The channel rows are part of the normal stack; the chrome is only
+    /// part of it while the controls are visible.
+    fn bottom_margin(&self, fill: f32) -> f32 {
+        let visible = 1.0 - fill;
+        let chrome = (self.fill_chrome_height() * self.controls_amount.clamp(0.0, 1.0)).round();
+        let channel = (CHANNEL_BAR_HEIGHT * visible).round();
+        let tags = (TAGS_HEIGHT * visible).round();
+        chrome + channel + tags
+    }
+
     fn set_controls_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.controls_visible == visible {
             return;
@@ -1630,7 +1648,6 @@ impl SpectateApp {
                     // bar was already clipped by the window edge.
                     let eased = ease_in_out(t);
                     this.controls_amount = from + (to - from) * eased;
-                    this.fit_video();
                     cx.notify();
                     finished = t >= 1.0;
                 });
@@ -1680,7 +1697,6 @@ impl SpectateApp {
                     let t = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0);
                     let eased = ease_in_out(t);
                     this.fill_amount = from + (to - from) * eased;
-                    this.fit_video();
                     cx.notify();
                     finished = t >= 1.0;
                 });
@@ -2558,19 +2574,8 @@ impl SpectateApp {
     /// The player bar sits on the bottom of the video pane, and the seek track
     /// is its first row. The preview window is placed just above that row.
     fn seek_track_top(&self, window: &Window) -> f32 {
-        let fill = if self.fullscreen {
-            1.0
-        } else {
-            self.fill_amount.clamp(0.0, 1.0)
-        };
-        let bar_height = if self.mpv.is_some() {
-            PLAYER_BAR_HEIGHT
-        } else {
-            0.0
-        };
-        let normal_bottom = STACK_BELOW_VIDEO + bar_height;
-        let fill_bottom = self.fill_chrome_height() * self.controls_amount.clamp(0.0, 1.0);
-        let bottom = normal_bottom + (fill_bottom - normal_bottom) * fill;
+        let fill = self.fill_progress();
+        let bottom = self.bottom_margin(fill);
         f32::from(window.bounds().size.height) - bottom + 10.0
     }
 
@@ -3188,22 +3193,12 @@ impl SpectateApp {
             return;
         };
 
-        let fill = if self.fullscreen {
-            1.0
-        } else {
-            self.fill_amount.clamp(0.0, 1.0)
-        };
-        let bar_height = if self.mpv.is_some() {
-            PLAYER_BAR_HEIGHT
-        } else {
-            0.0
-        };
-        let normal_bottom = STACK_BELOW_VIDEO + bar_height;
-        let fill_bottom = self.fill_chrome_height() * self.controls_amount.clamp(0.0, 1.0);
-        let left = self.sidebar_width() * (1.0 - fill);
-        let top = TOP_BAR_HEIGHT * (1.0 - fill);
-        let right = self.right_panel_width() * (1.0 - fill);
-        let bottom = normal_bottom + (fill_bottom - normal_bottom) * fill;
+        let fill = self.fill_progress();
+        let visible = 1.0 - fill;
+        let left = (self.sidebar_width() * visible).round();
+        let top = (TOP_BAR_HEIGHT * visible).round();
+        let right = (self.right_panel_width() * visible).round();
+        let bottom = self.bottom_margin(fill);
 
         if let Some(rect) = win32::fit_video_window(owner, video, left, top, right, bottom) {
             if !self.video_fitted {
@@ -4418,12 +4413,20 @@ impl SpectateApp {
 impl Render for SpectateApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.window_bounds = window.bounds();
-        let fill = if self.fullscreen {
-            1.0
-        } else {
-            self.fill_amount.clamp(0.0, 1.0)
-        };
+        // Move the mpv child in the same frame that paints these margins.
+        // Moving it from the animation timer let it lead the panels by a frame,
+        // which showed as a shimmer along the video edges.
+        self.fit_video();
+        // Animate the wrapper geometry, not the panel layouts. Laying the
+        // panels out at every intermediate size makes the first transition
+        // hitch and the text wobble while it runs.
+        let fill = self.fill_progress();
         let visible = 1.0 - fill;
+        let top_bar_height = (TOP_BAR_HEIGHT * visible).round();
+        let channel_height = (CHANNEL_BAR_HEIGHT * visible).round();
+        let tag_height = (TAGS_HEIGHT * visible).round();
+        let sidebar_width = self.sidebar_width();
+        let sidebar_visible_width = (sidebar_width * visible).round();
         let focused = self.focus_handle.is_focused(window);
         let empty = self.channel_input.is_empty();
         let status_color = if self.status_is_error {
@@ -4607,10 +4610,9 @@ impl Render for SpectateApp {
             div()
         };
 
-        let top_bar = div()
-            .h(px(TOP_BAR_HEIGHT * visible))
-            .min_h(px(0.0))
-            .flex_none()
+        let top_bar_content = div()
+            .h(px(TOP_BAR_HEIGHT))
+            .w_full()
             .flex()
             .items_center()
             .gap(px(14.0))
@@ -4618,8 +4620,6 @@ impl Render for SpectateApp {
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
-            .opacity(visible)
-            .overflow_hidden()
             .child(
                 div()
                     .id("titlebar-logo")
@@ -4702,8 +4702,14 @@ impl Render for SpectateApp {
             )
             .child(window_controls);
 
+        let top_bar = div()
+            .h(px(top_bar_height))
+            .min_h(px(0.0))
+            .flex_none()
+            .overflow_hidden()
+            .child(top_bar_content);
+
         let collapsed = self.sidebar_collapsed && self.auth.is_some();
-        let sidebar_width = self.sidebar_width();
         let mut sidebar_list = if collapsed {
             div()
                 .flex()
@@ -5108,17 +5114,14 @@ impl Render for SpectateApp {
             header
         };
 
-        let sidebar = div()
-            .w(px(sidebar_width * visible))
-            .min_w(px(0.0))
-            .flex_none()
+        let sidebar_content = div()
+            .w(px(sidebar_width))
+            .h_full()
             .flex()
             .flex_col()
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
-            .opacity(visible)
-            .overflow_hidden()
             .child(sidebar_header)
             .child(
                 sidebar_list
@@ -5128,6 +5131,13 @@ impl Render for SpectateApp {
                     .overflow_y_scroll(),
             )
             .child(sidebar_footer);
+
+        let sidebar = div()
+            .w(px(sidebar_visible_width))
+            .min_w(px(0.0))
+            .flex_none()
+            .overflow_hidden()
+            .child(sidebar_content);
 
         let placeholder_title = if !watching {
             "Nothing playing".to_string()
@@ -5324,10 +5334,9 @@ impl Render for SpectateApp {
             "viewers"
         };
 
-        let channel_bar = div()
-            .h(px(CHANNEL_BAR_HEIGHT * visible))
-            .min_h(px(0.0))
-            .flex_none()
+        let channel_bar_content = div()
+            .h(px(CHANNEL_BAR_HEIGHT))
+            .w_full()
             .flex()
             .items_center()
             .gap(px(12.0))
@@ -5335,8 +5344,6 @@ impl Render for SpectateApp {
             .bg(rgb(PANEL))
             .border_t_1()
             .border_color(rgb(BORDER))
-            .opacity(visible)
-            .overflow_hidden()
             .child(round_avatar(channel_image, initial(&display_name), 44.0))
             .child(
                 div()
@@ -5418,25 +5425,36 @@ impl Render for SpectateApp {
                     ),
             );
 
-        let mut tag_row = div()
-            .h(px(TAGS_HEIGHT * visible))
+        let channel_bar = div()
+            .h(px(channel_height))
             .min_h(px(0.0))
             .flex_none()
+            .overflow_hidden()
+            .child(channel_bar_content);
+
+        let mut tag_content = div()
+            .h(px(TAGS_HEIGHT))
+            .w_full()
             .flex()
             .items_center()
             .gap(px(6.0))
             .px(px(16.0))
             .bg(rgb(PANEL))
             .border_t_1()
-            .border_color(rgb(BORDER))
-            .opacity(visible)
-            .overflow_hidden();
+            .border_color(rgb(BORDER));
         if let Some(game) = channel_game.as_ref() {
-            tag_row = tag_row.child(tag_pill(game.clone()));
+            tag_content = tag_content.child(tag_pill(game.clone()));
         }
         for tag in tags.iter().take(8) {
-            tag_row = tag_row.child(tag_pill(tag.clone()));
+            tag_content = tag_content.child(tag_pill(tag.clone()));
         }
+
+        let tag_row = div()
+            .h(px(tag_height))
+            .min_h(px(0.0))
+            .flex_none()
+            .overflow_hidden()
+            .child(tag_content);
 
         let mut chat_header = div()
             .h(px(40.0))
@@ -5843,30 +5861,29 @@ impl Render for SpectateApp {
         } else {
             None
         };
+        let right_visible_width = (right_width * visible).round();
         let right_panel = right_panel.map(|panel| {
-            panel
-                .w(px(right_width * visible))
+            div()
+                .w(px(right_visible_width))
                 .min_w(px(0.0))
-                .opacity(visible)
+                .flex_none()
                 .overflow_hidden()
+                .child(panel.w(px(right_width)).h_full())
         });
 
         let amount = self.controls_amount.clamp(0.0, 1.0);
         let chrome_height = self.fill_chrome_height();
         let window_width = f32::from(window.bounds().size.width);
         let window_height = f32::from(window.bounds().size.height);
-        let top_bar_height = TOP_BAR_HEIGHT * visible;
         let content_height = (window_height - top_bar_height).max(0.0);
         let bar_height = if self.mpv.is_some() {
             PLAYER_BAR_HEIGHT
         } else {
             0.0
         };
-        let normal_bottom = STACK_BELOW_VIDEO + bar_height;
-        let fill_bottom = chrome_height * amount;
-        let bottom = normal_bottom + (fill_bottom - normal_bottom) * fill;
-        let left = self.sidebar_width() * visible;
-        let right = right_width * visible;
+        let bottom = self.bottom_margin(fill);
+        let left = sidebar_visible_width;
+        let right = right_visible_width;
         // The bar stays fully opaque while it has room to slide. Below this
         // point the window edge is cutting the bar, so fade the clipped
         // remainder instead of letting it look like it collapsed.
