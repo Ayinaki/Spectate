@@ -9,8 +9,15 @@ pub enum Command {
     SetHardwareDecode(bool),
     Stop,
     Quit,
-    ShowText { text: String, duration_ms: i64 },
-    ObserveProperty { id: u64, name: &'static str },
+    OsdOverlay {
+        id: u64,
+        format: &'static str,
+        data: &'static str,
+    },
+    ObserveProperty {
+        id: u64,
+        name: &'static str,
+    },
 }
 
 impl Command {
@@ -29,7 +36,9 @@ impl Command {
             }
             Self::Stop => json!(["stop"]),
             Self::Quit => json!(["quit"]),
-            Self::ShowText { text, duration_ms } => json!(["show-text", text, duration_ms]),
+            Self::OsdOverlay { id, format, data } => {
+                json!(["osd-overlay", id, format, data])
+            }
             Self::ObserveProperty { id, name } => json!(["observe_property", id, name]),
         };
 
@@ -119,13 +128,15 @@ mod tests {
             Command::SetHardwareDecode(false).to_line(),
             "{\"command\":[\"set_property\",\"hwdec\",\"no\"]}\n"
         );
+        let icon = r#"{\an9\p1\c&H0000FF&}"#;
+        let overlay = Command::OsdOverlay {
+            id: 1,
+            format: "ass-events",
+            data: icon,
+        };
         assert_eq!(
-            Command::ShowText {
-                text: "MUTED".to_string(),
-                duration_ms: 86_400_000
-            }
-            .to_line(),
-            "{\"command\":[\"show-text\",\"MUTED\",86400000]}\n"
+            serde_json::from_str::<serde_json::Value>(overlay.to_line().trim()).unwrap(),
+            json!({"command": ["osd-overlay", 1, "ass-events", icon]})
         );
         assert_eq!(
             Command::ObserveProperty {

@@ -12,6 +12,9 @@ use serde_json::Value;
 use crate::protocol::{Command, Event, parse_line};
 use crate::{BackendStats, Result, Url, VideoBackend};
 
+/// A red speaker with an X, drawn as ASS vectors so it does not need an emoji font.
+const MUTED_ICON: &str = r#"{\an9\p1\c&H0000FF&\bord2\3c&H000000&\shad0}m 2 12 l 10 12 l 20 4 l 20 32 l 10 24 l 2 24 m 28 8 l 33 8 l 46 21 l 41 21 m 41 8 l 46 8 l 33 21 l 28 21"#;
+
 const OBSERVED: [(u64, &str); 14] = [
     (1, "pause"),
     (2, "volume"),
@@ -79,11 +82,6 @@ impl MpvOptions {
             "--osd-align-y=top".to_string(),
             "--osd-margin-x=24".to_string(),
             "--osd-margin-y=24".to_string(),
-            "--osd-color=#ff4d4d".to_string(),
-            "--osd-border-color=#000000".to_string(),
-            "--osd-border-size=2".to_string(),
-            "--osd-font-size=26".to_string(),
-            "--osd-bold=yes".to_string(),
             format!(
                 "--hwdec={}",
                 if self.hardware_decode {
@@ -242,11 +240,17 @@ impl Mpv {
         self.events.try_recv().ok()
     }
 
-    /// Draw text in the video's top right corner. An empty string clears it.
-    pub fn show_text(&mut self, text: &str, duration_ms: i64) -> Result<()> {
-        self.send(&Command::ShowText {
-            text: text.to_string(),
-            duration_ms,
+    /// Show or clear the red muted speaker icon in the video's top right.
+    pub fn set_muted_icon(&mut self, visible: bool) -> Result<()> {
+        let (format, data) = if visible {
+            ("ass-events", MUTED_ICON)
+        } else {
+            ("none", "")
+        };
+        self.send(&Command::OsdOverlay {
+            id: 1,
+            format,
+            data,
         })
     }
 

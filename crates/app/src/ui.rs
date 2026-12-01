@@ -4018,12 +4018,7 @@ impl SpectateApp {
         let Some(mpv) = self.mpv.as_mut() else {
             return;
         };
-        let (text, duration_ms) = if active {
-            ("MUTED", 86_400_000_i64)
-        } else {
-            ("", 1_i64)
-        };
-        if let Err(err) = mpv.show_text(text, duration_ms) {
+        if let Err(err) = mpv.set_muted_icon(active) {
             tracing::warn!(error = %err, "could not update the muted badge");
         }
     }
