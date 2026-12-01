@@ -74,6 +74,16 @@ impl MpvOptions {
             "--cache=yes".to_string(),
             "--demuxer-max-bytes=64MiB".to_string(),
             "--network-timeout=10".to_string(),
+            "--osd-level=1".to_string(),
+            "--osd-align-x=right".to_string(),
+            "--osd-align-y=top".to_string(),
+            "--osd-margin-x=24".to_string(),
+            "--osd-margin-y=24".to_string(),
+            "--osd-color=#ff4d4d".to_string(),
+            "--osd-border-color=#000000".to_string(),
+            "--osd-border-size=2".to_string(),
+            "--osd-font-size=26".to_string(),
+            "--osd-bold=yes".to_string(),
             format!(
                 "--hwdec={}",
                 if self.hardware_decode {
@@ -230,6 +240,14 @@ impl Mpv {
 
     pub fn try_event(&self) -> Option<Event> {
         self.events.try_recv().ok()
+    }
+
+    /// Draw text in the video's top right corner. An empty string clears it.
+    pub fn show_text(&mut self, text: &str, duration_ms: i64) -> Result<()> {
+        self.send(&Command::ShowText {
+            text: text.to_string(),
+            duration_ms,
+        })
     }
 
     fn send(&mut self, command: &Command) -> Result<()> {

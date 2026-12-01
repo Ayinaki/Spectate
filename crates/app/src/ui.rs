@@ -47,6 +47,7 @@ const CHAT_LIMIT: usize = 200;
 const CHAT_RENDER_LIMIT: usize = 80;
 const IMAGE_CACHE_LIMIT: usize = 400;
 const CONTROLS_IDLE: Duration = Duration::from_millis(2500);
+const CONTROLS_ANIMATION: Duration = Duration::from_millis(180);
 const FOLLOW_CARD_DELAY: Duration = Duration::from_millis(300);
 const VOD_HISTORY_LIMIT: usize = 50;
 
@@ -221,10 +222,15 @@ struct SpectateApp {
     session: Option<PlaybackSession>,
     last_volume: f32,
     muted: bool,
+    muted_badge: bool,
     fullscreen: bool,
     /// Windowed fill: the video takes the current window without changing it.
     fill_window: bool,
     controls_visible: bool,
+    /// 0 hides the fill-mode bottom chrome, 1 shows it.
+    controls_amount: f32,
+    /// Bumped when a new slide starts so stale frame tasks stop.
+    controls_anim_generation: u64,
     seek_preview: Option<f64>,
     pending_seek: Option<f64>,
     last_vod_save: Instant,
@@ -439,9 +445,12 @@ impl SpectateApp {
             session: None,
             last_volume,
             muted,
+            muted_badge: false,
             fullscreen: false,
             fill_window: false,
             controls_visible: true,
+            controls_amount: 1.0,
+            controls_anim_generation: 0,
             seek_preview: None,
             pending_seek: None,
             last_vod_save: Instant::now(),
@@ -1538,9 +1547,7 @@ impl SpectateApp {
         }
         self.last_mouse_move = Instant::now();
         if self.video_fills_window() && !self.controls_visible {
-            self.controls_visible = true;
-            self.fit_video();
-            cx.notify();
+            self.set_controls_visible(true, cx);
         }
     }
 
@@ -1548,6 +1555,73 @@ impl SpectateApp {
     /// windowed fill. Both hide the top bar, sidebar, chat, and the info stack.
     fn video_fills_window(&self) -> bool {
         self.fullscreen || self.fill_window
+    }
+
+    fn fill_chrome_height(&self) -> f32 {
+        VIDEO_INFO_HEIGHT
+            + if self.mpv.is_some() {
+                PLAYER_BAR_HEIGHT
+            } else {
+                0.0
+            }
+    }
+
+    fn set_controls_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.controls_visible == visible {
+            return;
+        }
+        self.controls_visible = visible;
+        if visible {
+            self.last_mouse_move = Instant::now();
+        }
+        self.animate_controls(cx);
+    }
+
+    /// Slide the bottom chrome and the video together in fill mode. The player
+    /// bar and info live in the chrome, and the spacer above it is the exact
+    /// height the video gives up, so both move on the same amount.
+    fn animate_controls(&mut self, cx: &mut Context<Self>) {
+        let from = self.controls_amount;
+        let to = if self.controls_visible { 1.0 } else { 0.0 };
+        if (from - to).abs() < 0.001 {
+            self.controls_amount = to;
+            self.fit_video();
+            cx.notify();
+            return;
+        }
+
+        self.controls_anim_generation = self.controls_anim_generation.wrapping_add(1);
+        let generation = self.controls_anim_generation;
+        let started = Instant::now();
+        let duration = CONTROLS_ANIMATION;
+        self.fit_video();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+
+                let mut finished = false;
+                let updated = this.update(cx, |this, cx| {
+                    if this.controls_anim_generation != generation {
+                        finished = true;
+                        return;
+                    }
+                    let t = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0);
+                    let eased = 1.0 - (1.0 - t).powi(3);
+                    this.controls_amount = from + (to - from) * eased;
+                    this.fit_video();
+                    cx.notify();
+                    finished = t >= 1.0;
+                });
+                if updated.is_err() || finished {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn toggle_fill_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1559,6 +1633,8 @@ impl SpectateApp {
         self.follow_hover = None;
         self.close_follow_card(cx);
         self.close_scrub_preview(cx);
+        self.controls_anim_generation = self.controls_anim_generation.wrapping_add(1);
+        self.controls_amount = 1.0;
         self.controls_visible = true;
         self.last_mouse_move = Instant::now();
         if self.fill_window {
@@ -1579,6 +1655,8 @@ impl SpectateApp {
         self.follow_hover = None;
         self.close_follow_card(cx);
         self.close_scrub_preview(cx);
+        self.controls_anim_generation = self.controls_anim_generation.wrapping_add(1);
+        self.controls_amount = 1.0;
         self.controls_visible = true;
         self.last_mouse_move = Instant::now();
         if entering {
@@ -2405,11 +2483,7 @@ impl SpectateApp {
     /// is its first row. The preview window is placed just above that row.
     fn seek_track_top(&self, window: &Window) -> f32 {
         let below = if self.video_fills_window() {
-            if self.controls_visible {
-                VIDEO_INFO_HEIGHT
-            } else {
-                0.0
-            }
+            self.fill_chrome_height() * self.controls_amount.clamp(0.0, 1.0) - PLAYER_BAR_HEIGHT
         } else {
             STACK_BELOW_VIDEO
         };
@@ -2892,6 +2966,7 @@ impl SpectateApp {
         // Always start a fresh mpv. Reusing a stopped process can leave its
         // control pipe unread, which blocks the UI thread on the next write.
         self.mpv = None;
+        self.muted_badge = false;
 
         let mut options = MpvOptions::new(self.mpv_path.clone());
         options.wid = Some(video as u64);
@@ -2967,6 +3042,7 @@ impl SpectateApp {
         self.current_vod = None;
         self.seek_preview = None;
         self.pending_seek = None;
+        self.muted_badge = false;
         self.storyboard = None;
         self.scrub_hover = None;
         self.scrub_hwnd = None;
@@ -3033,11 +3109,7 @@ impl SpectateApp {
                 0.0,
                 0.0,
                 0.0,
-                if self.controls_visible {
-                    VIDEO_INFO_HEIGHT + PLAYER_BAR_HEIGHT
-                } else {
-                    0.0
-                },
+                self.fill_chrome_height() * self.controls_amount.clamp(0.0, 1.0),
             )
         } else {
             (
@@ -3125,8 +3197,7 @@ impl SpectateApp {
             && self.controls_visible
             && self.last_mouse_move.elapsed() >= CONTROLS_IDLE
         {
-            self.controls_visible = false;
-            self.fit_video();
+            self.set_controls_visible(false, cx);
             notify = true;
         }
 
@@ -3324,6 +3395,7 @@ impl SpectateApp {
             notify = true;
         }
 
+        self.sync_muted_badge();
         self.sync_scrub_preview(cx);
 
         if notify {
@@ -3928,6 +4000,34 @@ impl SpectateApp {
         self.set_volume(target, cx);
     }
 
+    /// Show a red MUTED label over the video while the playhead is in a
+    /// Twitch-muted VOD range and automatic skipping is off.
+    fn sync_muted_badge(&mut self) {
+        let active = !self.settings.vod_skip_muted
+            && self.current_vod.is_some()
+            && self.session.as_ref().is_some_and(|session| {
+                self.mpv
+                    .as_ref()
+                    .and_then(|mpv| mpv.stats().time_pos)
+                    .is_some_and(|position| muted_at(&session.muted, position))
+            });
+        if active == self.muted_badge {
+            return;
+        }
+        self.muted_badge = active;
+        let Some(mpv) = self.mpv.as_mut() else {
+            return;
+        };
+        let (text, duration_ms) = if active {
+            ("MUTED", 86_400_000_i64)
+        } else {
+            ("", 1_i64)
+        };
+        if let Err(err) = mpv.show_text(text, duration_ms) {
+            tracing::warn!(error = %err, "could not update the muted badge");
+        }
+    }
+
     fn video_pane_width(&self, window: &Window) -> f32 {
         let total = f32::from(window.bounds().size.width);
         if self.video_fills_window() {
@@ -4151,6 +4251,7 @@ impl SpectateApp {
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.settings.vod_skip_muted = !this.settings.vod_skip_muted;
                                 this.persist_settings("skip muted");
+                                this.sync_muted_badge();
                                 cx.notify();
                             })),
                     );
@@ -4986,11 +5087,6 @@ impl Render for SpectateApp {
                     .text_color(rgb(MUTED))
                     .child(placeholder_sub),
             );
-        let player_bar = if self.mpv.is_some() {
-            Some(self.render_player_bar(window, cx))
-        } else {
-            None
-        };
         let video_area = div()
             .id("video-area")
             .flex_1()
@@ -4999,8 +5095,7 @@ impl Render for SpectateApp {
             .flex()
             .flex_col()
             .bg(rgb(0x000000))
-            .child(video_surface)
-            .children(player_bar);
+            .child(video_surface);
 
         let mut title_row = div()
             .min_w(px(0.0))
@@ -5655,18 +5750,33 @@ impl Render for SpectateApp {
         };
 
         let content = if self.video_fills_window() {
+            let amount = self.controls_amount.clamp(0.0, 1.0);
+            let chrome_height = self.fill_chrome_height();
+            let window_height = f32::from(window.bounds().size.height);
+            let mut chrome = div()
+                .absolute()
+                .left(px(0.0))
+                .top(px(window_height - chrome_height * amount))
+                .w_full()
+                .h(px(chrome_height))
+                .flex()
+                .flex_col()
+                .overflow_hidden();
+            if self.mpv.is_some() {
+                chrome = chrome.child(self.render_player_bar(window, cx));
+            }
+            chrome = chrome.child(video_info);
+
             div()
+                .relative()
                 .flex_1()
                 .min_h(px(0.0))
                 .overflow_hidden()
                 .flex()
                 .flex_col()
                 .child(video_area)
-                .children(if self.controls_visible {
-                    vec![video_info]
-                } else {
-                    Vec::new()
-                })
+                .child(div().flex_none().h(px(chrome_height * amount)))
+                .child(chrome)
         } else {
             let mut content = div()
                 .flex_1()
@@ -5684,6 +5794,11 @@ impl Render for SpectateApp {
                         .flex()
                         .flex_col()
                         .child(video_area)
+                        .children(if self.mpv.is_some() {
+                            Some(self.render_player_bar(window, cx))
+                        } else {
+                            None
+                        })
                         .child(video_info)
                         .child(channel_bar)
                         .child(tag_row),
@@ -6557,6 +6672,14 @@ fn muted_end_after(segments: &[MutedSegment], position: f64) -> Option<f64> {
     })
 }
 
+/// True while the position is inside a muted segment.
+fn muted_at(segments: &[MutedSegment], position: f64) -> bool {
+    segments.iter().any(|segment| {
+        let end = segment.offset + segment.duration;
+        position >= segment.offset && position < end
+    })
+}
+
 #[derive(Clone, Copy)]
 enum CaptionIcon {
     Minimize,
@@ -7015,6 +7138,19 @@ mod tests {
         assert_eq!(super::muted_end_after(&segments, 14.9), None);
         assert_eq!(super::muted_end_after(&segments, 15.0), None);
         assert_eq!(super::muted_end_after(&segments, 31.0), Some(40.0));
+    }
+
+    #[test]
+    fn muted_ranges_cover_their_span() {
+        let segments = [super::MutedSegment {
+            offset: 10.0,
+            duration: 5.0,
+        }];
+
+        assert!(!super::muted_at(&segments, 9.9));
+        assert!(super::muted_at(&segments, 10.0));
+        assert!(super::muted_at(&segments, 14.9));
+        assert!(!super::muted_at(&segments, 15.0));
     }
 
     #[test]

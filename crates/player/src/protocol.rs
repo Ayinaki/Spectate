@@ -9,6 +9,7 @@ pub enum Command {
     SetHardwareDecode(bool),
     Stop,
     Quit,
+    ShowText { text: String, duration_ms: i64 },
     ObserveProperty { id: u64, name: &'static str },
 }
 
@@ -28,6 +29,7 @@ impl Command {
             }
             Self::Stop => json!(["stop"]),
             Self::Quit => json!(["quit"]),
+            Self::ShowText { text, duration_ms } => json!(["show-text", text, duration_ms]),
             Self::ObserveProperty { id, name } => json!(["observe_property", id, name]),
         };
 
@@ -116,6 +118,14 @@ mod tests {
         assert_eq!(
             Command::SetHardwareDecode(false).to_line(),
             "{\"command\":[\"set_property\",\"hwdec\",\"no\"]}\n"
+        );
+        assert_eq!(
+            Command::ShowText {
+                text: "MUTED".to_string(),
+                duration_ms: 86_400_000
+            }
+            .to_line(),
+            "{\"command\":[\"show-text\",\"MUTED\",86400000]}\n"
         );
         assert_eq!(
             Command::ObserveProperty {
