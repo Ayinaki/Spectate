@@ -47,7 +47,7 @@ const CHAT_LIMIT: usize = 200;
 const CHAT_RENDER_LIMIT: usize = 80;
 const IMAGE_CACHE_LIMIT: usize = 400;
 const CONTROLS_IDLE: Duration = Duration::from_millis(2500);
-const CONTROLS_ANIMATION: Duration = Duration::from_millis(180);
+const CONTROLS_ANIMATION: Duration = Duration::from_millis(240);
 const FOLLOW_CARD_DELAY: Duration = Duration::from_millis(300);
 const VOD_HISTORY_LIMIT: usize = 50;
 
@@ -1610,7 +1610,10 @@ impl SpectateApp {
                         return;
                     }
                     let t = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0);
-                    let eased = 1.0 - (1.0 - t).powi(3);
+                    // Symmetric ease. The old ease-out spent its first frame
+                    // jumping a third of the way and then crawled while the
+                    // bar was already clipped by the window edge.
+                    let eased = t * t * (3.0 - 2.0 * t);
                     this.controls_amount = from + (to - from) * eased;
                     this.fit_video();
                     cx.notify();
@@ -5748,6 +5751,11 @@ impl Render for SpectateApp {
             let amount = self.controls_amount.clamp(0.0, 1.0);
             let chrome_height = self.fill_chrome_height();
             let window_height = f32::from(window.bounds().size.height);
+            // The bar stays fully opaque while it has room to slide. Below
+            // this point the window edge is cutting the bar, so fade the
+            // clipped remainder instead of letting it look like it collapsed.
+            let fade_from = (PLAYER_BAR_HEIGHT / chrome_height).clamp(0.01, 1.0);
+            let chrome_opacity = (amount / fade_from).min(1.0);
             let mut chrome = div()
                 .absolute()
                 .left(px(0.0))
@@ -5756,6 +5764,7 @@ impl Render for SpectateApp {
                 .h(px(chrome_height))
                 .flex()
                 .flex_col()
+                .opacity(chrome_opacity)
                 .overflow_hidden();
             if self.mpv.is_some() {
                 chrome = chrome.child(self.render_player_bar(window, cx));
