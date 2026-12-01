@@ -4364,8 +4364,19 @@ impl SpectateApp {
                     cx.listener(|this, _: &ClickEvent, window, cx| this.stop_stream(window, cx)),
                 ));
 
+        // The bar slides under the pointer during the fill transition. Its hover
+        // handling together with the mpv window resize stalls the compositor,
+        // so drop the bar's hit test for the length of the transition.
+        let hover_block = div().absolute().top(px(0.0)).left(px(0.0)).size_full();
+        let hover_block = if self.fill_anim.is_some() {
+            hover_block.occlude()
+        } else {
+            hover_block
+        };
+
         div()
             .flex_none()
+            .relative()
             .h(px(PLAYER_BAR_HEIGHT))
             .w_full()
             .px(px(PLAYER_BAR_PADDING))
@@ -4379,6 +4390,7 @@ impl SpectateApp {
             .border_color(rgb(BORDER))
             .child(seek_track)
             .child(buttons)
+            .child(hover_block)
     }
 }
 
