@@ -41,6 +41,10 @@ pub fn window_handle(_: &Window) -> Option<isize> {
 /// monitor. The guard pauses those ticks for caption drags only, so the shell
 /// keeps its snap previews and the video window still follows through
 /// `WM_MOVE`. Resizes keep the timer.
+///
+/// GPUI 0.2.2 uses `SIZE_MOVE_LOOP_TIMER_ID = 1`. If that changes, the guard
+/// stops pausing ticks, which is a missed optimization rather than a stuck
+/// window.
 #[cfg(windows)]
 const MOVE_LOOP_TIMER_ID: usize = 1;
 
@@ -125,7 +129,7 @@ unsafe extern "system" fn guard_window_proc(
     use std::time::Duration;
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_TIMER,
+        WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_SIZE, WM_TIMER,
     };
 
     if msg == WM_ENTERSIZEMOVE {
@@ -147,25 +151,30 @@ unsafe extern "system" fn guard_window_proc(
 
     if msg == WM_TIMER && wparam.0 == MOVE_LOOP_TIMER_ID && MOVE_TIMER_PAUSED.load(Ordering::SeqCst)
     {
-        return LRESULT(0);
+        if left_button_down() {
+            return LRESULT(0);
+        }
+        // A missed WM_EXITSIZEMOVE must not leave the window unable to
+        // repaint. The button is up, so let this tick through and resume the
+        // timer.
+        MOVE_TIMER_PAUSED.store(false, Ordering::SeqCst);
     }
 
-    if msg == WM_DPICHANGED {
-        // Crossing monitors needs a repaint at the new scale. Let the timer
-        // resume for the rest of the drag.
+    if msg == WM_DPICHANGED || msg == WM_SIZE {
+        // Crossing monitors or restoring from maximized/snapped changes the
+        // layout inside the move loop. Let the timer resume so that layout
+        // paints before the drag ends.
         MOVE_TIMER_PAUSED.store(false, Ordering::SeqCst);
     }
 
     if msg == WM_EXITSIZEMOVE {
-        let paused = MOVE_TIMER_PAUSED.swap(false, Ordering::SeqCst);
+        MOVE_TIMER_PAUSED.store(false, Ordering::SeqCst);
         let result = unsafe { call_previous(hwnd, msg, wparam, lparam) };
-        if paused {
-            // The paused ticks only marked the window dirty; draw the final
-            // frame now that the drag is over.
-            unsafe {
-                use windows::Win32::Graphics::Gdi::InvalidateRect;
-                let _ = InvalidateRect(hwnd, None, false);
-            }
+        // The paused ticks only marked the window dirty; draw the final frame
+        // now that the drag is over. One repaint per drag is cheap.
+        unsafe {
+            use windows::Win32::Graphics::Gdi::InvalidateRect;
+            let _ = InvalidateRect(hwnd, None, false);
         }
         return result;
     }
@@ -188,6 +197,8 @@ unsafe fn call_previous(
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
 
+    // SAFETY: the value was returned by SetWindowLongPtrW(GWLP_WNDPROC) and
+    // stays valid for the lifetime of the window.
     let previous: WNDPROC = unsafe { std::mem::transmute::<isize, WNDPROC>(previous) };
     unsafe { CallWindowProcW(previous, hwnd, msg, wparam, lparam) }
 }
@@ -413,20 +424,26 @@ pub fn left_button_down() -> bool {
 
 #[cfg(windows)]
 pub fn move_window(hwnd: isize, x: i32, y: i32) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    };
+    use windows::Win32::Foundation::{BOOL, HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, MoveWindow};
 
     unsafe {
-        let _ = SetWindowPos(
-            HWND(hwnd),
-            HWND(0),
+        let hwnd = HWND(hwnd);
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return;
+        }
+
+        // SetWindowPos with SWP_NOZORDER is ignored for this borderless
+        // frame, and dropping that flag would raise the owner above the video
+        // window. MoveWindow keeps the z-order and still moves the frame.
+        let _ = MoveWindow(
+            hwnd,
             x,
             y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            BOOL(0),
         );
     }
 }

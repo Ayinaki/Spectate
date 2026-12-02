@@ -2042,6 +2042,9 @@ impl SpectateApp {
                     self.window_drag = Some((win_x, win_y, cursor_x, cursor_y));
                 }
             } else if let Some(hwnd) = self.hwnd {
+                // Refresh the arm at the moment the loop is requested; a long
+                // hold before the first move must still pause the timer.
+                win32::arm_move_timer_guard();
                 win32::post_move_loop(hwnd);
                 self.move_requested_at = Some(Instant::now());
             }
