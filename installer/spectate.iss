@@ -50,3 +50,8 @@ Name: "{autodesktop}\Spectate"; Filename: "{app}\spectate.exe"; WorkingDir: "{ap
 
 [Run]
 Filename: "{app}\spectate.exe"; Description: "Launch Spectate"; WorkingDir: "{app}"; Flags: nowait
+
+[UninstallDelete]
+Type: dirifempty; Name: "{app}\tools\mpv"
+Type: dirifempty; Name: "{app}\tools"
+Type: dirifempty; Name: "{app}"

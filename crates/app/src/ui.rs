@@ -5567,9 +5567,10 @@ impl Render for SpectateApp {
             div()
         };
 
+        let update_compact = compact || window_width < 1000.0;
         let update_pill = match &self.update {
             UpdateState::Available(info) => Some((
-                if compact {
+                if update_compact {
                     "Update".to_string()
                 } else {
                     format!("Update to {}", info.version)
@@ -5577,7 +5578,7 @@ impl Render for SpectateApp {
                 false,
             )),
             UpdateState::Downloading(info) => Some((
-                if compact {
+                if update_compact {
                     "Updating".to_string()
                 } else {
                     format!("Updating to {}", info.version)
@@ -5585,7 +5586,7 @@ impl Render for SpectateApp {
                 true,
             )),
             UpdateState::Failed(info) => Some((
-                if compact {
+                if update_compact {
                     "Retry update".to_string()
                 } else {
                     format!("Retry update {}", info.version)
