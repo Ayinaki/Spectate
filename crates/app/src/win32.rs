@@ -42,6 +42,16 @@ pub fn window_handle(_: &Window) -> Option<isize> {
 /// keeps its snap previews and the video window still follows through
 /// `WM_MOVE`. Resizes keep the timer.
 ///
+/// A moved window also keeps receiving `WM_PAINT`, and GPUI redraws the whole
+/// element tree on each one. That draw is what made a drag with the chat and
+/// follow columns expanded run at about 12 FPS, so the paused guard validates
+/// paints without drawing. Release invalidates once for the final frame.
+/// `WM_MOVE` still reaches GPUI so the bounds and video fit stay current.
+///
+/// Only a caption press that armed within the last two seconds starts a
+/// pause; a border resize leaves the arm clear and keeps both the timer and
+/// the paints.
+///
 /// GPUI 0.2.2 uses `SIZE_MOVE_LOOP_TIMER_ID = 1`. If that changes, the guard
 /// stops pausing ticks, which is a missed optimization rather than a stuck
 /// window.
@@ -224,6 +234,7 @@ unsafe extern "system" fn guard_window_proc(
     if msg == WM_EXITSIZEMOVE {
         #[cfg(debug_assertions)]
         if MOVE_TIMER_PAUSED.load(Ordering::SeqCst) {
+            // `paints` counts the WM_PAINT messages swallowed during the drag.
             tracing::info!(
                 moves = DRAG_MOVES.swap(0, Ordering::Relaxed),
                 paints = DRAG_PAINTS.swap(0, Ordering::Relaxed),
