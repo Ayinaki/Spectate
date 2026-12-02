@@ -5426,25 +5426,36 @@ impl Render for SpectateApp {
                 .items_center()
                 .gap(px(8.0))
                 .child(round_avatar(image, initial(&auth.display_name), 28.0));
-            if !compact {
+            let narrow_with_update =
+                window_width < 1000.0 && !matches!(self.update, UpdateState::Hidden);
+            if !compact && !narrow_with_update {
                 account = account.child(
                     div()
                         .flex()
                         .flex_col()
+                        .max_w(px(150.0))
+                        .overflow_hidden()
                         .gap(px(1.0))
                         .child(
                             div()
+                                .max_w(px(150.0))
+                                .truncate()
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::BOLD)
                                 .child(SharedString::from(auth.display_name.clone())),
                         )
-                        .child(div().text_size(px(9.0)).text_color(rgb(MUTED)).child(
-                            SharedString::from(if self.followed_loading {
-                                "Refreshing follows...".to_string()
-                            } else {
-                                format!("{live_count} live")
-                            }),
-                        )),
+                        .child(
+                            div()
+                                .max_w(px(150.0))
+                                .truncate()
+                                .text_size(px(9.0))
+                                .text_color(rgb(MUTED))
+                                .child(SharedString::from(if self.followed_loading {
+                                    "Refreshing follows...".to_string()
+                                } else {
+                                    format!("{live_count} live")
+                                })),
+                        ),
                 );
             }
             // A token without the follows scope can only be fixed by a new
@@ -5616,9 +5627,9 @@ impl Render for SpectateApp {
                     .hover(|style| style.bg(rgb(SIGNAL_DIM)).text_color(rgb(TEXT)))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.install_update(cx)));
             }
-            button
+            Some(button)
         } else {
-            div().id("update-app-empty")
+            None
         };
 
         let mut brand = div()
@@ -5699,7 +5710,7 @@ impl Render for SpectateApp {
                     .flex_1()
                     .h_full(),
             )
-            .child(update_button)
+            .children(update_button)
             .child(account)
             .child(history_button)
             .child(

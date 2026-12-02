@@ -26,11 +26,26 @@ enum Checksum {
     Asset(String),
 }
 
-/// Ask GitHub for the latest public release. `None` covers no release, a
-/// release that is not newer, and the ordinary offline case.
+/// Ask GitHub for the latest public release. `None` covers no release and a
+/// release that is not newer; network and server errors are returned after one
+/// jittered retry so the caller can log them.
 pub fn check() -> Result<Option<UpdateInfo>, String> {
     let current = Version::parse(env!("CARGO_PKG_VERSION"))
         .map_err(|err| format!("app version is not semver: {err}"))?;
+    with_retry(|| check_once(&current))
+}
+
+fn with_retry<T>(mut attempt: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    match attempt() {
+        Ok(value) => Ok(value),
+        Err(first) => {
+            std::thread::sleep(Duration::from_millis(retry_delay_millis()));
+            attempt().map_err(|second| format!("{first}; retry: {second}"))
+        }
+    }
+}
+
+fn check_once(current: &Version) -> Result<Option<UpdateInfo>, String> {
     let agent = agent(Duration::from_secs(20));
     let mut response = agent
         .get(latest_release_url())
@@ -54,7 +69,15 @@ pub fn check() -> Result<Option<UpdateInfo>, String> {
 
     let release: Release = serde_json::from_str(&body)
         .map_err(|err| format!("update release did not parse: {err}"))?;
-    plan(release, &current)
+    plan(release, current)
+}
+
+fn retry_delay_millis() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos() as u64)
+        .unwrap_or(0);
+    200 + nanos % 300
 }
 
 /// Download the installer to a temporary file and verify its hash before it is
@@ -394,5 +417,18 @@ mod tests {
             Some("a".repeat(64))
         );
         assert_eq!(parse_digest(&format!("sha512:{}", "a".repeat(64))), None);
+    }
+
+    #[test]
+    fn check_retries_once() {
+        let mut attempts = 0;
+        let started = std::time::Instant::now();
+        let result: Result<(), String> = with_retry(|| {
+            attempts += 1;
+            Err(format!("attempt {attempts}"))
+        });
+        assert_eq!(attempts, 2);
+        assert_eq!(result.unwrap_err(), "attempt 1; retry: attempt 2");
+        assert!(started.elapsed() >= Duration::from_millis(200));
     }
 }
