@@ -13,6 +13,7 @@ AppId={{8F3C2A1E-6B7D-4C9A-9E21-5D4B7A0C3F62}
 AppName=Spectate
 AppVerName=Spectate {#AppVersion}
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}
 AppPublisher=Ayinaki
 AppPublisherURL=https://github.com/Ayinaki/Spectate
 AppSupportURL=https://github.com/Ayinaki/Spectate/issues
