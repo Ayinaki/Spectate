@@ -4,7 +4,7 @@ Observed from SummaDiaboli's Chrome fork (`main`, checked 2026-11-29) and CoolCm
 
 This is a description of what the clients do, not a supported API. Treat every endpoint as private and every field as optional.
 
-Spectate's v1 implementation covers steps 1 and 2, the master and media parsers, the two-list ad loop as a pair of reloads, the IRC reader, the 7TV set and image path, the anonymous stream metadata query, and the optional viewer identity path for followed channels. It does not run a local proxy or send anything.
+Spectate's implementation covers steps 1 and 2, the master and media parsers, the two-list ad loop, the local HLS proxy for live playback (M4), the IRC reader, the 7TV set and image path, the anonymous stream metadata query, and the optional viewer identity path for followed channels. It sends nothing except the requests below.
 
 ## What Twitch serves
 
@@ -216,18 +216,22 @@ query($id: ID!, $playerType: String!) {
 
 `id` is the numeric video id, not a channel login. The `value` string is VOD-shaped: it carries `vod_id`, authorization, and expiry fields, not the live `channel` and `channel_id` object. Do not run the live token-value parser on it for identity; the caller already knows the channel.
 
-The usher URL is shorter than the live one:
+The usher URL is shorter than the live one, but it carries the web player's rendition parameters:
 
 ```
 https://usher.ttvnw.net/vod/{id}.m3u8
   ?allow_source=true
   &allow_audio_only=true
+  &playlist_include_framerate=true
+  &player=twitchweb
+  &supported_codecs=av1,h265,h264
+  &type=any
   &p={random 0..9999999}
   &token={urlencoded value}
   &sig={urlencoded signature}
 ```
 
-There is no `play_session_id`. The response is a master playlist with the same `#EXT-X-STREAM-INF` and rendition-group shape as live, so the master parser and variant picker work unchanged. VOD media playlists are finite; `end-file` means the VOD reached its end, not that it should reconnect.
+`playlist_include_framerate` and `supported_codecs` keep the 2K and HEVC/AV1 renditions in the list. Twitch lists those renditions only to a web viewer session, so the token request carries the saved web token when there is one and retries anonymously if Twitch rejects it. There is no `play_session_id`. The response is a master playlist with the same `#EXT-X-STREAM-INF` and rendition-group shape as live, so the master parser and variant picker work unchanged. VOD media playlists are finite; `end-file` means the VOD reached its end, not that it should reconnect.
 
 The list comes from GQL and needs no viewer token:
 
@@ -365,7 +369,36 @@ poll_clean():
 
 Joining the clean list costs a jump, because it is a different session with its own sequence numbers and no shared buffer. In the browser the jump is small: the client appends both lists into one MediaSource buffer. With mpv, changing the URL reloads the stream and loses the cache. That is the reason for the local proxy milestone.
 
-Spectate implements the same idea without a proxy, with a different backup choice. It polls the active media playlist every second and treats the live tail as an ad when `#EXT-X-CUE-OUT` is open or the segment title is not empty and not `live`. On a break it opens fresh full-quality sessions as `popout`, `mobile_web`, and `embed`, fetches each candidate's selected media playlist, and accepts the first one whose live tail is content at the requested rendition. The accepted URL replaces the session's normal URL, so a later clean poll does not restore the ad-laden original. If no candidate is clean, playback stays on the current stream and the app retries after five seconds. A 360p `picture-by-picture` list is available in the core but is not used by the app. The join jump is still visible, roughly one to two seconds after detection.
+Spectate implements the same idea in two paths, with a different backup choice. Both poll the active media playlist every second and treat the live tail as an ad when `#EXT-X-CUE-OUT` is open or the segment title is not empty and not `live`. On a break they open fresh full-quality sessions as `popout`, `mobile_web`, and `embed`, fetch each candidate's selected media playlist, and accept the first one whose live tail is content at the requested rendition. If no candidate is clean they fall back to the clean 360p `picture-by-picture` preview and keep retrying the full-quality lists.
+
+The direct path (no proxy) hands mpv the accepted media playlist URL. That reloads the stream, so the join jump is visible, roughly one to two seconds after detection. The proxy path is described next.
+
+## Local HLS proxy (M4)
+
+`spectate-proxy` is a loopback HTTP server that gives mpv one synthetic live playlist. It is enabled in debug builds with `SPECTATE_HLS_PROXY=1`; the direct path stays as the fallback. Routes, all under a per-run 32-character hex path token:
+
+| Route | Body |
+| --- | --- |
+| `GET /{token}/master.m3u8` | The upstream master rewritten for the selected rendition. |
+| `GET /{token}/v/{index}/live.m3u8` | The synthetic media playlist. |
+| `GET /{token}/seg/{id}` | One segment body, fetched from the upstream CDN. |
+| `GET /{token}/init/{id}` | One `#EXT-X-MAP` init section, sliced to its `BYTERANGE` when the tag carries one. |
+
+The master rewrite copies `#EXT-X-MEDIA` lines and every `#EXT-X-STREAM-INF` attribute verbatim, so audio groups and renditions survive; each variant URI becomes a loopback URI. `#EXT-X-I-FRAME-STREAM-INF` is dropped because the proxy does not serve trick-play playlists. A master whose renditions live on separate URIs (`#EXT-X-MEDIA:...,URI=...`) is declined: the app streams directly rather than handing mpv an upstream audio address. Twitch's live masters are muxed, so this does not affect normal playback. This is the one bypass: on a master with separate rendition URIs the app streams directly and mpv gets upstream URLs, because there is no second proxy path for those renditions. The master it serves holds only the rendition the app selected, because mpv would otherwise choose the highest bandwidth from the master and ignore the quality picker. A quality change starts a new proxy.
+
+The server binds `127.0.0.1:0`, answers only its own token (403 otherwise, 404 for unknown paths), sends `Cache-Control: no-store`, and closes the connection. It never logs a URL, a segment address, or the token.
+
+The splicer keeps its own deque of content segments and its own `#EXT-X-MEDIA-SEQUENCE`:
+
+- Ad segments are never appended. An ad dropped from the middle of a window inserts `#EXT-X-DISCONTINUITY` before the next content segment, so mpv does not join across the missing ad.
+- Continuing a session appends only sequences after the last one seen. A sequence jump inserts `#EXT-X-DISCONTINUITY`; no segment is fabricated.
+- On a break it resolves a clean session itself and appends that session's content behind `#EXT-X-DISCONTINUITY`.
+- With `#EXT-X-PROGRAM-DATE-TIME` on both sides, the join starts at the segment covering the end of what was emitted. The straddling segment is repeated only when the target falls in its second half, so the splice loses less than a segment. Without program date time it joins the last four segments of the new live edge. A new session never replays a sequence the normal cursor already saw.
+- While the clean session plays, the normal list is only observed. Its first content segment after the ads is appended when the break ends, again behind a discontinuity.
+- `#EXT-X-MAP` is emitted at the top of the playlist and whenever the init section changes. The loopback URI already addresses only the tagged slice, so the rendered tag omits `BYTERANGE`: keeping it made mpv range-request the sliced body and cut it a second time, which no demuxer could read. The range still travels in the proxy's init map, and the init route returns exactly those bytes: the proxy fetches the whole upstream section and slices it, and answers 502 if the body is shorter than the range.
+- The rolling window defaults to 180 seconds. Pruning advances `#EXT-X-MEDIA-SEQUENCE` and `#EXT-X-DISCONTINUITY-SEQUENCE`, and the segment map forgets ids a grace period behind it. mpv's demuxer cache sits in front of the window, so a seek back needs the playlist to keep listing the target for as long as the cache cannot cover it.
+
+No ad events are sent, same as the direct path. Normal-list failures are counted only when no clean session is playing: while a clean session serves content, a 401, 403, 404, a token error, or repeated normal failures are logged and the clean playlist keeps playing. A fatal normal-list poll with no clean session, or ten seconds of the break without any clean content, marks the proxy dead; the app restarts playback on the direct stream and plays the ad instead of leaving mpv frozen on an empty playlist.
 
 ## Ad reporting, and why not to copy it
 

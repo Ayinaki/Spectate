@@ -7,6 +7,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 const APP_DIR: &str = "Spectate";
 const MIN_WINDOW_WIDTH: f32 = 640.0;
@@ -165,7 +166,14 @@ pub fn load(path: &Path) -> Result<Settings, LoadError> {
     serde_json::from_str(&text).map_err(LoadError::Parse)
 }
 
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
+    // The debounced writer and the synchronous channel save can overlap. They
+    // both use one temp path, so serialize the whole write and rename.
+    let _guard = SAVE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

@@ -96,6 +96,21 @@ mod tests {
     }
 
     #[test]
+    fn a_1440p_source_is_offered_and_picked_by_default() {
+        let master = MasterPlaylist {
+            variants: vec![
+                sized("chunked", 9000, (2560, 1440)),
+                sized("1080p60", 6000, (1920, 1080)),
+                sized("720p60", 3000, (1280, 720)),
+            ],
+        };
+
+        let selected = pick_variant(&master, None).unwrap();
+        assert_eq!(selected.id, "chunked");
+        assert_eq!(selected.resolution, Some((2560, 1440)));
+    }
+
+    #[test]
     fn clean_list_matches_by_id_then_resolution() {
         let wanted = sized("720p60", 3000, (1280, 720));
         let exact = master();

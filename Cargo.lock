@@ -4989,6 +4989,7 @@ dependencies = [
  "smallvec",
  "spectate-chat",
  "spectate-player",
+ "spectate-proxy",
  "spectate-store",
  "spectate-twitch",
  "tracing",
@@ -5014,6 +5015,18 @@ name = "spectate-player"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "spectate-twitch",
+ "thiserror 2.0.21",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "spectate-proxy"
+version = "0.1.0"
+dependencies = [
+ "rand 0.9.5",
+ "spectate-player",
  "spectate-twitch",
  "thiserror 2.0.21",
  "tracing",

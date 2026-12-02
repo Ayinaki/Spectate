@@ -47,6 +47,9 @@ pub struct MpvOptions {
     pub audio: bool,
     pub video: bool,
     pub hardware_decode: bool,
+    /// Forward buffer for the demuxer. The local proxy probe shrinks it so a
+    /// seek back has to come from the proxy's window, not mpv's cache.
+    pub demuxer_max_bytes: u64,
 }
 
 impl MpvOptions {
@@ -58,6 +61,7 @@ impl MpvOptions {
             audio: true,
             video: true,
             hardware_decode: true,
+            demuxer_max_bytes: 64 * 1024 * 1024,
         }
     }
 
@@ -79,7 +83,7 @@ impl MpvOptions {
             "--focus-on=never".to_string(),
             "--idle=yes".to_string(),
             "--cache=yes".to_string(),
-            "--demuxer-max-bytes=64MiB".to_string(),
+            format!("--demuxer-max-bytes={}", self.demuxer_max_bytes),
             "--network-timeout=10".to_string(),
             "--osd-level=1".to_string(),
             "--osd-align-x=right".to_string(),

@@ -1,0 +1,526 @@
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use spectate_proxy::{CleanSession, Error, Proxy, ProxyConfig, Upstream};
+use spectate_twitch::{MediaPlaylist, Variant, parse_media};
+use url::Url;
+
+const MASTER: &str = include_str!("fixtures/master.m3u8");
+const NORMAL_CONTENT: &str = include_str!("fixtures/normal-content.m3u8");
+const NORMAL_ADS: &str = include_str!("fixtures/normal-ads.m3u8");
+const CLEAN: &str = include_str!("fixtures/clean.m3u8");
+const CLEAN_NEXT: &str = include_str!("fixtures/clean-next.m3u8");
+
+/// An fMP4 window whose init section is a slice of one larger upstream file.
+const FMP4_MAP: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:5\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"720@512\"\n#EXTINF:2.000,live\nhttps://video-edge.test/live/5.m4s\n";
+
+/// An fMP4 window with a whole-file init section.
+const FMP4_PLAIN: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:5\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.000,live\nhttps://video-edge.test/live/5.m4s\n";
+
+const PREVIEW: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:200\n#EXTINF:2.000,live\nhttps://video-edge.test/preview/200.ts\n#EXTINF:2.000,live\nhttps://video-edge.test/preview/201.ts\n";
+
+/// The HTTP layer is exercised against recorded playlists, never Twitch.
+struct Fake {
+    normal: Mutex<String>,
+    clean: Mutex<Option<String>>,
+    preview: Mutex<Option<String>>,
+    bodies: Mutex<HashMap<String, Vec<u8>>>,
+    /// Simulate a break that covers every player type.
+    no_sessions: AtomicBool,
+    /// Simulate the normal playback token expiring, ads or not.
+    normal_fails: AtomicBool,
+}
+
+impl Fake {
+    fn new() -> Self {
+        let mut bodies = HashMap::new();
+        for name in ["641.ts", "642.ts"] {
+            bodies.insert(
+                format!("/live/{name}"),
+                format!("bytes of {name}").into_bytes(),
+            );
+        }
+        for name in ["ad-643.ts", "ad-644.ts"] {
+            bodies.insert(format!("/live/{name}"), b"ad bytes".to_vec());
+        }
+        for name in [
+            "clean-88.ts",
+            "clean-89.ts",
+            "clean-90.ts",
+            "clean-91.ts",
+            "clean-92.ts",
+        ] {
+            bodies.insert(
+                format!("/clean/{name}"),
+                format!("bytes of {name}").into_bytes(),
+            );
+        }
+        for name in ["preview-200.ts", "preview-201.ts"] {
+            bodies.insert(
+                format!("/preview/{name}"),
+                format!("bytes of {name}").into_bytes(),
+            );
+        }
+
+        Self {
+            normal: Mutex::new(NORMAL_CONTENT.to_string()),
+            clean: Mutex::new(Some(CLEAN.to_string())),
+            preview: Mutex::new(None),
+            bodies: Mutex::new(bodies),
+            no_sessions: AtomicBool::new(false),
+            normal_fails: AtomicBool::new(false),
+        }
+    }
+
+    fn set_normal(&self, text: &str) {
+        *self.normal.lock().unwrap() = text.to_string();
+    }
+
+    fn set_preview(&self, text: &str) {
+        *self.preview.lock().unwrap() = Some(text.to_string());
+    }
+
+    fn set_clean(&self, text: &str) {
+        *self.clean.lock().unwrap() = Some(text.to_string());
+    }
+
+    fn fail_normal(&self) {
+        self.normal_fails.store(true, Ordering::Relaxed);
+    }
+
+    fn set_body(&self, path: &str, bytes: Vec<u8>) {
+        self.bodies.lock().unwrap().insert(path.to_string(), bytes);
+    }
+}
+
+impl Upstream for Fake {
+    fn media_playlist(&self, url: &Url) -> Result<MediaPlaylist, Error> {
+        let text = if url.path().contains("/preview/") {
+            self.preview
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| Error::Upstream("the preview is gone".to_string()))?
+        } else if url.path().contains("/clean/") {
+            self.clean
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| Error::Upstream("the clean session is gone".to_string()))?
+        } else if self.normal_fails.load(Ordering::Relaxed) {
+            return Err(Error::Upstream(
+                "the normal session token expired".to_string(),
+            ));
+        } else {
+            self.normal.lock().unwrap().clone()
+        };
+
+        parse_media(&text, url).map_err(|err| Error::Upstream(err.to_string()))
+    }
+
+    fn bytes(&self, url: &Url) -> Result<Vec<u8>, Error> {
+        self.bodies
+            .lock()
+            .unwrap()
+            .get(url.path())
+            .cloned()
+            .ok_or_else(|| Error::Upstream("the recording has no body".to_string()))
+    }
+
+    fn clean_session(&self, _channel: &str, _wanted: &Variant) -> Result<CleanSession, Error> {
+        if self.no_sessions.load(Ordering::Relaxed) {
+            return Err(Error::Upstream("every session is in the break".to_string()));
+        }
+        Ok(CleanSession {
+            variant: variant(),
+            url: Url::parse("https://video-edge.test/clean/index.m3u8").unwrap(),
+        })
+    }
+
+    fn preview_session(&self, _channel: &str, _wanted: &Variant) -> Result<CleanSession, Error> {
+        if self.preview.lock().unwrap().is_none() {
+            return Err(Error::Upstream("no preview was recorded".to_string()));
+        }
+        Ok(CleanSession {
+            variant: variant(),
+            url: Url::parse("https://video-edge.test/preview/index.m3u8").unwrap(),
+        })
+    }
+}
+
+fn variant() -> Variant {
+    Variant {
+        id: "720p60".to_string(),
+        bitrate_kbps: 3000,
+        codecs: "avc1.4d401f,mp4a.40.2".to_string(),
+        resolution: Some((1280, 720)),
+        frame_rate: Some(60.0),
+        url: Url::parse("https://video-weaver.test/hls/720p60/index-dvr.m3u8").unwrap(),
+    }
+}
+
+fn config(fake: Arc<Fake>) -> ProxyConfig {
+    ProxyConfig {
+        channel: "test".to_string(),
+        index: 1,
+        variant: variant(),
+        normal_url: Url::parse("https://video-edge.test/live/index.m3u8").unwrap(),
+        master_text: MASTER.to_string(),
+        upstream: fake,
+        window: Duration::from_secs(60),
+        poll: Duration::from_millis(50),
+        break_timeout: Duration::from_secs(5),
+        #[cfg(debug_assertions)]
+        fault_after: None,
+    }
+}
+
+fn http_get(url: &Url) -> (u16, Vec<u8>) {
+    let host = url.host_str().unwrap();
+    let port = url.port().unwrap();
+    let target = match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_string(),
+    };
+
+    let mut stream = TcpStream::connect((host, port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("an http response");
+    let head = String::from_utf8_lossy(&response[..split]);
+    let status = head
+        .split(' ')
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .expect("a status code");
+
+    (status, response[split + 4..].to_vec())
+}
+
+fn wait_until(url: &Url, ready: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    loop {
+        let (status, body) = http_get(url);
+        let body = String::from_utf8_lossy(&body).to_string();
+        if status == 200 && ready(&body) {
+            return body;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the playlist:\n{body}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn paths(proxy: &Proxy) -> (String, Url) {
+    let token = proxy
+        .playlist_url()
+        .path()
+        .split('/')
+        .nth(1)
+        .expect("a run token")
+        .to_string();
+    let media = proxy
+        .playlist_url()
+        .join(&format!("/{token}/v/1/live.m3u8"))
+        .unwrap();
+
+    (token, media)
+}
+
+fn segment_uris(body: &str) -> Vec<&str> {
+    body.lines().filter(|line| line.contains("/seg/")).collect()
+}
+
+#[test]
+fn the_master_is_rewritten_to_the_loopback() {
+    let fake = Arc::new(Fake::new());
+    let proxy = Proxy::start(config(fake)).unwrap();
+    let (status, body) = http_get(proxy.playlist_url());
+    let body = String::from_utf8(body).unwrap();
+
+    assert_eq!(status, 200);
+    assert!(body.contains("#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"720p60\""));
+    assert!(body.contains("RESOLUTION=1280x720"));
+    assert!(body.contains("VIDEO=\"720p60\""));
+    assert!(!body.contains("#EXT-X-STREAM-INF:BANDWIDTH=6000000"));
+    assert!(!body.contains("https://"));
+    assert!(!body.contains("video-weaver"));
+
+    let (token, media) = paths(&proxy);
+    assert!(body.contains(&format!("/{token}/v/1/live.m3u8")));
+    assert!(media.path().ends_with("/v/1/live.m3u8"));
+}
+
+#[test]
+fn a_wrong_token_and_unknown_paths_are_rejected() {
+    let fake = Arc::new(Fake::new());
+    let proxy = Proxy::start(config(fake)).unwrap();
+    let base = proxy.playlist_url().clone();
+    let (token, media) = paths(&proxy);
+
+    let wrong = base
+        .join("/00000000000000000000000000000000/master.m3u8")
+        .unwrap();
+    assert_eq!(http_get(&wrong).0, 403);
+
+    let missing = base.join(&format!("/{token}/nope")).unwrap();
+    assert_eq!(http_get(&missing).0, 404);
+
+    let other_variant = base.join(&format!("/{token}/v/0/live.m3u8")).unwrap();
+    assert_eq!(http_get(&other_variant).0, 404);
+
+    assert_eq!(http_get(&media).0, 200);
+}
+
+#[test]
+fn the_media_playlist_drops_ads_and_proxies_segments() {
+    let fake = Arc::new(Fake::new());
+    let proxy = Proxy::start(config(fake.clone())).unwrap();
+    let (_, media) = paths(&proxy);
+
+    let body = wait_until(&media, |body| body.matches("#EXTINF").count() == 2);
+    assert!(!body.contains("https://"));
+    assert_eq!(body.matches("#EXT-X-DISCONTINUITY").count(), 0);
+    assert_eq!(segment_uris(&body).len(), 2);
+
+    // The first segment is proxied, not redirected.
+    let segment = segment_uris(&body)[0];
+    let (status, bytes) = http_get(&media.join(segment).unwrap());
+    assert_eq!(status, 200);
+    assert_eq!(bytes, b"bytes of 641.ts");
+
+    // The break starts on the normal list. The clean session replaces it.
+    fake.set_normal(NORMAL_ADS);
+    let body = wait_until(&media, |body| {
+        body.contains("#EXT-X-DISCONTINUITY") && body.matches("#EXTINF").count() == 4
+    });
+
+    assert_eq!(segment_uris(&body).len(), 4);
+    let mut played = Vec::new();
+    for segment in segment_uris(&body) {
+        let (status, bytes) = http_get(&media.join(segment).unwrap());
+        assert_eq!(status, 200);
+        played.push(String::from_utf8(bytes).unwrap());
+    }
+    assert!(
+        played.iter().all(|bytes| !bytes.contains("ad")),
+        "an ad segment was served: {played:?}"
+    );
+    assert!(played.iter().any(|bytes| bytes.contains("clean-89")));
+    assert!(played.iter().any(|bytes| bytes.contains("clean-90")));
+
+    let status = proxy.status();
+    assert!(status.in_break);
+    assert!(status.break_ms.is_some(), "the splice time is recorded");
+    assert!(status.spliced >= 1);
+}
+
+#[test]
+fn an_init_request_returns_only_its_byte_range() {
+    let fake = Arc::new(Fake::new());
+    let body: Vec<u8> = (0..4096).map(|byte| (byte % 251) as u8).collect();
+    fake.set_normal(FMP4_MAP);
+    fake.set_body("/live/init.mp4", body.clone());
+    let proxy = Proxy::start(config(fake)).unwrap();
+    let (token, media) = paths(&proxy);
+
+    let playlist = wait_until(&media, |body| body.contains("#EXT-X-MAP:"));
+    // The loopback init URI is already the slice, so the tag must not repeat
+    // BYTERANGE; a player would range-request the sliced body again.
+    assert!(!playlist.contains("BYTERANGE"));
+    assert!(playlist.contains(&format!("#EXT-X-MAP:URI=\"/{token}/init/0\"")));
+
+    let init = media.join(&format!("/{token}/init/0")).unwrap();
+    let (status, bytes) = http_get(&init);
+    assert_eq!(status, 200);
+    assert_eq!(bytes.len(), 720, "the whole upstream section was served");
+    assert_eq!(bytes, body[512..1232]);
+}
+
+#[test]
+fn an_init_body_shorter_than_its_range_is_refused() {
+    let fake = Arc::new(Fake::new());
+    fake.set_normal(FMP4_MAP);
+    fake.set_body("/live/init.mp4", vec![7; 256]);
+    let proxy = Proxy::start(config(fake)).unwrap();
+    let (token, media) = paths(&proxy);
+
+    wait_until(&media, |body| body.contains("#EXT-X-MAP:"));
+    let init = media.join(&format!("/{token}/init/0")).unwrap();
+    assert_eq!(http_get(&init).0, 502);
+}
+
+#[test]
+fn an_init_without_a_range_serves_the_whole_section() {
+    let fake = Arc::new(Fake::new());
+    let body: Vec<u8> = (0..1024).map(|byte| (byte % 251) as u8).collect();
+    fake.set_normal(FMP4_PLAIN);
+    fake.set_body("/live/init.mp4", body.clone());
+    let proxy = Proxy::start(config(fake)).unwrap();
+    let (token, media) = paths(&proxy);
+
+    let playlist = wait_until(&media, |body| body.contains("#EXT-X-MAP:"));
+    assert!(!playlist.contains("BYTERANGE"));
+
+    let init = media.join(&format!("/{token}/init/0")).unwrap();
+    let (status, bytes) = http_get(&init);
+    assert_eq!(status, 200);
+    assert_eq!(bytes, body);
+}
+
+#[test]
+fn a_failing_normal_list_keeps_a_healthy_clean_session() {
+    let fake = Arc::new(Fake::new());
+    let proxy = Proxy::start(config(fake.clone())).unwrap();
+    let (_, media) = paths(&proxy);
+
+    // Play normal content first, then reach the break.
+    wait_until(&media, |body| body.matches("#EXTINF").count() == 2);
+    fake.set_normal(NORMAL_ADS);
+    wait_until(&media, |body| body.contains("#EXT-X-DISCONTINUITY"));
+    assert!(proxy.status().in_break);
+    assert!(!proxy.status().preview);
+
+    // The normal token expires while the clean session plays. Three failed
+    // polls used to mark the proxy dead and drop the clean stream.
+    fake.fail_normal();
+    fake.set_clean(CLEAN_NEXT);
+    let body = wait_until(&media, |body| body.matches("#EXTINF").count() == 6);
+
+    let status = proxy.status();
+    assert!(
+        status.fatal.is_none(),
+        "a normal failure killed a clean session: {:?}",
+        status.fatal
+    );
+    assert!(status.in_break);
+    assert!(!body.contains("https://"));
+
+    let last = *segment_uris(&body).last().unwrap();
+    let (status, bytes) = http_get(&media.join(last).unwrap());
+    assert_eq!(status, 200);
+    assert!(
+        String::from_utf8_lossy(&bytes).contains("clean-92"),
+        "the clean session stopped serving segments"
+    );
+}
+
+#[test]
+fn a_break_without_any_clean_session_gives_up() {
+    let fake = Arc::new(Fake::new());
+    fake.no_sessions.store(true, Ordering::Relaxed);
+    fake.set_normal(NORMAL_ADS);
+    let mut config = config(fake);
+    config.break_timeout = Duration::from_millis(150);
+    let proxy = Proxy::start(config).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while proxy.status().fatal.is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the proxy kept an empty playlist instead of falling back"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let fatal = proxy.status().fatal.unwrap();
+    assert!(fatal.contains("clean"), "unexpected fatal reason: {fatal}");
+}
+
+#[test]
+fn a_proxy_started_mid_break_does_not_serve_an_empty_playlist() {
+    let fake = Arc::new(Fake::new());
+    fake.no_sessions.store(true, Ordering::Relaxed);
+    fake.set_normal(NORMAL_ADS);
+    let mut config = config(fake);
+    config.break_timeout = Duration::from_millis(400);
+    let proxy = Proxy::start(config).unwrap();
+    let (_, media) = paths(&proxy);
+
+    // The request waits while the break has no clean session, then fails
+    // instead of handing mpv an empty playlist.
+    let (status, _) = http_get(&media);
+    assert_eq!(status, 503, "an empty playlist must not be served");
+    assert!(
+        proxy.status().fatal.is_some(),
+        "the app needs the fatal status to fall back"
+    );
+}
+
+#[test]
+fn a_preview_upgrades_to_full_quality_when_a_session_appears() {
+    let fake = Arc::new(Fake::new());
+    fake.no_sessions.store(true, Ordering::Relaxed);
+    fake.set_preview(PREVIEW);
+    fake.set_normal(NORMAL_ADS);
+    let proxy = Proxy::start(config(fake.clone())).unwrap();
+    let (_, media) = paths(&proxy);
+
+    let body = wait_until(&media, |body| body.matches("#EXTINF").count() == 2);
+    assert!(!body.contains("https://"));
+    let status = proxy.status();
+    assert!(status.in_break);
+    assert!(status.preview, "the preview should be playing");
+
+    // Full quality becomes clean on the five second retry.
+    fake.no_sessions.store(false, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while proxy.status().preview {
+        assert!(Instant::now() < deadline, "the preview was never upgraded");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The upgrade is spliced like any other new session, not skipped by the
+    // preview's sequence cursor.
+    let body = wait_until(&media, |body| body.matches("#EXTINF").count() == 6);
+    assert!(segment_uris(&body).len() == 6);
+    assert!(proxy.status().spliced >= 1);
+    let last = *segment_uris(&body).last().unwrap();
+    let (status, bytes) = http_get(&media.join(last).unwrap());
+    assert_eq!(status, 200);
+    assert!(
+        String::from_utf8_lossy(&bytes).contains("clean-90"),
+        "the upgraded session should serve clean segments"
+    );
+}
+
+#[test]
+fn dropping_the_proxy_closes_the_socket() {
+    let fake = Arc::new(Fake::new());
+    let proxy = Proxy::start(config(fake)).unwrap();
+    let url = proxy.playlist_url().clone();
+    let host = url.host_str().unwrap().to_string();
+    let port = url.port().unwrap();
+
+    assert_eq!(http_get(&url).0, 200);
+    drop(proxy);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if TcpStream::connect((host.as_str(), port)).is_err() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    panic!("the proxy socket stayed open after it was dropped");
+}

@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod auth;
+mod image_cache;
+mod layout;
 mod logging;
 mod placement;
 mod ui;

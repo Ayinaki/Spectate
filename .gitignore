@@ -1,2 +1,8 @@
 /target
 /tools
+
+# Local agent instructions and tooling residue.
+/AGENTS.md
+/.cloud-attachments/
+/.freebuff/
+/controls.png

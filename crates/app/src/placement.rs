@@ -38,7 +38,10 @@ fn secondary_bottom(cx: &App) -> Option<(Bounds<Pixels>, DisplayId)> {
         .or_else(|| displays.first())?;
 
     let area = display.bounds();
-    let placed = bottom_half(area);
+    let placed = match requested_size() {
+        Some(wanted) => bottom_anchored(area, wanted),
+        None => bottom_half(area),
+    };
     tracing::info!(
         ?primary,
         x = f32::from(area.origin.x),
@@ -46,6 +49,7 @@ fn secondary_bottom(cx: &App) -> Option<(Bounds<Pixels>, DisplayId)> {
         width = f32::from(area.size.width),
         height = f32::from(area.size.height),
         placed_y = f32::from(placed.origin.y),
+        placed_width = f32::from(placed.size.width),
         placed_height = f32::from(placed.size.height),
         "placing window on the secondary display"
     );
@@ -89,6 +93,39 @@ pub fn bottom_half(area: Bounds<Pixels>) -> Bounds<Pixels> {
     )
 }
 
+/// Debug-only size override for the three-size shell pass. The window still
+/// lands on the secondary display and stays bottom-anchored.
+fn requested_size() -> Option<Size<Pixels>> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    parse_window_size(&std::env::var("SPECTATE_WINDOW_SIZE").ok()?)
+}
+
+fn parse_window_size(raw: &str) -> Option<Size<Pixels>> {
+    let (width, height) = raw
+        .trim()
+        .split_once('x')
+        .or_else(|| raw.trim().split_once('X'))?;
+    let width: f32 = width.trim().parse().ok()?;
+    let height: f32 = height.trim().parse().ok()?;
+    if !(640.0..=8192.0).contains(&width) || !(480.0..=8192.0).contains(&height) {
+        return None;
+    }
+    Some(size(px(width), px(height)))
+}
+
+fn bottom_anchored(area: Bounds<Pixels>, wanted: Size<Pixels>) -> Bounds<Pixels> {
+    let window_size = wanted.min(&area.size);
+    Bounds::new(
+        point(
+            area.origin.x,
+            area.origin.y + area.size.height - window_size.height,
+        ),
+        window_size,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,5 +155,24 @@ mod tests {
 
         assert_eq!(placed.origin, point(px(1920.0), px(720.0)));
         assert_eq!(placed.size, size(px(2560.0), px(720.0)));
+    }
+
+    #[test]
+    fn the_debug_size_override_is_bottom_anchored() {
+        let area = Bounds::new(point(px(1920.0), px(0.0)), size(px(2560.0), px(1440.0)));
+        let placed = bottom_anchored(area, size(px(640.0), px(480.0)));
+
+        assert_eq!(placed.origin, point(px(1920.0), px(960.0)));
+        assert_eq!(placed.size, size(px(640.0), px(480.0)));
+    }
+
+    #[test]
+    fn parses_debug_window_sizes() {
+        assert_eq!(
+            parse_window_size("900x600"),
+            Some(size(px(900.0), px(600.0)))
+        );
+        assert_eq!(parse_window_size("639x480"), None);
+        assert_eq!(parse_window_size("nonsense"), None);
     }
 }

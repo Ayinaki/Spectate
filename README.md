@@ -4,7 +4,7 @@
 
 A native Windows Twitch viewer in Rust and GPUI. One window for the stream, the chat, and the channels you follow. No browser.
 
-Spectate plays live channels through mpv, with hardware decode on by default, and reads chat over IRC with native Twitch and 7TV emotes. It also switches quality without a restart, plays VODs, and opens a fresh full-quality session when an ad break takes over the current one.
+Spectate plays live channels through mpv, with hardware decode on by default, and reads chat over IRC with native Twitch and 7TV emotes. It also switches live and VOD quality without a restart, plays VODs, and opens a fresh full-quality session when an ad break takes over the current one.
 
 ## Download
 
@@ -20,9 +20,10 @@ Still open: completing the pairing login with a real Twitch account, a full play
 
 ## What works
 
-- Live playback through an mpv video window, with hardware decode on by default and a switch in the Quality panel.
-- Quality switching without restarting the app, plus a stats panel.
-- Read-only IRC chat with badges, native emotes, and 7TV channel and global sets.
+- Live playback through an mpv video window, with hardware decode on by default and a switch in the Stats panel.
+- Quality switching for live and VODs from the channel bar, with a VOD switch keeping its playhead and pause state. The player bar shows the decoded resolution with the controls, and a stats panel has the full stream details.
+- 2K (1440p) renditions when the streamer offers them and the viewer is signed in with a Twitch web session token. Twitch withholds 2K from anonymous players; a pairing-only login falls back to the lower listing.
+- Read-only IRC chat with badges, native emotes, and 7TV channel and global sets, with a chat sidebar that slides in and out.
 - Followed channels and an account row after a Twitch pairing-code login. Tokens are sealed with Windows DPAPI.
 - VODs: watch history, channel archives, seek previews, muted ranges in red, and skip-muted.
 - Borderless fullscreen on F11, and a windowed fill mode on F12.
@@ -71,7 +72,7 @@ Spectate shows a short code. Enter it at https://www.twitch.tv/activate and appr
 
 The access and rotating refresh tokens are sealed with Windows DPAPI in `%APPDATA%\Spectate\auth.bin`. They are not written to `settings.json` or the log. The access token lasts about four hours; Spectate refreshes it and saves the new pair. Logging out deletes the file.
 
-Pasting a website session token is still available under the Session token tab. Twitch does not guarantee that token carries `user:read:follows`, so follows can be missing on that path. Pairing always requests the scope.
+Pasting a website session token is still available under the Session token tab. Twitch does not guarantee that token carries `user:read:follows`, so follows can be missing on that path. Pairing always requests the scope. The website token is also what unlocks Twitch 2K (1440p) playback: Twitch does not list those renditions to anonymous playback sessions, and a pairing-only token is not accepted by the web playback client. Playback falls back to the anonymous listing rather than failing.
 
 ## Limits
 

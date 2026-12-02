@@ -41,8 +41,9 @@ pub fn usher_url(channel: &str, token: &PlaybackToken, ad_free: bool) -> Result<
     Ok(url)
 }
 
-/// The VOD usher takes the video id in the path and a smaller parameter set
-/// than a live channel.
+/// The VOD usher takes the video id and the web player's parameter set. The
+/// framerate and codec parameters make 2K and AV1/HEVC renditions appear;
+/// `type=any` covers VODs that are not plain archives.
 pub fn vod_usher_url(video_id: &str, token: &PlaybackToken) -> Result<Url, Error> {
     let video_id = normalize_video_id(video_id)?;
     let mut url = Url::parse(&format!("{VOD_USHER_BASE}/{video_id}.m3u8"))?;
@@ -51,6 +52,10 @@ pub fn vod_usher_url(video_id: &str, token: &PlaybackToken) -> Result<Url, Error
         let mut query = url.query_pairs_mut();
         query.append_pair("allow_source", "true");
         query.append_pair("allow_audio_only", "true");
+        query.append_pair("playlist_include_framerate", "true");
+        query.append_pair("player", "twitchweb");
+        query.append_pair("supported_codecs", "av1,h265,h264");
+        query.append_pair("type", "any");
         query.append_pair("p", &random_number());
         query.append_pair("token", &token.value);
         query.append_pair("sig", &token.signature);
@@ -121,6 +126,10 @@ mod tests {
         assert_eq!(url.path(), "/vod/2943617316.m3u8");
         assert_eq!(query["allow_source"], "true");
         assert_eq!(query["allow_audio_only"], "true");
+        assert_eq!(query["playlist_include_framerate"], "true");
+        assert_eq!(query["player"], "twitchweb");
+        assert_eq!(query["supported_codecs"], "av1,h265,h264");
+        assert_eq!(query["type"], "any");
         assert_eq!(query["token"], "v+al/ue=");
         assert_eq!(query["sig"], "s+ig=");
         assert!(!query.contains_key("play_session_id"));

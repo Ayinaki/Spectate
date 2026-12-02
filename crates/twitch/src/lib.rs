@@ -24,7 +24,8 @@ pub use device::{
 };
 pub use metadata::{StreamMetadata, metadata_request, parse_metadata};
 pub use playlist::{
-    MasterPlaylist, MediaPlaylist, Segment, Variant, is_ad_title, parse_master, parse_media,
+    InitSection, MasterPlaylist, MediaPlaylist, Segment, Variant, is_ad_title, parse_master,
+    parse_media,
 };
 pub use storyboard::{
     Storyboard, StoryboardTile, parse_seek_previews, parse_storyboard_info, storyboard_request,

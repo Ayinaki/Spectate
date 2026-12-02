@@ -15,6 +15,7 @@ serde_json = "1"
 smallvec = "1"
 spectate-chat = { path = "../chat" }
 spectate-player = { path = "../player" }
+spectate-proxy = { path = "../proxy" }
 spectate-store = { path = "../store" }
 spectate-twitch = { path = "../twitch" }
 tracing = "0.1"

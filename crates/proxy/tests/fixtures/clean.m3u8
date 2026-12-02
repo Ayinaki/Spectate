@@ -1,0 +1,15 @@
+#EXTM3U
+#EXT-X-TARGETDURATION:2
+#EXT-X-MEDIA-SEQUENCE:87
+#EXT-X-PROGRAM-DATE-TIME:2026-11-29T10:00:00.000Z
+#EXTINF:2.000,live
+https://video-edge.test/clean/clean-87.ts
+#EXT-X-PROGRAM-DATE-TIME:2026-11-29T10:00:02.000Z
+#EXTINF:2.000,live
+https://video-edge.test/clean/clean-88.ts
+#EXT-X-PROGRAM-DATE-TIME:2026-11-29T10:00:04.000Z
+#EXTINF:2.000,live
+https://video-edge.test/clean/clean-89.ts
+#EXT-X-PROGRAM-DATE-TIME:2026-11-29T10:00:06.000Z
+#EXTINF:2.000,live
+https://video-edge.test/clean/clean-90.ts

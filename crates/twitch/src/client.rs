@@ -22,12 +22,24 @@ pub struct Resolved {
     pub channel: String,
     pub info: TokenInfo,
     pub master: MasterPlaylist,
+    /// The master's text. The local proxy rewrites it and keeps the
+    /// `#EXT-X-MEDIA` lines and the variant attributes verbatim.
+    pub master_text: String,
     pub selected: Variant,
+    /// Whether Twitch issued the playback token for a web viewer session.
+    /// False means an anonymous fallback or a non-web login, either of which
+    /// can hide 2K.
+    pub web_session: bool,
 }
 
 /// Blocking client. The app runs it on GPUI's background executor.
 pub struct Client {
     agent: ureq::Agent,
+    /// The viewer's Twitch session, when one is available. Twitch lists its
+    /// 2K/1440p renditions only to a signed-in web session.
+    auth: Option<AccessToken>,
+    /// Whether `auth` is a web login. A pairing token can play but is capped.
+    web_login: bool,
 }
 
 impl Client {
@@ -41,7 +53,19 @@ impl Client {
 
         Self {
             agent: config.into(),
+            auth: None,
+            web_login: false,
         }
+    }
+
+    /// Attribute playback token requests to a Twitch web session. Only a web
+    /// login unlocks 2K; a pairing token can still play but is capped. A token
+    /// the web client rejects falls back to the anonymous listing, so this
+    /// never breaks playback; it only decides whether 2K renditions appear.
+    pub fn with_auth(mut self, token: AccessToken, web_login: bool) -> Self {
+        self.auth = Some(token);
+        self.web_login = web_login;
+        self
     }
 
     /// Anonymous channel and stream metadata. This is separate from playback:
@@ -203,22 +227,20 @@ impl Client {
         parse_profile(&text, &login)
     }
 
+    /// The token and whether it came from the saved web session. A false flag
+    /// means Twitch answered anonymously, so 2K renditions may be missing.
     pub fn playback_token(
         &self,
         channel: &str,
         player_type: PlayerType,
-    ) -> Result<PlaybackToken, Error> {
+    ) -> Result<(PlaybackToken, bool), Error> {
         let body = token_request(channel, player_type)?;
-        let text = self.post_text(GQL_URL, &body)?;
-
-        parse_token_response(&text)
+        self.gql_playback(&body, parse_token_response)
     }
 
-    pub fn vod_playback_token(&self, video_id: &str) -> Result<PlaybackToken, Error> {
+    pub fn vod_playback_token(&self, video_id: &str) -> Result<(PlaybackToken, bool), Error> {
         let body = vod_token_request(video_id, PlayerType::Site)?;
-        let text = self.post_text(GQL_URL, &body)?;
-
-        parse_vod_token_response(&text)
+        self.gql_playback(&body, parse_vod_token_response)
     }
 
     /// Up to 100 recent archived broadcasts for a channel, newest first.
@@ -249,9 +271,29 @@ impl Client {
     }
 
     pub fn master_playlist(&self, url: &Url) -> Result<MasterPlaylist, Error> {
-        let text = self.get_text(url)?;
+        let (_, master) = self.master_playlist_text(url)?;
 
-        parse_master(&text, url)
+        Ok(master)
+    }
+
+    pub fn master_playlist_text(&self, url: &Url) -> Result<(String, MasterPlaylist), Error> {
+        let text = self.get_text(url)?;
+        let master = parse_master(&text, url)?;
+
+        Ok((text, master))
+    }
+
+    /// Fetch a media segment body. Twitch's CDN serves segments without the
+    /// playback token; the local proxy hands the bytes to mpv.
+    pub fn bytes(&self, url: &Url) -> Result<Vec<u8>, Error> {
+        self.with_retry(|| {
+            self.agent
+                .get(url.as_str())
+                .header("User-Agent", USER_AGENT)
+                .call()
+                .map_err(Error::from)
+                .and_then(read_bytes)
+        })
     }
 
     pub fn media_playlist(&self, url: &Url) -> Result<MediaPlaylist, Error> {
@@ -273,10 +315,10 @@ impl Client {
         saved_quality: Option<&str>,
     ) -> Result<Resolved, Error> {
         let channel = normalize_channel(channel)?;
-        let token = self.playback_token(&channel, PlayerType::Site)?;
+        let (token, web_session) = self.playback_token(&channel, PlayerType::Site)?;
         let info = parse_token_value(&token.value)?;
         let master_url = usher_url(&channel, &token, false)?;
-        let master = self.master_playlist(&master_url)?;
+        let (master_text, master) = self.master_playlist_text(&master_url)?;
         let selected = pick_variant(&master, saved_quality)
             .cloned()
             .ok_or(Error::NoVariants)?;
@@ -285,7 +327,9 @@ impl Client {
             channel,
             info,
             master,
+            master_text,
             selected,
+            web_session,
         })
     }
 
@@ -299,9 +343,9 @@ impl Client {
         saved_quality: Option<&str>,
     ) -> Result<Resolved, Error> {
         let channel = normalize_channel(channel)?;
-        let token = self.vod_playback_token(video_id)?;
+        let (token, web_session) = self.vod_playback_token(video_id)?;
         let master_url = vod_usher_url(video_id, &token)?;
-        let master = self.master_playlist(&master_url)?;
+        let (master_text, master) = self.master_playlist_text(&master_url)?;
         let selected = pick_variant(&master, saved_quality)
             .cloned()
             .ok_or(Error::NoVariants)?;
@@ -313,7 +357,9 @@ impl Client {
             },
             channel,
             master,
+            master_text,
             selected,
+            web_session,
         })
     }
 
@@ -327,10 +373,10 @@ impl Client {
         player_type: PlayerType,
     ) -> Result<Resolved, Error> {
         let channel = normalize_channel(channel)?;
-        let token = self.playback_token(&channel, player_type)?;
+        let (token, web_session) = self.playback_token(&channel, player_type)?;
         let info = parse_token_value(&token.value)?;
         let master_url = usher_url(&channel, &token, false)?;
-        let master = self.master_playlist(&master_url)?;
+        let (master_text, master) = self.master_playlist_text(&master_url)?;
         let selected = pick_matching_variant(&master, wanted)
             .cloned()
             .ok_or(Error::NoVariants)?;
@@ -339,7 +385,9 @@ impl Client {
             channel,
             info,
             master,
+            master_text,
             selected,
+            web_session,
         })
     }
 
@@ -347,10 +395,10 @@ impl Client {
     /// fallback path; it omits `play_session_id`.
     pub fn resolve_clean(&self, channel: &str, wanted: &Variant) -> Result<Resolved, Error> {
         let channel = normalize_channel(channel)?;
-        let token = self.playback_token(&channel, PlayerType::PictureInPicture)?;
+        let (token, web_session) = self.playback_token(&channel, PlayerType::PictureInPicture)?;
         let info = parse_token_value(&token.value)?;
         let master_url = usher_url(&channel, &token, true)?;
-        let master = self.master_playlist(&master_url)?;
+        let (master_text, master) = self.master_playlist_text(&master_url)?;
         let selected = pick_matching_variant(&master, wanted)
             .cloned()
             .ok_or(Error::NoVariants)?;
@@ -359,7 +407,9 @@ impl Client {
             channel,
             info,
             master,
+            master_text,
             selected,
+            web_session,
         })
     }
 
@@ -402,6 +452,47 @@ impl Client {
         })
     }
 
+    /// Fetch a playback token with the viewer's web session when there is one.
+    /// Twitch lists 2K/1440p renditions only for a web session; a token from
+    /// the pairing flow is not accepted here, so a rejected attempt retries
+    /// anonymously instead of taking playback down.
+    fn gql_playback(
+        &self,
+        body: &str,
+        parse: fn(&str) -> Result<PlaybackToken, Error>,
+    ) -> Result<(PlaybackToken, bool), Error> {
+        let Some(auth) = self.auth.as_ref() else {
+            return parse(&self.post_text(GQL_URL, body)?).map(|token| (token, false));
+        };
+
+        match self.post_gql_auth(body, auth) {
+            Ok(text) => match parse(&text) {
+                Ok(token) => Ok((token, self.web_login)),
+                // Twitch can answer a rejected session with a 200 and no
+                // token. Retry anonymously so the stream still plays.
+                Err(_) => parse(&self.post_text(GQL_URL, body)?).map(|token| (token, false)),
+            },
+            Err(Error::Status(401 | 403, _)) => {
+                parse(&self.post_text(GQL_URL, body)?).map(|token| (token, false))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn post_gql_auth(&self, body: &str, auth: &AccessToken) -> Result<String, Error> {
+        self.with_retry(|| {
+            self.agent
+                .post(GQL_URL)
+                .header("Client-ID", CLIENT_ID)
+                .header("Content-Type", "text/plain; charset=UTF-8")
+                .header("Authorization", format!("OAuth {}", auth.as_str()))
+                .header("User-Agent", USER_AGENT)
+                .send(body)
+                .map_err(Error::from)
+                .and_then(read_body)
+        })
+    }
+
     fn get_text(&self, url: &Url) -> Result<String, Error> {
         self.with_retry(|| {
             self.agent
@@ -435,12 +526,12 @@ impl Client {
     }
 
     /// One retry on transport errors and 5xx, with a short jittered pause.
-    fn with_retry(&self, attempt: impl Fn() -> Result<String, Error>) -> Result<String, Error> {
+    fn with_retry<T>(&self, attempt: impl Fn() -> Result<T, Error>) -> Result<T, Error> {
         let mut retried = false;
 
         loop {
             match attempt() {
-                Ok(text) => return Ok(text),
+                Ok(value) => return Ok(value),
                 Err(err) if !retried && retryable(&err) => {
                     retried = true;
                     backoff();
@@ -465,6 +556,20 @@ fn read_body(mut response: ureq::http::Response<ureq::Body>) -> Result<String, E
         Ok(text)
     } else {
         Err(Error::Status(status, snippet(&text)))
+    }
+}
+
+fn read_bytes(mut response: ureq::http::Response<ureq::Body>) -> Result<Vec<u8>, Error> {
+    let status = response.status().as_u16();
+    let bytes = response.body_mut().read_to_vec()?;
+
+    if (200..300).contains(&status) {
+        Ok(bytes)
+    } else {
+        Err(Error::Status(
+            status,
+            snippet(&String::from_utf8_lossy(&bytes)),
+        ))
     }
 }
 

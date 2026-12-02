@@ -26,12 +26,26 @@ pub struct MediaPlaylist {
     pub has_endlist: bool,
 }
 
+/// The `#EXT-X-MAP` init section an fMP4 playlist points at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitSection {
+    pub url: Url,
+    /// The `BYTERANGE` attribute, kept so the proxy can select those bytes.
+    pub byterange: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Segment {
     pub duration: f32,
     pub title: String,
     pub url: Url,
     pub is_ad: bool,
+    /// The init section in force for this segment. MPEG-TS playlists have none.
+    pub init: Option<InitSection>,
+    /// `#EXT-X-PROGRAM-DATE-TIME` for this segment's start, in Unix seconds.
+    pub program_date_time: Option<f64>,
+    /// An `#EXT-X-DISCONTINUITY` tag before this segment.
+    pub discontinuity: bool,
 }
 
 impl MediaPlaylist {
@@ -100,6 +114,10 @@ pub fn parse_media(text: &str, base: &Url) -> Result<MediaPlaylist, Error> {
     let mut media_sequence = 0;
     let mut has_endlist = false;
     let mut pending: Option<(f32, String)> = None;
+    let mut init: Option<InitSection> = None;
+    let mut pending_start_time: Option<f64> = None;
+    let mut carried_start_time: Option<f64> = None;
+    let mut pending_discontinuity = false;
     let mut segments = Vec::new();
     let mut in_cue_out = false;
 
@@ -122,6 +140,16 @@ pub fn parse_media(text: &str, base: &Url) -> Result<MediaPlaylist, Error> {
                 Error::Playlist(format!("bad segment duration: {}", duration.trim()))
             })?;
             pending = Some((duration, title.trim().to_string()));
+        } else if let Some(value) = line.strip_prefix("#EXT-X-MAP:") {
+            // A MAP applies to every following segment until the next one.
+            init = parse_init(value, base);
+        } else if let Some(value) = line.strip_prefix("#EXT-X-PROGRAM-DATE-TIME:") {
+            pending_start_time = parse_program_date_time(value);
+        } else if line == "#EXT-X-DISCONTINUITY" {
+            pending_discontinuity = true;
+            // Times do not carry across a discontinuity; the next segment
+            // must be tagged if the stream wants program date time there.
+            carried_start_time = None;
         } else if line.starts_with("#EXT-X-CUE-OUT") {
             in_cue_out = true;
         } else if line.starts_with("#EXT-X-CUE-IN") {
@@ -135,12 +163,21 @@ pub fn parse_media(text: &str, base: &Url) -> Result<MediaPlaylist, Error> {
                 .join(line)
                 .map_err(|err| Error::Playlist(format!("bad segment url: {err}")))?;
 
+            // A tag on one segment dates it; later segments follow by their
+            // durations until the next tag or discontinuity.
+            let program_date_time = pending_start_time.take().or(carried_start_time);
             segments.push(Segment {
                 duration,
                 is_ad: in_cue_out || is_ad_title(&title),
                 title,
                 url,
+                init: init.clone(),
+                program_date_time,
+                discontinuity: std::mem::take(&mut pending_discontinuity),
             });
+            if let Some(start) = program_date_time {
+                carried_start_time = Some(start + f64::from(duration));
+            }
         }
     }
 
@@ -178,6 +215,99 @@ impl StreamInf {
             video_group: attrs.get("VIDEO").cloned(),
         }
     }
+}
+
+/// `#EXT-X-MAP:URI="init.mp4",BYTERANGE="720@0"`. An inline `data:` init is
+/// not proxied, so it is treated as absent.
+fn parse_init(value: &str, base: &Url) -> Option<InitSection> {
+    let line = value.trim();
+    if line.starts_with("data:") {
+        return None;
+    }
+
+    let attrs = parse_attributes(line);
+    let uri = attrs.get("URI")?;
+    let url = base.join(uri).ok()?;
+
+    Some(InitSection {
+        url,
+        byterange: attrs.get("BYTERANGE").cloned(),
+    })
+}
+
+/// Parse an ISO 8601 `#EXT-X-PROGRAM-DATE-TIME` into Unix seconds. A `Z`
+/// suffix and a missing suffix are both UTC; numeric offsets are applied.
+fn parse_program_date_time(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let (date, rest) = text.split_once('T')?;
+
+    let mut date = date.split('-');
+    let year: i64 = date.next()?.parse().ok()?;
+    let month: u32 = date.next()?.parse().ok()?;
+    let day: u32 = date.next()?.parse().ok()?;
+    if date.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let rest = rest.strip_suffix('Z').unwrap_or(rest);
+    let (time, offset) = split_offset(rest).unwrap_or((rest, 0.0));
+
+    let mut time = time.split(':');
+    let hour: u32 = time.next()?.parse().ok()?;
+    let minute: u32 = time.next()?.parse().ok()?;
+    let seconds = time.next()?;
+    if time.next().is_some() || hour > 23 || minute > 59 {
+        return None;
+    }
+
+    let (whole, fraction) = seconds.split_once('.').unwrap_or((seconds, ""));
+    let whole: u32 = whole.parse().ok()?;
+    if whole > 60 || !fraction.chars().all(|digit| digit.is_ascii_digit()) {
+        return None;
+    }
+    let fraction: f64 = if fraction.is_empty() {
+        0.0
+    } else {
+        format!("0.{fraction}").parse().ok()?
+    };
+
+    let days = days_from_civil(year, month, day) as f64;
+
+    Some(
+        days * 86_400.0
+            + f64::from(hour) * 3_600.0
+            + f64::from(minute) * 60.0
+            + f64::from(whole)
+            + fraction
+            - offset,
+    )
+}
+
+/// Split a numeric zone offset such as `-05:00` into the time part and the
+/// offset in seconds.
+fn split_offset(text: &str) -> Option<(&str, f64)> {
+    let index = text.rfind(['+', '-'])?;
+    let time = text.get(..index)?;
+    let zone = text.get(index..)?;
+    let sign = if zone.starts_with('-') { -1.0 } else { 1.0 };
+    let zone = zone.get(1..)?;
+    let (hours, minutes) = zone.split_once(':').unwrap_or((zone, "0"));
+    let hours: f64 = hours.parse().ok()?;
+    let minutes: f64 = minutes.parse().ok()?;
+
+    Some((time, sign * (hours * 3_600.0 + minutes * 60.0)))
+}
+
+/// Days from 1970-01-01, the standard civil calendar algorithm.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let shifted_month = (i64::from(month) + 9) % 12;
+    let day_of_year = (153 * shifted_month + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+
+    era * 146_097 + day_of_era - 719_468
 }
 
 fn parse_resolution(value: &str) -> Option<(u32, u32)> {
@@ -339,5 +469,76 @@ https://video-edge.example/2.ts
         assert!(!is_ad_title(""));
         assert!(!is_ad_title("live"));
         assert!(is_ad_title("1234567890"));
+    }
+
+    #[test]
+    fn parses_init_sections_and_program_date_time() {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"720@0\"\n#EXT-X-PROGRAM-DATE-TIME:2026-11-29T10:00:00.000Z\n#EXTINF:4.000,\nhttps://video-edge.example/a.m4s\n#EXTINF:4.000,\nhttps://video-edge.example/b.m4s\n";
+        let media = parse_media(text, &base()).unwrap();
+
+        assert_eq!(media.segments.len(), 2);
+        let init = media.segments[0].init.as_ref().unwrap();
+        assert_eq!(
+            init.url.as_str(),
+            "https://usher.example/api/channel/hls/init.mp4"
+        );
+        assert_eq!(init.byterange.as_deref(), Some("720@0"));
+        assert_eq!(
+            media.segments[1].init.as_ref().unwrap().url,
+            init.url,
+            "a map applies to every following segment"
+        );
+        let start = media.segments[0].program_date_time.unwrap();
+        let derived = media.segments[1].program_date_time.unwrap();
+        assert!(
+            (derived - (start + 4.0)).abs() < 1e-6,
+            "an untagged segment follows by its duration: {derived}"
+        );
+        assert!(!media.segments[0].discontinuity);
+    }
+
+    #[test]
+    fn program_date_time_does_not_cross_a_discontinuity() {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-PROGRAM-DATE-TIME:2026-11-29T10:00:00.000Z\n#EXTINF:4.000,\na.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:4.000,\nb.ts\n";
+        let media = parse_media(text, &base()).unwrap();
+
+        assert!(media.segments[0].program_date_time.is_some());
+        assert_eq!(media.segments[1].program_date_time, None);
+        assert!(media.segments[1].discontinuity);
+    }
+
+    #[test]
+    fn parses_discontinuity_before_a_segment() {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.000,\na.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:2.000,\nb.ts\n";
+        let media = parse_media(text, &base()).unwrap();
+
+        assert!(!media.segments[0].discontinuity);
+        assert!(media.segments[1].discontinuity);
+    }
+
+    #[test]
+    fn program_date_time_handles_offsets_and_fractions() {
+        let utc = super::parse_program_date_time("2026-11-29T10:00:00.000Z").unwrap();
+        assert_eq!(
+            super::parse_program_date_time("2026-11-29T10:00:01Z").unwrap() - utc,
+            1.0
+        );
+        assert_eq!(
+            super::parse_program_date_time("2026-11-29T10:00:00.500Z").unwrap() - utc,
+            0.5
+        );
+        assert_eq!(
+            super::parse_program_date_time("2026-11-29T15:00:00+05:00").unwrap(),
+            utc
+        );
+        assert_eq!(
+            super::parse_program_date_time("2026-11-29T05:00:00-05:00").unwrap(),
+            utc
+        );
+        assert_eq!(
+            super::parse_program_date_time("1970-01-01T00:00:00Z"),
+            Some(0.0)
+        );
+        assert_eq!(super::parse_program_date_time("not a date"), None);
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,7 +14,8 @@ use gpui::{
     canvas, div, img, point, px, rgb, size,
 };
 use spectate_chat::{ChatConnection, ChatEvent, ChatMessage, EmoteSet, Fragment, SevenTv, resolve};
-use spectate_player::{Event, Mpv, MpvOptions, Url, VideoBackend};
+use spectate_player::{BackendStats, Event, Mpv, MpvOptions, Url, VideoBackend};
+use spectate_proxy::{Proxy, ProxyConfig};
 use spectate_store::{Settings, VodHistoryEntry, WindowSize};
 use spectate_twitch::{
     AccessToken, ChannelProfile, Client, Credentials, DevicePoll, FollowedChannel, MasterPlaylist,
@@ -23,45 +24,61 @@ use spectate_twitch::{
 };
 
 use crate::auth::StoredAuth;
+use crate::image_cache::ImageCache;
+use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shell_layout};
 use crate::placement::{self, PlacementMode};
 use crate::win32;
+
+#[cfg(debug_assertions)]
+mod proxy_check;
 
 const CHANNEL_MAX_LEN: usize = 25;
 const TOKEN_MAX_LEN: usize = 200;
 const CLIENT_ID_MAX_LEN: usize = 64;
-const TOP_BAR_HEIGHT: f32 = 56.0;
-const SIDEBAR_WIDTH: f32 = 220.0;
-const CHAT_WIDTH: f32 = 300.0;
-const VIDEO_INFO_HEIGHT: f32 = 52.0;
-const CHANNEL_BAR_HEIGHT: f32 = 72.0;
-const TAGS_HEIGHT: f32 = 30.0;
 const PLAYER_BAR_HEIGHT: f32 = 76.0;
 const PLAYER_BAR_PADDING: f32 = 12.0;
+/// Two 26px chip rows plus padding. Twitch lists at most a source plus eight
+/// transcodes, which fit two rows even at the narrowest window.
+const QUALITY_DRAWER_HEIGHT: f32 = 74.0;
+/// The note shown when the viewer session cannot unlock 2K.
+const QUALITY_HINT_HEIGHT: f32 = 20.0;
 const SCRUB_PREVIEW_WIDTH: f32 = 220.0;
 const SCRUB_PREVIEW_IMAGE_HEIGHT: f32 = 124.0;
 const SCRUB_PREVIEW_LABEL_HEIGHT: f32 = 18.0;
 const SCRUB_PREVIEW_HEIGHT: f32 = SCRUB_PREVIEW_IMAGE_HEIGHT + SCRUB_PREVIEW_LABEL_HEIGHT;
-const SIDEBAR_COLLAPSED_WIDTH: f32 = 60.0;
 const CHAT_LIMIT: usize = 200;
 const CHAT_RENDER_LIMIT: usize = 80;
 const IMAGE_CACHE_LIMIT: usize = 400;
+const IMAGE_RETRY_AFTER: Duration = Duration::from_secs(300);
+const SETTINGS_SAVE_DELAY: Duration = Duration::from_millis(500);
 const CONTROLS_IDLE: Duration = Duration::from_millis(2500);
 const CONTROLS_ANIMATION: Duration = Duration::from_millis(240);
 const FILL_ANIMATION: Duration = Duration::from_millis(280);
+const QUALITY_ANIMATION: Duration = Duration::from_millis(180);
+const CHAT_ANIMATION: Duration = Duration::from_millis(200);
 const FOLLOW_CARD_DELAY: Duration = Duration::from_millis(300);
 const VOD_HISTORY_LIMIT: usize = 50;
 
-const BG: u32 = 0x0e0e10;
-const PANEL: u32 = 0x18181b;
-const RAISED: u32 = 0x1f1f23;
-const CHAT_ALT: u32 = 0x1e1e22;
-const BORDER: u32 = 0x2f2f35;
-const TEXT: u32 = 0xefeff1;
-const MUTED: u32 = 0xadadb8;
-const DIM: u32 = 0x6b6b70;
-const PURPLE: u32 = 0x9147ff;
-const RED: u32 = 0xeb0400;
-const CHAT_ACCENT: u32 = 0x00c8af;
+// Warm graphite surfaces, a bone text ramp, and one saturated signal. Primary
+// actions are bone with dark ink, so the shell stays neutral and the live
+// state is the only thing that reads as loud.
+const BG: u32 = 0x0b0b0c;
+const PANEL: u32 = 0x121213;
+const RAISED: u32 = 0x1a1a1c;
+const HOVER: u32 = 0x212124;
+const SELECTED: u32 = 0x2a2926;
+const CHAT_ALT: u32 = 0x161618;
+const BORDER: u32 = 0x27272b;
+const TRACK: u32 = 0x2d2c29;
+const TEXT: u32 = 0xf4f1ea;
+const MUTED: u32 = 0xb5aea4;
+const DIM: u32 = 0x8a837a;
+const INK: u32 = 0x121110;
+const SIGNAL: u32 = 0xcf4a33;
+const SIGNAL_DIM: u32 = 0x5c2c24;
+const ERROR: u32 = 0xf2877a;
+const FOCUS: u32 = 0x7f786d;
+const SELECTION: u32 = 0x3d3a35;
 
 pub fn run(settings: Settings, settings_path: PathBuf) {
     Application::new().run(move |cx: &mut App| {
@@ -184,6 +201,8 @@ impl AuthState {
 struct PlaybackSession {
     channel: String,
     master: MasterPlaylist,
+    /// Kept for the local proxy's master rewrite on a quality change.
+    master_text: String,
     selected: String,
     normal_url: Url,
     in_break: bool,
@@ -194,12 +213,20 @@ struct PlaybackSession {
     ad_errors: u32,
     vod: bool,
     muted: Vec<MutedSegment>,
+    /// Whether the current master came from a web viewer session. A saved web
+    /// token that Twitch rejects falls back to anonymous and clears this.
+    web_session: bool,
 }
 
 struct SpectateApp {
     settings: Settings,
     settings_path: PathBuf,
     channel_input: String,
+    channel_caret: usize,
+    channel_anchor: Option<usize>,
+    /// Character under the press that started a pointer selection.
+    channel_drag: Option<usize>,
+    channel_error: Option<SharedString>,
     status: SharedString,
     status_is_error: bool,
     resolve_generation: u64,
@@ -220,6 +247,13 @@ struct SpectateApp {
     stream_info_error: Option<SharedString>,
     stream_info_generation: u64,
     session: Option<PlaybackSession>,
+    /// The running local HLS proxy, when the debug flag is on.
+    proxy: Option<Proxy>,
+    /// The last proxy state shown in the status bar.
+    proxy_shown: Option<(bool, bool)>,
+    /// A debug-build fault for the next proxy, used by the self check.
+    #[cfg(debug_assertions)]
+    proxy_fault: Option<Duration>,
     last_volume: f32,
     muted: bool,
     muted_badge: bool,
@@ -248,6 +282,10 @@ struct SpectateApp {
     /// When the shell move loop was requested for the pending press.
     move_requested_at: Option<Instant>,
     quality_open: bool,
+    /// 0 is closed and 1 is fully open. The drawer height and the video
+    /// margins animate on the same value so the player does not jump.
+    quality_amount: f32,
+    quality_anim: Option<(Instant, f32)>,
     stats_open: bool,
     chat: Option<ChatConnection>,
     chat_channel: Option<String>,
@@ -256,6 +294,12 @@ struct SpectateApp {
     /// Messages received since the last clear, used for stable row stripes.
     chat_sequence: u64,
     chat_collapsed: bool,
+    /// The chat column's target visibility, and the amount the column and
+    /// video margins animate with. The contents keep their full width and are
+    /// clipped by the animated column.
+    chat_open: bool,
+    chat_amount: f32,
+    chat_anim: Option<(Instant, f32)>,
     vods_open: bool,
     vods: Vec<Vod>,
     vods_loading: bool,
@@ -272,9 +316,10 @@ struct SpectateApp {
     seven_tv_channel: EmoteSet,
     seven_tv_global: EmoteSet,
     seven_tv_generation: u64,
-    images: HashMap<String, Arc<RenderImage>>,
-    image_loading: HashSet<String>,
-    image_failed: HashSet<String>,
+    images: ImageCache<Arc<RenderImage>>,
+    /// The shipped titlebar art, decoded once at startup.
+    brand_mark: Option<Arc<RenderImage>>,
+    brand_wordmark: Option<Arc<RenderImage>>,
     auth: Option<AuthState>,
     auth_generation: u64,
     login_open: bool,
@@ -291,6 +336,8 @@ struct SpectateApp {
     followed_error: Option<SharedString>,
     followed_generation: u64,
     sidebar_collapsed: bool,
+    sidebar_forced_open: bool,
+    chat_forced_open: bool,
     channel_profile: Option<ChannelProfile>,
     follow_hover: Option<FollowHover>,
     follow_card: Option<WindowHandle<FollowCardView>>,
@@ -299,6 +346,9 @@ struct SpectateApp {
     scrub_preview: Option<WindowHandle<ScrubPreviewView>>,
     scrub_hwnd: Option<isize>,
     window_bounds: Bounds<Pixels>,
+    settings_dirty: bool,
+    settings_dirty_at: Instant,
+    settings_saving: bool,
 }
 
 struct FollowHover {
@@ -403,17 +453,29 @@ impl SpectateApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let channel_input = settings.channel.clone();
-        let status = if settings.channel.is_empty() {
-            SharedString::from("Type a channel name, then press Enter.")
-        } else {
-            SharedString::from(format!("Saved channel: {}", settings.channel))
-        };
+        // The channel bar names the channel, so an idle status would only
+        // repeat it. Actions and errors fill this in.
+        let status = SharedString::default();
+        let brand_mark = brand_image(BRAND_MARK_PNG, BRAND_MARK_HEIGHT)
+            .inspect_err(|err| tracing::warn!(error = %err, "could not decode the brand mark"))
+            .ok();
+        let brand_wordmark = brand_image(BRAND_WORDMARK_PNG, BRAND_WORDMARK_HEIGHT)
+            .inspect_err(|err| tracing::warn!(error = %err, "could not decode the brand name"))
+            .ok();
 
         let hwnd = win32::window_handle(window);
-        if hwnd.is_none() {
+        if let Some(hwnd) = hwnd {
+            win32::install_move_timer_guard(hwnd);
+        } else {
             tracing::warn!("GPUI window has no Win32 handle");
         }
         let window_bounds = window.bounds();
+        let chat_visible_at_start = shell_layout(
+            f32::from(window_bounds.size.width),
+            f32::from(window_bounds.size.height),
+            false,
+        )
+        .chat_visible;
 
         let mpv_path = mpv_path();
         tracing::debug!(path = %mpv_path.display(), "mpv executable");
@@ -426,6 +488,10 @@ impl SpectateApp {
         let mut app = Self {
             settings,
             settings_path,
+            channel_caret: channel_input.chars().count(),
+            channel_anchor: None,
+            channel_drag: None,
+            channel_error: None,
             channel_input,
             status,
             status_is_error: false,
@@ -447,6 +513,10 @@ impl SpectateApp {
             stream_info_error: None,
             stream_info_generation: 0,
             session: None,
+            proxy: None,
+            proxy_shown: None,
+            #[cfg(debug_assertions)]
+            proxy_fault: None,
             last_volume,
             muted,
             muted_badge: false,
@@ -466,6 +536,8 @@ impl SpectateApp {
             pending_drag: None,
             move_requested_at: None,
             quality_open: false,
+            quality_amount: 0.0,
+            quality_anim: None,
             stats_open: false,
             chat: None,
             chat_channel: None,
@@ -473,6 +545,9 @@ impl SpectateApp {
             chat_messages: VecDeque::new(),
             chat_sequence: 0,
             chat_collapsed: false,
+            chat_open: chat_visible_at_start,
+            chat_amount: if chat_visible_at_start { 1.0 } else { 0.0 },
+            chat_anim: None,
             vods_open: false,
             vods: Vec::new(),
             vods_loading: false,
@@ -487,9 +562,9 @@ impl SpectateApp {
             seven_tv_channel: EmoteSet::default(),
             seven_tv_global: EmoteSet::default(),
             seven_tv_generation: 0,
-            images: HashMap::new(),
-            image_loading: HashSet::new(),
-            image_failed: HashSet::new(),
+            images: ImageCache::new(IMAGE_CACHE_LIMIT, IMAGE_RETRY_AFTER),
+            brand_mark,
+            brand_wordmark,
             auth: None,
             auth_generation: 0,
             login_open: false,
@@ -506,6 +581,8 @@ impl SpectateApp {
             followed_error: None,
             followed_generation: 0,
             sidebar_collapsed,
+            sidebar_forced_open: false,
+            chat_forced_open: false,
             channel_profile: None,
             follow_hover: None,
             follow_card: None,
@@ -514,6 +591,9 @@ impl SpectateApp {
             scrub_preview: None,
             scrub_hwnd: None,
             window_bounds,
+            settings_dirty: false,
+            settings_dirty_at: Instant::now(),
+            settings_saving: false,
         };
 
         app.restore_auth(cx);
@@ -523,6 +603,16 @@ impl SpectateApp {
             Some(cx.observe_window_bounds(window, move |this, window, _cx| {
                 // The forced placement is a development aid, so its size must never
                 // become the saved release size.
+                this.window_bounds = window.bounds();
+                // A width change that crosses the chat breakpoint should not
+                // leave the old column painted in the new window for a frame.
+                // Button toggles still animate; a resize takes the new state.
+                let chat_visible = this.chat_visible_for(f32::from(this.window_bounds.size.width));
+                if chat_visible != this.chat_open {
+                    this.chat_open = chat_visible;
+                    this.chat_amount = if chat_visible { 1.0 } else { 0.0 };
+                    this.chat_anim = None;
+                }
                 if placement == PlacementMode::Saved && !window.is_fullscreen() {
                     this.record_window_size(window);
                 }
@@ -590,30 +680,173 @@ impl SpectateApp {
         self.persist_settings("window size");
     }
 
-    fn persist_settings(&self, what: &str) {
-        if let Err(err) = spectate_store::save(&self.settings_path, &self.settings) {
-            tracing::warn!(error = %err, what, "could not save settings");
+    fn persist_settings(&mut self, what: &str) {
+        self.settings_dirty = true;
+        self.settings_dirty_at = Instant::now();
+        tracing::trace!(what, "settings change queued");
+    }
+
+    fn flush_settings_if_idle(&mut self, cx: &mut Context<Self>) {
+        if !settings_save_due(
+            self.settings_dirty,
+            self.settings_saving,
+            self.settings_dirty_at.elapsed(),
+            SETTINGS_SAVE_DELAY,
+        ) {
+            return;
+        }
+
+        self.settings_dirty = false;
+        self.settings_saving = true;
+        let settings = self.settings.clone();
+        let path = self.settings_path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { spectate_store::save(&path, &settings) })
+                .await;
+            this.update(cx, |this, _| {
+                this.settings_saving = false;
+                if let Err(err) = result {
+                    this.settings_dirty = true;
+                    this.settings_dirty_at = Instant::now();
+                    tracing::warn!(error = %err, "could not save settings");
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn shell_layout(&self, width: f32, height: f32) -> crate::layout::ShellLayout {
+        shell_layout(width, height, self.auth.is_some())
+    }
+
+    fn sidebar_width_for(&self, width: f32) -> f32 {
+        if self.sidebar_forced_open {
+            SIDEBAR_WIDTH
+        } else if self.sidebar_collapsed {
+            if self.auth.is_some() {
+                SIDEBAR_COLLAPSED_WIDTH
+            } else {
+                0.0
+            }
+        } else {
+            self.shell_layout(width, f32::from(self.window_bounds.size.height))
+                .sidebar_width
         }
     }
 
     fn sidebar_width(&self) -> f32 {
-        if self.sidebar_collapsed && self.auth.is_some() {
-            SIDEBAR_COLLAPSED_WIDTH
+        self.sidebar_width_for(f32::from(self.window_bounds.size.width))
+    }
+
+    fn chat_width_for(&self, width: f32) -> f32 {
+        self.shell_layout(width, f32::from(self.window_bounds.size.height))
+            .chat_width
+    }
+
+    fn chat_visible_for(&self, width: f32) -> bool {
+        if self.current_vod.is_some() || self.vods_open {
+            return false;
+        }
+        if self.chat_forced_open {
+            true
         } else {
-            SIDEBAR_WIDTH
+            !self.chat_collapsed
+                && self
+                    .shell_layout(width, f32::from(self.window_bounds.size.height))
+                    .chat_visible
         }
     }
 
-    fn right_panel_width(&self) -> f32 {
-        if self.vods_open || (!self.chat_collapsed && self.current_vod.is_none()) {
-            CHAT_WIDTH
+    fn right_panel_width_for(&self, width: f32) -> f32 {
+        if self.vods_open {
+            self.chat_width_for(width)
+        } else if self.chat_visible_for(width) || self.chat_amount > 0.001 {
+            self.chat_width_for(width) * self.chat_amount.clamp(0.0, 1.0)
         } else {
             0.0
         }
     }
 
+    fn channel_bar_height_for(&self, height: f32) -> f32 {
+        let base = self
+            .shell_layout(f32::from(self.window_bounds.size.width), height)
+            .channel_bar_height;
+        base + self.quality_drawer_height()
+    }
+
+    fn quality_drawer_target_height(&self) -> f32 {
+        let Some(session) = self.session.as_ref() else {
+            return 0.0;
+        };
+        if session.web_session {
+            QUALITY_DRAWER_HEIGHT
+        } else {
+            QUALITY_DRAWER_HEIGHT + QUALITY_HINT_HEIGHT
+        }
+    }
+
+    fn quality_drawer_height(&self) -> f32 {
+        self.quality_drawer_target_height() * self.quality_amount.clamp(0.0, 1.0)
+    }
+
+    fn close_quality_now(&mut self) {
+        self.quality_open = false;
+        self.quality_amount = 0.0;
+        self.quality_anim = None;
+    }
+
+    fn set_quality_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.quality_open == open {
+            return;
+        }
+        self.quality_open = open;
+        if self.session.is_none() {
+            self.close_quality_now();
+            cx.notify();
+            return;
+        }
+
+        let target = if open { 1.0 } else { 0.0 };
+        if (self.quality_amount - target).abs() < 0.001 {
+            self.quality_amount = target;
+            self.quality_anim = None;
+        } else {
+            self.quality_anim = Some((Instant::now(), self.quality_amount));
+        }
+        cx.notify();
+    }
+
+    /// The row exists only to hold channel tags, so it takes no space when the
+    /// channel has none.
+    fn tags_height_for(&self, height: f32) -> f32 {
+        let has_tags = self
+            .channel_profile
+            .as_ref()
+            .is_some_and(|profile| !profile.tags.is_empty());
+        if has_tags {
+            self.shell_layout(f32::from(self.window_bounds.size.width), height)
+                .tags_height
+        } else {
+            0.0
+        }
+    }
+
+    fn sidebar_is_rail(&self, width: f32) -> bool {
+        self.auth.is_some() && self.sidebar_width_for(width) <= SIDEBAR_COLLAPSED_WIDTH + 0.5
+    }
+
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_collapsed = !self.sidebar_collapsed;
+        let width = f32::from(self.window_bounds.size.width);
+        if self.sidebar_width_for(width) > SIDEBAR_COLLAPSED_WIDTH + 0.5 {
+            self.sidebar_forced_open = false;
+            self.sidebar_collapsed = true;
+        } else {
+            self.sidebar_forced_open = true;
+            self.sidebar_collapsed = false;
+        }
         self.follow_hover = None;
         self.close_follow_card(cx);
         self.settings.sidebar_collapsed = self.sidebar_collapsed;
@@ -623,8 +856,14 @@ impl SpectateApp {
     }
 
     fn toggle_chat(&mut self, cx: &mut Context<Self>) {
-        self.chat_collapsed = !self.chat_collapsed;
-        self.fit_video();
+        let width = f32::from(self.window_bounds.size.width);
+        if self.chat_visible_for(width) {
+            self.chat_forced_open = false;
+            self.chat_collapsed = true;
+        } else {
+            self.chat_forced_open = true;
+            self.chat_collapsed = false;
+        }
         cx.notify();
     }
 
@@ -1367,6 +1606,234 @@ impl SpectateApp {
         }
     }
 
+    fn set_channel_input(&mut self, text: String) {
+        self.channel_input = text;
+        self.channel_caret = self.channel_input.chars().count();
+        self.channel_anchor = None;
+        self.channel_error = None;
+        self.clear_status_error();
+    }
+
+    /// Editing the channel field replaces a validation error in the status line.
+    fn clear_status_error(&mut self) {
+        if !self.status_is_error {
+            return;
+        }
+        self.status = SharedString::default();
+        self.status_is_error = false;
+    }
+
+    fn channel_char_count(&self) -> usize {
+        self.channel_input.chars().count()
+    }
+
+    fn channel_selection(&self) -> Option<(usize, usize)> {
+        let anchor = self.channel_anchor?;
+        if anchor == self.channel_caret {
+            None
+        } else if anchor < self.channel_caret {
+            Some((anchor, self.channel_caret))
+        } else {
+            Some((self.channel_caret, anchor))
+        }
+    }
+
+    fn channel_byte_index(&self, char_index: usize) -> usize {
+        self.channel_input
+            .char_indices()
+            .nth(char_index)
+            .map(|(byte, _)| byte)
+            .unwrap_or(self.channel_input.len())
+    }
+
+    fn select_channel_all(&mut self) {
+        self.channel_anchor = Some(0);
+        self.channel_caret = self.channel_char_count();
+    }
+
+    /// Mouse-down starts a selection at the character under the pointer. A
+    /// double-click selects all and leaves no drag behind for a tiny move to
+    /// collapse the selection.
+    fn start_channel_drag(&mut self, index: usize, select_all: bool) {
+        if select_all {
+            self.select_channel_all();
+            self.channel_drag = None;
+            return;
+        }
+        let index = index.min(self.channel_char_count());
+        self.channel_drag = Some(index);
+        self.channel_caret = index;
+        self.channel_anchor = Some(index);
+    }
+
+    fn end_channel_drag(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.channel_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Extends the selection from the drag origin to the character under the
+    /// pointer and reports whether anything moved.
+    fn extend_channel_drag(&mut self, hovered: usize) -> bool {
+        let Some(origin) = self.channel_drag else {
+            return false;
+        };
+        let (start, caret) = drag_selection(origin, hovered, self.channel_char_count());
+        let changed = self.channel_anchor != Some(start) || self.channel_caret != caret;
+        self.channel_anchor = Some(start);
+        self.channel_caret = caret;
+        changed
+    }
+
+    fn move_channel_caret(&mut self, to: usize, select: bool, cx: &mut Context<Self>) {
+        let to = to.min(self.channel_char_count());
+        if select {
+            self.channel_anchor.get_or_insert(self.channel_caret);
+        } else {
+            self.channel_anchor = None;
+        }
+        self.channel_caret = to;
+        cx.notify();
+    }
+
+    fn delete_channel_selection(&mut self) -> bool {
+        let Some((start, end)) = self.channel_selection() else {
+            return false;
+        };
+        let start_byte = self.channel_byte_index(start);
+        let end_byte = self.channel_byte_index(end);
+        self.channel_input.replace_range(start_byte..end_byte, "");
+        self.channel_caret = start;
+        self.channel_anchor = None;
+        self.clear_status_error();
+        true
+    }
+
+    fn insert_channel_text(&mut self, raw: &str) -> bool {
+        let (text, dropped) = sanitize_channel_text(raw);
+        let selection = self.channel_selection();
+        let (start, end) = selection.unwrap_or((self.channel_caret, self.channel_caret));
+        let room = CHANNEL_MAX_LEN.saturating_sub(self.channel_char_count() - (end - start));
+        let inserted: String = text.chars().take(room).collect();
+        let truncated = text.len() > inserted.len();
+
+        if !inserted.is_empty() {
+            let start_byte = self.channel_byte_index(start);
+            let end_byte = self.channel_byte_index(end);
+            self.channel_input
+                .replace_range(start_byte..end_byte, &inserted);
+            self.channel_caret = start + inserted.chars().count();
+        } else if selection.is_some() {
+            self.delete_channel_selection();
+        }
+        self.channel_anchor = None;
+        self.channel_error = if truncated {
+            Some(SharedString::from(
+                "Channel names are at most 25 characters.",
+            ))
+        } else if dropped {
+            Some(SharedString::from(
+                "Channel names use letters, numbers, or underscores.",
+            ))
+        } else {
+            None
+        };
+        let changed = !inserted.is_empty() || selection.is_some() || truncated || dropped;
+        if changed {
+            self.clear_status_error();
+        }
+        changed
+    }
+
+    fn delete_channel_backward(&mut self) -> bool {
+        if self.delete_channel_selection() {
+            self.channel_error = None;
+            self.clear_status_error();
+            return true;
+        }
+        if self.channel_caret == 0 {
+            return false;
+        }
+        let end = self.channel_caret;
+        let start = end - 1;
+        let start_byte = self.channel_byte_index(start);
+        let end_byte = self.channel_byte_index(end);
+        self.channel_input.replace_range(start_byte..end_byte, "");
+        self.channel_caret = start;
+        self.channel_error = None;
+        self.clear_status_error();
+        true
+    }
+
+    fn delete_channel_forward(&mut self) -> bool {
+        if self.delete_channel_selection() {
+            self.channel_error = None;
+            return true;
+        }
+        if self.channel_caret >= self.channel_char_count() {
+            return false;
+        }
+        let start = self.channel_caret;
+        let end = start + 1;
+        let start_byte = self.channel_byte_index(start);
+        let end_byte = self.channel_byte_index(end);
+        self.channel_input.replace_range(start_byte..end_byte, "");
+        self.channel_error = None;
+        self.clear_status_error();
+        true
+    }
+
+    fn copy_channel_selection(&mut self, cx: &mut Context<Self>, cut: bool) -> bool {
+        let Some((start, end)) = self.channel_selection() else {
+            return false;
+        };
+        let text: String = self
+            .channel_input
+            .chars()
+            .skip(start)
+            .take(end - start)
+            .collect();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if cut {
+            self.delete_channel_selection();
+            self.channel_error = None;
+            self.clear_status_error();
+        }
+        true
+    }
+
+    fn paste_channel(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.channel_error = Some(SharedString::from("Clipboard is empty."));
+            cx.notify();
+            return true;
+        };
+        let (channel, dropped) = channel_from_clipboard(&text);
+        if channel.is_empty() {
+            self.channel_error = Some(SharedString::from(
+                "Clipboard does not contain a channel name.",
+            ));
+            cx.notify();
+            return true;
+        }
+
+        let inserted = self.insert_channel_text(&channel);
+        if inserted && dropped {
+            self.channel_error = Some(SharedString::from(
+                "Pasted channel cleaned to letters, numbers, and underscores.",
+            ));
+        }
+        cx.notify();
+        true
+    }
+
+    fn channel_hint(&self) -> Option<SharedString> {
+        if let Some(error) = self.channel_error.as_ref() {
+            return Some(error.clone());
+        }
+        channel_validation_message(&self.channel_input).map(SharedString::from)
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.login_open {
             return;
@@ -1384,9 +1851,38 @@ impl SpectateApp {
             return;
         }
 
-        match keystroke.key.as_str() {
+        if keystroke.modifiers.control {
+            match keystroke.key.to_ascii_lowercase().as_str() {
+                "a" => self.select_channel_all(),
+                "c" => {
+                    self.copy_channel_selection(cx, false);
+                }
+                "x" => {
+                    self.copy_channel_selection(cx, true);
+                }
+                "v" => {
+                    self.paste_channel(cx);
+                }
+                _ => return,
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        let select = keystroke.modifiers.shift;
+        match keystroke.key.to_ascii_lowercase().as_str() {
+            "left" => self.move_channel_caret(self.channel_caret.saturating_sub(1), select, cx),
+            "right" => self.move_channel_caret(self.channel_caret + 1, select, cx),
+            "home" => self.move_channel_caret(0, select, cx),
+            "end" => self.move_channel_caret(self.channel_char_count(), select, cx),
             "backspace" => {
-                if self.channel_input.pop().is_some() {
+                if self.delete_channel_backward() {
+                    cx.notify();
+                }
+            }
+            "delete" => {
+                if self.delete_channel_forward() {
                     cx.notify();
                 }
             }
@@ -1397,20 +1893,17 @@ impl SpectateApp {
                 } else if self.fullscreen {
                     self.toggle_fullscreen(window, cx);
                 } else if self.quality_open || self.stats_open {
-                    self.quality_open = false;
+                    self.set_quality_open(false, cx);
                     self.stats_open = false;
                     cx.notify();
                 } else {
-                    self.channel_input = self.settings.channel.clone();
+                    let saved = self.settings.channel.clone();
+                    self.set_channel_input(saved);
                     cx.notify();
                 }
-                cx.stop_propagation();
             }
             _ => {
-                if keystroke.modifiers.control
-                    || keystroke.modifiers.alt
-                    || keystroke.modifiers.platform
-                {
+                if keystroke.modifiers.alt || keystroke.modifiers.platform {
                     return;
                 }
 
@@ -1420,14 +1913,12 @@ impl SpectateApp {
                 if text.chars().any(char::is_control) {
                     return;
                 }
-                if self.channel_input.chars().count() >= CHANNEL_MAX_LEN {
-                    return;
+                if self.insert_channel_text(text) {
+                    cx.notify();
                 }
-
-                self.channel_input.push_str(text);
-                cx.notify();
             }
         }
+        cx.stop_propagation();
     }
 
     fn on_global_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1496,6 +1987,7 @@ impl SpectateApp {
         if event.click_count >= 2 {
             // The system also toggles maximize on a caption double click, so
             // consume this one to keep it from toggling twice.
+            win32::disarm_move_timer_guard();
             if let Some(hwnd) = self.hwnd {
                 win32::toggle_maximize(hwnd);
             }
@@ -1503,6 +1995,10 @@ impl SpectateApp {
             cx.notify();
             return;
         }
+        // A caption press starts the shell's move loop. Pause GPUI's repaint
+        // timer for that loop so the drag can follow the mouse at the display
+        // rate; a resize never arms this.
+        win32::arm_move_timer_guard();
         if let (Some(hwnd), Some(cursor)) = (self.hwnd, win32::cursor_position())
             && let Some(origin) = win32::window_origin(hwnd)
         {
@@ -1511,6 +2007,7 @@ impl SpectateApp {
     }
 
     fn end_titlebar_drag(&mut self, _: &MouseUpEvent, _: &mut Window, _cx: &mut Context<Self>) {
+        win32::disarm_move_timer_guard();
         self.window_drag = None;
         self.pending_drag = None;
         self.move_requested_at = None;
@@ -1524,6 +2021,7 @@ impl SpectateApp {
     ) {
         if let Some((win_x, win_y, cursor_x, cursor_y)) = self.pending_drag {
             if !win32::left_button_down() {
+                win32::disarm_move_timer_guard();
                 self.pending_drag = None;
                 self.move_requested_at = None;
             } else if let Some(requested) = self.move_requested_at {
@@ -1537,6 +2035,8 @@ impl SpectateApp {
                     self.move_requested_at = None;
                 } else if requested.elapsed() > Duration::from_millis(120) {
                     // The shell refused its move loop, so drag it ourselves.
+                    // There is no GPUI move timer on this path.
+                    win32::disarm_move_timer_guard();
                     self.pending_drag = None;
                     self.move_requested_at = None;
                     self.window_drag = Some((win_x, win_y, cursor_x, cursor_y));
@@ -1572,12 +2072,11 @@ impl SpectateApp {
     }
 
     fn fill_chrome_height(&self) -> f32 {
-        VIDEO_INFO_HEIGHT
-            + if self.mpv.is_some() {
-                PLAYER_BAR_HEIGHT
-            } else {
-                0.0
-            }
+        if self.mpv.is_some() {
+            PLAYER_BAR_HEIGHT
+        } else {
+            0.0
+        }
     }
 
     fn fill_progress(&self) -> f32 {
@@ -1594,8 +2093,9 @@ impl SpectateApp {
     fn bottom_margin(&self, fill: f32) -> f32 {
         let visible = 1.0 - fill;
         let chrome = (self.fill_chrome_height() * self.controls_amount.clamp(0.0, 1.0)).round();
-        let channel = (CHANNEL_BAR_HEIGHT * visible).round();
-        let tags = (TAGS_HEIGHT * visible).round();
+        let height = f32::from(self.window_bounds.size.height);
+        let channel = (self.channel_bar_height_for(height) * visible).round();
+        let tags = (self.tags_height_for(height) * visible).round();
         chrome + channel + tags
     }
 
@@ -1611,8 +2111,8 @@ impl SpectateApp {
     }
 
     /// Slide the bottom chrome and the video together in fill mode. The player
-    /// bar and info live in the chrome, and the spacer above it is the exact
-    /// height the video gives up, so both move on the same amount.
+    /// bar lives in the chrome, and the spacer above it is the exact height the
+    /// video gives up, so both move on the same amount.
     fn animate_controls(&mut self, cx: &mut Context<Self>) {
         let from = self.controls_amount;
         let to = if self.controls_visible { 1.0 } else { 0.0 };
@@ -1746,8 +2246,10 @@ impl SpectateApp {
         let channel = match spectate_twitch::normalize_channel(&self.channel_input) {
             Ok(channel) => channel,
             Err(_) => {
-                self.status =
-                    SharedString::from("Channel names use 1-25 letters, numbers, or underscores.");
+                let message = channel_validation_message(&self.channel_input)
+                    .unwrap_or("Enter a channel name.");
+                self.channel_error = Some(SharedString::from(message));
+                self.status = SharedString::from(message);
                 self.status_is_error = true;
                 cx.notify();
                 return;
@@ -1758,15 +2260,27 @@ impl SpectateApp {
     }
 
     fn watch_channel(&mut self, channel: String, cx: &mut Context<Self>) {
-        self.channel_input = channel.clone();
+        self.set_channel_input(channel.clone());
         self.settings.channel = channel.clone();
 
-        if let Err(err) = spectate_store::save(&self.settings_path, &self.settings) {
+        let save_result = if self.settings_saving {
+            // A debounced write is already running. Let it finish and keep this
+            // change dirty so the next quiet tick writes the channel too.
+            self.settings_dirty = true;
+            Ok(())
+        } else {
+            spectate_store::save(&self.settings_path, &self.settings)
+        };
+        if let Err(err) = save_result {
             tracing::error!(error = %err, "could not save settings");
+            self.channel_error = Some(SharedString::from("Could not save settings."));
             self.status = SharedString::from(format!("Could not save settings: {err}"));
             self.status_is_error = true;
             cx.notify();
             return;
+        }
+        if !self.settings_saving {
+            self.settings_dirty = false;
         }
 
         tracing::info!(channel = %channel, "watching channel");
@@ -1779,7 +2293,7 @@ impl SpectateApp {
         self.vods_loading = false;
         self.vods_generation += 1;
         self.fit_video();
-        self.quality_open = false;
+        self.close_quality_now();
         self.stats_open = false;
         self.start_resolve(channel, cx);
         cx.notify();
@@ -1809,9 +2323,14 @@ impl SpectateApp {
         self.resolve_generation += 1;
         let generation = self.resolve_generation;
         let quality = self.quality_for(&channel);
+        let auth = self.auth.as_ref().map(|auth| auth.token.clone());
+        let web_login = self
+            .auth
+            .as_ref()
+            .is_some_and(|auth| is_web_login(&auth.client_id));
         let video_id = vod.id.clone();
 
-        self.channel_input = channel.clone();
+        self.set_channel_input(channel.clone());
         self.settings.channel = channel.clone();
         self.persist_settings("channel");
         self.stop_playback();
@@ -1821,7 +2340,7 @@ impl SpectateApp {
         self.vods_open = false;
         self.vods_loading = false;
         self.vods_generation += 1;
-        self.quality_open = false;
+        self.close_quality_now();
         self.stats_open = false;
         self.status = SharedString::from("Resolving VOD...");
         self.status_is_error = false;
@@ -1830,12 +2349,16 @@ impl SpectateApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let resolved =
-                cx.background_executor()
-                    .spawn(async move {
-                        Client::new().resolve_vod(&video_id, &channel, quality.as_deref())
-                    })
-                    .await;
+            let resolved = cx
+                .background_executor()
+                .spawn(async move {
+                    playback_client(auth, web_login).resolve_vod(
+                        &video_id,
+                        &channel,
+                        quality.as_deref(),
+                    )
+                })
+                .await;
 
             this.update(cx, |this, cx| {
                 if this.resolve_generation != generation {
@@ -1899,7 +2422,7 @@ impl SpectateApp {
             }
         };
 
-        self.channel_input = channel.clone();
+        self.set_channel_input(channel.clone());
         self.vods_open = true;
         self.vods_history = false;
         self.vod_menu = None;
@@ -2003,8 +2526,9 @@ impl SpectateApp {
         cx.notify();
     }
 
-    fn render_vods(&self, cx: &mut Context<Self>) -> Div {
+    fn render_vods(&mut self, cx: &mut Context<Self>) -> Div {
         let history = self.vods_history;
+        let panel_width = self.chat_width_for(f32::from(self.window_bounds.size.width));
         let rows: Vec<(Vod, String)> = if history {
             self.settings
                 .vod_history
@@ -2041,7 +2565,7 @@ impl SpectateApp {
                 div()
                     .p(px(8.0))
                     .text_size(px(11.0))
-                    .text_color(rgb(0xff7a7a))
+                    .text_color(rgb(ERROR))
                     .child(err.clone()),
             );
         } else if rows.is_empty() {
@@ -2095,7 +2619,7 @@ impl SpectateApp {
                     .p(px(6.0))
                     .rounded(px(4.0))
                     .bg(rgb(RAISED))
-                    .hover(|style| style.bg(rgb(0x26262c)));
+                    .hover(|style| style.bg(rgb(HOVER)));
 
                 if history {
                     let menu_id = id.clone();
@@ -2166,7 +2690,7 @@ impl SpectateApp {
 
         let mut panel = div()
             .relative()
-            .w(px(CHAT_WIDTH))
+            .w(px(panel_width))
             .min_h(px(0.0))
             .flex_none()
             .flex()
@@ -2280,8 +2804,8 @@ impl SpectateApp {
                                 .py(px(4.0))
                                 .rounded(px(3.0))
                                 .text_size(px(11.0))
-                                .text_color(rgb(0xff7a7a))
-                                .hover(|style| style.bg(rgb(0x26262c)))
+                                .text_color(rgb(ERROR))
+                                .hover(|style| style.bg(rgb(HOVER)))
                                 .child("Remove from watch history"),
                         ),
                 );
@@ -2366,13 +2890,20 @@ impl SpectateApp {
         self.resolve_generation += 1;
         let generation = self.resolve_generation;
         let quality = self.quality_for(&channel);
+        let auth = self.auth.as_ref().map(|auth| auth.token.clone());
+        let web_login = self
+            .auth
+            .as_ref()
+            .is_some_and(|auth| is_web_login(&auth.client_id));
         self.start_metadata(channel.clone(), cx);
 
         cx.spawn(async move |this, cx| {
             // Blocking HTTP runs on GPUI's background pool, never the UI thread.
             let resolved = cx
                 .background_executor()
-                .spawn(async move { Client::new().resolve_quality(&channel, quality.as_deref()) })
+                .spawn(async move {
+                    playback_client(auth, web_login).resolve_quality(&channel, quality.as_deref())
+                })
                 .await;
 
             this.update(cx, |this, cx| {
@@ -2450,7 +2981,7 @@ impl SpectateApp {
         let ceiling =
             (window_top + f32::from(self.window_bounds.size.height) - card_height - 8.0).max(floor);
         let top = (window_top + y - image_height * 0.35).clamp(floor, ceiling);
-        let left = f32::from(self.window_bounds.origin.x) + SIDEBAR_COLLAPSED_WIDTH + 4.0;
+        let left = f32::from(self.window_bounds.origin.x) + self.sidebar_width() + 4.0;
         let bounds = Bounds {
             origin: point(px(left), px(top)),
             size: size(px(width), px(card_height)),
@@ -2606,7 +3137,7 @@ impl SpectateApp {
             + if self.video_fills_window() {
                 0.0
             } else {
-                self.sidebar_width()
+                self.sidebar_width_for(f32::from(window.bounds().size.width))
             };
         let pane_right = pane_left + self.video_pane_width(window);
 
@@ -2749,9 +3280,10 @@ impl SpectateApp {
 
     /// The inline card for the expanded sidebar. The collapsed rail uses a
     /// popup window instead, because the mpv window sits above GPUI.
-    fn render_follow_card(&self) -> Option<Div> {
+    fn render_follow_card(&mut self) -> Option<Div> {
         let hover = self.follow_hover.as_ref()?;
-        if !hover.shown || self.sidebar_collapsed {
+        let window_width = f32::from(self.window_bounds.size.width);
+        if !hover.shown || self.sidebar_is_rail(window_width) {
             return None;
         }
         let channel = self
@@ -2759,7 +3291,7 @@ impl SpectateApp {
             .iter()
             .find(|channel| channel.login == hover.login && channel.live)?;
 
-        let width = (self.sidebar_width() - 16.0).max(160.0);
+        let width = (self.sidebar_width_for(window_width) - 16.0).max(160.0);
         let image_height = width * 9.0 / 16.0;
         let card_height = image_height + 78.0;
         let floor = TOP_BAR_HEIGHT + 8.0;
@@ -2860,9 +3392,22 @@ impl SpectateApp {
     }
 
     fn begin_session(&mut self, resolved: Resolved, vod: Option<Vod>, cx: &mut Context<Self>) {
+        // A session change owns its proxy; the old one stops with the old
+        // stream.
+        self.proxy = None;
+        self.proxy_shown = None;
         let channel = resolved.channel.clone();
         let selected = resolved.selected.clone();
         let is_vod = vod.is_some();
+        let web_session = resolved.web_session;
+        tracing::info!(
+            channel = %channel,
+            variant = %selected.id,
+            resolution = ?selected.resolution,
+            web_session,
+            vod = is_vod,
+            "playback session starting"
+        );
         let resume_at = vod.as_ref().and_then(|vod| self.vod_resume_position(vod));
         self.apply_channel_volume(&channel);
         if let Some(vod) = vod.as_ref() {
@@ -2881,7 +3426,7 @@ impl SpectateApp {
             self.persist_settings("watch history");
         }
         self.close_scrub_preview(cx);
-        self.images.retain(|key, _| !key.starts_with("storyboard:"));
+        self.images.remove_prefix("storyboard:");
         self.storyboard = None;
         self.current_vod = vod;
         self.pending_seek = resume_at;
@@ -2899,10 +3444,17 @@ impl SpectateApp {
             .unwrap_or(0)
             + 1;
         let channel_id = resolved.info.channel_id.clone();
+        // mpv is handed the proxy's loopback master, never the Twitch URL.
+        let proxy_url = if is_vod {
+            None
+        } else {
+            self.start_hls_proxy(&resolved)
+        };
 
         self.session = Some(PlaybackSession {
             channel: channel.clone(),
             master: resolved.master,
+            master_text: resolved.master_text,
             selected: selected.id.clone(),
             normal_url: selected.url.clone(),
             in_break: false,
@@ -2913,9 +3465,11 @@ impl SpectateApp {
             ad_errors: 0,
             vod: is_vod,
             muted: Vec::new(),
+            web_session,
         });
 
-        self.start_playback(&selected.url, &channel, cx);
+        let first_url = proxy_url.as_ref().unwrap_or(&selected.url);
+        self.start_playback(first_url, &channel, cx);
         if is_vod {
             self.stop_chat();
             self.chat_status = SharedString::from("VOD playback. Chat replay is not available.");
@@ -2986,8 +3540,119 @@ impl SpectateApp {
             if let Some(channel_id) = channel_id {
                 self.start_seven_tv(channel_id, cx);
             }
-            self.watch_ads(cx);
+            // The proxy splices the break itself; the direct path keeps the
+            // poll-and-reload fallback.
+            if self.proxy.is_none() {
+                self.watch_ads(cx);
+            }
         }
+    }
+
+    /// Start the local HLS proxy for a freshly resolved live session. It is
+    /// off unless the debug build is told to use it.
+    fn start_hls_proxy(&mut self, resolved: &Resolved) -> Option<Url> {
+        self.start_hls_proxy_with(
+            &resolved.channel,
+            &resolved.master_text,
+            &resolved.master,
+            &resolved.selected,
+        )
+    }
+
+    fn start_hls_proxy_with(
+        &mut self,
+        channel: &str,
+        master_text: &str,
+        master: &MasterPlaylist,
+        selected: &Variant,
+    ) -> Option<Url> {
+        if !hls_proxy_enabled() {
+            return None;
+        }
+
+        let index = master
+            .variants
+            .iter()
+            .position(|variant| variant.id == selected.id)
+            .unwrap_or(0);
+        let config = ProxyConfig::live(
+            channel.to_string(),
+            index,
+            selected.clone(),
+            selected.url.clone(),
+            master_text.to_string(),
+        );
+        // The debug self check injects one fault. An ordinary launch never
+        // sets it, and a release build does not have the field.
+        #[cfg(debug_assertions)]
+        let config = {
+            let mut config = config;
+            config.fault_after = self.proxy_fault.take();
+            config
+        };
+
+        match Proxy::start(config) {
+            Ok(proxy) => {
+                let url = proxy.playlist_url().clone();
+                tracing::info!(
+                    channel = %channel,
+                    variant = %selected.id,
+                    "local HLS proxy started"
+                );
+                self.proxy = Some(proxy);
+                self.proxy_shown = Some((false, false));
+                Some(url)
+            }
+            Err(err) => {
+                // A proxy failure must not take playback down: the direct
+                // URL remains a working fallback.
+                tracing::warn!(error = %err, "local HLS proxy failed; streaming directly");
+                None
+            }
+        }
+    }
+
+    /// Mirror the proxy's break state into the status bar, and fall back to
+    /// the direct stream when the proxy gives up. Returns true when the shown
+    /// state changed.
+    fn update_proxy(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(proxy) = self.proxy.as_ref() else {
+            return false;
+        };
+        let status = proxy.status();
+
+        if let Some(fatal) = status.fatal.clone() {
+            tracing::warn!(error = %fatal, "local HLS proxy stopped; streaming directly");
+            self.proxy = None;
+            self.proxy_shown = None;
+            let Some((url, channel)) = self
+                .session
+                .as_ref()
+                .map(|session| (session.normal_url.clone(), session.channel.clone()))
+            else {
+                return false;
+            };
+            self.start_playback(&url, &channel, cx);
+            self.watch_ads(cx);
+            self.status = SharedString::from("Ad proxy stopped; streaming directly.");
+            self.status_is_error = false;
+            return true;
+        }
+
+        let shown = (status.in_break, status.preview);
+        if self.proxy_shown == Some(shown) {
+            return false;
+        }
+        self.proxy_shown = Some(shown);
+        self.status = if status.in_break && status.preview {
+            SharedString::from("Ad break. Full quality unavailable; playing a low-quality preview.")
+        } else if status.in_break {
+            SharedString::from("Ad break. Splicing a clean session through the local proxy.")
+        } else {
+            SharedString::from("Ad break over.")
+        };
+        self.status_is_error = false;
+        true
     }
 
     fn start_playback(&mut self, url: &Url, channel: &str, cx: &mut Context<Self>) {
@@ -3085,7 +3750,7 @@ impl SpectateApp {
         self.stream_info = None;
         self.stream_info_error = None;
         self.channel_profile = None;
-        self.quality_open = false;
+        self.close_quality_now();
         self.stats_open = false;
         self.status = SharedString::from("Stopped.");
         self.status_is_error = false;
@@ -3095,28 +3760,31 @@ impl SpectateApp {
 
     fn stop_playback(&mut self) {
         self.save_vod_position();
+        self.proxy = None;
+        self.proxy_shown = None;
         if self.mpv.take().is_some() {
             tracing::info!("playback stopped");
         }
 
         self.playing_channel = None;
         self.current_vod = None;
+        self.close_quality_now();
         self.seek_preview = None;
         self.pending_seek = None;
         self.muted_badge = false;
         self.storyboard = None;
         self.scrub_hover = None;
         self.scrub_hwnd = None;
-        self.images.retain(|key, _| !key.starts_with("storyboard:"));
+        self.images.remove_prefix("storyboard:");
         self.video_fitted = false;
         self.video_ready = false;
         self.loading = false;
         self.show_video(false);
     }
 
-    fn load_url(&mut self, url: &Url, label: &str, cx: &mut Context<Self>) {
+    fn load_url(&mut self, url: &Url, label: &str, start_paused: bool, cx: &mut Context<Self>) {
         if let Some(mpv) = self.mpv.as_mut() {
-            match mpv.load(url, false) {
+            match mpv.load(url, start_paused) {
                 Ok(()) => {
                     self.loading = true;
                     self.status = SharedString::from(label.to_string());
@@ -3167,9 +3835,10 @@ impl SpectateApp {
 
         let fill = self.fill_progress();
         let visible = 1.0 - fill;
-        let left = (self.sidebar_width() * visible).round();
+        let width = f32::from(self.window_bounds.size.width);
+        let left = (self.sidebar_width_for(width) * visible).round();
         let top = (TOP_BAR_HEIGHT * visible).round();
-        let right = (self.right_panel_width() * visible).round();
+        let right = (self.right_panel_width_for(width) * visible).round();
         let bottom = self.bottom_margin(fill);
 
         if let Some(rect) = win32::fit_video_window(owner, video, left, top, right, bottom) {
@@ -3189,6 +3858,12 @@ impl SpectateApp {
     }
 
     fn poll_background(&mut self, cx: &mut Context<Self>) {
+        // A dead proxy restarts mpv on the direct stream, so settle that before
+        // reading events from the player it replaced.
+        let mut notify = self.update_proxy(cx);
+        #[cfg(debug_assertions)]
+        proxy_check::tick(self, cx);
+
         let mut events = Vec::new();
         if let Some(mpv) = self.mpv.as_ref() {
             while let Some(event) = mpv.try_event() {
@@ -3203,8 +3878,6 @@ impl SpectateApp {
             }
         }
 
-        let mut notify = false;
-
         let promote = self
             .follow_hover
             .as_ref()
@@ -3218,7 +3891,7 @@ impl SpectateApp {
                 if let Some((key, url)) = self.hovered_preview() {
                     self.ensure_image(key, url, cx);
                 }
-                if self.sidebar_collapsed
+                if self.sidebar_is_rail(f32::from(self.window_bounds.size.width))
                     && let Some(channel) = self
                         .followed
                         .iter()
@@ -3269,24 +3942,13 @@ impl SpectateApp {
                 Event::FileLoaded => {
                     self.loading = false;
                     let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
-                    let detail = match (stats.width, stats.height) {
-                        (Some(width), Some(height)) => format!("{width}x{height}"),
-                        _ => "playing".to_string(),
-                    };
-
-                    if let Some(channel) = self.playing_channel.as_deref() {
-                        let preview = self
-                            .session
-                            .as_ref()
-                            .is_some_and(|session| session.low_quality);
-                        self.status = SharedString::from(if self.current_vod.is_some() {
-                            format!("VOD: {detail}")
-                        } else if preview {
-                            format!("{channel}: {detail} (low-quality ad preview)")
-                        } else {
-                            format!("{channel}: {detail}")
-                        });
-                    }
+                    // A successful load clears the identity block's status line;
+                    // the player bar and Stats carry the decoded resolution.
+                    let preview = self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.low_quality);
+                    self.status = playback_status(preview);
                     self.status_is_error = false;
 
                     tracing::info!(
@@ -3445,6 +4107,7 @@ impl SpectateApp {
 
         self.sync_muted_badge();
         self.sync_scrub_preview(cx);
+        self.flush_settings_if_idle(cx);
 
         if notify {
             cx.notify();
@@ -3497,9 +4160,7 @@ impl SpectateApp {
         self.seven_tv_generation += 1;
         self.seven_tv_channel = EmoteSet::default();
         self.seven_tv_global = EmoteSet::default();
-        self.images.retain(|key, _| !key.starts_with("emote:"));
-        self.image_loading.retain(|key| !key.starts_with("emote:"));
-        self.image_failed.retain(|key| !key.starts_with("emote:"));
+        self.images.remove_prefix("emote:");
     }
 
     fn start_seven_tv(&mut self, channel_id: String, cx: &mut Context<Self>) {
@@ -3579,18 +4240,10 @@ impl SpectateApp {
     }
 
     fn ensure_image(&mut self, key: String, url: String, cx: &mut Context<Self>) {
-        if url.is_empty()
-            || self.images.contains_key(&key)
-            || self.image_loading.contains(&key)
-            || self.image_failed.contains(&key)
-        {
-            return;
-        }
-        if self.images.len() + self.image_loading.len() >= IMAGE_CACHE_LIMIT {
+        if url.is_empty() || !self.images.begin_load(key.clone()) {
             return;
         }
 
-        self.image_loading.insert(key.clone());
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -3602,14 +4255,11 @@ impl SpectateApp {
                 .await;
 
             this.update(cx, |this, cx| {
-                this.image_loading.remove(&key);
                 match result {
-                    Ok(image) => {
-                        this.images.insert(key, image);
-                    }
+                    Ok(image) => this.images.finish_load(key, image),
                     Err(err) => {
                         tracing::debug!(error = %err, "could not decode an image");
-                        this.image_failed.insert(key);
+                        this.images.fail_load(key);
                     }
                 }
                 cx.notify();
@@ -3794,11 +4444,16 @@ impl SpectateApp {
         } else {
             "Ad break. Checking fresh full-quality sessions..."
         });
+        let auth = self.auth.as_ref().map(|auth| auth.token.clone());
+        let web_login = self
+            .auth
+            .as_ref()
+            .is_some_and(|auth| is_web_login(&auth.client_id));
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let client = Client::new();
+                    let client = playback_client(auth, web_login);
                     let mut last_error = None;
 
                     for player_type in [
@@ -3937,7 +4592,12 @@ impl SpectateApp {
                         resolution = ?resolved.selected.resolution,
                         "clean preview resolved"
                     );
-                    self.load_url(&url, "Ad break. Switching to a low-quality preview...", cx);
+                    self.load_url(
+                        &url,
+                        "Ad break. Switching to a low-quality preview...",
+                        false,
+                        cx,
+                    );
                 } else {
                     tracing::info!(
                         variant = %resolved.selected.id,
@@ -3945,10 +4605,13 @@ impl SpectateApp {
                     );
                     session.master = resolved.master;
                     session.selected = resolved.selected.id;
+                    session.web_session = resolved.web_session;
                     session.in_break = false;
                     session.low_quality = false;
+                    // The variant list and the 2K hint target both changed.
+                    self.close_quality_now();
                     self.status = SharedString::from("Ad break. Switched to a clean stream.");
-                    self.load_url(&url, "Ad break. Switched to a clean stream...", cx);
+                    self.load_url(&url, "Ad break. Switched to a clean stream...", false, cx);
                 }
                 self.status_is_error = false;
             }
@@ -3964,6 +4627,29 @@ impl SpectateApp {
     }
 
     fn select_quality(&mut self, id: String, cx: &mut Context<Self>) {
+        let had_proxy = self.proxy.is_some();
+        let vod_playing = self.session.as_ref().is_some_and(|session| session.vod);
+        // A VOD starts a fresh media playlist at zero, so keep the playhead
+        // where it was before the switch.
+        let resume_at = if vod_playing {
+            self.mpv
+                .as_ref()
+                .and_then(|mpv| mpv.stats().time_pos)
+                .or_else(|| {
+                    self.current_vod
+                        .as_ref()
+                        .and_then(|vod| self.settings.vod_positions.get(&vod.id).copied())
+                })
+                .filter(|position| position.is_finite() && *position >= 0.0)
+        } else {
+            None
+        };
+        let paused = vod_playing
+            && self
+                .mpv
+                .as_ref()
+                .and_then(|mpv| mpv.stats().paused)
+                .unwrap_or(false);
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -3979,6 +4665,8 @@ impl SpectateApp {
 
         let channel = session.channel.clone();
         let vod = session.vod;
+        let master = session.master.clone();
+        let master_text = session.master_text.clone();
         session.selected = variant.id.clone();
         session.normal_url = variant.url.clone();
         session.in_break = false;
@@ -3988,21 +4676,33 @@ impl SpectateApp {
         session.ad_generation += 1;
         session.ad_errors = 0;
 
+        self.pending_seek = if vod { resume_at } else { None };
         self.settings.quality = Some(variant.id.clone());
         self.remember_channel_quality(&channel, &variant.id);
         self.persist_settings("quality");
-        self.quality_open = false;
+        self.set_quality_open(false, cx);
+
+        // A proxy serves one rendition, so a quality change starts a new one.
+        let proxy_url = if had_proxy {
+            self.proxy = None;
+            self.proxy_shown = None;
+            self.start_hls_proxy_with(&channel, &master_text, &master, &variant)
+        } else {
+            None
+        };
+        let url = proxy_url.as_ref().unwrap_or(&variant.url);
 
         if self.mpv.is_some() {
             self.load_url(
-                &variant.url,
+                url,
                 &format!("Switching to {}...", variant_label(&variant)),
+                paused,
                 cx,
             );
         } else {
-            self.start_playback(&variant.url, &channel, cx);
+            self.start_playback(url, &channel, cx);
         }
-        if !vod {
+        if !vod && self.proxy.is_none() {
             self.watch_ads(cx);
         }
         cx.notify();
@@ -4076,12 +4776,7 @@ impl SpectateApp {
         if self.video_fills_window() {
             total
         } else {
-            let right = if !self.vods_open && (self.chat_collapsed || self.current_vod.is_some()) {
-                0.0
-            } else {
-                CHAT_WIDTH
-            };
-            (total - self.sidebar_width() - right).max(1.0)
+            (total - self.sidebar_width_for(total) - self.right_panel_width_for(total)).max(1.0)
         }
     }
 
@@ -4107,7 +4802,7 @@ impl SpectateApp {
         let pane_left = if self.video_fills_window() {
             0.0
         } else {
-            self.sidebar_width()
+            self.sidebar_width_for(f32::from(window.bounds().size.width))
         };
         let track_width = (self.video_pane_width(window) - PLAYER_BAR_PADDING * 2.0).max(1.0);
         let fraction = seek_fraction(pointer_x, pane_left + PLAYER_BAR_PADDING, track_width);
@@ -4148,6 +4843,7 @@ impl SpectateApp {
             stats.volume.unwrap_or(self.last_volume)
         };
         let is_vod = self.current_vod.is_some();
+        let compact = self.video_pane_width(window) < 640.0;
         let duration = self.duration_seconds();
         let position = self
             .seek_preview
@@ -4160,6 +4856,11 @@ impl SpectateApp {
         } else {
             0.0
         };
+        let resolution = if compact {
+            None
+        } else {
+            decoded_resolution(&stats).map(SharedString::from)
+        };
 
         let mut rail = div()
             .absolute()
@@ -4168,7 +4869,7 @@ impl SpectateApp {
             .h(px(6.0))
             .w_full()
             .rounded(px(3.0))
-            .bg(rgb(0x3a3a40))
+            .bg(rgb(TRACK))
             .overflow_hidden();
         if is_vod && duration > 0.0 {
             rail = rail.child(
@@ -4178,7 +4879,7 @@ impl SpectateApp {
                     .top(px(0.0))
                     .h_full()
                     .w(px(track_width * progress))
-                    .bg(rgb(PURPLE)),
+                    .bg(rgb(TEXT)),
             );
             if let Some(session) = self.session.as_ref() {
                 for segment in &session.muted {
@@ -4194,7 +4895,7 @@ impl SpectateApp {
                             .top(px(0.0))
                             .h_full()
                             .w(px(width.max(1.0)))
-                            .bg(rgb(RED)),
+                            .bg(rgb(SIGNAL)),
                     );
                 }
             }
@@ -4206,18 +4907,23 @@ impl SpectateApp {
                     .top(px(0.0))
                     .h_full()
                     .w_full()
-                    .bg(rgb(RED)),
+                    .bg(rgb(SIGNAL_DIM)),
             );
         }
 
-        let thumb = div()
-            .absolute()
-            .left(px((track_width * progress - 5.0).max(0.0)))
-            .top(px(5.0))
-            .w(px(10.0))
-            .h(px(10.0))
-            .rounded(px(5.0))
-            .bg(rgb(TEXT));
+        // Without a duration there is nothing to drag, so the handle is absent.
+        let thumb = if duration > 0.0 {
+            div()
+                .absolute()
+                .left(px((track_width * progress - 5.0).max(0.0)))
+                .top(px(5.0))
+                .w(px(10.0))
+                .h(px(10.0))
+                .rounded(px(5.0))
+                .bg(rgb(TEXT))
+        } else {
+            div()
+        };
 
         let seek_track = div()
             .id("player-seek")
@@ -4275,29 +4981,30 @@ impl SpectateApp {
             );
 
         if is_vod {
-            buttons =
-                buttons
-                    .child(player_button("-10").id("seek-back").on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(-10.0, cx)),
-                    ))
-                    .child(player_button("+10").id("seek-forward").on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(10.0, cx)),
-                    ))
-                    .child(
-                        player_button("Skip muted")
-                            .id("toggle-skip-muted")
-                            .bg(if self.settings.vod_skip_muted {
-                                rgb(PURPLE)
-                            } else {
-                                rgb(RAISED)
-                            })
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.settings.vod_skip_muted = !this.settings.vod_skip_muted;
-                                this.persist_settings("skip muted");
-                                this.sync_muted_badge();
-                                cx.notify();
-                            })),
-                    );
+            buttons = buttons
+                .child(player_button("-10").id("seek-back").on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(-10.0, cx)),
+                ))
+                .child(player_button("+10").id("seek-forward").on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(10.0, cx)),
+                ));
+            if !compact {
+                buttons = buttons.child(
+                    player_button("Skip muted")
+                        .id("toggle-skip-muted")
+                        .bg(if self.settings.vod_skip_muted {
+                            rgb(SELECTED)
+                        } else {
+                            rgb(RAISED)
+                        })
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.settings.vod_skip_muted = !this.settings.vod_skip_muted;
+                            this.persist_settings("skip muted");
+                            this.sync_muted_badge();
+                            cx.notify();
+                        })),
+                );
+            }
         }
 
         buttons =
@@ -4322,47 +5029,63 @@ impl SpectateApp {
                         .id("toggle-mute")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_mute(cx))),
                 )
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(10.0))
-                        .text_color(if is_vod { rgb(MUTED) } else { rgb(RED) })
-                        .child(SharedString::from(if is_vod {
-                            format!(
-                                "{} / {}",
-                                format_duration(position as u64),
-                                format_duration(duration.round() as u64)
-                            )
-                        } else {
-                            "LIVE".to_string()
-                        })),
-                )
-                .child(
-                    player_button(if self.fullscreen {
-                        "Exit"
+                .child(div().flex_1());
+        if let Some(resolution) = resolution {
+            buttons = buttons.child(
+                div()
+                    .flex_none()
+                    .text_size(px(10.0))
+                    .text_color(rgb(MUTED))
+                    .child(resolution),
+            );
+        }
+        buttons = buttons
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(10.0))
+                    .text_color(if is_vod { rgb(MUTED) } else { rgb(SIGNAL) })
+                    .child(SharedString::from(if is_vod && compact {
+                        format_duration(position as u64)
+                    } else if is_vod {
+                        format!(
+                            "{} / {}",
+                            format_duration(position as u64),
+                            format_duration(duration.round() as u64)
+                        )
                     } else {
-                        "Fullscreen"
-                    })
-                    .id("fullscreen")
-                    .on_click(cx.listener(
-                        |this, _: &ClickEvent, window, cx| this.toggle_fullscreen(window, cx),
-                    )),
-                )
-                .child(
-                    player_button(if self.fill_window {
-                        "Exit fill"
-                    } else {
-                        "Fill"
-                    })
-                    .id("fill-window")
-                    .on_click(cx.listener(
-                        |this, _: &ClickEvent, window, cx| this.toggle_fill_window(window, cx),
-                    )),
-                )
-                .child(player_button("Stop").id("stop").on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| this.stop_stream(window, cx)),
-                ));
+                        "LIVE".to_string()
+                    })),
+            )
+            .child(
+                player_button(if self.fullscreen {
+                    "Exit"
+                } else if compact {
+                    "Full"
+                } else {
+                    "Fullscreen"
+                })
+                .id("fullscreen")
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.toggle_fullscreen(window, cx)
+                })),
+            )
+            .child(player_button("Stop").id("stop").on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| this.stop_stream(window, cx)),
+            ));
+        if !compact {
+            buttons = buttons.child(
+                player_button(if self.fill_window {
+                    "Exit fill"
+                } else {
+                    "Fill"
+                })
+                .id("fill-window")
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.toggle_fill_window(window, cx)
+                })),
+            );
+        }
 
         // The bar slides under the pointer during the fill transition. Its hover
         // handling together with the mpv window resize stalls the compositor,
@@ -4385,7 +5108,7 @@ impl SpectateApp {
             .flex_col()
             .gap(px(4.0))
             .overflow_hidden()
-            .bg(rgb(0x111114))
+            .bg(rgb(BG))
             .border_t_1()
             .border_color(rgb(BORDER))
             .child(seek_track)
@@ -4409,7 +5132,38 @@ impl Render for SpectateApp {
                 window.request_animation_frame();
             }
         }
+        // The drawer and the margins the video sits above use the same frame
+        // clock, so the player moves with the bar instead of a frame behind.
+        if let Some((started, from)) = self.quality_anim {
+            let to = if self.quality_open { 1.0 } else { 0.0 };
+            let t = (started.elapsed().as_secs_f32() / QUALITY_ANIMATION.as_secs_f32()).min(1.0);
+            self.quality_amount = from + (to - from) * ease_in_out(t);
+            if t >= 1.0 {
+                self.quality_amount = to;
+                self.quality_anim = None;
+            } else {
+                window.request_animation_frame();
+            }
+        }
         self.window_bounds = window.bounds();
+        let window_width = f32::from(self.window_bounds.size.width);
+        let window_height = f32::from(self.window_bounds.size.height);
+        let chat_visible = self.chat_visible_for(window_width);
+        if chat_visible != self.chat_open {
+            self.chat_open = chat_visible;
+            self.chat_anim = Some((Instant::now(), self.chat_amount));
+        }
+        if let Some((started, from)) = self.chat_anim {
+            let to = if self.chat_open { 1.0 } else { 0.0 };
+            let t = (started.elapsed().as_secs_f32() / CHAT_ANIMATION.as_secs_f32()).min(1.0);
+            self.chat_amount = from + (to - from) * ease_in_out(t);
+            if t >= 1.0 {
+                self.chat_amount = to;
+                self.chat_anim = None;
+            } else {
+                window.request_animation_frame();
+            }
+        }
         // Move the mpv child in the same frame that paints these margins.
         // Moving it from the animation timer let it lead the panels by a frame,
         // which showed as a shimmer along the video edges.
@@ -4419,30 +5173,143 @@ impl Render for SpectateApp {
         // hitch and the text wobble while it runs.
         let fill = self.fill_progress();
         let visible = 1.0 - fill;
+        let shell = self.shell_layout(window_width, window_height);
+        let compact = shell.compact_top_bar;
         let top_bar_height = (TOP_BAR_HEIGHT * visible).round();
-        let channel_height = (CHANNEL_BAR_HEIGHT * visible).round();
-        let tag_height = (TAGS_HEIGHT * visible).round();
-        let sidebar_width = self.sidebar_width();
+        let channel_height = (self.channel_bar_height_for(window_height) * visible).round();
+        let tag_height = (self.tags_height_for(window_height) * visible).round();
+        let sidebar_width = self.sidebar_width_for(window_width);
+        let chat_width = self.chat_width_for(window_width);
         let sidebar_visible_width = (sidebar_width * visible).round();
         let focused = self.focus_handle.is_focused(window);
-        let empty = self.channel_input.is_empty();
         let status_color = if self.status_is_error {
-            rgb(0xff7a7a)
+            rgb(ERROR)
         } else {
             rgb(MUTED)
         };
+        let channel_hint = self.channel_hint();
+        let input_invalid = channel_hint.is_some();
+        let chars: Vec<char> = self.channel_input.chars().collect();
+        let selection = if focused {
+            self.channel_selection()
+        } else {
+            None
+        };
+        let caret = self.channel_caret.min(chars.len());
+        let caret_cell = || div().flex_none().w(px(1.0)).h(px(17.0)).bg(rgb(TEXT));
 
-        let mut field = div().flex().items_center().gap(px(2.0));
-        if empty {
+        let mut field = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .line_height(px(17.0));
+        if chars.is_empty() {
             if !focused {
-                field = field.child(div().text_color(rgb(DIM)).child("Search channels"));
+                field = field.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(MUTED))
+                        .child("Channel name or URL"),
+                );
+            } else {
+                field = field.child(caret_cell());
             }
         } else {
-            field = field.child(SharedString::from(self.channel_input.clone()));
+            for (index, ch) in chars.iter().enumerate() {
+                if focused && index == caret {
+                    field = field.child(caret_cell());
+                }
+                let selected = selection.is_some_and(|(start, end)| index >= start && index < end);
+                let mut cell = div()
+                    .id(SharedString::from(format!("channel-char-{index}")))
+                    .flex_none()
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.focus_handle.focus(window);
+                            this.start_channel_drag(index, event.click_count >= 2);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                        if !event.dragging() {
+                            if this.channel_drag.take().is_some() {
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        if this.extend_channel_drag(index) {
+                            cx.notify();
+                        }
+                    }))
+                    .child(SharedString::from(ch.to_string()));
+                if selected {
+                    cell = cell.bg(rgb(SELECTION));
+                }
+                field = field.child(cell);
+            }
+            // A drag that starts in the empty tail must still have an origin.
+            // Without this cell the click only reaches the input container,
+            // which used to clear the drag and leave no selection behind.
+            field = field.child(
+                div()
+                    .id("channel-tail")
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h(px(17.0))
+                    .cursor_text()
+                    .child(if focused && caret == chars.len() {
+                        caret_cell()
+                    } else {
+                        div()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            this.focus_handle.focus(window);
+                            let end = this.channel_char_count();
+                            this.start_channel_drag(end, event.click_count >= 2);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                        if !event.dragging() {
+                            if this.channel_drag.take().is_some() {
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        if this.extend_channel_drag(this.channel_char_count()) {
+                            cx.notify();
+                        }
+                    })),
+            );
         }
-        if focused {
-            field = field.child(div().w(px(1.0)).h(px(18.0)).bg(rgb(TEXT)));
-        }
+        let channel_hint = if let Some(hint) = channel_hint {
+            div()
+                .flex_none()
+                .max_w(px(150.0))
+                .truncate()
+                .text_size(px(9.0))
+                .text_color(rgb(ERROR))
+                .child(hint)
+        } else if focused && !compact {
+            div()
+                .flex_none()
+                .text_size(px(9.0))
+                .text_color(rgb(DIM))
+                .child(SharedString::from(format!(
+                    "{}/{CHANNEL_MAX_LEN}",
+                    chars.len()
+                )))
+        } else {
+            div()
+        };
 
         let saved_channel = self.settings.channel.clone();
         let channel_name = self
@@ -4474,8 +5341,9 @@ impl Render for SpectateApp {
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(round_avatar(image, initial(&auth.display_name), 28.0))
-                .child(
+                .child(round_avatar(image, initial(&auth.display_name), 28.0));
+            if !compact {
+                account = account.child(
                     div()
                         .flex()
                         .flex_col()
@@ -4494,10 +5362,11 @@ impl Render for SpectateApp {
                             }),
                         )),
                 );
+            }
             // A token without the follows scope can only be fixed by a new
             // login, so keep that action next to the account instead of
             // behind Log out.
-            if !auth.can_follow {
+            if !auth.can_follow && !compact {
                 account = account.child(
                     div()
                         .id("re-login")
@@ -4509,8 +5378,8 @@ impl Render for SpectateApp {
                         .py(px(3.0))
                         .rounded(px(3.0))
                         .text_size(px(10.0))
-                        .text_color(rgb(PURPLE))
-                        .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                        .text_color(rgb(MUTED))
+                        .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
                         .child("Log in again"),
                 );
             }
@@ -4534,33 +5403,40 @@ impl Render for SpectateApp {
                 )
                 .flex()
                 .items_center()
-                .h(px(30.0))
+                .h(px(34.0))
                 .px(px(12.0))
-                .rounded(px(4.0))
-                .bg(rgb(PURPLE))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(PANEL))
                 .text_size(px(12.0))
                 .font_weight(FontWeight::BOLD)
-                .hover(|style| style.bg(rgb(0xa970ff)))
+                .text_color(rgb(MUTED))
+                .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
                 .child("Log in")
         };
 
-        let vods_button = div()
-            .id("watch-vods")
+        let history_button = div()
+            .id("watch-history")
             .flex_none()
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_vod_history(cx)))
             .flex()
             .items_center()
-            .h(px(36.0))
-            .px(px(12.0))
+            .h(px(34.0))
+            .px(px(if compact { 8.0 } else { 11.0 }))
             .rounded(px(6.0))
             .border_1()
             .border_color(rgb(BORDER))
-            .bg(rgb(RAISED))
-            .text_size(px(12.0))
+            .bg(rgb(if self.vods_open && self.vods_history {
+                SELECTED
+            } else {
+                PANEL
+            }))
+            .text_size(px(11.0))
             .font_weight(FontWeight::BOLD)
             .text_color(rgb(MUTED))
-            .hover(|style| style.bg(rgb(0x26262c)).text_color(rgb(TEXT)))
-            .child("VODs");
+            .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+            .child("History");
         let window_controls = if self.hwnd.is_some() {
             div()
                 .flex_none()
@@ -4607,69 +5483,75 @@ impl Render for SpectateApp {
             div()
         };
 
+        let mut brand = div()
+            .id("titlebar-logo")
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_titlebar_mouse_down))
+            .flex()
+            .items_center()
+            .gap(px(9.0))
+            .child(brand_art(self.brand_mark.as_ref(), BRAND_MARK_HEIGHT));
+        if !compact {
+            brand = brand.child(brand_art(
+                self.brand_wordmark.as_ref(),
+                BRAND_WORDMARK_HEIGHT,
+            ));
+        }
+
         let top_bar_content = div()
             .h(px(TOP_BAR_HEIGHT))
             .w_full()
             .flex()
             .items_center()
-            .gap(px(14.0))
-            .px(px(16.0))
+            .gap(px(if compact { 8.0 } else { 12.0 }))
+            .px(px(if compact { 10.0 } else { 16.0 }))
             .bg(rgb(PANEL))
-            .border_1()
+            .border_b_1()
             .border_color(rgb(BORDER))
-            .child(
-                div()
-                    .id("titlebar-logo")
-                    .window_control_area(WindowControlArea::Drag)
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_titlebar_mouse_down))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(PURPLE))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::BOLD)
-                            .child("S"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::BOLD)
-                            .child("Spectate"),
-                    ),
-            )
+            .child(brand)
             .child(
                 div()
                     .id("channel-input")
                     .track_focus(&self.focus_handle)
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
                             this.focus_handle.focus(window);
+                            this.channel_drag = None;
+                            if event.click_count >= 2 {
+                                this.select_channel_all();
+                            } else {
+                                this.channel_caret = this.channel_char_count();
+                                this.channel_anchor = None;
+                            }
                             cx.notify();
                         }),
                     )
                     .on_key_down(cx.listener(Self::on_key_down))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::end_channel_drag))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_channel_drag))
+                    .cursor_text()
                     .flex()
                     .flex_1()
-                    .min_w(px(140.0))
-                    .max_w(px(480.0))
+                    .gap(px(8.0))
+                    .min_w(px(if compact { 110.0 } else { 140.0 }))
+                    .max_w(px(if compact { 360.0 } else { 420.0 }))
                     .items_center()
-                    .h(px(36.0))
-                    .px(px(12.0))
-                    .text_size(px(14.0))
-                    .rounded(px(6.0))
+                    .h(px(34.0))
+                    .px(px(11.0))
+                    .text_size(px(13.0))
+                    .rounded(px(8.0))
                     .border_1()
-                    .border_color(if focused { rgb(PURPLE) } else { rgb(BORDER) })
+                    .border_color(if input_invalid {
+                        rgb(ERROR)
+                    } else if focused {
+                        rgb(FOCUS)
+                    } else {
+                        rgb(BORDER)
+                    })
                     .bg(rgb(BG))
-                    .child(field),
+                    .child(field)
+                    .child(channel_hint),
             )
             .child(
                 div()
@@ -4680,7 +5562,7 @@ impl Render for SpectateApp {
                     .h_full(),
             )
             .child(account)
-            .child(vods_button)
+            .child(history_button)
             .child(
                 div()
                     .id("watch-channel")
@@ -4688,13 +5570,14 @@ impl Render for SpectateApp {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.commit(cx)))
                     .flex()
                     .items_center()
-                    .h(px(36.0))
-                    .px(px(16.0))
+                    .h(px(34.0))
+                    .px(px(if compact { 11.0 } else { 16.0 }))
                     .text_size(px(13.0))
                     .font_weight(FontWeight::BOLD)
                     .rounded(px(6.0))
-                    .bg(rgb(PURPLE))
-                    .hover(|style| style.bg(rgb(0xa970ff)))
+                    .bg(rgb(TEXT))
+                    .text_color(rgb(INK))
+                    .hover(|style| style.bg(rgb(0xffffff)))
                     .child("Watch"),
             )
             .child(window_controls);
@@ -4706,7 +5589,7 @@ impl Render for SpectateApp {
             .overflow_hidden()
             .child(top_bar_content);
 
-        let collapsed = self.sidebar_collapsed && self.auth.is_some();
+        let collapsed = self.sidebar_is_rail(window_width);
         let mut sidebar_list = if collapsed {
             div()
                 .flex()
@@ -4771,7 +5654,7 @@ impl Render for SpectateApp {
                             .p(px(3.0))
                             .rounded(px(8.0))
                             .bg(if active { rgb(RAISED) } else { rgb(PANEL) })
-                            .hover(|style| style.bg(rgb(0x26262c)))
+                            .hover(|style| style.bg(rgb(HOVER)))
                             .child(
                                 round_avatar(image, initial(&channel.name), 36.0)
                                     .opacity(if live { 1.0 } else { 0.4 }),
@@ -4785,7 +5668,7 @@ impl Render for SpectateApp {
                                     .w(px(9.0))
                                     .h(px(9.0))
                                     .rounded(px(4.5))
-                                    .bg(rgb(RED))
+                                    .bg(rgb(SIGNAL))
                                     .border_2()
                                     .border_color(rgb(PANEL)),
                             );
@@ -4819,7 +5702,7 @@ impl Render for SpectateApp {
                         .py(px(5.0))
                         .rounded(px(4.0))
                         .bg(if active { rgb(RAISED) } else { rgb(PANEL) })
-                        .hover(|style| style.bg(rgb(0x26262c)))
+                        .hover(|style| style.bg(rgb(HOVER)))
                         .child(
                             round_avatar(image, initial(&channel.name), 30.0).opacity(if live {
                                 1.0
@@ -4866,12 +5749,12 @@ impl Render for SpectateApp {
                                         .text_color(rgb(MUTED))
                                         .child(SharedString::from(format_viewers(channel.viewers))),
                                 )
-                                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(rgb(RED)))
+                                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(rgb(SIGNAL)))
                         } else {
                             div()
                                 .text_size(px(9.0))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(PURPLE))
+                                .text_color(rgb(DIM))
                                 .child("VODs")
                         });
                     sidebar_list = sidebar_list.child(row);
@@ -4884,7 +5767,7 @@ impl Render for SpectateApp {
                         .px(px(8.0))
                         .py(px(4.0))
                         .text_size(px(9.0))
-                        .text_color(rgb(0xff7a7a))
+                        .text_color(rgb(ERROR))
                         .child(error.clone()),
                 );
             }
@@ -4916,7 +5799,8 @@ impl Render for SpectateApp {
                 div()
                     .id("saved-channel")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.channel_input = this.settings.channel.clone();
+                        let saved = this.settings.channel.clone();
+                        this.set_channel_input(saved);
                         this.commit(cx);
                     }))
                     .px(px(8.0))
@@ -4926,13 +5810,14 @@ impl Render for SpectateApp {
                     .items_center()
                     .gap(px(10.0))
                     .bg(rgb(RAISED))
-                    .hover(|style| style.bg(rgb(0x26262c)))
+                    .hover(|style| style.bg(rgb(HOVER)))
                     .child(
                         div()
                             .w(px(32.0))
                             .h(px(32.0))
                             .rounded(px(16.0))
-                            .bg(rgb(PURPLE))
+                            .bg(rgb(RAISED))
+                            .text_color(rgb(MUTED))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -4975,7 +5860,7 @@ impl Render for SpectateApp {
                     .px(px(8.0))
                     .py(px(4.0))
                     .text_size(px(9.0))
-                    .text_color(rgb(0xff7a7a))
+                    .text_color(rgb(ERROR))
                     .child(error.clone()),
             );
         }
@@ -5046,11 +5931,12 @@ impl Render for SpectateApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(4.0))
-                        .bg(rgb(PURPLE))
+                        .rounded(px(6.0))
+                        .bg(rgb(TEXT))
                         .text_size(px(11.0))
                         .font_weight(FontWeight::BOLD)
-                        .hover(|style| style.bg(rgb(0xa970ff)))
+                        .text_color(rgb(INK))
+                        .hover(|style| style.bg(rgb(0xffffff)))
                         .child("Log in with Twitch"),
                 )
                 .child(
@@ -5192,102 +6078,65 @@ impl Render for SpectateApp {
             .bg(rgb(0x000000))
             .child(video_surface);
 
-        let mut title_row = div()
-            .min_w(px(0.0))
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::BOLD)
-                    .truncate()
-                    .child(channel_label.clone()),
-            );
-        if live {
-            title_row = title_row.child(
-                div()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(3.0))
-                    .bg(rgb(RED))
-                    .text_size(px(9.0))
-                    .font_weight(FontWeight::BOLD)
-                    .child("LIVE"),
-            );
-        }
-        if self
+        let in_break = self
             .session
             .as_ref()
-            .is_some_and(|session| session.in_break)
-        {
-            title_row = title_row.child(
-                div()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(3.0))
-                    .bg(rgb(RAISED))
-                    .text_size(px(9.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(MUTED))
-                    .child("AD BREAK"),
+            .is_some_and(|session| session.in_break);
+
+        let quality_variants: Vec<Variant> = self
+            .session
+            .as_ref()
+            .map(|session| session.master.variants.clone())
+            .unwrap_or_default();
+        let selected_quality = self
+            .session
+            .as_ref()
+            .map(|session| session.selected.clone())
+            .unwrap_or_default();
+        let selected_quality_label = quality_variants
+            .iter()
+            .find(|variant| variant.id == selected_quality)
+            .map(variant_short_label);
+        let quality_label = selected_quality_label
+            .clone()
+            .unwrap_or_else(|| "Quality".to_string());
+        let drawer_open = self.session.is_some() && self.quality_amount > 0.001;
+        let web_session = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.web_session);
+        let drawer_height = self.quality_drawer_height();
+
+        let mut channel_actions = div().flex_none().flex().items_center().gap(px(6.0));
+        if self.session.is_some() {
+            channel_actions = channel_actions.child(
+                bar_button(SharedString::from(quality_label), self.quality_open)
+                    .id("toggle-quality")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.set_quality_open(!this.quality_open, cx);
+                        this.stats_open = false;
+                        cx.notify();
+                    })),
             );
         }
-
-        let vods_toggle = player_button("VODs")
-            .id("toggle-vods")
-            .bg(if self.vods_open {
-                rgb(PURPLE)
-            } else {
-                rgb(RAISED)
-            })
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_vods(cx)));
-        let chat_toggle = player_button(if self.chat_collapsed {
-            "Show chat"
-        } else {
-            "Hide chat"
-        })
-        .id("toggle-chat")
-        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_chat(cx)));
-        let mut nav = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .child(vods_toggle);
+        channel_actions = channel_actions.child(
+            bar_button("VODs", self.vods_open)
+                .id("toggle-vods")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_vods(cx))),
+        );
         if !self.vods_open && self.current_vod.is_none() {
-            nav = nav.child(chat_toggle);
-        }
-
-        let mut video_info = div()
-            .h(px(VIDEO_INFO_HEIGHT))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_between()
-            .px(px(14.0))
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(title_row)
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(status_color)
-                            .truncate()
-                            .child(self.status.clone()),
-                    ),
+            channel_actions = channel_actions.child(
+                bar_button(
+                    if chat_visible {
+                        "Hide chat"
+                    } else {
+                        "Show chat"
+                    },
+                    chat_visible,
+                )
+                .id("toggle-chat")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_chat(cx))),
             );
-        if fill < 0.999 {
-            video_info = video_info.child(nav.opacity(visible));
         }
 
         let profile = self.channel_profile.as_ref();
@@ -5299,31 +6148,35 @@ impl Render for SpectateApp {
                     .and_then(|info| info.display_name.clone())
             })
             .unwrap_or_else(|| channel_label.clone());
+        let avatar_initial = initial(&display_name);
         let channel_avatar = profile
             .map(|profile| profile.avatar_url.clone())
             .unwrap_or_default();
         let channel_image = self.images.get(&avatar_key(&channel_avatar)).cloned();
         let partner = profile.is_some_and(ChannelProfile::is_partner);
         let joined = profile.and_then(|profile| short_date(&profile.created_at));
-        let channel_title = current_vod.map(|vod| vod.title.clone()).or_else(|| {
-            self.stream_info
-                .as_ref()
-                .and_then(|info| info.title.clone())
-        });
+        let channel_title = current_vod
+            .map(|vod| vod.title.clone())
+            .or_else(|| {
+                self.stream_info
+                    .as_ref()
+                    .and_then(|info| info.title.clone())
+            })
+            .filter(|title| !title.trim().is_empty());
         let channel_game = current_vod
             .and_then(|vod| vod.game.clone())
-            .or_else(|| self.stream_info.as_ref().and_then(|info| info.game.clone()));
+            .or_else(|| self.stream_info.as_ref().and_then(|info| info.game.clone()))
+            .filter(|game| !game.trim().is_empty());
         let tags: Vec<String> = profile
             .map(|profile| profile.tags.clone())
             .unwrap_or_default();
         let viewer_count = if let Some(vod) = current_vod {
-            format_duration(vod.length_seconds)
+            Some(format_duration(vod.length_seconds))
         } else {
             self.stream_info
                 .as_ref()
                 .and_then(|info| info.viewers)
                 .map(format_viewers)
-                .unwrap_or_else(|| "-".to_string())
         };
         let viewer_caption = if current_vod.is_some() {
             "VOD"
@@ -5331,96 +6184,206 @@ impl Render for SpectateApp {
             "viewers"
         };
 
+        let viewer_block = viewer_count.filter(|_| !compact).map(|count| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::BOLD)
+                        .child(SharedString::from(count)),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(rgb(MUTED))
+                        .child(viewer_caption),
+                )
+        });
+
+        let mut identity = div().flex_1().min_w(px(0.0)).flex().flex_col().gap(px(4.0));
+        identity = identity.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .flex_shrink()
+                        .truncate()
+                        .text_size(px(18.0))
+                        .font_weight(FontWeight::BOLD)
+                        .child(SharedString::from(display_name)),
+                )
+                .child(if partner {
+                    outline_pill("PARTNER")
+                } else {
+                    div()
+                })
+                .child(if live { pill("LIVE", SIGNAL) } else { div() })
+                .child(if in_break {
+                    outline_pill("AD BREAK")
+                } else {
+                    div()
+                }),
+        );
+        identity = identity.child(match channel_title {
+            Some(title) => div()
+                .text_size(px(12.0))
+                .text_color(rgb(TEXT))
+                .truncate()
+                .child(SharedString::from(title)),
+            None => div()
+                .text_size(px(12.0))
+                .text_color(rgb(MUTED))
+                .child("Not streaming right now."),
+        });
+        if channel_game.is_some() || joined.is_some() {
+            let mut meta = div().flex().items_center().gap(px(6.0));
+            if let Some(game) = channel_game.as_ref() {
+                meta = meta.child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(10.5))
+                        .text_color(rgb(MUTED))
+                        .child(SharedString::from(game.clone())),
+                );
+                if joined.is_some() {
+                    meta = meta.child(div().text_size(px(10.0)).text_color(rgb(DIM)).child("·"));
+                }
+            }
+            if let Some(joined) = joined.as_ref() {
+                meta = meta.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.0))
+                        .text_color(rgb(DIM))
+                        .child(SharedString::from(format!("Joined {joined}"))),
+                );
+            }
+            identity = identity.child(meta);
+        }
+        if !self.status.is_empty() {
+            identity = identity.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(status_color)
+                    .truncate()
+                    .child(self.status.clone()),
+            );
+        }
+
+        let quality_drawer = if drawer_open {
+            let mut chips = div()
+                .w_full()
+                .h(px(QUALITY_DRAWER_HEIGHT))
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(18.0))
+                .py(px(8.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(9.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(DIM))
+                        .child("QUALITY"),
+                );
+            let mut ordered = quality_variants;
+            ordered.sort_by_key(|variant| std::cmp::Reverse(quality_rank(variant)));
+            for variant in ordered {
+                let is_selected = variant.id == selected_quality;
+                let variant_id = variant.id.clone();
+                let chip_id = SharedString::from(format!("quality-{variant_id}"));
+                let label = variant_short_label(&variant);
+                let mut chip = div()
+                    .id(chip_id)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.select_quality(variant_id.clone(), cx)
+                    }))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(26.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(if is_selected { SIGNAL_DIM } else { BORDER }))
+                    .bg(rgb(if is_selected { SELECTED } else { RAISED }))
+                    .text_size(px(10.5))
+                    .text_color(rgb(if is_selected { TEXT } else { MUTED }))
+                    .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)));
+                if is_selected {
+                    chip = chip.child(div().w(px(4.0)).h(px(4.0)).rounded(px(2.0)).bg(rgb(SIGNAL)));
+                }
+                chips = chips.child(chip.child(label));
+            }
+            let mut drawer = div()
+                .w_full()
+                .h(px(drawer_height))
+                .overflow_hidden()
+                .opacity(self.quality_amount.clamp(0.0, 1.0))
+                .flex()
+                .flex_col()
+                .bg(rgb(BG))
+                .border_t_1()
+                .border_color(rgb(BORDER))
+                .child(chips);
+            if !web_session {
+                drawer = drawer.child(
+                    div()
+                        .w_full()
+                        .h(px(QUALITY_HINT_HEIGHT))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .px(px(18.0))
+                        .pb(px(6.0))
+                        .text_size(px(9.5))
+                        .text_color(rgb(MUTED))
+                        .child("2K (1440p) needs the Session token login."),
+                );
+            }
+            drawer
+        } else {
+            div()
+        };
+
+        let mut channel_side = div().flex_none().flex().flex_col().items_end().gap(px(8.0));
+        if let Some(viewer_block) = viewer_block {
+            channel_side = channel_side.child(viewer_block);
+        }
+        channel_side = channel_side.child(channel_actions);
+
         let channel_bar_content = div()
-            .h(px(CHANNEL_BAR_HEIGHT))
             .w_full()
             .flex()
-            .items_center()
-            .gap(px(12.0))
-            .px(px(16.0))
+            .flex_col()
             .bg(rgb(PANEL))
             .border_t_1()
             .border_color(rgb(BORDER))
-            .child(round_avatar(channel_image, initial(&display_name), 44.0))
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(0.0))
+                    .h(px(shell.channel_bar_height))
+                    .w_full()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(15.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .truncate()
-                                    .child(SharedString::from(display_name)),
-                            )
-                            .child(if partner {
-                                pill("PARTNER", PURPLE)
-                            } else {
-                                div()
-                            })
-                            .child(if live { pill("LIVE", RED) } else { div() }),
-                    )
-                    .child(if let Some(title) = channel_title {
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(TEXT))
-                            .truncate()
-                            .child(SharedString::from(title))
-                    } else {
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(MUTED))
-                            .child("Not streaming right now.")
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(if let Some(game) = channel_game.as_ref() {
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(MUTED))
-                                    .child(SharedString::from(game.clone()))
-                            } else {
-                                div()
-                            })
-                            .child(if let Some(joined) = joined.as_ref() {
-                                div()
-                                    .text_size(px(9.0))
-                                    .text_color(rgb(DIM))
-                                    .child(SharedString::from(format!("Joined {joined}")))
-                            } else {
-                                div()
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
                     .items_center()
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::BOLD)
-                            .child(SharedString::from(viewer_count)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(9.0))
-                            .text_color(rgb(MUTED))
-                            .child(viewer_caption),
-                    ),
-            );
+                    .gap(px(14.0))
+                    .px(px(18.0))
+                    .child(round_avatar(channel_image, avatar_initial, 46.0))
+                    .child(identity)
+                    .child(channel_side),
+            )
+            .child(quality_drawer);
 
         let channel_bar = div()
             .h(px(channel_height))
@@ -5430,7 +6393,7 @@ impl Render for SpectateApp {
             .child(channel_bar_content);
 
         let mut tag_content = div()
-            .h(px(TAGS_HEIGHT))
+            .h(px(tag_height))
             .w_full()
             .flex()
             .items_center()
@@ -5439,11 +6402,10 @@ impl Render for SpectateApp {
             .bg(rgb(PANEL))
             .border_t_1()
             .border_color(rgb(BORDER));
-        if let Some(game) = channel_game.as_ref() {
-            tag_content = tag_content.child(tag_pill(game.clone()));
-        }
-        for tag in tags.iter().take(8) {
-            tag_content = tag_content.child(tag_pill(tag.clone()));
+        if tag_height > 0.0 {
+            for tag in tags.iter().take(8) {
+                tag_content = tag_content.child(tag_pill(tag.clone()));
+            }
         }
 
         let tag_row = div()
@@ -5475,38 +6437,17 @@ impl Render for SpectateApp {
                     .child(
                         div()
                             .text_size(px(9.0))
-                            .text_color(rgb(CHAT_ACCENT))
+                            .text_color(rgb(MUTED))
                             .child(self.chat_status.clone()),
                     ),
             );
-
-        let quality_button = div()
-            .id("quality-toggle")
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.quality_open = !this.quality_open;
-                if this.quality_open {
-                    this.stats_open = false;
-                }
-                cx.notify();
-            }))
-            .px(px(6.0))
-            .py(px(3.0))
-            .rounded(px(3.0))
-            .bg(if self.quality_open {
-                rgb(PURPLE)
-            } else {
-                rgb(RAISED)
-            })
-            .text_size(px(10.0))
-            .text_color(rgb(TEXT))
-            .child("Quality");
 
         let stats_button = div()
             .id("stats-toggle")
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.stats_open = !this.stats_open;
                 if this.stats_open {
-                    this.quality_open = false;
+                    this.set_quality_open(false, cx);
                 }
                 cx.notify();
             }))
@@ -5514,7 +6455,7 @@ impl Render for SpectateApp {
             .py(px(3.0))
             .rounded(px(3.0))
             .bg(if self.stats_open {
-                rgb(PURPLE)
+                rgb(SELECTED)
             } else {
                 rgb(RAISED)
             })
@@ -5522,103 +6463,11 @@ impl Render for SpectateApp {
             .text_color(rgb(TEXT))
             .child("Stats");
 
-        chat_header = chat_header.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .child(quality_button)
-                .child(stats_button),
-        );
-
-        let variants: Vec<Variant> = self
-            .session
-            .as_ref()
-            .map(|session| session.master.variants.clone())
-            .unwrap_or_default();
-        let selected = self
-            .session
-            .as_ref()
-            .map(|session| session.selected.clone())
-            .unwrap_or_default();
-
-        let mut quality_panel = div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .px(px(8.0))
-            .py(px(8.0))
-            .border_b_1()
-            .border_color(rgb(BORDER));
-
-        if variants.is_empty() {
-            quality_panel = quality_panel.child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(rgb(MUTED))
-                    .child("Resolve a channel to see its renditions."),
-            );
-        } else {
-            for variant in variants {
-                let is_selected = variant.id == selected;
-                let variant_id = variant.id.clone();
-                let label = variant_label(&variant);
-                quality_panel = quality_panel.child(
-                    div()
-                        .id(SharedString::from(format!("quality-{}", variant.id)))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.select_quality(variant_id.clone(), cx)
-                        }))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px(px(6.0))
-                        .py(px(5.0))
-                        .rounded(px(3.0))
-                        .bg(if is_selected { rgb(RAISED) } else { rgb(PANEL) })
-                        .text_size(px(11.0))
-                        .text_color(if is_selected { rgb(TEXT) } else { rgb(MUTED) })
-                        .hover(|style| style.bg(rgb(0x26262c)))
-                        .child(label)
-                        .child(if is_selected { "selected" } else { "" }),
-                );
-            }
-        }
-
-        let hardware_decode = self.settings.hardware_decode;
-        quality_panel = quality_panel.child(
-            div()
-                .id("toggle-hardware-decode")
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.settings.hardware_decode = !this.settings.hardware_decode;
-                    this.persist_settings("hardware decode");
-                    if let Some(mpv) = this.mpv.as_mut()
-                        && let Err(err) = mpv.set_hardware_decode(this.settings.hardware_decode)
-                    {
-                        tracing::warn!(error = %err, "could not change hardware decoding");
-                    }
-                    cx.notify();
-                }))
-                .flex()
-                .items_center()
-                .justify_between()
-                .px(px(6.0))
-                .py(px(5.0))
-                .rounded(px(3.0))
-                .bg(rgb(PANEL))
-                .text_size(px(11.0))
-                .text_color(rgb(MUTED))
-                .hover(|style| style.bg(rgb(0x26262c)))
-                .child("Hardware decode")
-                .child(if hardware_decode { "on" } else { "off" }),
-        );
+        chat_header = chat_header.child(stats_button);
 
         let stats_panel = {
-            let resolution = match (stats.width, stats.height) {
-                (Some(width), Some(height)) => format!("{width}x{height}"),
-                _ => "-".to_string(),
-            };
+            let hardware_decode = self.settings.hardware_decode;
+            let resolution = decoded_resolution(&stats).unwrap_or_else(|| "-".to_string());
             let fps = stats
                 .fps
                 .map(|fps| format!("{fps:.2} fps"))
@@ -5640,11 +6489,7 @@ impl Render for SpectateApp {
                 .clone()
                 .filter(|value| value != "no")
                 .unwrap_or_else(|| "software".to_string());
-            let quality = if selected.is_empty() {
-                "-".to_string()
-            } else {
-                selected.clone()
-            };
+            let quality = selected_quality_label.unwrap_or_else(|| "-".to_string());
 
             div()
                 .flex_none()
@@ -5665,6 +6510,34 @@ impl Render for SpectateApp {
                 .child(stat_row("Buffer", buffer))
                 .child(stat_row("Dropped", dropped.to_string()))
                 .child(stat_row("Decode", hwdec))
+                .child(
+                    div()
+                        .id("toggle-hardware-decode")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.settings.hardware_decode = !this.settings.hardware_decode;
+                            this.persist_settings("hardware decode");
+                            if let Some(mpv) = this.mpv.as_mut()
+                                && let Err(err) =
+                                    mpv.set_hardware_decode(this.settings.hardware_decode)
+                            {
+                                tracing::warn!(error = %err, "could not change hardware decoding");
+                            }
+                            cx.notify();
+                        }))
+                        .mt(px(2.0))
+                        .pt(px(4.0))
+                        .border_t_1()
+                        .border_color(rgb(BORDER))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_color(rgb(MUTED)).child("Hardware decode"))
+                        .child(div().text_color(rgb(TEXT)).child(if hardware_decode {
+                            "on"
+                        } else {
+                            "off"
+                        })),
+                )
         };
 
         let mut rendered_messages = Vec::new();
@@ -5681,7 +6554,7 @@ impl Render for SpectateApp {
                 .gap(px(2.0))
                 .px(px(8.0))
                 .py(px(2.0))
-                .w(px(CHAT_WIDTH - 18.0))
+                .w(px((chat_width - 18.0).max(1.0)))
                 .text_size(px(12.0))
                 .line_height(px(17.0));
             if (first_sequence + (start + index) as u64) % 2 == 1 {
@@ -5759,7 +6632,7 @@ impl Render for SpectateApp {
                             row = row.child(
                                 div()
                                     .ml(px(zero_width_offset))
-                                    .text_color(rgb(PURPLE))
+                                    .text_color(rgb(MUTED))
                                     .child(SharedString::from(emote.name)),
                             );
                         }
@@ -5811,9 +6684,6 @@ impl Render for SpectateApp {
             .overflow_hidden()
             .flex()
             .flex_col();
-        if self.quality_open {
-            chat_body = chat_body.child(quality_panel);
-        }
         if self.stats_open {
             chat_body = chat_body.child(stats_panel);
         }
@@ -5839,7 +6709,7 @@ impl Render for SpectateApp {
         );
 
         let chat = div()
-            .w(px(CHAT_WIDTH))
+            .w(px(chat_width))
             .min_h(px(0.0))
             .flex_none()
             .flex()
@@ -5850,10 +6720,10 @@ impl Render for SpectateApp {
             .child(chat_header)
             .child(chat_body);
 
-        let right_width = self.right_panel_width();
+        let right_width = self.right_panel_width_for(window_width);
         let right_panel = if self.vods_open {
             Some(self.render_vods(cx))
-        } else if !self.chat_collapsed && self.current_vod.is_none() {
+        } else if chat_visible || self.chat_amount > 0.001 {
             Some(chat)
         } else {
             None
@@ -5865,13 +6735,11 @@ impl Render for SpectateApp {
                 .min_w(px(0.0))
                 .flex_none()
                 .overflow_hidden()
-                .child(panel.w(px(right_width)).h_full())
+                .child(panel.w(px(chat_width)).h_full())
         });
 
         let amount = self.controls_amount.clamp(0.0, 1.0);
         let chrome_height = self.fill_chrome_height();
-        let window_width = f32::from(window.bounds().size.width);
-        let window_height = f32::from(window.bounds().size.height);
         let content_height = (window_height - top_bar_height).max(0.0);
         let bar_height = if self.mpv.is_some() {
             PLAYER_BAR_HEIGHT
@@ -5903,7 +6771,6 @@ impl Render for SpectateApp {
         if self.mpv.is_some() {
             chrome = chrome.child(self.render_player_bar(window, cx));
         }
-        chrome = chrome.child(video_info);
 
         let content = {
             let mut content = div()
@@ -5937,7 +6804,7 @@ impl Render for SpectateApp {
             let has_client_id = !self.settings.twitch_client_id.trim().is_empty();
             // The field is the only keyboard target while the modal is open,
             // so it always reads as focused; errors turn it red.
-            let field_border = if self.login_error { RED } else { PURPLE };
+            let field_border = if self.login_error { ERROR } else { FOCUS };
 
             let pairing_tab = div()
                 .id("pairing-tab")
@@ -6008,9 +6875,9 @@ impl Render for SpectateApp {
                     login_button.bg(rgb(RAISED)).text_color(rgb(MUTED))
                 } else {
                     login_button
-                        .bg(rgb(PURPLE))
-                        .text_color(rgb(TEXT))
-                        .hover(|style| style.bg(rgb(0xa970ff)))
+                        .bg(rgb(TEXT))
+                        .text_color(rgb(INK))
+                        .hover(|style| style.bg(rgb(0xffffff)))
                 };
 
                 div()
@@ -6021,7 +6888,7 @@ impl Render for SpectateApp {
                         div()
                             .text_size(px(11.0))
                             .text_color(rgb(MUTED))
-                            .child("Use the token from a signed-in Twitch session. It is encrypted on this PC and only sent to Twitch. This path depends on the token already carrying user:read:follows."),
+                            .child("Use the token from a signed-in Twitch session. It is encrypted on this PC, only sent to Twitch, and also unlocks 2K (1440p) renditions. This path depends on the token already carrying user:read:follows."),
                     )
                     .child(
                         div()
@@ -6058,7 +6925,7 @@ impl Render for SpectateApp {
                                     .items_center()
                                     .text_size(px(11.0))
                                     .text_color(rgb(MUTED))
-                                    .hover(|style| style.bg(rgb(0x26262c)).text_color(rgb(TEXT)))
+                                    .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
                                     .child("Open twitch.tv"),
                             )
                             .child(
@@ -6075,7 +6942,7 @@ impl Render for SpectateApp {
                                     .items_center()
                                     .text_size(px(11.0))
                                     .text_color(rgb(MUTED))
-                                    .hover(|style| style.bg(rgb(0x26262c)).text_color(rgb(TEXT)))
+                                    .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
                                     .child("Paste from clipboard"),
                             ),
                     )
@@ -6118,7 +6985,7 @@ impl Render for SpectateApp {
                                                 div()
                                                     .w(px(1.0))
                                                     .h(px(16.0))
-                                                    .bg(rgb(if self.login_error { RED } else { PURPLE })),
+                                                    .bg(rgb(if self.login_error { ERROR } else { FOCUS })),
                                             )
                                     })
                                     .child(
@@ -6171,9 +7038,9 @@ impl Render for SpectateApp {
                     .items_center()
                     .text_size(px(12.0))
                     .font_weight(FontWeight::BOLD)
-                    .bg(rgb(PURPLE))
-                    .text_color(rgb(TEXT))
-                    .hover(|style| style.bg(rgb(0xa970ff)))
+                    .bg(rgb(TEXT))
+                    .text_color(rgb(INK))
+                    .hover(|style| style.bg(rgb(0xffffff)))
                     .child("Save and get code");
 
                 div()
@@ -6221,7 +7088,7 @@ impl Render for SpectateApp {
                                     .items_center()
                                     .text_size(px(11.0))
                                     .text_color(rgb(MUTED))
-                                    .hover(|style| style.bg(rgb(0x26262c)).text_color(rgb(TEXT)))
+                                    .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
                                     .child("Open app console"),
                             )
                             .child(
@@ -6238,7 +7105,7 @@ impl Render for SpectateApp {
                                     .items_center()
                                     .text_size(px(11.0))
                                     .text_color(rgb(MUTED))
-                                    .hover(|style| style.bg(rgb(0x26262c)).text_color(rgb(TEXT)))
+                                    .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
                                     .child("Paste client id"),
                             ),
                     )
@@ -6281,7 +7148,7 @@ impl Render for SpectateApp {
                                                 div()
                                                     .w(px(1.0))
                                                     .h(px(16.0))
-                                                    .bg(rgb(if self.login_error { RED } else { PURPLE })),
+                                                    .bg(rgb(if self.login_error { ERROR } else { FOCUS })),
                                             )
                                     })
                                     .child(
@@ -6376,13 +7243,13 @@ impl Render for SpectateApp {
                                     }))
                                     .h(px(30.0))
                                     .px(px(12.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgb(PURPLE))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(TEXT))
                                     .flex()
                                     .items_center()
                                     .text_size(px(11.0))
-                                    .text_color(rgb(TEXT))
-                                    .hover(|style| style.bg(rgb(0xa970ff)))
+                                    .text_color(rgb(INK))
+                                    .hover(|style| style.bg(rgb(0xffffff)))
                                     .child("Copy code"),
                             )
                             .child(
@@ -6404,7 +7271,7 @@ impl Render for SpectateApp {
                                     .items_center()
                                     .text_size(px(11.0))
                                     .text_color(rgb(MUTED))
-                                    .hover(|style| style.bg(rgb(0x26262c)).text_color(rgb(TEXT)))
+                                    .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
                                     .child("Open twitch.tv/activate"),
                             ),
                     )
@@ -6436,7 +7303,7 @@ impl Render for SpectateApp {
                                     .items_center()
                                     .text_size(px(11.0))
                                     .text_color(rgb(MUTED))
-                                    .hover(|style| style.bg(rgb(0x26262c)).text_color(rgb(TEXT)))
+                                    .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
                                     .child("Get a new code"),
                             )
                             .child(
@@ -6480,9 +7347,9 @@ impl Render for SpectateApp {
                     get_code.bg(rgb(RAISED)).text_color(rgb(MUTED))
                 } else {
                     get_code
-                        .bg(rgb(PURPLE))
-                        .text_color(rgb(TEXT))
-                        .hover(|style| style.bg(rgb(0xa970ff)))
+                        .bg(rgb(TEXT))
+                        .text_color(rgb(INK))
+                        .hover(|style| style.bg(rgb(0xffffff)))
                 };
 
                 div()
@@ -6601,7 +7468,7 @@ impl Render for SpectateApp {
                 .child(
                     div()
                         .text_size(px(10.0))
-                        .text_color(rgb(if self.login_error { 0xff7a7a } else { MUTED }))
+                        .text_color(rgb(if self.login_error { ERROR } else { MUTED }))
                         .child(self.login_status.clone()),
                 )
                 .child(
@@ -6629,7 +7496,7 @@ impl Render for SpectateApp {
                                 .bg(rgb(RAISED))
                                 .text_size(px(11.0))
                                 .text_color(rgb(MUTED))
-                                .hover(|style| style.bg(rgb(0x26262c)).text_color(rgb(TEXT)))
+                                .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
                                 .child("Cancel"),
                         ),
                 );
@@ -6682,6 +7549,17 @@ impl Render for SpectateApp {
     }
 }
 
+impl Drop for SpectateApp {
+    fn drop(&mut self) {
+        if !self.settings_dirty && !self.settings_saving {
+            return;
+        }
+        if let Err(err) = spectate_store::save(&self.settings_path, &self.settings) {
+            tracing::warn!(error = %err, "could not save settings while closing");
+        }
+    }
+}
+
 fn stat_row(label: &'static str, value: String) -> impl IntoElement {
     div()
         .flex()
@@ -6707,7 +7585,7 @@ fn initial(name: &str) -> SharedString {
 }
 
 fn round_avatar(image: Option<Arc<RenderImage>>, initial: SharedString, size: f32) -> Div {
-    // The purple fill is only a placeholder for a missing image. A loaded
+    // The fallback fill only shows when a channel has no image. A loaded
     // avatar keeps its own alpha so transparent art shows the panel behind it.
     let avatar = div()
         .flex_none()
@@ -6728,7 +7606,7 @@ fn round_avatar(image: Option<Arc<RenderImage>>, initial: SharedString, size: f3
                 .h(px(size))
                 .object_fit(ObjectFit::Cover),
         ),
-        None => avatar.bg(rgb(PURPLE)).child(initial),
+        None => avatar.bg(rgb(RAISED)).text_color(rgb(MUTED)).child(initial),
     }
 }
 
@@ -6818,7 +7696,7 @@ fn window_control(icon: CaptionIcon, danger: bool) -> Div {
         .items_center()
         .justify_center()
         .rounded(px(4.0))
-        .hover(move |style| style.bg(rgb(if danger { RED } else { RAISED })))
+        .hover(move |style| style.bg(rgb(if danger { SIGNAL } else { RAISED })))
         .child(caption_icon(icon))
 }
 
@@ -6866,6 +7744,70 @@ fn caption_path(icon: CaptionIcon, origin: Point<Pixels>) -> PathBuilder {
     }
 }
 
+/// The mark and the name decode to twice the height the top bar draws them
+/// at, which keeps them crisp on a 2x display without the 2x source size.
+const BRAND_MARK_HEIGHT: f32 = 26.0;
+const BRAND_WORDMARK_HEIGHT: f32 = 15.0;
+const BRAND_MARK_PNG: &[u8] = include_bytes!("../../../assets/LOGO.png");
+const BRAND_WORDMARK_PNG: &[u8] = include_bytes!("../../../assets/APP NAME.png");
+
+/// Decode one brand PNG at its drawn size. Filtering here keeps the GPU
+/// from sampling an 851px-wide texture down to a 32px mark.
+fn brand_image(bytes: &[u8], height: f32) -> Result<Arc<RenderImage>, String> {
+    let source = image::load_from_memory(bytes)
+        .map_err(|err| err.to_string())?
+        .to_rgba8();
+    let scaled_height = (height * 2.0).round() as u32;
+    let scaled_width =
+        (source.width() as f32 * scaled_height as f32 / source.height() as f32).round() as u32;
+    // A box filter over a 26x downscale stays clean and is far cheaper to
+    // compute at startup than a windowed filter.
+    let scaled = image::imageops::thumbnail(&source, scaled_width, scaled_height);
+
+    Ok(bgra_image(smallvec::smallvec![image::Frame::new(scaled)]))
+}
+
+/// Draw a decoded brand asset at a fixed height with its own aspect ratio.
+fn brand_art(image: Option<&Arc<RenderImage>>, height: f32) -> Div {
+    let art = div().flex_none().h(px(height)).flex().items_center();
+
+    match image {
+        Some(image) => {
+            let size = image.size(0);
+            let source_width = size.width.0 as f32;
+            let source_height = size.height.0 as f32;
+            art.child(
+                img(ImageSource::Render(image.clone()))
+                    .w(px(source_width / source_height * height))
+                    .h(px(height))
+                    .object_fit(ObjectFit::Contain),
+            )
+        }
+        None => art,
+    }
+}
+
+/// A quiet action button for the channel bar. Active actions get the warmer
+/// fill, so a toggle's state reads without a second colour.
+fn bar_button(label: impl Into<SharedString>, active: bool) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(30.0))
+        .px(px(11.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(if active { SELECTED } else { PANEL }))
+        .text_size(px(11.0))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(if active { TEXT } else { MUTED }))
+        .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+        .child(label.into())
+}
+
 fn player_button(label: impl Into<SharedString>) -> Div {
     div()
         .flex_none()
@@ -6878,8 +7820,58 @@ fn player_button(label: impl Into<SharedString>) -> Div {
         .bg(rgb(RAISED))
         .text_size(px(11.0))
         .text_color(rgb(TEXT))
-        .hover(|style| style.bg(rgb(0x26262c)))
+        .hover(|style| style.bg(rgb(HOVER)))
         .child(label.into())
+}
+
+fn settings_save_due(dirty: bool, saving: bool, idle: Duration, delay: Duration) -> bool {
+    dirty && !saving && idle >= delay
+}
+
+fn channel_validation_message(input: &str) -> Option<&'static str> {
+    let count = input.chars().count();
+    if count > CHANNEL_MAX_LEN {
+        Some("Channel names are at most 25 characters.")
+    } else if input
+        .chars()
+        .any(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'))
+    {
+        Some("Channel names use letters, numbers, or underscores.")
+    } else {
+        None
+    }
+}
+
+fn sanitize_channel_text(raw: &str) -> (String, bool) {
+    let mut cleaned = String::new();
+    let mut dropped = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            if cleaned.len() < CHANNEL_MAX_LEN {
+                cleaned.push(ch.to_ascii_lowercase());
+            } else {
+                dropped = true;
+            }
+        } else if !ch.is_whitespace() && ch != '#' {
+            dropped = true;
+        }
+    }
+    (cleaned, dropped)
+}
+
+fn channel_from_clipboard(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim();
+    let path = trimmed
+        .split_once("twitch.tv/")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let candidate = path
+        .trim_start_matches('#')
+        .split(['?', '#', ' ', '\n', '\r', '\t'])
+        .next()
+        .unwrap_or(path)
+        .trim_matches('/');
+    sanitize_channel_text(candidate)
 }
 
 fn seek_fraction(pointer_x: f32, track_left: f32, track_width: f32) -> f32 {
@@ -6889,6 +7881,16 @@ fn seek_fraction(pointer_x: f32, track_left: f32, track_width: f32) -> f32 {
     ((pointer_x - track_left) / track_width).clamp(0.0, 1.0)
 }
 
+/// Character range a pointer drag selects, including both end characters and
+/// clamped so a drag past either edge is still a valid range.
+fn drag_selection(origin: usize, hovered: usize, count: usize) -> (usize, usize) {
+    if hovered >= origin {
+        (origin.min(count), (hovered + 1).min(count))
+    } else {
+        (hovered.min(count), (origin + 1).min(count))
+    }
+}
+
 fn follow_card(channel: &FollowedChannel, preview: Option<Arc<RenderImage>>, width: f32) -> Div {
     let image_height = width * 9.0 / 16.0;
 
@@ -6896,7 +7898,7 @@ fn follow_card(channel: &FollowedChannel, preview: Option<Arc<RenderImage>>, wid
         .relative()
         .w_full()
         .h(px(image_height))
-        .bg(rgb(0x0b0b0d))
+        .bg(rgb(BG))
         .flex()
         .items_center()
         .justify_center();
@@ -6913,7 +7915,7 @@ fn follow_card(channel: &FollowedChannel, preview: Option<Arc<RenderImage>>, wid
                     .absolute()
                     .top(px(6.0))
                     .left(px(6.0))
-                    .child(pill("LIVE", RED)),
+                    .child(pill("LIVE", SIGNAL)),
             );
     } else {
         image_area = image_area.child(
@@ -6975,7 +7977,7 @@ fn follow_card(channel: &FollowedChannel, preview: Option<Arc<RenderImage>>, wid
                                 .flex()
                                 .items_center()
                                 .gap(px(3.0))
-                                .child(div().w(px(4.0)).h(px(4.0)).rounded(px(2.0)).bg(rgb(RED)))
+                                .child(div().w(px(4.0)).h(px(4.0)).rounded(px(2.0)).bg(rgb(SIGNAL)))
                                 .child(
                                     div()
                                         .text_size(px(10.0))
@@ -6989,9 +7991,10 @@ fn follow_card(channel: &FollowedChannel, preview: Option<Arc<RenderImage>>, wid
 
 fn pill(label: &'static str, bg: u32) -> Div {
     div()
+        .flex_none()
         .px(px(5.0))
         .py(px(1.0))
-        .rounded(px(2.0))
+        .rounded(px(3.0))
         .bg(rgb(bg))
         .text_size(px(8.0))
         .font_weight(FontWeight::BOLD)
@@ -6999,12 +8002,29 @@ fn pill(label: &'static str, bg: u32) -> Div {
         .child(label)
 }
 
+/// A quiet label for partner state and ad breaks, so only LIVE is filled.
+fn outline_pill(label: &'static str) -> Div {
+    div()
+        .flex_none()
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .text_size(px(8.0))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(MUTED))
+        .child(label)
+}
+
 fn tag_pill(label: String) -> Div {
     div()
-        .px(px(7.0))
+        .px(px(8.0))
         .py(px(2.0))
-        .rounded(px(3.0))
-        .bg(rgb(RAISED))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(BG))
         .text_size(px(9.0))
         .text_color(rgb(MUTED))
         .child(SharedString::from(label))
@@ -7027,6 +8047,23 @@ fn format_duration(seconds: u64) -> String {
     }
 }
 
+/// A loaded stream is quiet unless it is the lower-quality ad preview.
+fn playback_status(preview: bool) -> SharedString {
+    if preview {
+        SharedString::from("Low-quality ad preview")
+    } else {
+        SharedString::default()
+    }
+}
+
+/// The decoded frame size, once mpv has reported both dimensions.
+fn decoded_resolution(stats: &BackendStats) -> Option<String> {
+    match (stats.width, stats.height) {
+        (Some(width), Some(height)) => Some(format!("{width}x{height}")),
+        _ => None,
+    }
+}
+
 fn format_viewers(viewers: u64) -> String {
     if viewers >= 1_000_000 {
         format!("{:.1}M", viewers as f64 / 1_000_000.0)
@@ -7035,6 +8072,53 @@ fn format_viewers(viewers: u64) -> String {
     } else {
         viewers.to_string()
     }
+}
+
+/// Best rendition first: resolution, then bitrate, with audio last.
+fn quality_rank(variant: &Variant) -> (u8, u32, u32) {
+    if variant.id == "audio_only" {
+        return (0, 0, 0);
+    }
+
+    let height = match (variant.resolution, variant.id.as_str()) {
+        (Some((_, height)), _) => height,
+        (None, "chunked" | "source") => u32::MAX,
+        (None, _) => 0,
+    };
+    (1, height, variant.bitrate_kbps)
+}
+
+/// A compact rendition name for the quality chips: `1440p60`, `1080p`, `Audio`.
+fn variant_short_label(variant: &Variant) -> String {
+    if variant.id == "audio_only" {
+        return "Audio".to_string();
+    }
+
+    let Some((_, height)) = variant.resolution else {
+        return if variant.id == "chunked" || variant.id == "source" {
+            "Source".to_string()
+        } else {
+            variant.id.clone()
+        };
+    };
+
+    match variant.frame_rate {
+        Some(fps) if fps >= 1.0 => format!("{height}p{fps:.0}"),
+        _ => format!("{height}p"),
+    }
+}
+
+/// Playback is anonymous unless a viewer session is stored; the session is
+/// what makes Twitch list its 2K renditions.
+fn playback_client(auth: Option<AccessToken>, web_login: bool) -> Client {
+    match auth {
+        Some(token) => Client::new().with_auth(token, web_login),
+        None => Client::new(),
+    }
+}
+
+fn is_web_login(client_id: &str) -> bool {
+    client_id == spectate_twitch::CLIENT_ID
 }
 
 fn variant_label(variant: &Variant) -> String {
@@ -7138,7 +8222,7 @@ fn decode_image(bytes: &[u8]) -> Result<Arc<RenderImage>, String> {
     use image::AnimationDecoder;
 
     let format = image::guess_format(bytes).map_err(|err| err.to_string())?;
-    let mut frames: smallvec::SmallVec<[image::Frame; 1]> = match format {
+    let frames: smallvec::SmallVec<[image::Frame; 1]> = match format {
         image::ImageFormat::Gif => image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
             .map_err(|err| err.to_string())?
             .into_frames()
@@ -7153,17 +8237,27 @@ fn decode_image(bytes: &[u8]) -> Result<Arc<RenderImage>, String> {
             frames
         }
     };
-    // GPUI's RenderImage is BGRA; the image crate decodes RGBA.
+    if frames.is_empty() {
+        return Err("image had no frames".to_string());
+    }
+
+    Ok(bgra_image(frames))
+}
+
+/// GPUI's RenderImage is BGRA; the image crate decodes RGBA.
+fn bgra_image(mut frames: smallvec::SmallVec<[image::Frame; 1]>) -> Arc<RenderImage> {
     for frame in &mut frames {
         for pixel in frame.buffer_mut().as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
     }
-    if frames.is_empty() {
-        return Err("image had no frames".to_string());
-    }
+    Arc::new(RenderImage::new(frames))
+}
 
-    Ok(Arc::new(RenderImage::new(frames)))
+/// The local HLS proxy is a debug-build experiment: default off, on only
+/// with `SPECTATE_HLS_PROXY=1`. The direct stream is always the fallback.
+fn hls_proxy_enabled() -> bool {
+    cfg!(debug_assertions) && std::env::var("SPECTATE_HLS_PROXY").is_ok_and(|value| value == "1")
 }
 
 fn mpv_path() -> PathBuf {
@@ -7182,6 +8276,55 @@ fn mpv_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+
+    fn quality_variant(
+        id: &str,
+        bitrate_kbps: u32,
+        resolution: Option<(u32, u32)>,
+        frame_rate: Option<f32>,
+    ) -> super::Variant {
+        super::Variant {
+            id: id.to_string(),
+            bitrate_kbps,
+            codecs: String::new(),
+            resolution,
+            frame_rate,
+            url: super::Url::parse("https://video-edge.example/variant.m3u8").unwrap(),
+        }
+    }
+
+    #[test]
+    fn quality_rank_puts_video_above_audio_and_1440p_first() {
+        let source = quality_variant("chunked", 9000, Some((2560, 1440)), Some(60.0));
+        let unnamed_source = quality_variant("chunked", 9000, None, None);
+        let full_hd = quality_variant("1080p60", 6000, Some((1920, 1080)), Some(60.0));
+        let audio = quality_variant("audio_only", 160, None, None);
+
+        assert!(super::quality_rank(&source) > super::quality_rank(&full_hd));
+        assert!(super::quality_rank(&unnamed_source) > super::quality_rank(&full_hd));
+        assert!(super::quality_rank(&full_hd) > super::quality_rank(&audio));
+    }
+
+    #[test]
+    fn only_the_web_client_id_counts_as_a_web_login() {
+        assert!(super::is_web_login(spectate_twitch::CLIENT_ID));
+        assert!(!super::is_web_login("pairing-client"));
+    }
+
+    #[test]
+    fn short_quality_labels_name_the_resolution() {
+        let source = quality_variant("chunked", 9000, Some((2560, 1440)), Some(60.0));
+        let full_hd = quality_variant("1080p60", 6000, Some((1920, 1080)), Some(59.94));
+        let plain = quality_variant("720p", 3000, Some((1280, 720)), None);
+        let audio = quality_variant("audio_only", 160, None, None);
+        let unnamed = quality_variant("chunked", 5000, None, None);
+
+        assert_eq!(super::variant_short_label(&source), "1440p60");
+        assert_eq!(super::variant_short_label(&full_hd), "1080p60");
+        assert_eq!(super::variant_short_label(&plain), "720p");
+        assert_eq!(super::variant_short_label(&audio), "Audio");
+        assert_eq!(super::variant_short_label(&unnamed), "Source");
+    }
 
     #[test]
     fn decoded_images_are_bgra() {
@@ -7302,6 +8445,34 @@ mod tests {
     }
 
     #[test]
+    fn brand_art_decodes_at_the_titlebar_size() {
+        let mark = super::brand_image(super::BRAND_MARK_PNG, super::BRAND_MARK_HEIGHT).unwrap();
+        let wordmark =
+            super::brand_image(super::BRAND_WORDMARK_PNG, super::BRAND_WORDMARK_HEIGHT).unwrap();
+        let mark = mark.size(0);
+        let wordmark = wordmark.size(0);
+        let mark_width = mark.width.0 as f32;
+        let mark_height = mark.height.0 as f32;
+        let wordmark_width = wordmark.width.0 as f32;
+        let wordmark_height = wordmark.height.0 as f32;
+
+        assert_eq!(mark_height, super::BRAND_MARK_HEIGHT * 2.0);
+        assert!((mark_width / mark_height - 851.0 / 691.0).abs() < 0.01);
+        assert_eq!(wordmark_height, super::BRAND_WORDMARK_HEIGHT * 2.0);
+        assert!((wordmark_width / wordmark_height - 1787.0 / 238.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn pointer_selection_includes_both_ends() {
+        assert_eq!(super::drag_selection(2, 4, 8), (2, 5));
+        assert_eq!(super::drag_selection(4, 2, 8), (2, 5));
+        assert_eq!(super::drag_selection(7, 7, 8), (7, 8));
+        assert_eq!(super::drag_selection(8, 2, 8), (2, 8));
+        assert_eq!(super::drag_selection(8, 8, 8), (8, 8));
+        assert_eq!(super::drag_selection(9, 12, 8), (8, 8));
+    }
+
+    #[test]
     fn seek_fraction_clamps_to_the_track() {
         let near = super::seek_fraction(110.0, 100.0, 200.0);
         assert!((near - 0.05).abs() < 1e-6);
@@ -7324,5 +8495,73 @@ mod tests {
         assert_eq!(super::readable_name_color("#ffffff"), 0xffffff);
         assert_eq!(super::readable_name_color("#ffff00"), 0xffff00);
         assert_eq!(super::readable_name_color("not-a-color"), super::TEXT);
+    }
+
+    #[test]
+    fn playback_status_is_blank_unless_previewing() {
+        assert_eq!(super::playback_status(false).as_ref(), "");
+        assert_eq!(
+            super::playback_status(true).as_ref(),
+            "Low-quality ad preview"
+        );
+    }
+
+    #[test]
+    fn decoded_resolution_needs_both_dimensions() {
+        let mut stats = super::BackendStats::default();
+        assert_eq!(super::decoded_resolution(&stats), None);
+        stats.width = Some(1920);
+        assert_eq!(super::decoded_resolution(&stats), None);
+        stats.height = Some(1080);
+        assert_eq!(
+            super::decoded_resolution(&stats).as_deref(),
+            Some("1920x1080")
+        );
+    }
+
+    #[test]
+    fn channel_paste_accepts_urls_and_hashtags() {
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/Some_Channel?x=1"),
+            ("some_channel".to_string(), false)
+        );
+        assert_eq!(
+            super::channel_from_clipboard("#SomeChannel"),
+            ("somechannel".to_string(), false)
+        );
+        assert_eq!(
+            super::channel_from_clipboard("some-channel"),
+            ("somechannel".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn channel_validation_explains_what_is_wrong() {
+        assert_eq!(super::channel_validation_message("good_name"), None);
+        assert!(super::channel_validation_message("bad name").is_some());
+        assert!(super::channel_validation_message(&"a".repeat(26)).is_some());
+    }
+
+    #[test]
+    fn settings_save_waits_for_the_debounce_window() {
+        let delay = std::time::Duration::from_millis(500);
+        assert!(!super::settings_save_due(
+            false,
+            false,
+            std::time::Duration::from_secs(1),
+            delay
+        ));
+        assert!(!super::settings_save_due(
+            true,
+            true,
+            std::time::Duration::from_secs(1),
+            delay
+        ));
+        assert!(super::settings_save_due(
+            true,
+            false,
+            std::time::Duration::from_millis(500),
+            delay
+        ));
     }
 }

@@ -34,6 +34,164 @@ pub fn window_handle(_: &Window) -> Option<isize> {
     None
 }
 
+/// GPUI starts a 10ms timer when the shell enters a native move or resize
+/// loop and repaints on every tick. That is needed while a resize changes the
+/// layout, but a caption drag only changes the window's position, and on a
+/// high-refresh display the timer's ~15ms tick caps the drag well below the
+/// monitor. The guard pauses those ticks for caption drags only, so the shell
+/// keeps its snap previews and the video window still follows through
+/// `WM_MOVE`. Resizes keep the timer.
+#[cfg(windows)]
+const MOVE_LOOP_TIMER_ID: usize = 1;
+
+#[cfg(windows)]
+static PREVIOUS_WNDPROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[cfg(windows)]
+static MOVE_TIMER_ARMED_AT: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+static MOVE_TIMER_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Subclass the main window so caption drags can pause GPUI's move-loop
+/// repaint timer. The old window procedure stays in the chain for every other
+/// message.
+#[cfg(windows)]
+pub fn install_move_timer_guard(hwnd: isize) {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GWLP_WNDPROC, SetWindowLongPtrW};
+
+    if PREVIOUS_WNDPROC.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+
+    let previous = unsafe {
+        SetWindowLongPtrW(
+            HWND(hwnd),
+            GWLP_WNDPROC,
+            guard_window_proc as *const () as usize as isize,
+        )
+    };
+    if previous == 0 {
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "could not install the window move timer guard"
+        );
+        return;
+    }
+
+    PREVIOUS_WNDPROC.store(previous, Ordering::SeqCst);
+    tracing::info!("window move timer guard installed");
+}
+
+#[cfg(not(windows))]
+pub fn install_move_timer_guard(_: isize) {}
+
+/// Mark the next native move loop as a caption drag, whose repaint ticks can
+/// be paused. Cleared by the first loop or by the end of the drag.
+#[cfg(windows)]
+pub fn arm_move_timer_guard() {
+    if let Ok(mut armed) = MOVE_TIMER_ARMED_AT.lock() {
+        *armed = Some(std::time::Instant::now());
+    }
+}
+
+#[cfg(not(windows))]
+pub fn arm_move_timer_guard() {}
+
+#[cfg(windows)]
+pub fn disarm_move_timer_guard() {
+    use std::sync::atomic::Ordering;
+
+    if let Ok(mut armed) = MOVE_TIMER_ARMED_AT.lock() {
+        *armed = None;
+    }
+    MOVE_TIMER_PAUSED.store(false, Ordering::SeqCst);
+}
+
+#[cfg(not(windows))]
+pub fn disarm_move_timer_guard() {}
+
+#[cfg(windows)]
+unsafe extern "system" fn guard_window_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_TIMER,
+    };
+
+    if msg == WM_ENTERSIZEMOVE {
+        // Only a caption drag armed this; a resize started from a border
+        // leaves the flag clear and keeps GPUI's timer.
+        let armed = MOVE_TIMER_ARMED_AT
+            .lock()
+            .ok()
+            .and_then(|mut armed| armed.take())
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+        let result = unsafe { call_previous(hwnd, msg, wparam, lparam) };
+        if armed {
+            MOVE_TIMER_PAUSED.store(true, Ordering::SeqCst);
+            #[cfg(debug_assertions)]
+            tracing::info!("caption drag: paused the repaint timer");
+        }
+        return result;
+    }
+
+    if msg == WM_TIMER && wparam.0 == MOVE_LOOP_TIMER_ID && MOVE_TIMER_PAUSED.load(Ordering::SeqCst)
+    {
+        return LRESULT(0);
+    }
+
+    if msg == WM_DPICHANGED {
+        // Crossing monitors needs a repaint at the new scale. Let the timer
+        // resume for the rest of the drag.
+        MOVE_TIMER_PAUSED.store(false, Ordering::SeqCst);
+    }
+
+    if msg == WM_EXITSIZEMOVE {
+        let paused = MOVE_TIMER_PAUSED.swap(false, Ordering::SeqCst);
+        let result = unsafe { call_previous(hwnd, msg, wparam, lparam) };
+        if paused {
+            // The paused ticks only marked the window dirty; draw the final
+            // frame now that the drag is over.
+            unsafe {
+                use windows::Win32::Graphics::Gdi::InvalidateRect;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        return result;
+    }
+
+    unsafe { call_previous(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(windows)]
+unsafe fn call_previous(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::UI::WindowsAndMessaging::{CallWindowProcW, DefWindowProcW, WNDPROC};
+
+    let previous = PREVIOUS_WNDPROC.load(Ordering::SeqCst);
+    if previous == 0 {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+
+    let previous: WNDPROC = unsafe { std::mem::transmute::<isize, WNDPROC>(previous) };
+    unsafe { CallWindowProcW(previous, hwnd, msg, wparam, lparam) }
+}
+
 #[cfg(windows)]
 pub fn create_video_window(owner: isize) -> Option<isize> {
     use windows::Win32::Foundation::{HINSTANCE, HWND};
