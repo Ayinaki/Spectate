@@ -8,7 +8,7 @@ Spectate plays live channels through mpv, with hardware decode on by default, an
 
 ## Download
 
-Windows x86_64 builds are on the [releases page](https://github.com/Ayinaki/Spectate/releases/latest). The 0.1.0 release is a portable zip: download it, extract it, and run `spectate.exe`. Later releases also ship `Spectate-Setup-<version>.exe`, a per-user installer that needs no administrator prompt and installs under `%LOCALAPPDATA%\Programs\Spectate`. mpv is included either way.
+Windows x86_64 builds are on the [releases page](https://github.com/Ayinaki/Spectate/releases/latest). Download `Spectate-Setup-<version>.exe` and run it. The installer is per user, needs no administrator prompt, installs under `%LOCALAPPDATA%\Programs\Spectate`, and includes mpv. The portable zip is still there if you would rather not install.
 
 Builds with the in-app updater check the latest release on launch and show an update button in the top bar. The installer is downloaded over HTTPS, checked against the release SHA-256, and run after playback stops. The 0.1.0 zip predates the updater, so it needs one manual installer run; later builds update in place.
 
