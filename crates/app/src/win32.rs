@@ -165,6 +165,7 @@ unsafe extern "system" fn guard_window_proc(
         // The bounds observer still needs to update `window_bounds` and fit
         // the video, but timing it shows whether that work is the remaining
         // per-move cost.
+        #[cfg(debug_assertions)]
         let start = std::time::Instant::now();
         let result = unsafe { call_previous(hwnd, msg, wparam, lparam) };
         #[cfg(debug_assertions)]
@@ -176,18 +177,26 @@ unsafe extern "system" fn guard_window_proc(
     }
 
     if msg == WM_PAINT && MOVE_TIMER_PAUSED.load(Ordering::SeqCst) {
-        // GPUI draws the whole element tree on WM_PAINT when the window is
-        // dirty, and a moved window keeps getting paints. That draw is what
-        // made an expanded chat and follow column turn a drag into ~12 FPS.
-        // The content is static during a move, so validate without drawing;
-        // the exit handler invalidates once for the final frame.
-        unsafe {
-            use windows::Win32::Graphics::Gdi::ValidateRect;
-            let _ = ValidateRect(hwnd, None);
+        if !left_button_down() {
+            // The drag ended without an exit message and the timer never
+            // ticked. Recover on this paint, otherwise the suppressed paints
+            // would leave the shell blank.
+            MOVE_TIMER_PAUSED.store(false, Ordering::SeqCst);
+        } else {
+            // GPUI draws the whole element tree on WM_PAINT when the window
+            // is dirty, and a moved window keeps getting paints. That draw
+            // is what made an expanded chat and follow column turn a drag
+            // into ~12 FPS. The content is static during a move, so validate
+            // without drawing; the exit handler invalidates once for the
+            // final frame.
+            unsafe {
+                use windows::Win32::Graphics::Gdi::ValidateRect;
+                let _ = ValidateRect(hwnd, None);
+            }
+            #[cfg(debug_assertions)]
+            DRAG_PAINTS.fetch_add(1, Ordering::Relaxed);
+            return LRESULT(0);
         }
-        #[cfg(debug_assertions)]
-        DRAG_PAINTS.fetch_add(1, Ordering::Relaxed);
-        return LRESULT(0);
     }
 
     if msg == WM_TIMER && wparam.0 == MOVE_LOOP_TIMER_ID && MOVE_TIMER_PAUSED.load(Ordering::SeqCst)
