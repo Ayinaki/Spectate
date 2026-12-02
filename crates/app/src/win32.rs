@@ -197,8 +197,12 @@ unsafe extern "system" fn guard_window_proc(
         }
         // A missed WM_EXITSIZEMOVE must not leave the window unable to
         // repaint. The button is up, so let this tick through and resume the
-        // timer.
+        // timer, and make sure the state skipped by the pause is drawn.
         MOVE_TIMER_PAUSED.store(false, Ordering::SeqCst);
+        unsafe {
+            use windows::Win32::Graphics::Gdi::InvalidateRect;
+            let _ = InvalidateRect(hwnd, None, false);
+        }
     }
 
     if msg == WM_DPICHANGED || msg == WM_SIZE {
