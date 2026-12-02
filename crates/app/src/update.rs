@@ -157,12 +157,6 @@ fn plan(release: Release, current: &Version) -> Result<Option<UpdateInfo>, Strin
         .assets
         .iter()
         .find(|asset| asset.name == format!("{INSTALLER_PREFIX}-{version}.exe"))
-        .or_else(|| {
-            release
-                .assets
-                .iter()
-                .find(|asset| asset.name == format!("{INSTALLER_PREFIX}.exe"))
-        })
         .ok_or_else(|| format!("release {version} has no installer"))?;
 
     let checksum = installer
