@@ -1,5 +1,6 @@
 /target
 /tools
+/dist
 
 # Local agent instructions and tooling residue.
 /AGENTS.md

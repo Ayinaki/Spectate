@@ -8,7 +8,9 @@ Spectate plays live channels through mpv, with hardware decode on by default, an
 
 ## Download
 
-Windows x86_64 builds are on the [releases page](https://github.com/Ayinaki/Spectate/releases/latest). Download the zip, extract it, and run `spectate.exe`. mpv is included.
+Windows x86_64 builds are on the [releases page](https://github.com/Ayinaki/Spectate/releases/latest). The 0.1.0 release is a portable zip: download it, extract it, and run `spectate.exe`. The next release will also ship `Spectate-Setup-<version>.exe`, a per-user installer that needs no administrator prompt and installs under `%LOCALAPPDATA%\Programs\Spectate`. mpv is included either way.
+
+Builds with the in-app updater check the latest release on launch and show an update button in the top bar. The installer is downloaded over HTTPS, checked against the release SHA-256, and run after playback stops. The 0.1.0 zip predates the updater, so it needs one manual installer run; later builds update in place.
 
 The build is unsigned, so Windows may show a SmartScreen warning.
 
@@ -57,6 +59,16 @@ cargo run -p spectate-app
 `scripts/fetch-mpv.sh` downloads the pinned mpv build into `tools/mpv`. Set `SEVEN_ZIP` if 7-Zip is not on `PATH`, or point `SPECTATE_MPV` at another `mpv.exe`. `scripts/run.sh` builds and opens the dev window on the bottom half of the secondary display.
 
 Settings and `spectate.log` live in `%APPDATA%\Spectate`. Debug builds use the secondary-display placement; set `SPECTATE_WINDOW_PLACEMENT=saved` for a normal window, or `secondary-bottom` in a release build. `SPECTATE_AUTOPLAY=1` starts the saved channel on launch.
+
+## Package an installer
+
+Install Inno Setup 6.3 or newer and 7-Zip, then build the installer and its checksum:
+
+```
+VERSION=0.2.0 bash scripts/package-windows.sh
+```
+
+The version must match `crates/app/Cargo.toml`, and the output lands in `dist/`. The Installer workflow runs the same script on Windows and uploads the files as an artifact without creating a release; the Release workflow attaches them to a tagged release.
 
 ## Login
 

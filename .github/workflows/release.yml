@@ -26,23 +26,28 @@ jobs:
           ref: ${{ inputs.tag || github.ref_name }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Inno Setup
+        run: choco install innosetup --no-progress -y
       - name: Build
         run: cargo build --locked --release -p spectate-app
       - name: Bundle
         shell: bash
+        env:
+          VERSION: ${{ inputs.tag || github.ref_name }}
         run: |
           if command -v 7z >/dev/null 2>&1; then
             SEVEN_ZIP=7z
           else
             SEVEN_ZIP="C:/Program Files/7-Zip/7z.exe"
           fi
-          SEVEN_ZIP="$SEVEN_ZIP" bash scripts/fetch-mpv.sh
+          export SEVEN_ZIP
+
+          bash scripts/package-windows.sh
 
           NAME="spectate-${RELEASE_TAG}-windows-x86_64"
           mkdir -p "dist/$NAME/tools"
-          cp target/release/spectate.exe "dist/$NAME/spectate.exe"
-          cp -r tools/mpv "dist/$NAME/tools/"
-          rm -f "dist/$NAME/tools/mpv/mpv.7z"
+          cp dist/stage/spectate.exe "dist/$NAME/spectate.exe"
+          cp -r dist/stage/tools/mpv "dist/$NAME/tools/"
 
           cat > "dist/$NAME/README.txt" <<EOF
           Spectate ${RELEASE_TAG}
@@ -62,8 +67,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          ASSETS="dist/*.zip dist/Spectate-Setup-*.exe dist/Spectate-Setup-*.exe.sha256"
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" dist/*.zip --clobber
+            gh release upload "$RELEASE_TAG" $ASSETS --clobber
           else
-            gh release create "$RELEASE_TAG" dist/*.zip --title "Spectate $RELEASE_TAG" --generate-notes
+            gh release create "$RELEASE_TAG" $ASSETS --title "Spectate $RELEASE_TAG" --generate-notes
           fi

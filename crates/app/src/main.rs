@@ -6,6 +6,7 @@ mod layout;
 mod logging;
 mod placement;
 mod ui;
+mod update;
 mod win32;
 
 use spectate_store::{LoadError, Settings};

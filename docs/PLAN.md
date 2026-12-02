@@ -315,6 +315,12 @@ Two spikes, no commitment:
 
 Exit: a written comparison. Adopt alhazen only if it is within 10% CPU of mpv at 1080p60 and holds sync for an hour.
 
+## Distribution
+
+Windows builds ship as a per-user Inno Setup installer, `Spectate-Setup-<version>.exe`, alongside the portable zip. The installer needs no administrator rights, installs under `%LOCALAPPDATA%\Programs\Spectate`, creates a Start menu shortcut with the install root as its working directory, and leaves settings in `%APPDATA%\Spectate` across upgrades and uninstalls. It includes the pinned mpv build. `mpv_path` checks for `tools/mpv/mpv.exe` beside the executable before the working directory, so a shortcut cannot break playback.
+
+The app checks the latest public GitHub release on launch and shows an update button in the top bar when a newer installer exists. A download starts only after a click. The installer is fetched over HTTPS, checked against the release asset's SHA-256 digest, or the published `.sha256` file when the digest is absent, and only then run. Playback stops before the installer starts so it can replace mpv, and the installer relaunches the app afterwards. The build is unsigned, so SmartScreen can still prompt on the installer. A release tag and `crates/app/Cargo.toml` must carry the same version; the packaging script fails when they differ. The 0.1.0 zip predates the updater, so those users need one manual installer run; later builds update in place.
+
 ## Risks
 
 **The private path can close.** Playback tokens come from an internal GQL query, and usher is not in the public API. Twitch can require `Client-Integrity` on that query, change the ad-free player type, or retire the endpoint. The extension already had to add an integrity token for other GQL calls; the playback query currently does not send one.

@@ -27,6 +27,7 @@ use crate::auth::StoredAuth;
 use crate::image_cache::ImageCache;
 use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shell_layout};
 use crate::placement::{self, PlacementMode};
+use crate::update::{self, UpdateInfo};
 use crate::win32;
 
 #[cfg(debug_assertions)]
@@ -160,6 +161,13 @@ struct DeviceLogin {
     user_code: String,
     verification_uri: String,
     expires_in: u64,
+}
+
+enum UpdateState {
+    Hidden,
+    Available(UpdateInfo),
+    Downloading(UpdateInfo),
+    Failed(UpdateInfo),
 }
 
 impl AuthState {
@@ -349,6 +357,7 @@ struct SpectateApp {
     settings_dirty: bool,
     settings_dirty_at: Instant,
     settings_saving: bool,
+    update: UpdateState,
 }
 
 struct FollowHover {
@@ -594,10 +603,12 @@ impl SpectateApp {
             settings_dirty: false,
             settings_dirty_at: Instant::now(),
             settings_saving: false,
+            update: UpdateState::Hidden,
         };
 
         app.restore_auth(cx);
         app.start_follow_refresh(cx);
+        app.start_update_check(cx);
 
         app.bounds_subscription =
             Some(cx.observe_window_bounds(window, move |this, window, _cx| {
@@ -711,6 +722,76 @@ impl SpectateApp {
                     this.settings_dirty = true;
                     this.settings_dirty_at = Instant::now();
                     tracing::warn!(error = %err, "could not save settings");
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn start_update_check(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { update::check() })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(Some(info)) => {
+                    tracing::info!(version = %info.version, "update available");
+                    this.update = UpdateState::Available(info);
+                    cx.notify();
+                }
+                Ok(None) => tracing::debug!("no update available"),
+                Err(err) => tracing::warn!(error = %err, "update check failed"),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let info = match &self.update {
+            UpdateState::Available(info) | UpdateState::Failed(info) => info.clone(),
+            UpdateState::Downloading(_) | UpdateState::Hidden => return,
+        };
+        self.update = UpdateState::Downloading(info.clone());
+        self.status = SharedString::from(format!("Downloading Spectate {}...", info.version));
+        self.status_is_error = false;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let download_info = info.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { update::download(&download_info) })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(path) => {
+                    // The installer replaces mpv too, so stop the child first.
+                    this.stop_playback();
+                    this.stop_chat();
+                    this.fit_video();
+                    match update::launch(&path) {
+                        Ok(()) => {
+                            tracing::info!("update installer started");
+                            cx.quit();
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "could not start the update installer");
+                            this.update = UpdateState::Failed(info);
+                            this.status =
+                                SharedString::from("Could not start the update installer.");
+                            this.status_is_error = true;
+                            cx.notify();
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "update download failed");
+                    this.update = UpdateState::Failed(info);
+                    this.status = SharedString::from("Could not download the update.");
+                    this.status_is_error = true;
+                    cx.notify();
                 }
             })
             .ok();
@@ -5486,6 +5567,59 @@ impl Render for SpectateApp {
             div()
         };
 
+        let update_pill = match &self.update {
+            UpdateState::Available(info) => Some((
+                if compact {
+                    "Update".to_string()
+                } else {
+                    format!("Update to {}", info.version)
+                },
+                false,
+            )),
+            UpdateState::Downloading(info) => Some((
+                if compact {
+                    "Updating".to_string()
+                } else {
+                    format!("Updating to {}", info.version)
+                },
+                true,
+            )),
+            UpdateState::Failed(info) => Some((
+                if compact {
+                    "Retry update".to_string()
+                } else {
+                    format!("Retry update {}", info.version)
+                },
+                false,
+            )),
+            UpdateState::Hidden => None,
+        };
+        let update_button = if let Some((label, busy)) = update_pill {
+            let mut button = div()
+                .id("update-app")
+                .flex_none()
+                .flex()
+                .items_center()
+                .h(px(34.0))
+                .px(px(if compact { 8.0 } else { 12.0 }))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgb(SIGNAL_DIM))
+                .bg(rgb(PANEL))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(if busy { DIM } else { SIGNAL }))
+                .child(SharedString::from(label));
+            if !busy {
+                button = button
+                    .hover(|style| style.bg(rgb(SIGNAL_DIM)).text_color(rgb(TEXT)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.install_update(cx)));
+            }
+            button
+        } else {
+            div().id("update-app-empty")
+        };
+
         let mut brand = div()
             .id("titlebar-logo")
             .window_control_area(WindowControlArea::Drag)
@@ -5564,6 +5698,7 @@ impl Render for SpectateApp {
                     .flex_1()
                     .h_full(),
             )
+            .child(update_button)
             .child(account)
             .child(history_button)
             .child(
@@ -8264,16 +8399,25 @@ fn hls_proxy_enabled() -> bool {
 }
 
 fn mpv_path() -> PathBuf {
-    std::env::var_os("SPECTATE_MPV")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let local = PathBuf::from("tools/mpv/mpv.exe");
-            if local.exists() {
-                local
-            } else {
-                PathBuf::from("mpv.exe")
-            }
-        })
+    if let Some(path) = std::env::var_os("SPECTATE_MPV") {
+        return PathBuf::from(path);
+    }
+
+    // An installed shortcut can start in any directory, so prefer the copy
+    // beside the executable before the working directory.
+    let beside_exe = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("tools/mpv/mpv.exe")));
+    if let Some(path) = beside_exe.filter(|path| path.exists()) {
+        return path;
+    }
+
+    let local = PathBuf::from("tools/mpv/mpv.exe");
+    if local.exists() {
+        local
+    } else {
+        PathBuf::from("mpv.exe")
+    }
 }
 
 #[cfg(test)]

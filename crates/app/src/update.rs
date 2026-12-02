@@ -1,0 +1,398 @@
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use semver::Version;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+const LATEST_RELEASE: &str = "https://api.github.com/repos/Ayinaki/Spectate/releases/latest";
+const USER_AGENT: &str = concat!("Spectate/", env!("CARGO_PKG_VERSION"));
+const INSTALLER_PREFIX: &str = "Spectate-Setup";
+
+/// A newer release and the installer that should replace this build.
+#[derive(Clone, Debug)]
+pub struct UpdateInfo {
+    pub version: Version,
+    installer_url: String,
+    checksum: Checksum,
+}
+
+#[derive(Clone, Debug)]
+enum Checksum {
+    Sha256(String),
+    /// A published `.sha256` file next to the installer.
+    Asset(String),
+}
+
+/// Ask GitHub for the latest public release. `None` covers no release, a
+/// release that is not newer, and the ordinary offline case.
+pub fn check() -> Result<Option<UpdateInfo>, String> {
+    let current = Version::parse(env!("CARGO_PKG_VERSION"))
+        .map_err(|err| format!("app version is not semver: {err}"))?;
+    let agent = agent(Duration::from_secs(20));
+    let mut response = agent
+        .get(latest_release_url())
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .call()
+        .map_err(|err| format!("update check failed: {err}"))?;
+
+    let status = response.status().as_u16();
+    if status == 404 {
+        return Ok(None);
+    }
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|err| format!("update check body failed: {err}"))?;
+    if !(200..300).contains(&status) {
+        return Err(format!("update check returned HTTP {status}"));
+    }
+
+    let release: Release = serde_json::from_str(&body)
+        .map_err(|err| format!("update release did not parse: {err}"))?;
+    plan(release, &current)
+}
+
+/// Download the installer to a temporary file and verify its hash before it is
+/// ever allowed to run.
+pub fn download(info: &UpdateInfo) -> Result<PathBuf, String> {
+    let agent = agent(Duration::from_secs(300));
+    let expected = expected_checksum(&agent, info)?;
+    let path = std::env::temp_dir().join(format!("spectate-update-{}.exe", info.version));
+
+    let mut response = agent
+        .get(&info.installer_url)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|err| format!("installer download failed: {err}"))?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("installer download returned HTTP {status}"));
+    }
+
+    let mut file =
+        File::create(&path).map_err(|err| format!("could not create {}: {err}", path.display()))?;
+    if let Err(err) = std::io::copy(&mut response.body_mut().as_reader(), &mut file) {
+        let _ = fs::remove_file(&path);
+        return Err(format!("installer download did not finish: {err}"));
+    }
+    if let Err(err) = file.flush() {
+        let _ = fs::remove_file(&path);
+        return Err(format!("installer download did not flush: {err}"));
+    }
+    drop(file);
+
+    let actual = sha256_file(&path)?;
+    if !actual.eq_ignore_ascii_case(&expected) {
+        let _ = fs::remove_file(&path);
+        return Err("installer checksum did not match the release".to_string());
+    }
+
+    Ok(path)
+}
+
+/// Start the installer. The caller quits so the executable is no longer in
+/// use; Inno Setup replaces it and relaunches the app.
+pub fn launch(path: &Path) -> Result<(), String> {
+    std::process::Command::new(path)
+        .args(["/SILENT", "/CLOSEAPPLICATIONS", "/NORESTART"])
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("could not start the installer: {err}"))
+}
+
+fn latest_release_url() -> String {
+    #[cfg(debug_assertions)]
+    if let Some(url) = std::env::var_os("SPECTATE_UPDATE_FEED") {
+        return url.to_string_lossy().into_owned();
+    }
+
+    LATEST_RELEASE.to_string()
+}
+
+fn agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+fn plan(release: Release, current: &Version) -> Result<Option<UpdateInfo>, String> {
+    let version = Version::parse(release.tag_name.trim().trim_start_matches('v'))
+        .map_err(|err| format!("release tag is not a version: {err}"))?;
+    if version <= *current {
+        return Ok(None);
+    }
+
+    let installer = release
+        .assets
+        .iter()
+        .find(|asset| asset.name == format!("{INSTALLER_PREFIX}-{version}.exe"))
+        .or_else(|| {
+            release
+                .assets
+                .iter()
+                .find(|asset| asset.name == format!("{INSTALLER_PREFIX}.exe"))
+        })
+        .ok_or_else(|| format!("release {version} has no installer"))?;
+
+    let checksum = installer
+        .digest
+        .as_deref()
+        .and_then(parse_digest)
+        .map(Checksum::Sha256)
+        .or_else(|| {
+            release
+                .assets
+                .iter()
+                .find(|asset| asset.name == format!("{}.sha256", installer.name))
+                .map(|asset| Checksum::Asset(asset.browser_download_url.clone()))
+        })
+        .ok_or_else(|| format!("release {version} has no installer checksum"))?;
+
+    Ok(Some(UpdateInfo {
+        version,
+        installer_url: installer.browser_download_url.clone(),
+        checksum,
+    }))
+}
+
+fn expected_checksum(agent: &ureq::Agent, info: &UpdateInfo) -> Result<String, String> {
+    match &info.checksum {
+        Checksum::Sha256(hash) => Ok(hash.clone()),
+        Checksum::Asset(url) => {
+            let mut response = agent
+                .get(url)
+                .header("User-Agent", USER_AGENT)
+                .call()
+                .map_err(|err| format!("checksum download failed: {err}"))?;
+            let status = response.status().as_u16();
+            let body = response
+                .body_mut()
+                .read_to_string()
+                .map_err(|err| format!("checksum body failed: {err}"))?;
+            if !(200..300).contains(&status) {
+                return Err(format!("checksum download returned HTTP {status}"));
+            }
+            parse_sha256(&body).ok_or_else(|| "checksum file is malformed".to_string())
+        }
+    }
+}
+
+fn parse_digest(digest: &str) -> Option<String> {
+    parse_sha256(digest.strip_prefix("sha256:")?)
+}
+
+fn parse_sha256(text: &str) -> Option<String> {
+    let hash = text.split_whitespace().next()?;
+    (hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| hash.to_ascii_lowercase())
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file =
+        File::open(path).map_err(|err| format!("could not read {}: {err}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|err| format!("could not hash {}: {err}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    #[serde(default)]
+    assets: Vec<Asset>,
+}
+
+#[derive(Clone, Deserialize)]
+struct Asset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asset(name: &str, url: &str, digest: Option<&str>) -> Asset {
+        Asset {
+            name: name.to_string(),
+            browser_download_url: url.to_string(),
+            digest: digest.map(str::to_string),
+        }
+    }
+
+    fn release(tag: &str, assets: Vec<Asset>) -> Release {
+        Release {
+            tag_name: tag.to_string(),
+            assets,
+        }
+    }
+
+    fn digest() -> String {
+        format!("sha256:{}", "a".repeat(64))
+    }
+
+    #[test]
+    fn a_newer_release_with_a_digest_is_an_update() {
+        let release = release(
+            "v0.2.0",
+            vec![
+                asset(
+                    "spectate-v0.2.0-windows-x86_64.zip",
+                    "https://example.test/spectate.zip",
+                    None,
+                ),
+                asset(
+                    "Spectate-Setup-0.2.0.exe",
+                    "https://example.test/spectate-setup.exe",
+                    Some(&digest()),
+                ),
+            ],
+        );
+
+        let info = plan(release, &Version::parse("0.1.0").unwrap())
+            .unwrap()
+            .expect("an update");
+        assert_eq!(info.version, Version::parse("0.2.0").unwrap());
+        assert_eq!(
+            info.installer_url,
+            "https://example.test/spectate-setup.exe"
+        );
+        assert!(matches!(info.checksum, Checksum::Sha256(ref hash) if hash == &"a".repeat(64)));
+    }
+
+    #[test]
+    fn an_older_or_equal_release_is_not_an_update() {
+        let installer = asset(
+            "Spectate-Setup-0.1.0.exe",
+            "https://example.test/spectate-setup.exe",
+            Some(&digest()),
+        );
+
+        assert!(
+            plan(
+                release("v0.1.0", vec![installer.clone()]),
+                &Version::parse("0.1.0").unwrap()
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            plan(
+                release("v0.0.9", vec![installer]),
+                &Version::parse("0.1.0").unwrap()
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_published_checksum_asset_is_used_without_a_digest() {
+        let release = release(
+            "v0.2.0",
+            vec![
+                asset(
+                    "Spectate-Setup-0.2.0.exe",
+                    "https://example.test/spectate-setup.exe",
+                    None,
+                ),
+                asset(
+                    "Spectate-Setup-0.2.0.exe.sha256",
+                    "https://example.test/spectate-setup.exe.sha256",
+                    None,
+                ),
+            ],
+        );
+
+        let info = plan(release, &Version::parse("0.1.0").unwrap())
+            .unwrap()
+            .expect("an update");
+        assert!(matches!(
+            info.checksum,
+            Checksum::Asset(ref url) if url == "https://example.test/spectate-setup.exe.sha256"
+        ));
+    }
+
+    #[test]
+    fn a_release_without_an_installer_is_an_error() {
+        let release = release(
+            "v0.2.0",
+            vec![asset(
+                "spectate-v0.2.0-windows-x86_64.zip",
+                "https://example.test/spectate.zip",
+                None,
+            )],
+        );
+
+        let err = plan(release, &Version::parse("0.1.0").unwrap()).unwrap_err();
+        assert!(err.contains("no installer"));
+    }
+
+    #[test]
+    fn a_release_without_a_checksum_is_an_error() {
+        let release = release(
+            "v0.2.0",
+            vec![asset(
+                "Spectate-Setup-0.2.0.exe",
+                "https://example.test/spectate-setup.exe",
+                None,
+            )],
+        );
+
+        let err = plan(release, &Version::parse("0.1.0").unwrap()).unwrap_err();
+        assert!(err.contains("no installer checksum"));
+    }
+
+    #[test]
+    fn sha256_file_hashes_the_bytes() {
+        let path =
+            std::env::temp_dir().join(format!("spectate-update-test-{}.bin", std::process::id()));
+        std::fs::write(&path, b"spectate").unwrap();
+        let hash = sha256_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            hash,
+            "847a77973b7360cbde0d9337dcce82d38b2f4490c874bd76a7be8d2c691d7254"
+        );
+    }
+
+    #[test]
+    fn sha256_text_is_strict() {
+        assert_eq!(parse_sha256(&"a".repeat(64)), Some("a".repeat(64)));
+        assert_eq!(
+            parse_sha256(&format!("{}  Spectate-Setup.exe", "B".repeat(64))),
+            Some("b".repeat(64))
+        );
+        assert_eq!(parse_sha256("not-a-hash"), None);
+        assert_eq!(parse_sha256(&"a".repeat(63)), None);
+    }
+
+    #[test]
+    fn digests_require_the_sha256_prefix() {
+        assert_eq!(
+            parse_digest(&format!("sha256:{}", "a".repeat(64))),
+            Some("a".repeat(64))
+        );
+        assert_eq!(parse_digest(&format!("sha512:{}", "a".repeat(64))), None);
+    }
+}
