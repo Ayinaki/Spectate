@@ -58,6 +58,13 @@ static MOVE_TIMER_ARMED_AT: std::sync::Mutex<Option<std::time::Instant>> =
 #[cfg(windows)]
 static MOVE_TIMER_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(all(windows, debug_assertions))]
+static DRAG_MOVES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(all(windows, debug_assertions))]
+static DRAG_PAINTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(all(windows, debug_assertions))]
+static DRAG_MAX_MOVE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Subclass the main window so caption drags can pause GPUI's move-loop
 /// repaint timer. The old window procedure stays in the chain for every other
 /// message.
@@ -129,7 +136,7 @@ unsafe extern "system" fn guard_window_proc(
     use std::time::Duration;
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_SIZE, WM_TIMER,
+        WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVE, WM_PAINT, WM_SIZE, WM_TIMER,
     };
 
     if msg == WM_ENTERSIZEMOVE {
@@ -144,9 +151,43 @@ unsafe extern "system" fn guard_window_proc(
         if armed {
             MOVE_TIMER_PAUSED.store(true, Ordering::SeqCst);
             #[cfg(debug_assertions)]
-            tracing::info!("caption drag: paused the repaint timer");
+            {
+                DRAG_MOVES.store(0, Ordering::Relaxed);
+                DRAG_PAINTS.store(0, Ordering::Relaxed);
+                DRAG_MAX_MOVE_NS.store(0, Ordering::Relaxed);
+                tracing::info!("caption drag: paused the repaint timer");
+            }
         }
         return result;
+    }
+
+    if msg == WM_MOVE && MOVE_TIMER_PAUSED.load(Ordering::SeqCst) {
+        // The bounds observer still needs to update `window_bounds` and fit
+        // the video, but timing it shows whether that work is the remaining
+        // per-move cost.
+        let start = std::time::Instant::now();
+        let result = unsafe { call_previous(hwnd, msg, wparam, lparam) };
+        #[cfg(debug_assertions)]
+        {
+            DRAG_MOVES.fetch_add(1, Ordering::Relaxed);
+            DRAG_MAX_MOVE_NS.fetch_max(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        return result;
+    }
+
+    if msg == WM_PAINT && MOVE_TIMER_PAUSED.load(Ordering::SeqCst) {
+        // GPUI draws the whole element tree on WM_PAINT when the window is
+        // dirty, and a moved window keeps getting paints. That draw is what
+        // made an expanded chat and follow column turn a drag into ~12 FPS.
+        // The content is static during a move, so validate without drawing;
+        // the exit handler invalidates once for the final frame.
+        unsafe {
+            use windows::Win32::Graphics::Gdi::ValidateRect;
+            let _ = ValidateRect(hwnd, None);
+        }
+        #[cfg(debug_assertions)]
+        DRAG_PAINTS.fetch_add(1, Ordering::Relaxed);
+        return LRESULT(0);
     }
 
     if msg == WM_TIMER && wparam.0 == MOVE_LOOP_TIMER_ID && MOVE_TIMER_PAUSED.load(Ordering::SeqCst)
@@ -168,6 +209,15 @@ unsafe extern "system" fn guard_window_proc(
     }
 
     if msg == WM_EXITSIZEMOVE {
+        #[cfg(debug_assertions)]
+        if MOVE_TIMER_PAUSED.load(Ordering::SeqCst) {
+            tracing::info!(
+                moves = DRAG_MOVES.swap(0, Ordering::Relaxed),
+                paints = DRAG_PAINTS.swap(0, Ordering::Relaxed),
+                max_move_us = DRAG_MAX_MOVE_NS.swap(0, Ordering::Relaxed) / 1_000,
+                "caption drag: repaint paused"
+            );
+        }
         MOVE_TIMER_PAUSED.store(false, Ordering::SeqCst);
         let result = unsafe { call_previous(hwnd, msg, wparam, lparam) };
         // The paused ticks only marked the window dirty; draw the final frame
