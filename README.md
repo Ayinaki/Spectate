@@ -1,10 +1,12 @@
-# Spectate
+<h1 align="center">Spectate</h1>
 
 <p align="center">
   <img src="assets/LOGO@2x.png" alt="Spectate" width="96">
 </p>
 
-[![CI](https://github.com/Ayinaki/Spectate/actions/workflows/ci.yml/badge.svg)](https://github.com/Ayinaki/Spectate/actions/workflows/ci.yml)
+<p align="center">
+  <a href="https://github.com/Ayinaki/Spectate/actions/workflows/ci.yml"><img src="https://github.com/Ayinaki/Spectate/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+</p>
 
 A native Windows Twitch viewer in Rust and GPUI. One window for the stream, the chat, and the channels you follow. No browser.
 
@@ -12,13 +14,17 @@ Spectate plays live channels through mpv, with hardware decode on by default, an
 
 ## Screenshots
 
-![Spectate's home view with the chat column open](docs/images/spectate-home.png)
+<p align="center">
+  <img src="docs/images/spectate-home.png" alt="Spectate's home view with the chat column open" width="100%">
+  <br>
+  <em>The home view: channel search, the chat column, and the account row.</em>
+</p>
 
-*The home view: channel search, the chat column, and the account row.*
-
-![Spectate watching Jynxzi with the chat column open](docs/images/spectate-streamer.png)
-
-*Watching a streamer: the live video, the chat column, the followed-channel sidebar, and the channel bar.*
+<p align="center">
+  <img src="docs/images/spectate-streamer.png" alt="Spectate watching Jynxzi with the chat column open" width="100%">
+  <br>
+  <em>Watching a streamer: the live video, the chat column, the followed-channel sidebar, and the channel bar.</em>
+</p>
 
 ## Download
 
