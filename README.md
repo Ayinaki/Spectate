@@ -10,9 +10,15 @@ A native Windows Twitch viewer in Rust and GPUI. One window for the stream, the 
 
 Spectate plays live channels through mpv, with hardware decode on by default, and reads chat over IRC with native Twitch and 7TV emotes. It also switches live and VOD quality without a restart, plays VODs, and opens a fresh full-quality session when an ad break takes over the current one.
 
-![Spectate's main window with the chat column open](docs/images/spectate-main.png)
+## Screenshots
 
-*The main window: the stream area, the chat column, and the channel bar.*
+![Spectate's home view with the chat column open](docs/images/spectate-home.png)
+
+*The home view: channel search, the chat column, and the account row.*
+
+![Spectate watching Jynxzi with the chat column open](docs/images/spectate-streamer.png)
+
+*Watching a streamer: the live video, the chat column, and the channel bar.*
 
 ## Download
 
