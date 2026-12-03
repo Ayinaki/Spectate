@@ -1,22 +1,30 @@
 # Spectate
 
+<p align="center">
+  <img src="assets/LOGO@2x.png" alt="Spectate" width="96">
+</p>
+
 [![CI](https://github.com/Ayinaki/Spectate/actions/workflows/ci.yml/badge.svg)](https://github.com/Ayinaki/Spectate/actions/workflows/ci.yml)
 
 A native Windows Twitch viewer in Rust and GPUI. One window for the stream, the chat, and the channels you follow. No browser.
 
 Spectate plays live channels through mpv, with hardware decode on by default, and reads chat over IRC with native Twitch and 7TV emotes. It also switches live and VOD quality without a restart, plays VODs, and opens a fresh full-quality session when an ad break takes over the current one.
 
+![Spectate's main window with the chat column open](docs/images/spectate-main.png)
+
+*The main window: the stream area, the chat column, and the channel bar.*
+
 ## Download
 
 Windows x86_64 builds are on the [releases page](https://github.com/Ayinaki/Spectate/releases/latest). Download `Spectate-Setup-<version>.exe` and run it. The installer is per user, needs no administrator prompt, installs under `%LOCALAPPDATA%\Programs\Spectate`, and includes mpv. The portable zip is still there if you would rather not install.
 
-Builds with the in-app updater check the latest release on launch and show an update button in the top bar. The installer is downloaded over HTTPS, checked against the release SHA-256, and run after playback stops. The 0.1.0 zip predates the updater, so it needs one manual installer run; later builds update in place.
+Release builds check the latest release on launch and show an update button in the top bar when a newer installer exists. The installer is downloaded over HTTPS, checked against the release SHA-256, and run after playback stops. The 0.1.0 zip predates the installer and updater, so it needs one manual installer run; later builds update in place.
 
 The build is unsigned, so Windows may show a SmartScreen warning.
 
 ## Status
 
-The v1 feature set is in and has run against live Twitch. Playback, metadata, quality switching, F11 and Esc, chat delivery, both 7TV sets, a mid-break switch to a clean 720p60 session, invalid-token handling, and the public profile query have all been checked live. VODs, seek previews, pairing login, followed channels, and settings are implemented.
+Current release: 0.1.1. The v1 feature set is in and has run against live Twitch. Playback, metadata, quality switching, F11 and Esc, chat delivery, both 7TV sets, a mid-break switch to a clean 720p60 session, invalid-token handling, and the public profile query have all been checked live. VODs, seek previews, pairing login, followed channels, and settings are implemented.
 
 Still open: completing the pairing login with a real Twitch account, a full player-bar pass, long-duration runs, monitor-to-monitor DPI movement, a busy animated-emote pass, and refresh recovery. `docs/PLAN.md` tracks the rest.
 
@@ -65,7 +73,7 @@ Settings and `spectate.log` live in `%APPDATA%\Spectate`. Debug builds use the s
 Install Inno Setup 6.3 or newer and 7-Zip, then build the installer and its checksum:
 
 ```
-VERSION=0.2.0 bash scripts/package-windows.sh
+VERSION=0.1.1 bash scripts/package-windows.sh
 ```
 
 The version must match `crates/app/Cargo.toml`, and the output lands in `dist/`. The Installer workflow runs the same script on Windows and uploads the files as an artifact without creating a release; the Release workflow attaches them to a tagged release.
