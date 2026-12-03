@@ -13,6 +13,8 @@ const APP_DIR: &str = "Spectate";
 const MIN_WINDOW_WIDTH: f32 = 640.0;
 const MIN_WINDOW_HEIGHT: f32 = 480.0;
 const MAX_WINDOW_SIZE: f32 = 16_384.0;
+/// The player exposes the normal 0..=100 range; mpv's 130 boost is not offered.
+pub const MAX_VOLUME: f32 = 100.0;
 
 fn default_volume() -> f32 {
     100.0
@@ -52,7 +54,7 @@ pub struct Settings {
 pub struct ChannelPrefs {
     /// Twitch rendition id last chosen on this channel.
     pub quality: Option<String>,
-    /// Last volume above zero, in mpv's 0..=130 range.
+    /// Last volume above zero, in the player's 0..=100 range.
     pub volume: Option<f32>,
 }
 
@@ -92,9 +94,9 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// mpv accepts 0..=130. A corrupt settings file must not silence playback.
+    /// The player accepts 0..=MAX_VOLUME. A corrupt settings file must not silence playback.
     pub fn sane_volume(&self) -> f32 {
-        if self.volume.is_finite() && (0.0..=130.0).contains(&self.volume) {
+        if self.volume.is_finite() && (0.0..=MAX_VOLUME).contains(&self.volume) {
             self.volume
         } else {
             default_volume()
@@ -299,7 +301,7 @@ mod tests {
         assert_eq!(settings.sane_volume(), 100.0);
 
         settings.volume = 130.0;
-        assert_eq!(settings.sane_volume(), 130.0);
+        assert_eq!(settings.sane_volume(), 100.0);
     }
 
     #[test]

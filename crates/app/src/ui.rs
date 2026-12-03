@@ -1,6 +1,8 @@
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::Cursor;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,15 +10,16 @@ use gpui::prelude::*;
 use gpui::{
     App, Application, Bounds, ClickEvent, ClipboardItem, Context, Div, FocusHandle, FontWeight,
     ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, PathBuilder, Pixels, Point, Render, RenderImage, SharedString,
-    StatefulInteractiveElement, Subscription, TitlebarOptions, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowDecorations, WindowHandle, WindowKind, WindowOptions,
-    canvas, div, img, point, px, rgb, size,
+    ObjectFit, Pixels, Point, Render, RenderImage, SharedString, Stateful,
+    StatefulInteractiveElement, Subscription, Svg, TitlebarOptions, UniformListScrollHandle,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations,
+    WindowHandle, WindowKind, WindowOptions, canvas, div, img, point, px, rgb, size, svg,
+    uniform_list,
 };
 use spectate_chat::{ChatConnection, ChatEvent, ChatMessage, EmoteSet, Fragment, SevenTv, resolve};
 use spectate_player::{BackendStats, Event, Mpv, MpvOptions, Url, VideoBackend};
 use spectate_proxy::{Proxy, ProxyConfig};
-use spectate_store::{Settings, VodHistoryEntry, WindowSize};
+use spectate_store::{MAX_VOLUME, Settings, VodHistoryEntry, WindowSize};
 use spectate_twitch::{
     AccessToken, ChannelProfile, Client, Credentials, DevicePoll, FollowedChannel, MasterPlaylist,
     MediaPlaylist, MutedSegment, Resolved, Storyboard, StoryboardTile, StreamMetadata,
@@ -24,6 +27,7 @@ use spectate_twitch::{
 };
 
 use crate::auth::StoredAuth;
+use crate::icons;
 use crate::image_cache::ImageCache;
 use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shell_layout};
 use crate::placement::{self, PlacementMode};
@@ -38,6 +42,8 @@ const TOKEN_MAX_LEN: usize = 200;
 const CLIENT_ID_MAX_LEN: usize = 64;
 const PLAYER_BAR_HEIGHT: f32 = 76.0;
 const PLAYER_BAR_PADDING: f32 = 12.0;
+const VOLUME_MAX: f32 = MAX_VOLUME;
+const VOLUME_TRACK_WIDTH: f32 = 68.0;
 /// Two 26px chip rows plus padding. Twitch lists at most a source plus eight
 /// transcodes, which fit two rows even at the narrowest window.
 const QUALITY_DRAWER_HEIGHT: f32 = 74.0;
@@ -57,7 +63,15 @@ const CONTROLS_ANIMATION: Duration = Duration::from_millis(240);
 const FILL_ANIMATION: Duration = Duration::from_millis(280);
 const QUALITY_ANIMATION: Duration = Duration::from_millis(180);
 const CHAT_ANIMATION: Duration = Duration::from_millis(200);
+const SIDEBAR_ANIMATION: Duration = Duration::from_millis(180);
 const FOLLOW_CARD_DELAY: Duration = Duration::from_millis(300);
+/// The hover card keeps one size so its window shadow always sits on the card,
+/// not around a title-dependent window. The title area holds up to two lines
+/// regardless of the title's length.
+const FOLLOW_CARD_WIDTH: f32 = 240.0;
+const FOLLOW_CARD_IMAGE_HEIGHT: f32 = FOLLOW_CARD_WIDTH * 9.0 / 16.0;
+const FOLLOW_CARD_BODY_HEIGHT: f32 = 78.0;
+const FOLLOW_CARD_HEIGHT: f32 = FOLLOW_CARD_IMAGE_HEIGHT + FOLLOW_CARD_BODY_HEIGHT;
 const VOD_HISTORY_LIMIT: usize = 50;
 
 // Warm graphite surfaces, a bone text ramp, and one saturated signal. Primary
@@ -82,46 +96,50 @@ const FOCUS: u32 = 0x7f786d;
 const SELECTION: u32 = 0x3d3a35;
 
 pub fn run(settings: Settings, settings_path: PathBuf) {
-    Application::new().run(move |cx: &mut App| {
-        let mode = placement::mode();
-        let placed = placement::initial_bounds(cx, mode, settings.window);
-        let (window_bounds, display_id) = match placed {
-            Some((bounds, display_id)) => (Some(WindowBounds::Windowed(bounds)), Some(display_id)),
-            None => (None, None),
-        };
+    Application::new()
+        .with_assets(icons::IconAssets)
+        .run(move |cx: &mut App| {
+            let mode = placement::mode();
+            let placed = placement::initial_bounds(cx, mode, settings.window);
+            let (window_bounds, display_id) = match placed {
+                Some((bounds, display_id)) => {
+                    (Some(WindowBounds::Windowed(bounds)), Some(display_id))
+                }
+                None => (None, None),
+            };
 
-        let options = WindowOptions {
-            window_bounds,
-            display_id,
-            // A development run opens on the secondary display without taking
-            // focus from whatever the user is doing.
-            focus: mode == PlacementMode::Saved,
-            window_min_size: Some(size(px(640.0), px(480.0))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Spectate".into()),
-                appears_transparent: true,
+            let options = WindowOptions {
+                window_bounds,
+                display_id,
+                // A development run opens on the secondary display without taking
+                // focus from whatever the user is doing.
+                focus: mode == PlacementMode::Saved,
+                window_min_size: Some(size(px(640.0), px(480.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Spectate".into()),
+                    appears_transparent: true,
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        };
+            };
 
-        let opened = cx.open_window(options, |window, cx| {
-            cx.new(|cx| SpectateApp::new(settings, settings_path, mode, window, cx))
-        });
+            let opened = cx.open_window(options, |window, cx| {
+                cx.new(|cx| SpectateApp::new(settings, settings_path, mode, window, cx))
+            });
 
-        match opened {
-            Ok(_) => {
-                tracing::info!(?mode, "window opened");
-                if mode == PlacementMode::Saved {
-                    cx.activate(true);
+            match opened {
+                Ok(_) => {
+                    tracing::info!(?mode, "window opened");
+                    if mode == PlacementMode::Saved {
+                        cx.activate(true);
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "could not open window");
+                    cx.quit();
                 }
             }
-            Err(err) => {
-                tracing::error!(error = %err, "could not open window");
-                cx.quit();
-            }
-        }
-    });
+        });
 }
 
 #[derive(Clone)]
@@ -246,6 +264,9 @@ struct SpectateApp {
     hwnd: Option<isize>,
     video_hwnd: Option<isize>,
     video_fitted: bool,
+    /// The last native video fit. Resizing the mpv child is expensive, so a
+    /// render that did not move the clip must not touch it again.
+    video_fit: Option<VideoFit>,
     video_ready: bool,
     video_visible: bool,
     loading: bool,
@@ -343,8 +364,15 @@ struct SpectateApp {
     followed_loading: bool,
     followed_error: Option<SharedString>,
     followed_generation: u64,
+    /// The scroll position of the followed list, kept across renders.
+    follow_scroll: UniformListScrollHandle,
+    /// The last followed-list offset, so a scroll closes the hover card.
+    follow_scroll_at: Option<Point<Pixels>>,
     sidebar_collapsed: bool,
     sidebar_forced_open: bool,
+    /// The running width transition, from its starting width to the current
+    /// target. `None` means the sidebar is already at its target.
+    sidebar_anim: Option<(Instant, f32)>,
     chat_forced_open: bool,
     channel_profile: Option<ChannelProfile>,
     follow_hover: Option<FollowHover>,
@@ -360,6 +388,19 @@ struct SpectateApp {
     update: UpdateState,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct VideoFit {
+    dpi: u32,
+    window_x: f32,
+    window_y: f32,
+    window_width: f32,
+    window_height: f32,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
 struct FollowHover {
     login: String,
     y: f32,
@@ -370,7 +411,6 @@ struct FollowHover {
 struct FollowCardView {
     channel: FollowedChannel,
     preview: Option<Arc<RenderImage>>,
-    width: f32,
 }
 
 struct ScrubHover {
@@ -449,7 +489,7 @@ impl Render for ScrubPreviewView {
 
 impl Render for FollowCardView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        follow_card(&self.channel, self.preview.clone(), self.width)
+        follow_card(&self.channel, self.preview.clone())
     }
 }
 
@@ -513,6 +553,7 @@ impl SpectateApp {
             hwnd,
             video_hwnd: None,
             video_fitted: false,
+            video_fit: None,
             video_ready: false,
             video_visible: false,
             loading: false,
@@ -589,8 +630,11 @@ impl SpectateApp {
             followed_loading: false,
             followed_error: None,
             followed_generation: 0,
+            follow_scroll: UniformListScrollHandle::new(),
+            follow_scroll_at: None,
             sidebar_collapsed,
             sidebar_forced_open: false,
+            sidebar_anim: None,
             chat_forced_open: false,
             channel_profile: None,
             follow_hover: None,
@@ -615,6 +659,7 @@ impl SpectateApp {
                 // The forced placement is a development aid, so its size must never
                 // become the saved release size.
                 this.window_bounds = window.bounds();
+                this.video_fit = None;
                 // A width change that crosses the chat breakpoint should not
                 // leave the old column painted in the new window for a frame.
                 // Button toggles still animate; a resize takes the new state.
@@ -667,6 +712,11 @@ impl SpectateApp {
             && let Some(hwnd) = app.hwnd
         {
             win32::anchor_window_bottom(hwnd);
+        }
+
+        #[cfg(debug_assertions)]
+        if let Some(hwnd) = app.hwnd {
+            win32::place_console_window(hwnd);
         }
 
         app.focus_handle.focus(window);
@@ -803,7 +853,7 @@ impl SpectateApp {
         shell_layout(width, height, self.auth.is_some())
     }
 
-    fn sidebar_width_for(&self, width: f32) -> f32 {
+    fn sidebar_target_width_for(&self, width: f32) -> f32 {
         if self.sidebar_forced_open {
             SIDEBAR_WIDTH
         } else if self.sidebar_collapsed {
@@ -816,6 +866,17 @@ impl SpectateApp {
             self.shell_layout(width, f32::from(self.window_bounds.size.height))
                 .sidebar_width
         }
+    }
+
+    /// The animated width, used by the shell, the video fit, and the card
+    /// anchor so they move together during a toggle.
+    fn sidebar_width_for(&self, width: f32) -> f32 {
+        let target = self.sidebar_target_width_for(width);
+        let Some((started, from)) = self.sidebar_anim else {
+            return target;
+        };
+        let t = (started.elapsed().as_secs_f32() / SIDEBAR_ANIMATION.as_secs_f32()).min(1.0);
+        from + (target - from) * ease_in_out(t)
     }
 
     fn sidebar_width(&self) -> f32 {
@@ -916,18 +977,32 @@ impl SpectateApp {
     }
 
     fn sidebar_is_rail(&self, width: f32) -> bool {
-        self.auth.is_some() && self.sidebar_width_for(width) <= SIDEBAR_COLLAPSED_WIDTH + 0.5
+        self.auth.is_some() && self.sidebar_target_width_for(width) <= SIDEBAR_COLLAPSED_WIDTH + 0.5
+    }
+
+    /// Keep the expanded layout while a collapse is running: the outer clip
+    /// shrinks it. Rebuilding the list at every intermediate width makes the
+    /// first transition hitch and the text wobble. The rail appears settled.
+    fn sidebar_layout_is_rail(&self, width: f32) -> bool {
+        should_lay_out_rail(self.sidebar_is_rail(width), self.sidebar_anim.is_some())
     }
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         let width = f32::from(self.window_bounds.size.width);
-        if self.sidebar_width_for(width) > SIDEBAR_COLLAPSED_WIDTH + 0.5 {
+        let from = self.sidebar_width();
+        if self.sidebar_target_width_for(width) > SIDEBAR_COLLAPSED_WIDTH + 0.5 {
             self.sidebar_forced_open = false;
             self.sidebar_collapsed = true;
         } else {
             self.sidebar_forced_open = true;
             self.sidebar_collapsed = false;
         }
+        let target = self.sidebar_target_width_for(width);
+        self.sidebar_anim = if (target - from).abs() > 0.5 {
+            Some((Instant::now(), from))
+        } else {
+            None
+        };
         self.follow_hover = None;
         self.close_follow_card(cx);
         self.settings.sidebar_collapsed = self.sidebar_collapsed;
@@ -2268,6 +2343,10 @@ impl SpectateApp {
 
     fn toggle_fill_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.fullscreen {
+            // GPUI restores the style saved on entering fullscreen, which
+            // brings the hint bits back; the window procedure clears them
+            // when that style change lands.
+            win32::request_obs_hint_clear();
             window.toggle_fullscreen();
             self.fullscreen = false;
         }
@@ -2298,8 +2377,21 @@ impl SpectateApp {
     fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.fill_window = false;
         let entering = !self.fullscreen;
-        window.toggle_fullscreen();
         self.fullscreen = entering;
+        if entering {
+            // GPUI applies the fullscreen style on a deferred task. Set the
+            // hint before that, so OBS's fullscreen detector never sees the
+            // window without it.
+            if let Some(hwnd) = self.hwnd {
+                win32::mark_obs_fullscreen(hwnd);
+            }
+        } else {
+            // GPUI restores the style saved on entering, which brings the
+            // hint bits back. The window procedure clears them when that
+            // style change lands.
+            win32::request_obs_hint_clear();
+        }
+        window.toggle_fullscreen();
         self.fill_anim = None;
         self.fill_amount = if entering { 1.0 } else { 0.0 };
         self.follow_hover = None;
@@ -2818,13 +2910,13 @@ impl SpectateApp {
                                     this.toggle_vods(cx);
                                 }
                             }))
+                            .flex()
+                            .items_center()
                             .px(px(6.0))
-                            .py(px(2.0))
+                            .py(px(4.0))
                             .rounded(px(3.0))
-                            .text_size(px(12.0))
-                            .text_color(rgb(MUTED))
-                            .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-                            .child("x"),
+                            .hover(|style| style.bg(rgb(RAISED)))
+                            .child(icon_svg(icons::CLOSE, MUTED, 12.0)),
                     ),
             )
             .child(list);
@@ -3032,6 +3124,10 @@ impl SpectateApp {
             return;
         }
 
+        // A row can be hovered immediately after a fast scroll. Remember the
+        // current offset so the next poll does not treat that scroll as
+        // movement away from the new hover.
+        self.follow_scroll_at = Some(self.follow_scroll.0.borrow().base_handle.offset());
         self.close_follow_card(cx);
         self.follow_hover = Some(FollowHover {
             login: login.to_string(),
@@ -3057,9 +3153,9 @@ impl SpectateApp {
     fn open_follow_card(&mut self, channel: &FollowedChannel, y: f32, cx: &mut Context<Self>) {
         self.close_follow_card(cx);
 
-        let width = 240.0;
-        let image_height = width * 9.0 / 16.0;
-        let card_height = image_height + 78.0;
+        let width = FOLLOW_CARD_WIDTH;
+        let image_height = FOLLOW_CARD_IMAGE_HEIGHT;
+        let card_height = FOLLOW_CARD_HEIGHT;
         let window_top = f32::from(self.window_bounds.origin.y);
         let floor = window_top + TOP_BAR_HEIGHT + 8.0;
         let ceiling =
@@ -3115,7 +3211,6 @@ impl SpectateApp {
             cx.new(|_| FollowCardView {
                 channel: card_channel,
                 preview,
-                width,
             })
         });
 
@@ -3362,41 +3457,6 @@ impl SpectateApp {
         Some((preview_key(&url), url))
     }
 
-    /// The inline card for the expanded sidebar. The collapsed rail uses a
-    /// popup window instead, because the mpv window sits above GPUI.
-    fn render_follow_card(&mut self) -> Option<Div> {
-        let hover = self.follow_hover.as_ref()?;
-        let window_width = f32::from(self.window_bounds.size.width);
-        if !hover.shown || self.sidebar_is_rail(window_width) {
-            return None;
-        }
-        let channel = self
-            .followed
-            .iter()
-            .find(|channel| channel.login == hover.login && channel.live)?;
-
-        let width = (self.sidebar_width_for(window_width) - 16.0).max(160.0);
-        let image_height = width * 9.0 / 16.0;
-        let card_height = image_height + 78.0;
-        let floor = TOP_BAR_HEIGHT + 8.0;
-        let ceiling = (f32::from(self.window_bounds.size.height) - card_height - 8.0).max(floor);
-        let top = (hover.y - image_height * 0.35).clamp(floor, ceiling);
-
-        let preview = channel
-            .thumbnail_url
-            .as_deref()
-            .map(|url| preview_key(&preview_url(url)))
-            .and_then(|key| self.images.get(&key).cloned());
-
-        Some(
-            div()
-                .absolute()
-                .left(px(8.0))
-                .top(px(top))
-                .child(follow_card(channel, preview, width)),
-        )
-    }
-
     fn quality_for(&self, channel: &str) -> Option<String> {
         self.settings
             .channel_prefs
@@ -3427,7 +3487,7 @@ impl SpectateApp {
         if !volume.is_finite() {
             return;
         }
-        let volume = volume.clamp(0.0, 130.0);
+        let volume = volume.clamp(0.0, MAX_VOLUME);
         self.muted = volume <= 0.0;
         if volume > 0.0 {
             self.last_volume = volume;
@@ -3790,6 +3850,7 @@ impl SpectateApp {
                     self.status_is_error = true;
                     self.mpv = None;
                     self.video_fitted = false;
+                    self.video_fit = None;
                     self.loading = false;
                     self.show_video(false);
                     cx.notify();
@@ -3807,6 +3868,7 @@ impl SpectateApp {
 
                 self.mpv = Some(mpv);
                 self.video_fitted = false;
+                self.video_fit = None;
                 self.fit_video();
             }
             Err(err) => {
@@ -3861,6 +3923,7 @@ impl SpectateApp {
         self.scrub_hwnd = None;
         self.images.remove_prefix("storyboard:");
         self.video_fitted = false;
+        self.video_fit = None;
         self.video_ready = false;
         self.loading = false;
         self.show_video(false);
@@ -3896,6 +3959,7 @@ impl SpectateApp {
         let video = win32::create_video_window(owner)?;
         tracing::info!(video, owner, "video window created");
         self.video_hwnd = Some(video);
+        self.video_fit = None;
         self.fit_video();
         Some(video)
     }
@@ -3925,6 +3989,21 @@ impl SpectateApp {
         let right = (self.right_panel_width_for(width) * visible).round();
         let bottom = self.bottom_margin(fill);
 
+        let fit = VideoFit {
+            dpi: win32::window_dpi(owner),
+            window_x: f32::from(self.window_bounds.origin.x),
+            window_y: f32::from(self.window_bounds.origin.y),
+            window_width: width,
+            window_height: f32::from(self.window_bounds.size.height),
+            left,
+            top,
+            right,
+            bottom,
+        };
+        if self.video_fit == Some(fit) {
+            return;
+        }
+
         if let Some(rect) = win32::fit_video_window(owner, video, left, top, right, bottom) {
             if !self.video_fitted {
                 tracing::info!(
@@ -3938,6 +4017,7 @@ impl SpectateApp {
                 );
             }
             self.video_fitted = true;
+            self.video_fit = Some(fit);
         }
     }
 
@@ -3962,6 +4042,15 @@ impl SpectateApp {
             }
         }
 
+        let follow_offset = self.follow_scroll.0.borrow().base_handle.offset();
+        if self.follow_scroll_at != Some(follow_offset) {
+            self.follow_scroll_at = Some(follow_offset);
+            if self.follow_hover.take().is_some() {
+                self.close_follow_card(cx);
+                notify = true;
+            }
+        }
+
         let promote = self
             .follow_hover
             .as_ref()
@@ -3975,12 +4064,11 @@ impl SpectateApp {
                 if let Some((key, url)) = self.hovered_preview() {
                     self.ensure_image(key, url, cx);
                 }
-                if self.sidebar_is_rail(f32::from(self.window_bounds.size.width))
-                    && let Some(channel) = self
-                        .followed
-                        .iter()
-                        .find(|channel| channel.login == login && channel.live)
-                        .cloned()
+                if let Some(channel) = self
+                    .followed
+                    .iter()
+                    .find(|channel| channel.login == login && channel.live)
+                    .cloned()
                 {
                     self.open_follow_card(&channel, y, cx);
                 }
@@ -4793,7 +4881,7 @@ impl SpectateApp {
     }
 
     fn set_volume(&mut self, target: f32, cx: &mut Context<Self>) {
-        let target = target.clamp(0.0, 130.0);
+        let target = target.clamp(0.0, MAX_VOLUME);
         if target > 0.0 {
             self.last_volume = target;
             self.settings.volume = target;
@@ -4816,11 +4904,6 @@ impl SpectateApp {
 
         self.persist_settings("volume");
         cx.notify();
-    }
-
-    fn adjust_volume(&mut self, delta: f32, cx: &mut Context<Self>) {
-        let base = if self.muted { 0.0 } else { self.last_volume };
-        self.set_volume(base + delta, cx);
     }
 
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {
@@ -5059,19 +5142,27 @@ impl SpectateApp {
             .w_full()
             .overflow_hidden()
             .child(
-                player_button(if paused { "Play" } else { "Pause" })
+                player_icon_button(if paused { icons::PLAY } else { icons::PAUSE })
                     .id("toggle-pause")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pause(cx))),
             );
 
         if is_vod {
             buttons = buttons
-                .child(player_button("-10").id("seek-back").on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(-10.0, cx)),
-                ))
-                .child(player_button("+10").id("seek-forward").on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(10.0, cx)),
-                ));
+                .child(
+                    player_icon_label_button(icons::REWIND, "-10")
+                        .id("seek-back")
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(-10.0, cx)),
+                        ),
+                )
+                .child(
+                    player_icon_label_button(icons::FORWARD, "+10")
+                        .id("seek-forward")
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(10.0, cx)),
+                        ),
+                );
             if !compact {
                 buttons = buttons.child(
                     player_button("Skip muted")
@@ -5091,29 +5182,23 @@ impl SpectateApp {
             }
         }
 
-        buttons =
-            buttons
-                .child(player_button("-").id("volume-down").on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.adjust_volume(-5.0, cx)),
-                ))
-                .child(
-                    div()
-                        .w(px(32.0))
-                        .flex_none()
-                        .text_size(px(10.0))
-                        .text_color(rgb(MUTED))
-                        .text_center()
-                        .child(SharedString::from(format!("{shown_volume:.0}%"))),
-                )
-                .child(player_button("+").id("volume-up").on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.adjust_volume(5.0, cx)),
-                ))
-                .child(
-                    player_button(if muted { "Unmute" } else { "Mute" })
-                        .id("toggle-mute")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_mute(cx))),
-                )
-                .child(div().flex_1());
+        buttons = buttons
+            .child(
+                player_icon_button(volume_icon(shown_volume, muted))
+                    .id("toggle-mute")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_mute(cx))),
+            )
+            .child(volume_slider(shown_volume, cx))
+            .child(
+                div()
+                    .w(px(34.0))
+                    .flex_none()
+                    .text_size(px(10.0))
+                    .text_color(rgb(MUTED))
+                    .text_center()
+                    .child(SharedString::from(format!("{shown_volume:.0}%"))),
+            )
+            .child(div().flex_1());
         if let Some(resolution) = resolution {
             buttons = buttons.child(
                 div()
@@ -5123,47 +5208,66 @@ impl SpectateApp {
                     .child(resolution),
             );
         }
-        buttons = buttons
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(10.0))
-                    .text_color(if is_vod { rgb(MUTED) } else { rgb(SIGNAL) })
-                    .child(SharedString::from(if is_vod && compact {
-                        format_duration(position as u64)
-                    } else if is_vod {
-                        format!(
-                            "{} / {}",
-                            format_duration(position as u64),
-                            format_duration(duration.round() as u64)
-                        )
-                    } else {
-                        "LIVE".to_string()
-                    })),
-            )
-            .child(
-                player_button(if self.fullscreen {
-                    "Exit"
-                } else if compact {
-                    "Full"
-                } else {
-                    "Fullscreen"
-                })
-                .id("fullscreen")
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.toggle_fullscreen(window, cx)
-                })),
-            )
-            .child(player_button("Stop").id("stop").on_click(
-                cx.listener(|this, _: &ClickEvent, window, cx| this.stop_stream(window, cx)),
-            ));
+        buttons =
+            buttons
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.0))
+                        .text_color(if is_vod { rgb(MUTED) } else { rgb(SIGNAL) })
+                        .child(SharedString::from(if is_vod && compact {
+                            format_duration(position as u64)
+                        } else if is_vod {
+                            format!(
+                                "{} / {}",
+                                format_duration(position as u64),
+                                format_duration(duration.round() as u64)
+                            )
+                        } else {
+                            "LIVE".to_string()
+                        })),
+                )
+                .child(
+                    player_icon_label_button(
+                        if self.fullscreen {
+                            icons::COLLAPSE
+                        } else {
+                            icons::EXPAND
+                        },
+                        if self.fullscreen {
+                            "Exit"
+                        } else if compact {
+                            "Full"
+                        } else {
+                            "Fullscreen"
+                        },
+                    )
+                    .id("fullscreen")
+                    .on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| this.toggle_fullscreen(window, cx),
+                    )),
+                )
+                .child(
+                    player_icon_label_button(icons::STOP, "Stop")
+                        .id("stop")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.stop_stream(window, cx)
+                        })),
+                );
         if !compact {
             buttons = buttons.child(
-                player_button(if self.fill_window {
-                    "Exit fill"
-                } else {
-                    "Fill"
-                })
+                player_icon_label_button(
+                    if self.fill_window {
+                        icons::COLLAPSE
+                    } else {
+                        icons::FILL
+                    },
+                    if self.fill_window {
+                        "Exit fill"
+                    } else {
+                        "Fill"
+                    },
+                )
                 .id("fill-window")
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.toggle_fill_window(window, cx)
@@ -5244,6 +5348,14 @@ impl Render for SpectateApp {
             if t >= 1.0 {
                 self.chat_amount = to;
                 self.chat_anim = None;
+            } else {
+                window.request_animation_frame();
+            }
+        }
+        if let Some((started, _)) = self.sidebar_anim {
+            let t = (started.elapsed().as_secs_f32() / SIDEBAR_ANIMATION.as_secs_f32()).min(1.0);
+            if t >= 1.0 {
+                self.sidebar_anim = None;
             } else {
                 window.request_animation_frame();
             }
@@ -5532,6 +5644,7 @@ impl Render for SpectateApp {
             .text_color(rgb(MUTED))
             .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
             .child("History");
+        let window_maximized = self.hwnd.is_some_and(win32::is_window_maximized);
         let window_controls = if self.hwnd.is_some() {
             div()
                 .flex_none()
@@ -5551,16 +5664,23 @@ impl Render for SpectateApp {
                         })),
                 )
                 .child(
-                    window_control(CaptionIcon::Maximize, false)
-                        .id("window-maximize")
-                        .window_control_area(WindowControlArea::Max)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            if let Some(hwnd) = this.hwnd {
-                                win32::toggle_maximize(hwnd);
-                            }
-                            cx.stop_propagation();
-                            cx.notify();
-                        })),
+                    window_control(
+                        if window_maximized {
+                            CaptionIcon::Restore
+                        } else {
+                            CaptionIcon::Maximize
+                        },
+                        false,
+                    )
+                    .id("window-maximize")
+                    .window_control_area(WindowControlArea::Max)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if let Some(hwnd) = this.hwnd {
+                            win32::toggle_maximize(hwnd);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
                 )
                 .child(
                     window_control(CaptionIcon::Close, true)
@@ -5739,7 +5859,7 @@ impl Render for SpectateApp {
             .overflow_hidden()
             .child(top_bar_content);
 
-        let collapsed = self.sidebar_is_rail(window_width);
+        let collapsed = self.sidebar_layout_is_rail(window_width);
         let mut sidebar_list = if collapsed {
             div()
                 .flex()
@@ -5751,6 +5871,7 @@ impl Render for SpectateApp {
         } else {
             div().flex().flex_col().gap(px(1.0)).px(px(6.0))
         };
+        let mut followed_rows = None;
         if self.auth.is_some() {
             if self.followed.is_empty() {
                 if !collapsed {
@@ -5768,149 +5889,28 @@ impl Render for SpectateApp {
                     );
                 }
             } else {
-                for channel in &self.followed {
-                    let active = self.playing_channel.as_deref() == Some(channel.login.as_str());
-                    let image = self.images.get(&avatar_key(&channel.avatar_url)).cloned();
-                    let detail = if channel.live {
-                        channel.game.clone().unwrap_or_else(|| "Live".to_string())
-                    } else {
-                        "Offline".to_string()
-                    };
-                    let login = channel.login.clone();
-                    let live = channel.live;
-                    if collapsed {
-                        let hover_login = channel.login.clone();
-                        let move_login = hover_login.clone();
-                        let mut button = div()
-                            .id(SharedString::from(format!("followed-{}", channel.id)))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                if live {
-                                    this.play_followed(login.clone(), cx);
-                                } else {
-                                    this.open_vods_for(login.clone(), cx);
-                                }
-                            }))
-                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                if !*hovered {
-                                    this.clear_follow_hover(&hover_login, cx);
-                                }
-                            }))
-                            .on_mouse_move(cx.listener(
-                                move |this, event: &MouseMoveEvent, _, cx| {
-                                    this.hover_follow(&move_login, f32::from(event.position.y), cx);
-                                },
-                            ))
-                            .relative()
-                            .p(px(3.0))
-                            .rounded(px(8.0))
-                            .bg(if active { rgb(RAISED) } else { rgb(PANEL) })
-                            .hover(|style| style.bg(rgb(HOVER)))
-                            .child(
-                                round_avatar(image, initial(&channel.name), 36.0)
-                                    .opacity(if live { 1.0 } else { 0.4 }),
-                            );
-                        if channel.live {
-                            button = button.child(
-                                div()
-                                    .absolute()
-                                    .bottom(px(2.0))
-                                    .right(px(2.0))
-                                    .w(px(9.0))
-                                    .h(px(9.0))
-                                    .rounded(px(4.5))
-                                    .bg(rgb(SIGNAL))
-                                    .border_2()
-                                    .border_color(rgb(PANEL)),
-                            );
-                        }
-                        sidebar_list = sidebar_list.child(button);
-                        continue;
-                    }
-                    let hover_login = channel.login.clone();
-                    let move_login = hover_login.clone();
-                    let row = div()
-                        .id(SharedString::from(format!("followed-{}", channel.id)))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            if live {
-                                this.play_followed(login.clone(), cx);
-                            } else {
-                                this.open_vods_for(login.clone(), cx);
-                            }
-                        }))
-                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                            if !*hovered {
-                                this.clear_follow_hover(&hover_login, cx);
-                            }
-                        }))
-                        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                            this.hover_follow(&move_login, f32::from(event.position.y), cx);
-                        }))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .px(px(8.0))
-                        .py(px(5.0))
-                        .rounded(px(4.0))
-                        .bg(if active { rgb(RAISED) } else { rgb(PANEL) })
-                        .hover(|style| style.bg(rgb(HOVER)))
-                        .child(
-                            round_avatar(image, initial(&channel.name), 30.0).opacity(if live {
-                                1.0
-                            } else {
-                                0.4
-                            }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.0))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(rgb(if live { TEXT } else { DIM }))
-                                        .font_weight(if live {
-                                            FontWeight::BOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .truncate()
-                                        .child(SharedString::from(channel.name.clone())),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(rgb(MUTED))
-                                        .truncate()
-                                        .child(SharedString::from(detail)),
-                                ),
-                        )
-                        .child(if live {
-                            div()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(rgb(MUTED))
-                                        .child(SharedString::from(format_viewers(channel.viewers))),
-                                )
-                                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(rgb(SIGNAL)))
-                        } else {
-                            div()
-                                .text_size(px(9.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(DIM))
-                                .child("VODs")
-                        });
-                    sidebar_list = sidebar_list.child(row);
-                }
+                let rows = uniform_list(
+                    "followed-list",
+                    self.followed.len(),
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .map(|index| {
+                                let channel = &this.followed[index];
+                                let active =
+                                    this.playing_channel.as_deref() == Some(channel.login.as_str());
+                                let image =
+                                    this.images.get(&avatar_key(&channel.avatar_url)).cloned();
+                                follow_row(channel, active, image, collapsed, cx)
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(self.follow_scroll.clone())
+                .flex_1()
+                .min_h(px(0.0))
+                .px(px(if collapsed { 4.0 } else { 6.0 }));
+                followed_rows = Some(rows);
             }
-
             if !collapsed && let Some(error) = self.followed_error.as_ref() {
                 sidebar_list = sidebar_list.child(
                     div()
@@ -6015,6 +6015,23 @@ impl Render for SpectateApp {
             );
         }
 
+        let sidebar_body = if let Some(rows) = followed_rows {
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(rows)
+                .child(sidebar_list)
+        } else {
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .child(sidebar_list)
+        };
+
         let sidebar_footer = if let Some(auth) = self.auth.as_ref() {
             let image = self.images.get(&avatar_key(&auth.avatar_url)).cloned();
             if collapsed {
@@ -6111,7 +6128,11 @@ impl Render for SpectateApp {
             .font_weight(FontWeight::BOLD)
             .text_color(rgb(MUTED))
             .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-            .child(if collapsed { ">" } else { "<" });
+            .child(if collapsed {
+                icon_svg(icons::SIDEBAR_EXPAND, MUTED, 15.0)
+            } else {
+                icon_svg(icons::SIDEBAR_COLLAPSE, MUTED, 15.0)
+            });
 
         let sidebar_header = if collapsed {
             div()
@@ -6147,8 +6168,13 @@ impl Render for SpectateApp {
             header
         };
 
+        let sidebar_content_width = if collapsed {
+            SIDEBAR_COLLAPSED_WIDTH
+        } else {
+            SIDEBAR_WIDTH
+        };
         let sidebar_content = div()
-            .w(px(sidebar_width))
+            .w(px(sidebar_content_width))
             .h_full()
             .flex()
             .flex_col()
@@ -6156,13 +6182,7 @@ impl Render for SpectateApp {
             .border_1()
             .border_color(rgb(BORDER))
             .child(sidebar_header)
-            .child(
-                sidebar_list
-                    .id("followed-list")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll(),
-            )
+            .child(sidebar_body)
             .child(sidebar_footer);
 
         let sidebar = div()
@@ -7686,11 +7706,6 @@ impl Render for SpectateApp {
 
         root = root.child(top_bar);
         root = root.child(content);
-        if !self.video_fills_window()
-            && let Some(card) = self.render_follow_card()
-        {
-            root = root.child(card);
-        }
         if let Some(modal) = login_modal {
             root = root.child(modal);
         }
@@ -7834,9 +7849,36 @@ fn muted_at(segments: &[MutedSegment], position: f64) -> bool {
 enum CaptionIcon {
     Minimize,
     Maximize,
+    Restore,
     Close,
 }
 
+impl CaptionIcon {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Minimize => icons::CAPTION_MINIMIZE,
+            Self::Maximize => icons::CAPTION_MAXIMIZE,
+            Self::Restore => icons::CAPTION_RESTORE,
+            Self::Close => icons::CAPTION_CLOSE,
+        }
+    }
+}
+
+/// A 1x SVG tinted by GPUI. The SVG assets keep their strokes in currentColor
+/// so the same file works for every control state.
+fn icon_svg(path: &'static str, color: u32, size: f32) -> Svg {
+    svg()
+        .path(path)
+        .flex_none()
+        .w(px(size))
+        .h(px(size))
+        .text_color(rgb(color))
+}
+
+/// A 46x32 caption button like the Windows one. Its glyph paints in the 14px
+/// `CAPTION_SIZE` box instead of the shared 24px view box the other icons use:
+/// in that box the square shrank to a rounded 10.5px outline and the X to a
+/// 6.1px hairline.
 fn window_control(icon: CaptionIcon, danger: bool) -> Div {
     div()
         .flex_none()
@@ -7847,51 +7889,7 @@ fn window_control(icon: CaptionIcon, danger: bool) -> Div {
         .justify_center()
         .rounded(px(4.0))
         .hover(move |style| style.bg(rgb(if danger { SIGNAL } else { RAISED })))
-        .child(caption_icon(icon))
-}
-
-/// Caption glyphs drawn as lines: the font characters for minimize, maximize,
-/// and close sit off centre and change shape between fonts.
-fn caption_icon(icon: CaptionIcon) -> impl IntoElement {
-    canvas(
-        |bounds, _, _| bounds,
-        move |bounds, _, window, _| {
-            if let Ok(path) = caption_path(icon, bounds.origin).build() {
-                window.paint_path(path, rgb(TEXT));
-            }
-        },
-    )
-    .w(px(12.0))
-    .h(px(12.0))
-}
-
-fn caption_path(icon: CaptionIcon, origin: Point<Pixels>) -> PathBuilder {
-    let at = |x: f32, y: f32| point(origin.x + px(x), origin.y + px(y));
-    match icon {
-        CaptionIcon::Minimize => {
-            let mut path = PathBuilder::stroke(px(1.0));
-            path.move_to(at(1.0, 6.5));
-            path.line_to(at(11.0, 6.5));
-            path
-        }
-        CaptionIcon::Maximize => {
-            let mut path = PathBuilder::stroke(px(1.0));
-            path.move_to(at(2.5, 2.5));
-            path.line_to(at(9.5, 2.5));
-            path.line_to(at(9.5, 9.5));
-            path.line_to(at(2.5, 9.5));
-            path.close();
-            path
-        }
-        CaptionIcon::Close => {
-            let mut path = PathBuilder::stroke(px(1.2));
-            path.move_to(at(2.5, 2.5));
-            path.line_to(at(9.5, 9.5));
-            path.move_to(at(9.5, 2.5));
-            path.line_to(at(2.5, 9.5));
-            path
-        }
-    }
+        .child(icon_svg(icon.path(), TEXT, icons::CAPTION_SIZE))
 }
 
 /// The mark and the name decode to twice the height the top bar draws them
@@ -7958,20 +7956,142 @@ fn bar_button(label: impl Into<SharedString>, active: bool) -> Div {
         .child(label.into())
 }
 
-fn player_button(label: impl Into<SharedString>) -> Div {
+fn player_control() -> Div {
     div()
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
         .h(px(30.0))
-        .px(px(6.0))
         .rounded(px(4.0))
         .bg(rgb(RAISED))
         .text_size(px(11.0))
         .text_color(rgb(TEXT))
         .hover(|style| style.bg(rgb(HOVER)))
-        .child(label.into())
+}
+
+fn player_button(label: impl Into<SharedString>) -> Div {
+    player_control().px(px(6.0)).child(label.into())
+}
+
+fn player_icon_button(path: &'static str) -> Div {
+    player_control()
+        .w(px(28.0))
+        .child(icon_svg(path, TEXT, 15.0))
+}
+
+fn player_icon_label_button(path: &'static str, label: &'static str) -> Div {
+    player_control()
+        .gap(px(4.0))
+        .px(px(6.0))
+        .child(icon_svg(path, TEXT, 14.0))
+        .child(label)
+}
+
+fn volume_slider(shown_volume: f32, cx: &mut Context<SpectateApp>) -> Stateful<Div> {
+    let volume_fraction = volume_slider_fraction(shown_volume);
+    let volume_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+    let volume_down = volume_bounds.clone();
+    let volume_move = volume_bounds.clone();
+    let volume_measure = volume_bounds;
+
+    div()
+        .id("volume-slider")
+        .relative()
+        .flex_none()
+        .w(px(VOLUME_TRACK_WIDTH))
+        .h(px(18.0))
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                if let Some(bounds) = volume_down.get() {
+                    this.set_volume(
+                        volume_at(
+                            f32::from(event.position.x),
+                            f32::from(bounds.origin.x),
+                            f32::from(bounds.size.width),
+                        ),
+                        cx,
+                    );
+                }
+            }),
+        )
+        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+            if event.dragging()
+                && let Some(bounds) = volume_move.get()
+            {
+                this.set_volume(
+                    volume_at(
+                        f32::from(event.position.x),
+                        f32::from(bounds.origin.x),
+                        f32::from(bounds.size.width),
+                    ),
+                    cx,
+                );
+            }
+        }))
+        .child(
+            div()
+                .absolute()
+                .left(px(0.0))
+                .right(px(0.0))
+                .top(px(7.0))
+                .h(px(4.0))
+                .rounded(px(2.0))
+                .bg(rgb(TRACK)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(0.0))
+                .top(px(7.0))
+                .h(px(4.0))
+                .w(px(VOLUME_TRACK_WIDTH * volume_fraction))
+                .rounded(px(2.0))
+                .bg(rgb(TEXT)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px((VOLUME_TRACK_WIDTH * volume_fraction - 5.0).max(0.0)))
+                .top(px(4.0))
+                .w(px(10.0))
+                .h(px(10.0))
+                .rounded(px(5.0))
+                .bg(rgb(TEXT)),
+        )
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    volume_measure.set(Some(bounds));
+                    bounds
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+}
+
+fn volume_icon(volume: f32, muted: bool) -> &'static str {
+    if muted || volume <= 0.0 {
+        icons::SOUND_OFF
+    } else if volume <= 35.0 {
+        icons::SOUND_MIN
+    } else if volume <= 75.0 {
+        icons::SOUND_LOW
+    } else {
+        icons::SOUND_HIGH
+    }
+}
+
+fn volume_slider_fraction(volume: f32) -> f32 {
+    (volume.clamp(0.0, VOLUME_MAX) / VOLUME_MAX).clamp(0.0, 1.0)
+}
+
+fn volume_at(pointer_x: f32, track_left: f32, track_width: f32) -> f32 {
+    (seek_fraction(pointer_x, track_left, track_width) * VOLUME_MAX).round()
 }
 
 fn settings_save_due(dirty: bool, saving: bool, idle: Duration, delay: Duration) -> bool {
@@ -8041,8 +8161,160 @@ fn drag_selection(origin: usize, hovered: usize, count: usize) -> (usize, usize)
     }
 }
 
-fn follow_card(channel: &FollowedChannel, preview: Option<Arc<RenderImage>>, width: f32) -> Div {
-    let image_height = width * 9.0 / 16.0;
+/// The panel layout is the rail only after a collapse has finished. While the
+/// width transition is running, the expanded layout stays put inside the clip.
+fn should_lay_out_rail(target_is_rail: bool, animating: bool) -> bool {
+    target_is_rail && !animating
+}
+
+/// One row of the followed list. The uniform list renders only the visible rows,
+/// so a long follow list no longer lays out every row on each frame.
+fn follow_row(
+    channel: &FollowedChannel,
+    active: bool,
+    image: Option<Arc<RenderImage>>,
+    collapsed: bool,
+    cx: &mut Context<SpectateApp>,
+) -> Stateful<Div> {
+    let detail = if channel.live {
+        channel.game.clone().unwrap_or_else(|| "Live".to_string())
+    } else {
+        "Offline".to_string()
+    };
+    let login = channel.login.clone();
+    let live = channel.live;
+    if collapsed {
+        let mut avatar = div().relative().child(
+            round_avatar(image, initial(&channel.name), 36.0).opacity(if live { 1.0 } else { 0.4 }),
+        );
+        if channel.live {
+            avatar = avatar.child(
+                div()
+                    .absolute()
+                    .bottom(px(-2.0))
+                    .right(px(-2.0))
+                    .w(px(9.0))
+                    .h(px(9.0))
+                    .rounded(px(4.5))
+                    .bg(rgb(SIGNAL))
+                    .border_2()
+                    .border_color(rgb(PANEL)),
+            );
+        }
+
+        let hover_login = channel.login.clone();
+        let move_login = hover_login.clone();
+        let button = div()
+            .id(SharedString::from(format!("followed-{}", channel.id)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if live {
+                    this.play_followed(login.clone(), cx);
+                } else {
+                    this.open_vods_for(login.clone(), cx);
+                }
+            }))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if !*hovered {
+                    this.clear_follow_hover(&hover_login, cx);
+                }
+            }))
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                this.hover_follow(&move_login, f32::from(event.position.y), cx);
+            }))
+            .relative()
+            .w_full()
+            .flex()
+            .justify_center()
+            .p(px(3.0))
+            .rounded(px(8.0))
+            .bg(if active { rgb(RAISED) } else { rgb(PANEL) })
+            .hover(|style| style.bg(rgb(HOVER)))
+            .child(avatar);
+        return button;
+    }
+
+    let hover_login = channel.login.clone();
+    let move_login = hover_login.clone();
+    div()
+        .id(SharedString::from(format!("followed-{}", channel.id)))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            if live {
+                this.play_followed(login.clone(), cx);
+            } else {
+                this.open_vods_for(login.clone(), cx);
+            }
+        }))
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            if !*hovered {
+                this.clear_follow_hover(&hover_login, cx);
+            }
+        }))
+        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+            this.hover_follow(&move_login, f32::from(event.position.y), cx);
+        }))
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(8.0))
+        .py(px(5.0))
+        .rounded(px(4.0))
+        .bg(if active { rgb(RAISED) } else { rgb(PANEL) })
+        .hover(|style| style.bg(rgb(HOVER)))
+        .child(
+            round_avatar(image, initial(&channel.name), 30.0).opacity(if live { 1.0 } else { 0.4 }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(if live { TEXT } else { DIM }))
+                        .font_weight(if live {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .truncate()
+                        .child(SharedString::from(channel.name.clone())),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(MUTED))
+                        .truncate()
+                        .child(SharedString::from(detail)),
+                ),
+        )
+        .child(if live {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(MUTED))
+                        .child(SharedString::from(format_viewers(channel.viewers))),
+                )
+                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(rgb(SIGNAL)))
+        } else {
+            div()
+                .text_size(px(9.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(DIM))
+                .child("VODs")
+        })
+}
+
+fn follow_card(channel: &FollowedChannel, preview: Option<Arc<RenderImage>>) -> Div {
+    let image_height = FOLLOW_CARD_IMAGE_HEIGHT;
 
     let mut image_area = div()
         .relative()
@@ -8086,7 +8358,10 @@ fn follow_card(channel: &FollowedChannel, preview: Option<Arc<RenderImage>>, wid
         .unwrap_or_else(|| "No category".to_string());
 
     div()
-        .w(px(width))
+        .w(px(FOLLOW_CARD_WIDTH))
+        .h(px(FOLLOW_CARD_HEIGHT))
+        .flex()
+        .flex_col()
         .rounded(px(6.0))
         .border_1()
         .border_color(rgb(BORDER))
@@ -8095,6 +8370,7 @@ fn follow_card(channel: &FollowedChannel, preview: Option<Arc<RenderImage>>, wid
         .child(image_area)
         .child(
             div()
+                .h(px(FOLLOW_CARD_BODY_HEIGHT))
                 .p(px(8.0))
                 .flex()
                 .flex_col()
@@ -8592,15 +8868,14 @@ mod tests {
     }
 
     #[test]
-    fn caption_icon_paths_tessellate() {
-        for icon in [
-            super::CaptionIcon::Minimize,
-            super::CaptionIcon::Maximize,
-            super::CaptionIcon::Close,
-        ] {
-            let path = super::caption_path(icon, gpui::point(gpui::px(0.0), gpui::px(0.0)));
-            assert!(path.build().is_ok());
-        }
+    fn volume_slider_clamps_and_rounds() {
+        assert_eq!(super::volume_at(0.0, 10.0, 100.0), 0.0);
+        assert_eq!(super::volume_at(60.0, 10.0, 100.0), 50.0);
+        assert_eq!(super::volume_at(75.0, 10.0, 100.0), 65.0);
+        assert_eq!(super::volume_at(120.0, 10.0, 100.0), 100.0);
+        assert_eq!(super::volume_slider_fraction(65.0), 0.65);
+        assert_eq!(super::volume_slider_fraction(100.0), 1.0);
+        assert_eq!(super::volume_slider_fraction(130.0), 1.0);
     }
 
     #[test]
@@ -8699,6 +8974,24 @@ mod tests {
         assert_eq!(super::channel_validation_message("good_name"), None);
         assert!(super::channel_validation_message("bad name").is_some());
         assert!(super::channel_validation_message(&"a".repeat(26)).is_some());
+    }
+
+    #[test]
+    fn a_collapsing_sidebar_keeps_the_expanded_layout_until_settled() {
+        assert!(!super::should_lay_out_rail(true, true));
+        assert!(super::should_lay_out_rail(true, false));
+        assert!(!super::should_lay_out_rail(false, true));
+        assert!(!super::should_lay_out_rail(false, false));
+    }
+
+    #[test]
+    fn the_follow_card_has_one_fixed_geometry() {
+        assert_eq!(super::FOLLOW_CARD_WIDTH, 240.0);
+        assert_eq!(super::FOLLOW_CARD_HEIGHT, 213.0);
+        assert_eq!(
+            super::FOLLOW_CARD_HEIGHT,
+            super::FOLLOW_CARD_IMAGE_HEIGHT + super::FOLLOW_CARD_BODY_HEIGHT
+        );
     }
 
     #[test]

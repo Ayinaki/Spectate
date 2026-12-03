@@ -47,10 +47,20 @@ Still open: completing the pairing login with a real Twitch account, a full play
 - 2K (1440p) renditions when the streamer offers them and the viewer is signed in with a Twitch web session token. Twitch withholds 2K from anonymous players; a pairing-only login falls back to the lower listing.
 - Read-only IRC chat with badges, native emotes, and 7TV channel and global sets, with a chat sidebar that slides in and out.
 - Followed channels and an account row after a Twitch pairing-code login. Tokens are sealed with Windows DPAPI.
-- VODs: watch history, channel archives, seek previews, muted ranges in red, and skip-muted.
-- Borderless fullscreen on F11, and a windowed fill mode on F12.
+- VODs: watch history, channel archives, and seek previews.
+- Borderless fullscreen and a windowed fill mode.
 - Ad breaks: Spectate opens a fresh full-quality session when the current one is in a break. If every full-quality session is in the break, it falls back to a labelled 360p preview and keeps retrying.
 - Settings survive restarts: sidebar state, per-channel quality and volume, and VOD positions.
+
+## Controls
+
+The channel field takes a login; pasting a Twitch URL or a `#` channel pulls out the login, and Ctrl+A, Ctrl+C, Ctrl+X, and Ctrl+V work inside it. Enter watches the channel.
+
+F11 toggles borderless fullscreen and F12 the windowed fill; Esc leaves either, closes the quality or stats panel, or resets the channel field.
+
+The player bar has play or pause, mute, a 0 to 100 volume slider, fullscreen, and stop, with fill at wide widths. A VOD adds 10 second jumps and a Skip muted toggle at wide widths, and its seek bar drags its thumb, opens the preview tile on hover, and paints Twitch's muted ranges red.
+
+The channel bar carries the quality picker once a channel resolves, the VODs button for the channel's archive list, and the chat toggle, which hides while the VODs list is open or a VOD plays. The top bar's History button opens the last 50 VODs that started.
 
 ## Why this exists
 
@@ -78,7 +88,9 @@ cargo run -p spectate-app
 
 `scripts/fetch-mpv.sh` downloads the pinned mpv build into `tools/mpv`. Set `SEVEN_ZIP` if 7-Zip is not on `PATH`, or point `SPECTATE_MPV` at another `mpv.exe`. `scripts/run.sh` builds and opens the dev window on the bottom half of the secondary display.
 
-Settings and `spectate.log` live in `%APPDATA%\Spectate`. Debug builds use the secondary-display placement; set `SPECTATE_WINDOW_PLACEMENT=saved` for a normal window, or `secondary-bottom` in a release build. `SPECTATE_AUTOPLAY=1` starts the saved channel on launch. Debug builds can point the updater at a test feed with `SPECTATE_UPDATE_FEED=http://127.0.0.1:8000/latest.json`.
+Settings and `spectate.log` live in `%APPDATA%\Spectate`, and `RUST_LOG=spectate=debug` sets the log filter for a source run. Debug builds use the secondary-display placement and move the console to the app display's top; set `SPECTATE_WINDOW_PLACEMENT=saved` for a normal window, or `secondary-bottom` in a release build. `SPECTATE_AUTOPLAY=1` starts the saved channel on launch. Debug builds can point the updater at a test feed with `SPECTATE_UPDATE_FEED=http://127.0.0.1:8000/latest.json`. `SPECTATE_WINDOW_SIZE=900x600` starts a debug window at that size for the three-size shell pass, still bottom-anchored. Debug builds can play through the local HLS proxy instead of the direct stream with `SPECTATE_HLS_PROXY=1`. `SPECTATE_HLS_PROXY_CHECK=1` with it runs its self check (loopback playback, a quality switch, a stop, and an injected proxy fault) and quits the app when the check ends.
+
+To measure playback against a real channel without opening a window, run `cargo run -p spectate-proxy --example live-probe -- <channel>`. It prints launch to the first decoded frame, ad detection to clean playback, a 60 second seek back, and the longest playback stall inside a break the run actually saw, all headless, so the numbers cover decoding rather than rendering; `SPECTATE_PROBE_SECS` sets its duration.
 
 ## Package an installer
 
@@ -88,7 +100,7 @@ Install Inno Setup 6.3 or newer and 7-Zip, then build the installer and its chec
 VERSION=0.1.1 bash scripts/package-windows.sh
 ```
 
-The version must match `crates/app/Cargo.toml`, and the output lands in `dist/`. The Installer workflow runs the same script on Windows and uploads the files as an artifact without creating a release; the Release workflow attaches them to a tagged release.
+The version must match `crates/app/Cargo.toml`, and the output lands in `dist/`. Set `ISCC` if Inno Setup is not in a default location. The Installer workflow runs the same script on Windows and uploads the files as an artifact without creating a release; the Release workflow attaches them to a tagged release.
 
 ## Login
 
@@ -112,6 +124,8 @@ Pasting a website session token is still available under the Session token tab. 
 - Chat is read-only. Sending needs a chat-scoped token.
 - Twitch's private endpoints and its ad-free playlist are undocumented. They can change without notice, and using them may breach the developer agreement. Read the risks section in `docs/PLAN.md` before writing code.
 - Not a Twitch replacement: no browsing, discovery feed, uploads, moderation, or mobile app.
+- OBS's Game Capture source hooks the foreground fullscreen window in "Capture any fullscreen application" mode, but the app marks its window as a regular maximized window while it is fullscreen, so that mode skips it. GPUI's fullscreen style drops `WS_CAPTION`, which contains the border bit, so the window procedure keeps both in the style change before it applies, and it keeps the client area equal to the window, so no frame shows at the monitor edge. "Capture specific window" and the hotkey mode still capture Spectate when you ask them to. A source that already hooked Spectate keeps capturing it until you toggle that source off and on, because OBS only looks for a fullscreen window while the source is not capturing.
+- Game Capture does not include the video, because mpv renders it in its own process, and Window Capture leaves it out too. Display Capture is the one OBS source that shows both windows, so use it to stream Spectate. `docs/RESEARCH.md` has the source details.
 
 ## Documents
 

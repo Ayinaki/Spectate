@@ -1,18 +1,22 @@
 //! A live probe for the local HLS proxy.
 //!
-//! It records three numbers: launch to the first decoded frame, ad detection to
-//! clean playback, and the time a 60 second seek back takes to resume. It runs
-//! with `--vo=null --ao=null`, so the first decoded frame proves decoding,
-//! not rendering or A/V sync; those stay unverified. Run it with the pinned
-//! mpv:
+//! It records four numbers: launch to the first decoded frame, ad detection to
+//! clean playback, the time a 60 second seek back takes to resume, and, once a
+//! break closes, the longest playback stall inside it.
+//!
+//! It runs with `--vo=null --ao=null`, so the first decoded frame proves
+//! decoding, not rendering or A/V sync; those stay unverified. Run it with the
+//! pinned mpv:
 //!
 //! `cargo run -p spectate-proxy --example live-probe -- <channel>`
 //!
 //! A break is only measurable when the channel actually takes one, so a run
-//! without a break reports that instead of inventing a number. The duration is
-//! `SPECTATE_PROBE_SECS` seconds, 240 by default; use up to 2700 to watch
-//! through a real break. The demuxer cache is small so a 60 second seek back
-//! has to come from the proxy's window.
+//! without a break reports that instead of inventing a number, and a measured
+//! break prints its stall as soon as the leaving grace ends, so a long run
+//! reports each break when it closes. The duration is `SPECTATE_PROBE_SECS`
+//! seconds, 240 by default; use up to 2700 to watch through a real break. The
+//! demuxer cache is small so a 60 second seek back has to come from the
+//! proxy's window.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -177,6 +181,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .is_some_and(|until| Instant::now() >= until)
         {
             stalls.finish();
+            // Report per break, so a caught break is a measured stall even
+            // when the run continues to watch for another one.
+            report_stall(
+                "longest stall in this break",
+                stalls.longest,
+                stalls.longest_at_splice,
+            );
         }
     }
 
@@ -196,15 +207,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => println!("seek back {SEEK_BACK:.0} s: never resumed"),
     }
     if stalls.observed {
-        println!(
-            "longest stall in an observed break: {} ms (near a splice: {} ms)",
-            stalls.worst.as_millis(),
-            stalls.worst_at_splice.as_millis()
+        report_stall(
+            "longest stall across measured breaks",
+            stalls.worst,
+            stalls.worst_at_splice,
         );
     } else if break_seen {
-        println!("longest stall in an observed break: not measured (still pending)");
+        println!("longest stall across measured breaks: not measured (still pending)");
     } else {
-        println!("longest stall in an observed break: not measured (no break)");
+        println!("longest stall across measured breaks: not measured (no break)");
     }
 
     Ok(())
@@ -216,6 +227,14 @@ fn probe_duration() -> Duration {
         .and_then(|value| value.parse::<u64>().ok())
         .map(Duration::from_secs)
         .unwrap_or(Duration::from_secs(DEFAULT_PROBE_SECS))
+}
+
+fn report_stall(label: &str, stall: Duration, splice: Duration) {
+    println!(
+        "{label}: {} ms (near a splice: {} ms)",
+        stall.as_millis(),
+        splice.as_millis()
+    );
 }
 
 fn wait_for_first_decoded_frame(mpv: &Mpv, timeout: Duration) -> Option<Duration> {

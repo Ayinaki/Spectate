@@ -30,9 +30,26 @@ enum Checksum {
 /// release that is not newer; network and server errors are returned after one
 /// jittered retry so the caller can log them.
 pub fn check() -> Result<Option<UpdateInfo>, String> {
+    // Debug builds skip the public release feed so a stale dev build does not
+    // offer an installed release. The test feed still exercises the updater.
+    #[cfg(debug_assertions)]
+    let test_feed = std::env::var_os("SPECTATE_UPDATE_FEED");
+    #[cfg(not(debug_assertions))]
+    let test_feed: Option<std::ffi::OsString> = None;
+
+    #[cfg(debug_assertions)]
+    if !release_check_allowed(test_feed.as_deref()) {
+        return Ok(None);
+    }
+
     let current = Version::parse(env!("CARGO_PKG_VERSION"))
         .map_err(|err| format!("app version is not semver: {err}"))?;
-    with_retry(|| check_once(&current))
+    with_retry(|| check_once(&current, test_feed.as_deref()))
+}
+
+#[cfg(debug_assertions)]
+fn release_check_allowed(test_feed: Option<&std::ffi::OsStr>) -> bool {
+    test_feed.is_some()
 }
 
 fn with_retry<T>(mut attempt: impl FnMut() -> Result<T, String>) -> Result<T, String> {
@@ -45,10 +62,13 @@ fn with_retry<T>(mut attempt: impl FnMut() -> Result<T, String>) -> Result<T, St
     }
 }
 
-fn check_once(current: &Version) -> Result<Option<UpdateInfo>, String> {
+fn check_once(
+    current: &Version,
+    test_feed: Option<&std::ffi::OsStr>,
+) -> Result<Option<UpdateInfo>, String> {
     let agent = agent(Duration::from_secs(20));
     let mut response = agent
-        .get(latest_release_url())
+        .get(latest_release_url(test_feed))
         .header("User-Agent", USER_AGENT)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
@@ -128,9 +148,9 @@ pub fn launch(path: &Path) -> Result<(), String> {
         .map_err(|err| format!("could not start the installer: {err}"))
 }
 
-fn latest_release_url() -> String {
+fn latest_release_url(_test_feed: Option<&std::ffi::OsStr>) -> String {
     #[cfg(debug_assertions)]
-    if let Some(url) = std::env::var_os("SPECTATE_UPDATE_FEED") {
+    if let Some(url) = _test_feed {
         return url.to_string_lossy().into_owned();
     }
 
@@ -411,6 +431,15 @@ mod tests {
             Some("a".repeat(64))
         );
         assert_eq!(parse_digest(&format!("sha512:{}", "a".repeat(64))), None);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_builds_skip_the_release_check_without_a_test_feed() {
+        assert!(!release_check_allowed(None));
+        assert!(release_check_allowed(Some(std::ffi::OsStr::new(
+            "http://127.0.0.1:8000/latest.json"
+        ))));
     }
 
     #[test]

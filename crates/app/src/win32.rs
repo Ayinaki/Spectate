@@ -1,6 +1,10 @@
 //! The only place in the app that calls Win32 directly: create the video
 //! window, keep it from taking keyboard focus, and fit it to the video area.
 //!
+//! It also subclasses the shell window for the move-timer guard and applies
+//! the fullscreen style mark that keeps OBS's Game Capture from hooking
+//! Spectate automatically.
+//!
 //! GPUI draws through DirectComposition on a window without a redirection
 //! bitmap. A child HWND is not part of that composition tree, so mpv's video
 //! was invisible when embedded as a child. The video therefore gets its own
@@ -40,7 +44,9 @@ pub fn window_handle(_: &Window) -> Option<isize> {
 /// high-refresh display the timer's ~15ms tick caps the drag well below the
 /// monitor. The guard pauses those ticks for caption drags only, so the shell
 /// keeps its snap previews and the video window still follows through
-/// `WM_MOVE`. Resizes keep the timer.
+/// `WM_MOVE`. A border resize keeps the timer; a caption drag that restores
+/// a maximized window or crosses monitors lets one paint lay out the new
+/// bounds and stays paused, so the rest of that drag keeps the display rate.
 ///
 /// A moved window also keeps receiving `WM_PAINT`, and GPUI redraws the whole
 /// element tree on each one. That draw is what made a drag with the chat and
@@ -67,6 +73,23 @@ static MOVE_TIMER_ARMED_AT: std::sync::Mutex<Option<std::time::Instant>> =
 
 #[cfg(windows)]
 static MOVE_TIMER_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The first paint after a resize inside a paused caption drag draws.
+#[cfg(windows)]
+static MOVE_TIMER_PAINT_ONCE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// OBS only checks the window style while it scans for a fullscreen game.
+#[cfg(windows)]
+const OBS_HINT_ACTIVE: u8 = 1;
+/// The window was maximized before the hint was applied.
+#[cfg(windows)]
+const OBS_HINT_MAXIMIZE: u8 = 2;
+/// The clear waits for GPUI's restore style change.
+#[cfg(windows)]
+const OBS_HINT_LEAVING: u8 = 4;
+#[cfg(windows)]
+static OBS_HINT_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Subclass the main window so caption drags can pause GPUI's move-loop
 /// repaint timer. The old window procedure stays in the chain for every other
@@ -107,9 +130,12 @@ pub fn install_move_timer_guard(_: isize) {}
 /// be paused. Cleared by the first loop or by the end of the drag.
 #[cfg(windows)]
 pub fn arm_move_timer_guard() {
+    use std::sync::atomic::Ordering;
+
     if let Ok(mut armed) = MOVE_TIMER_ARMED_AT.lock() {
         *armed = Some(std::time::Instant::now());
     }
+    MOVE_TIMER_PAINT_ONCE.store(false, Ordering::SeqCst);
 }
 
 #[cfg(not(windows))]
@@ -123,6 +149,7 @@ pub fn disarm_move_timer_guard() {
         *armed = None;
     }
     MOVE_TIMER_PAUSED.store(false, Ordering::SeqCst);
+    MOVE_TIMER_PAINT_ONCE.store(false, Ordering::SeqCst);
 }
 
 #[cfg(not(windows))]
@@ -139,8 +166,33 @@ unsafe extern "system" fn guard_window_proc(
     use std::time::Duration;
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVE, WM_PAINT, WM_SIZE, WM_TIMER,
+        WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVE, WM_NCCALCSIZE, WM_PAINT,
+        WM_SIZE, WM_STYLECHANGING, WM_TIMER,
     };
+
+    if msg == WM_NCCALCSIZE
+        && wparam.0 != 0
+        && OBS_HINT_STATE.load(Ordering::SeqCst) & OBS_HINT_ACTIVE != 0
+    {
+        // The mark's `WS_BORDER` would otherwise shrink the client area by
+        // 2 px and draw a 1 px frame at the monitor edge, which shows the
+        // window behind. Returning 0 keeps the proposed rectangle, the
+        // whole window, so fullscreen has no gap; the style bits stay for
+        // OBS.
+        return LRESULT(0);
+    }
+
+    if msg == WM_STYLECHANGING {
+        // GPUI writes the fullscreen style on a deferred task. That style
+        // drops `WS_CAPTION`, which also contains `WS_BORDER`, so it strips
+        // the border this mark sets; on exit it restores the style saved on
+        // entering, which brings the bits back. Edit the pending style in
+        // place, before it is applied, so OBS never sees the window
+        // unmarked and no nested style write is needed.
+        let result = unsafe { call_previous(hwnd, msg, wparam, lparam) };
+        apply_obs_style_change(hwnd, lparam);
+        return result;
+    }
 
     if msg == WM_ENTERSIZEMOVE {
         // Only a caption drag armed this; a resize started from a border
@@ -171,6 +223,12 @@ unsafe extern "system" fn guard_window_proc(
             // ticked. Recover on this paint, otherwise the suppressed paints
             // would leave the shell blank.
             MOVE_TIMER_PAUSED.store(false, Ordering::SeqCst);
+            MOVE_TIMER_PAINT_ONCE.store(false, Ordering::SeqCst);
+        } else if MOVE_TIMER_PAINT_ONCE.swap(false, Ordering::SeqCst) {
+            // A restore from maximized or a monitor crossing resized the
+            // window inside the drag. Draw this one frame at the new bounds,
+            // then validate the rest so the drag keeps the display rate.
+            return unsafe { call_previous(hwnd, msg, wparam, lparam) };
         } else {
             // GPUI draws the whole element tree on WM_PAINT when the window
             // is dirty, and a moved window keeps getting paints. That draw
@@ -195,21 +253,34 @@ unsafe extern "system" fn guard_window_proc(
         // repaint. The button is up, so let this tick through and resume the
         // timer, and make sure the state skipped by the pause is drawn.
         MOVE_TIMER_PAUSED.store(false, Ordering::SeqCst);
+        MOVE_TIMER_PAINT_ONCE.store(false, Ordering::SeqCst);
         unsafe {
             use windows::Win32::Graphics::Gdi::InvalidateRect;
             let _ = InvalidateRect(hwnd, None, false);
         }
     }
 
-    if msg == WM_DPICHANGED || msg == WM_SIZE {
-        // Crossing monitors or restoring from maximized/snapped changes the
-        // layout inside the move loop. Let the timer resume so that layout
-        // paints before the drag ends.
-        MOVE_TIMER_PAUSED.store(false, Ordering::SeqCst);
+    if (msg == WM_DPICHANGED || msg == WM_SIZE) && MOVE_TIMER_PAUSED.load(Ordering::SeqCst) {
+        // A caption drag that starts on a maximized window restores it, and
+        // crossing monitors resizes it, so those drags resize inside the move
+        // loop. Keep the drag paused, or it falls back to the repaint-bound
+        // speed for the rest of the drag, and let exactly one paint lay out
+        // the new bounds. A resize that arrived before the loop paused the
+        // timer still gets GPUI's timer paint, so that order needs nothing.
+        MOVE_TIMER_PAINT_ONCE.store(true, Ordering::SeqCst);
+        let result = unsafe { call_previous(hwnd, msg, wparam, lparam) };
+        // The resize leaves no update region by itself, so ask for that one
+        // paint after GPUI has recorded the new bounds.
+        unsafe {
+            use windows::Win32::Graphics::Gdi::InvalidateRect;
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        return result;
     }
 
     if msg == WM_EXITSIZEMOVE {
         MOVE_TIMER_PAUSED.store(false, Ordering::SeqCst);
+        MOVE_TIMER_PAINT_ONCE.store(false, Ordering::SeqCst);
         let result = unsafe { call_previous(hwnd, msg, wparam, lparam) };
         // The paused ticks only marked the window dirty; draw the final frame
         // now that the drag is over. One repaint per drag is cheap.
@@ -514,6 +585,20 @@ pub fn post_move_loop(hwnd: isize) {
 pub fn post_move_loop(_: isize) {}
 
 #[cfg(windows)]
+pub fn window_dpi(hwnd: isize) -> u32 {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+
+    let dpi = unsafe { GetDpiForWindow(HWND(hwnd)) };
+    if dpi == 0 { 96 } else { dpi }
+}
+
+#[cfg(not(windows))]
+pub fn window_dpi(_: isize) -> u32 {
+    96
+}
+
+#[cfg(windows)]
 pub fn fit_video_window(
     owner: isize,
     video: isize,
@@ -641,6 +726,19 @@ pub fn is_window_minimized(_: isize) -> bool {
     false
 }
 
+#[cfg(windows)]
+pub fn is_window_maximized(owner: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
+
+    unsafe { IsZoomed(HWND(owner)).as_bool() }
+}
+
+#[cfg(not(windows))]
+pub fn is_window_maximized(_: isize) -> bool {
+    false
+}
+
 /// Put the bottom of the window's client area on the monitor work area. The
 /// development placement uses client bounds, but Windows adds a title bar and
 /// frame above them, so the frame otherwise ends below the display edge and
@@ -701,6 +799,194 @@ pub fn anchor_window_bottom(owner: isize) {
 
 #[cfg(not(windows))]
 pub fn anchor_window_bottom(_: isize) {}
+
+/// Debug builds attach a console, and Windows is free to open it on the primary
+/// display. Put it at the top of the display the app window is on, so the
+/// development console does not cover the primary monitor. A maximized console
+/// is restored first or Windows would keep it maximized on the old display.
+#[cfg(all(windows, debug_assertions))]
+pub fn place_console_window(app_hwnd: isize) {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows::Win32::System::Console::GetConsoleWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, SW_RESTORE, SWP_NOACTIVATE,
+        SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos, ShowWindow,
+    };
+
+    let console = unsafe { GetConsoleWindow() };
+    if console.0 == 0 || !unsafe { IsWindowVisible(console) }.as_bool() {
+        return;
+    }
+
+    if unsafe { IsIconic(console) }.as_bool() || unsafe { IsZoomed(console) }.as_bool() {
+        let _ = unsafe { ShowWindow(console, SW_RESTORE) };
+    }
+
+    let app = HWND(app_hwnd);
+    let monitor = unsafe { MonitorFromWindow(app, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return;
+    }
+
+    let work = info.rcWork;
+    let mut rect = RECT::default();
+    if let Err(err) = unsafe { GetWindowRect(console, &mut rect) } {
+        tracing::warn!(error = %err, "could not read the debug console bounds");
+    }
+    let width = (rect.right - rect.left).clamp(320, (work.right - work.left).max(320));
+    let height = (rect.bottom - rect.top).clamp(200, (work.bottom - work.top).max(200));
+
+    match unsafe {
+        SetWindowPos(
+            console,
+            HWND(0),
+            work.left,
+            work.top,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            x = work.left,
+            y = work.top,
+            width,
+            height,
+            "debug console placed"
+        ),
+        Err(err) => tracing::warn!(error = %err, "could not place the debug console"),
+    }
+}
+
+#[cfg(not(all(windows, debug_assertions)))]
+pub fn place_console_window(_: isize) {}
+
+/// OBS's Game Capture source hooks the process that owns the foreground
+/// fullscreen window in "Capture any fullscreen application" mode, but its
+/// detector skips a window that looks like a regular maximized one
+/// (`WS_MAXIMIZE | WS_BORDER`). Mark Spectate's window that way while it is
+/// fullscreen, so that mode never hooks it automatically. "Capture specific
+/// window" and the hotkey mode do not read the style, so both still capture
+/// Spectate when the user asks for it.
+///
+/// The mark is set before GPUI applies the fullscreen style. That style drops
+/// `WS_CAPTION`, which also contains `WS_BORDER`, so it would strip the
+/// border bit; the window procedure keeps both bits in the pending style
+/// before it applies, so GPUI's frame change lands on a marked window. On
+/// exit, GPUI restores the saved style, whose caption bits contain the
+/// border, and the window procedure drops the mark from that style change.
+/// GPUI recalculates the frame on entering, which would draw a 1 px frame
+/// and shrink the client area by 2 px; while the mark is active, the window
+/// procedure answers `WM_NCCALCSIZE` with 0, which keeps the whole window
+/// as the client. Fullscreen therefore has no gap, and the video fills the
+/// monitor.
+///
+/// shortcut: an internal OBS fullscreen filter, upgrade if it stops skipping
+/// regular maximized windows.
+#[cfg(windows)]
+pub fn mark_obs_fullscreen(hwnd: isize) {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_BORDER, WS_MAXIMIZE,
+    };
+
+    let hwnd = HWND(hwnd);
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+    let state = OBS_HINT_STATE.load(Ordering::SeqCst);
+    // A quick re-entry can beat the pending exit style change. This mark's
+    // own style write sends a style change too, so dropping the pending
+    // clear first keeps that message from clearing the bits just set.
+    let saved = if state & OBS_HINT_ACTIVE != 0 {
+        state & !OBS_HINT_LEAVING
+    } else if style & WS_MAXIMIZE.0 as isize != 0 {
+        // A window maximized before fullscreen keeps WS_MAXIMIZE when GPUI
+        // restores it, so only the border is ours to clear.
+        OBS_HINT_ACTIVE | OBS_HINT_MAXIMIZE
+    } else {
+        OBS_HINT_ACTIVE
+    };
+    OBS_HINT_STATE.store(saved, Ordering::SeqCst);
+
+    let wanted = style | WS_MAXIMIZE.0 as isize | WS_BORDER.0 as isize;
+    if wanted != style {
+        unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, wanted) };
+    }
+}
+
+#[cfg(not(windows))]
+pub fn mark_obs_fullscreen(_: isize) {}
+
+/// Queue the clear for the style change GPUI makes when it leaves fullscreen.
+/// Clearing right away would expose the still-fullscreen window to OBS for the
+/// few milliseconds before GPUI restores the window. GPUI's restore re-adds the
+/// caption bits, so it always changes the style; a quick re-entry drops the
+/// queued clear before its own style change.
+#[cfg(windows)]
+pub fn request_obs_hint_clear() {
+    OBS_HINT_STATE.fetch_or(OBS_HINT_LEAVING, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(not(windows))]
+pub fn request_obs_hint_clear() {}
+
+/// Keep the hint on the style change GPUI makes while fullscreen, because its
+/// fullscreen style drops `WS_CAPTION`, and clear it on the style change it
+/// makes on exit. Called from the window procedure for `WM_STYLECHANGING`,
+/// whose `styleNew` this edits before it applies.
+#[cfg(windows)]
+fn apply_obs_style_change(
+    hwnd: windows::Win32::Foundation::HWND,
+    lparam: windows::Win32::Foundation::LPARAM,
+) {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetWindowLongPtrW, STYLESTRUCT, WS_BORDER, WS_MAXIMIZE,
+    };
+
+    // SAFETY: `WM_STYLECHANGING` passes a `STYLESTRUCT`, and the window
+    // procedure may modify its `styleNew`.
+    let styles = unsafe { &mut *(lparam.0 as *mut STYLESTRUCT) };
+    // `WM_STYLECHANGING` is also sent for `GWL_EXSTYLE` changes, which this
+    // must leave alone. The old value is still current.
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+    if styles.styleOld as isize != style {
+        return;
+    }
+
+    let state = OBS_HINT_STATE.load(Ordering::SeqCst);
+    if state & OBS_HINT_LEAVING != 0 {
+        if styles.styleNew & WS_BORDER.0 != 0 {
+            // GPUI restores the style saved on entering, which re-adds the
+            // caption bits and the mark. Apply that style without the mark;
+            // another change (DPI, placement) before the restore keeps the
+            // clear queued.
+            styles.styleNew &= !WS_BORDER.0;
+            if state & OBS_HINT_MAXIMIZE == 0 {
+                styles.styleNew &= !WS_MAXIMIZE.0;
+            }
+            OBS_HINT_STATE.store(0, Ordering::SeqCst);
+        }
+        return;
+    }
+
+    if state & OBS_HINT_ACTIVE == 0 {
+        return;
+    }
+
+    // GPUI's fullscreen style drops `WS_CAPTION`, and `WS_CAPTION` contains
+    // `WS_BORDER`, so that write would strip the border. Add both bits to
+    // the pending style, so the applied style is the marked one.
+    styles.styleNew |= WS_MAXIMIZE.0;
+    styles.styleNew |= WS_BORDER.0;
+}
 
 #[cfg(windows)]
 pub fn refresh_video_window(video: isize) {
@@ -895,5 +1181,235 @@ mod tests {
         let sealed = super::protect(plain).unwrap();
         assert_ne!(sealed, plain);
         assert_eq!(super::unprotect(&sealed).unwrap(), plain);
+    }
+
+    #[test]
+    fn obs_hint_sets_and_clears_the_fullscreen_style() {
+        use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM};
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GWL_STYLE, GetClientRect,
+            GetWindowLongPtrW, GetWindowRect, HMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+            SWP_NOZORDER, SendMessageW, SetWindowLongPtrW, SetWindowPos, WINDOW_STYLE,
+            WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_SIZE, WS_BORDER, WS_CAPTION, WS_EX_TOOLWINDOW,
+            WS_MAXIMIZE, WS_POPUP,
+        };
+        use windows::core::w;
+
+        let create = || {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    w!("OBS hint test"),
+                    WINDOW_STYLE(WS_POPUP.0),
+                    100,
+                    100,
+                    400,
+                    300,
+                    HWND(0),
+                    HMENU(0),
+                    HINSTANCE(0),
+                    None,
+                )
+            };
+            assert_ne!(hwnd.0, 0, "could not create the test window");
+            hwnd
+        };
+        let style = |hwnd| unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+        let maximize = WS_MAXIMIZE.0 as isize;
+        let border = WS_BORDER.0 as isize;
+        let hint = maximize | border;
+
+        let window = create();
+        super::install_move_timer_guard(window.0);
+        assert_eq!(style(window) & hint, 0);
+        super::mark_obs_fullscreen(window.0);
+        assert_eq!(style(window) & hint, hint);
+
+        // The mark's border would otherwise shrink the client area by a
+        // frame on every edge, which is the gap fullscreen showed. Fullscreen
+        // covers the monitor, whose edge is where that frame showed, so the
+        // whole window must stay the client there.
+        let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // A headless runner has no display to fit a fullscreen window on,
+        // so the client check cannot run there; the style checks above
+        // still ran. The check runs here, where the gap appeared.
+        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            let sizes = |hwnd| {
+                let mut outer = RECT::default();
+                let mut client = RECT::default();
+                assert!(unsafe { GetWindowRect(hwnd, &mut outer) }.is_ok());
+                assert!(unsafe { GetClientRect(hwnd, &mut client) }.is_ok());
+                (
+                    outer.right - outer.left,
+                    outer.bottom - outer.top,
+                    client.right - client.left,
+                    client.bottom - client.top,
+                )
+            };
+            let fit_monitor = |hwnd| unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND(0),
+                    info.rcMonitor.left,
+                    info.rcMonitor.top,
+                    info.rcMonitor.right - info.rcMonitor.left,
+                    info.rcMonitor.bottom - info.rcMonitor.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            };
+
+            fit_monitor(window);
+            let (window_width, window_height, client_width, client_height) = sizes(window);
+            assert_eq!(client_width, window_width);
+            assert_eq!(client_height, window_height);
+
+            // The same placement without the window procedure shows the
+            // frame the mark would otherwise add, so this sees the gap if it
+            // comes back. Both windows stay hidden, so a test run never
+            // shows them.
+            let plain = create();
+            unsafe {
+                SetWindowLongPtrW(plain, GWL_STYLE, WS_POPUP.0 as isize | maximize | border);
+            }
+            fit_monitor(plain);
+            let (window_width, _, client_width, _) = sizes(plain);
+            assert!(client_width < window_width);
+            unsafe {
+                let _ = DestroyWindow(plain);
+            }
+        } else {
+            eprintln!("no display, skipped the fullscreen client check");
+        }
+
+        // GPUI's fullscreen style drops WS_CAPTION, which also contains
+        // WS_BORDER. The window procedure puts both bits back on the style
+        // change that write causes.
+        unsafe {
+            SetWindowLongPtrW(window, GWL_STYLE, WS_POPUP.0 as isize | maximize);
+        }
+        assert_eq!(style(window) & hint, hint);
+
+        // An extended-style change must not be mistaken for a style change.
+        unsafe {
+            SetWindowLongPtrW(window, GWL_EXSTYLE, WS_EX_TOOLWINDOW.0 as isize);
+        }
+        assert_eq!(style(window) & hint, hint);
+
+        // GPUI's restore changes the style, and the window procedure clears
+        // the hint when that change lands.
+        super::request_obs_hint_clear();
+        unsafe {
+            SetWindowLongPtrW(
+                window,
+                GWL_STYLE,
+                WS_POPUP.0 as isize | WS_CAPTION.0 as isize,
+            );
+        }
+        assert_eq!(style(window) & hint, 0);
+
+        // An intervening style change before GPUI's restore keeps the
+        // queued clear for the change that brings the caption bits back.
+        super::request_obs_hint_clear();
+        unsafe {
+            SetWindowLongPtrW(window, GWL_STYLE, WS_POPUP.0 as isize | maximize);
+        }
+        unsafe {
+            SetWindowLongPtrW(
+                window,
+                GWL_STYLE,
+                WS_POPUP.0 as isize | WS_CAPTION.0 as isize | hint,
+            );
+        }
+        assert_eq!(style(window) & hint, 0);
+
+        // A quick re-entry drops the pending clear, so GPUI's restore does
+        // not clear the bits of the new fullscreen session.
+        super::mark_obs_fullscreen(window.0);
+        super::request_obs_hint_clear();
+        super::mark_obs_fullscreen(window.0);
+        unsafe {
+            SetWindowLongPtrW(window, GWL_STYLE, WS_POPUP.0 as isize | maximize);
+        }
+        assert_eq!(style(window) & hint, hint);
+        unsafe {
+            SetWindowLongPtrW(
+                window,
+                GWL_STYLE,
+                WS_POPUP.0 as isize | WS_CAPTION.0 as isize | hint,
+            );
+        }
+        assert_eq!(style(window) & hint, hint);
+
+        // End the re-entered session, so the next case starts unmarked.
+        super::request_obs_hint_clear();
+        unsafe {
+            SetWindowLongPtrW(
+                window,
+                GWL_STYLE,
+                WS_POPUP.0 as isize | WS_CAPTION.0 as isize,
+            );
+        }
+        assert_eq!(style(window) & hint, 0);
+
+        // A window maximized before fullscreen keeps WS_MAXIMIZE on exit.
+        unsafe {
+            SetWindowLongPtrW(
+                window,
+                GWL_STYLE,
+                WS_POPUP.0 as isize | WS_CAPTION.0 as isize | maximize,
+            );
+        }
+        super::mark_obs_fullscreen(window.0);
+        unsafe {
+            SetWindowLongPtrW(window, GWL_STYLE, WS_POPUP.0 as isize | maximize);
+        }
+        assert_eq!(style(window) & hint, hint);
+        super::request_obs_hint_clear();
+        unsafe {
+            SetWindowLongPtrW(
+                window,
+                GWL_STYLE,
+                WS_POPUP.0 as isize | WS_CAPTION.0 as isize | maximize | border,
+            );
+        }
+        assert_eq!(style(window) & maximize, maximize);
+        assert_eq!(style(window) & border, 0);
+
+        // A caption drag from a maximized window restores it inside the
+        // move loop. The drag stays paused and one paint lays out the new
+        // bounds.
+        super::arm_move_timer_guard();
+        unsafe { SendMessageW(window, WM_ENTERSIZEMOVE, WPARAM(0), LPARAM(0)) };
+        assert!(super::MOVE_TIMER_PAUSED.load(std::sync::atomic::Ordering::SeqCst));
+        unsafe { SendMessageW(window, WM_SIZE, WPARAM(0), LPARAM(0)) };
+        assert!(super::MOVE_TIMER_PAUSED.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(super::MOVE_TIMER_PAINT_ONCE.load(std::sync::atomic::Ordering::SeqCst));
+        unsafe { SendMessageW(window, WM_SIZE, WPARAM(0), LPARAM(0)) };
+        assert!(super::MOVE_TIMER_PAINT_ONCE.load(std::sync::atomic::Ordering::SeqCst));
+        unsafe { SendMessageW(window, WM_EXITSIZEMOVE, WPARAM(0), LPARAM(0)) };
+        assert!(!super::MOVE_TIMER_PAUSED.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!super::MOVE_TIMER_PAINT_ONCE.load(std::sync::atomic::Ordering::SeqCst));
+
+        // A border resize never arms the guard, so its move loop must not
+        // pause the timer and its size change must not queue a paint.
+        super::disarm_move_timer_guard();
+        unsafe { SendMessageW(window, WM_ENTERSIZEMOVE, WPARAM(0), LPARAM(0)) };
+        assert!(!super::MOVE_TIMER_PAUSED.load(std::sync::atomic::Ordering::SeqCst));
+        unsafe { SendMessageW(window, WM_SIZE, WPARAM(0), LPARAM(0)) };
+        assert!(!super::MOVE_TIMER_PAUSED.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!super::MOVE_TIMER_PAINT_ONCE.load(std::sync::atomic::Ordering::SeqCst));
+        unsafe { SendMessageW(window, WM_EXITSIZEMOVE, WPARAM(0), LPARAM(0)) };
+
+        unsafe {
+            let _ = DestroyWindow(window);
+        }
     }
 }
