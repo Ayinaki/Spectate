@@ -18,7 +18,7 @@ Spectate plays live channels through mpv, with hardware decode on by default, an
 
 ![Spectate watching Jynxzi with the chat column open](docs/images/spectate-streamer.png)
 
-*Watching a streamer: the live video, the chat column, and the channel bar.*
+*Watching a streamer: the live video, the chat column, the followed-channel sidebar, and the channel bar.*
 
 ## Download
 
