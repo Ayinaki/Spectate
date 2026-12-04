@@ -86,6 +86,12 @@ impl<T> ImageCache<T> {
         }
     }
 
+    /// Whether a key finished loading or failed. A key that is still loading or
+    /// has never been asked for is not settled.
+    pub fn settled(&self, key: &str) -> bool {
+        self.entries.contains_key(key) || self.failed.contains_key(key)
+    }
+
     pub fn remove_prefix(&mut self, prefix: &str) {
         self.entries.retain(|key, _| !key.starts_with(prefix));
         self.loading.retain(|key, _| !key.starts_with(prefix));
@@ -150,6 +156,21 @@ mod tests {
         assert!(cache.begin_load("broken".to_string()));
         cache.fail_load("broken".to_string());
         assert!(cache.begin_load("broken".to_string()));
+    }
+
+    #[test]
+    fn settled_covers_loaded_and_failed_keys() {
+        let mut cache: ImageCache<u32> = ImageCache::new(2, Duration::from_secs(60));
+        assert!(!cache.settled("a"));
+        assert!(cache.begin_load("a".to_string()));
+        assert!(!cache.settled("a"));
+        cache.finish_load("a".to_string(), 1);
+        assert!(cache.settled("a"));
+
+        assert!(cache.begin_load("b".to_string()));
+        cache.fail_load("b".to_string());
+        assert!(cache.settled("b"));
+        assert!(!cache.settled("c"));
     }
 
     #[test]
