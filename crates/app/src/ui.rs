@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -79,7 +79,7 @@ const VOD_HISTORY_LIMIT: usize = 50;
 const FOLLOW_MENU_WIDTH: f32 = 210.0;
 /// The channel line and the two actions. The menu is kept inside the window
 /// with this height, so a click near the bottom edge still shows it whole.
-const FOLLOW_MENU_HEIGHT: f32 = 92.0;
+const FOLLOW_MENU_HEIGHT: f32 = 84.0;
 
 // Warm graphite surfaces, a bone text ramp, and one saturated signal. Primary
 // actions are bone with dark ink, so the shell stays neutral and the live
@@ -450,6 +450,7 @@ impl Render for FollowMenuView {
         let favorite_login = self.login.clone();
         let vods_app = self.app.clone();
         let vods_login = self.login.clone();
+        let close_app = self.app.clone();
 
         div()
             .w_full()
@@ -470,6 +471,12 @@ impl Render for FollowMenuView {
                     .truncate()
                     .child(SharedString::from(self.name.clone())),
             )
+            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                close_app.update(cx, |app, cx| app.close_follow_menu(cx));
+                // The app cannot remove this window while this window is the
+                // one updating, so the menu closes itself instead.
+                window.remove_window();
+            })
             .child(
                 div()
                     .id("follow-menu-favorite")
@@ -479,8 +486,9 @@ impl Render for FollowMenuView {
                     .text_size(px(11.0))
                     .text_color(rgb(TEXT))
                     .hover(|style| style.bg(rgb(HOVER)))
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         favorite_app.update(cx, |app, cx| app.toggle_favorite(&favorite_login, cx));
+                        window.remove_window();
                     })
                     .child(if self.favorite {
                         "Remove from favourites"
@@ -497,8 +505,9 @@ impl Render for FollowMenuView {
                     .text_size(px(11.0))
                     .text_color(rgb(TEXT))
                     .hover(|style| style.bg(rgb(HOVER)))
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         vods_app.update(cx, |app, cx| app.open_vods_from_menu(&vods_login, cx));
+                        window.remove_window();
                     })
                     .child("Open VODs"),
             )
@@ -772,7 +781,10 @@ impl SpectateApp {
         app.start_update_check(cx);
 
         app.bounds_subscription =
-            Some(cx.observe_window_bounds(window, move |this, window, _cx| {
+            Some(cx.observe_window_bounds(window, move |this, window, cx| {
+                // Activation changes call this observer too, with the same
+                // bounds, so only a real move or resize makes a menu stale.
+                let moved = this.window_bounds != window.bounds();
                 // The forced placement is a development aid, so its size must never
                 // become the saved release size.
                 this.window_bounds = window.bounds();
@@ -785,6 +797,15 @@ impl SpectateApp {
                     this.chat_open = chat_visible;
                     this.chat_amount = if chat_visible { 1.0 } else { 0.0 };
                     this.chat_anim = None;
+                }
+                // A menu anchored to a screen point is stale once the shell
+                // moves, so it closes with the bounds change.
+                if moved
+                    && this.follow_menu
+                    && let Some(handle) = this.follow_menu_window.take()
+                {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    this.follow_menu = false;
                 }
                 if placement == PlacementMode::Saved && !window.is_fullscreen() {
                     this.record_window_size(window);
@@ -3327,6 +3348,12 @@ impl SpectateApp {
     }
 
     fn hover_follow(&mut self, login: &str, y: f32, cx: &mut Context<Self>) {
+        // The preview card would cover the open menu, so the pointer would have
+        // to right-click again to get the menu back.
+        if self.follow_menu {
+            return;
+        }
+
         if let Some(hover) = self.follow_hover.as_mut()
             && hover.login == login
         {
@@ -3373,9 +3400,6 @@ impl SpectateApp {
         cx: &mut Context<Self>,
     ) {
         self.close_follow_menu(cx);
-        if let Some(handle) = self.follow_menu_window.take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-        }
         self.follow_hover = None;
         self.close_follow_card(cx);
         self.follow_menu = true;
@@ -3412,11 +3436,8 @@ impl SpectateApp {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             display_id,
-            focus: false,
-            show: true,
             kind: WindowKind::PopUp,
             window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
             titlebar: None,
             is_movable: false,
             is_resizable: false,
@@ -3436,7 +3457,6 @@ impl SpectateApp {
             if let Some(hwnd) = win32::window_handle(window) {
                 win32::make_preview_window(hwnd);
             }
-            window.set_window_title("Spectate menu");
             cx.new(|_| FollowMenuView {
                 login: menu_login,
                 name: menu_name,
@@ -3467,10 +3487,13 @@ impl SpectateApp {
         cx.notify();
     }
 
-    /// Hides the menu now. The window is removed from the poll, so it is never
-    /// removed while its own click handler is still running.
+    /// Hides the menu and its window. Removing a window only marks it, so this
+    /// is safe from the menu's own click handlers.
     fn close_follow_menu(&mut self, cx: &mut Context<Self>) {
         self.follow_menu = false;
+        if let Some(handle) = self.follow_menu_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
         cx.notify();
     }
 
@@ -3493,7 +3516,7 @@ impl SpectateApp {
     }
 
     fn sort_followed(&mut self) {
-        sort_followed_channels(&self.settings.favorite_channels, &mut self.followed);
+        sort_followed_channels(&mut self.followed);
     }
 
     fn open_follow_card(&mut self, channel: &FollowedChannel, y: f32, cx: &mut Context<Self>) {
@@ -4410,17 +4433,11 @@ impl SpectateApp {
             }
         }
 
-        if !self.follow_menu
-            && let Some(handle) = self.follow_menu_window.take()
-        {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-            notify = true;
-        }
-
-        let promote = self
-            .follow_hover
-            .as_ref()
-            .is_some_and(|hover| !hover.shown && hover.since.elapsed() >= FOLLOW_CARD_DELAY);
+        let promote = !self.follow_menu
+            && self
+                .follow_hover
+                .as_ref()
+                .is_some_and(|hover| !hover.shown && hover.since.elapsed() >= FOLLOW_CARD_DELAY);
         if promote {
             let hover = self.follow_hover.as_mut().map(|hover| {
                 hover.shown = true;
@@ -6209,7 +6226,11 @@ impl Render for SpectateApp {
                                     this.playing_channel.as_deref() == Some(channel.login.as_str());
                                 let image =
                                     this.images.get(&avatar_key(&channel.avatar_url)).cloned();
-                                follow_row(channel, active, image, collapsed, cx)
+                                let favorite = this
+                                    .settings
+                                    .favorite_channels
+                                    .contains(&spectate_store::channel_key(&channel.login));
+                                follow_row(channel, active, favorite, image, collapsed, cx)
                             })
                             .collect::<Vec<_>>()
                     }),
@@ -6607,7 +6628,28 @@ impl Render for SpectateApp {
             .is_some_and(|session| session.web_session);
         let drawer_height = self.quality_drawer_height();
 
+        // The day buttons share this row with the quality and VODs actions, so
+        // all of them keep one height and one baseline.
         let mut channel_actions = div().flex_none().flex().items_center().gap(px(6.0));
+        let (older_vod, newer_vod) = self.vod_neighbors();
+        if let Some(older) = older_vod {
+            channel_actions = channel_actions.child(
+                bar_button(if compact { "Previous" } else { "Previous VOD" }, false)
+                    .id("vod-previous")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.play_vod(older.clone(), cx)
+                    })),
+            );
+        }
+        if let Some(newer) = newer_vod {
+            channel_actions = channel_actions.child(
+                bar_button(if compact { "Next" } else { "Next VOD" }, false)
+                    .id("vod-next")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.play_vod(newer.clone(), cx)
+                    })),
+            );
+        }
         if self.session.is_some() {
             channel_actions = channel_actions.child(
                 bar_button(SharedString::from(quality_label), self.quality_open)
@@ -6732,26 +6774,6 @@ impl Render for SpectateApp {
         );
         // The VOD buttons sit on the title row, so what they step through is
         // the title beside them instead of the player's settings row.
-        let (older_vod, newer_vod) = self.vod_neighbors();
-        let mut vod_nav = div().flex_none().flex().items_center().gap(px(6.0));
-        if let Some(older) = older_vod {
-            vod_nav = vod_nav.child(
-                bar_button(if compact { "Previous" } else { "Previous VOD" }, false)
-                    .id("vod-previous")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.play_vod(older.clone(), cx)
-                    })),
-            );
-        }
-        if let Some(newer) = newer_vod {
-            vod_nav = vod_nav.child(
-                bar_button(if compact { "Next" } else { "Next VOD" }, false)
-                    .id("vod-next")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.play_vod(newer.clone(), cx)
-                    })),
-            );
-        }
         let title_line = match channel_title {
             Some(title) => div()
                 .min_w(px(0.0))
@@ -6768,14 +6790,7 @@ impl Render for SpectateApp {
                 .text_color(rgb(MUTED))
                 .child("Not streaming right now."),
         };
-        identity = identity.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(title_line)
-                .child(vod_nav),
-        );
+        identity = identity.child(title_line);
         if channel_game.is_some() || joined.is_some() {
             let mut meta = div().flex().items_center().gap(px(6.0));
             if let Some(game) = channel_game.as_ref() {
@@ -8091,20 +8106,29 @@ impl Render for SpectateApp {
             .text_color(rgb(TEXT))
             .track_focus(&self.screen_focus)
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                    if this.follow_menu {
-                        this.close_follow_menu(cx);
-                    }
-                }),
-            )
             .on_mouse_up(MouseButton::Left, cx.listener(Self::end_titlebar_drag))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_titlebar_drag))
             .on_key_down(cx.listener(Self::on_global_key));
 
         root = root.child(top_bar);
         root = root.child(content);
+        if self.follow_menu {
+            // The menu is its own window above the video, so this layer only
+            // takes the press that dismisses it. Without it the same press
+            // would also start the row underneath.
+            root = root.child(
+                div()
+                    .id("follow-menu-backdrop")
+                    .occlude()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .size_full()
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.close_follow_menu(cx)),
+                    ),
+            );
+        }
         if let Some(modal) = login_modal {
             root = root.child(modal);
         }
@@ -8601,13 +8625,10 @@ fn muted_range_at(segments: &[MutedSegment], time: f64) -> Option<(f64, f64)> {
 
 /// Live channels lead the list, and a favourite leads its own half: live
 /// favourites by viewers, offline favourites in the name order underneath.
-fn sort_followed_channels(favorites: &BTreeSet<String>, followed: &mut [FollowedChannel]) {
+fn sort_followed_channels(followed: &mut [FollowedChannel]) {
     followed.sort_by(|a, b| {
-        let a_favorite = favorites.contains(&spectate_store::channel_key(&a.login));
-        let b_favorite = favorites.contains(&spectate_store::channel_key(&b.login));
         b.live
             .cmp(&a.live)
-            .then_with(|| b_favorite.cmp(&a_favorite))
             .then_with(|| {
                 if a.live {
                     b.viewers.cmp(&a.viewers)
@@ -8624,6 +8645,7 @@ fn sort_followed_channels(favorites: &BTreeSet<String>, followed: &mut [Followed
 fn follow_row(
     channel: &FollowedChannel,
     active: bool,
+    favorite: bool,
     image: Option<Arc<RenderImage>>,
     collapsed: bool,
     cx: &mut Context<SpectateApp>,
@@ -8639,6 +8661,15 @@ fn follow_row(
         let mut avatar = div().relative().child(
             round_avatar(image, initial(&channel.name), 36.0).opacity(if live { 1.0 } else { 0.4 }),
         );
+        if favorite {
+            avatar = avatar.child(
+                div()
+                    .absolute()
+                    .top(px(-3.0))
+                    .right(px(-3.0))
+                    .child(icon_svg(icons::STAR, SIGNAL, 10.0)),
+            );
+        }
         if channel.live {
             avatar = avatar.child(
                 div()
@@ -8757,15 +8788,28 @@ fn follow_row(
                 .gap(px(1.0))
                 .child(
                     div()
-                        .text_size(px(12.0))
-                        .text_color(rgb(if live { TEXT } else { DIM }))
-                        .font_weight(if live {
-                            FontWeight::BOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .truncate()
-                        .child(SharedString::from(channel.name.clone())),
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .children(
+                            favorite.then(|| {
+                                div().flex_none().child(icon_svg(icons::STAR, SIGNAL, 9.0))
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.0))
+                                .text_color(rgb(if live { TEXT } else { DIM }))
+                                .font_weight(if live {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .truncate()
+                                .child(SharedString::from(channel.name.clone())),
+                        ),
                 )
                 .child(
                     div()
@@ -9551,9 +9595,7 @@ mod tests {
     }
 
     #[test]
-    fn favourites_lead_their_own_half_of_the_followed_list() {
-        let favorites =
-            std::collections::BTreeSet::from(["live-fav".to_string(), "offline-fav".to_string()]);
+    fn live_channels_lead_the_followed_list() {
         let mut followed = vec![
             followed_channel("busy", true, 9000),
             followed_channel("live-fav", true, 20),
@@ -9562,13 +9604,13 @@ mod tests {
             followed_channel("alpha", false, 0),
         ];
 
-        super::sort_followed_channels(&favorites, &mut followed);
+        super::sort_followed_channels(&mut followed);
 
         let logins: Vec<&str> = followed
             .iter()
             .map(|channel| channel.login.as_str())
             .collect();
-        assert_eq!(logins, ["live-fav", "busy", "offline-fav", "alpha", "zulu"]);
+        assert_eq!(logins, ["busy", "live-fav", "alpha", "offline-fav", "zulu"]);
     }
 
     #[test]
