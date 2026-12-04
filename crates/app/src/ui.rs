@@ -777,6 +777,9 @@ impl SpectateApp {
 
         app.bounds_subscription =
             Some(cx.observe_window_bounds(window, move |this, window, cx| {
+                // Activation changes call this observer too, with the same
+                // bounds, so only a real move or resize makes a menu stale.
+                let moved = this.window_bounds != window.bounds();
                 // The forced placement is a development aid, so its size must never
                 // become the saved release size.
                 this.window_bounds = window.bounds();
@@ -792,7 +795,8 @@ impl SpectateApp {
                 }
                 // A menu anchored to a screen point is stale once the shell
                 // moves, so it closes with the bounds change.
-                if this.follow_menu
+                if moved
+                    && this.follow_menu
                     && let Some(handle) = this.follow_menu_window.take()
                 {
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
