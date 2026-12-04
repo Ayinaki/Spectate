@@ -36,7 +36,9 @@ pub use token::{
 };
 pub use usher::{usher_url, vod_usher_url};
 pub use variant::{pick_matching_variant, pick_variant};
-pub use vod::{MutedSegment, Vod, parse_vod_muted, parse_vods, vod_muted_request, vods_request};
+pub use vod::{
+    MutedSegment, Vod, merge_muted, parse_vod_muted, parse_vods, vod_muted_request, vods_request,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

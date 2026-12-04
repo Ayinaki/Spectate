@@ -10,6 +10,12 @@ pub struct Emote {
     pub zero_width: bool,
     pub width: u32,
     pub height: u32,
+    /// The 7TV uploader, when the emote carries one.
+    pub owner: Option<String>,
+    /// True for 7TV emotes, false for native Twitch emotes.
+    pub seven_tv: bool,
+    /// True for the 7TV global set, false for a channel set.
+    pub global: bool,
 }
 
 impl Emote {
@@ -21,6 +27,9 @@ impl Emote {
             zero_width: false,
             width: 28,
             height: 28,
+            owner: None,
+            seven_tv: false,
+            global: false,
         }
     }
 }
@@ -189,6 +198,13 @@ mod tests {
             &EmoteSet::default(),
         );
         assert_eq!(fragments, vec![Fragment::Text("hello unknown".to_string())]);
+    }
+
+    #[test]
+    fn native_emotes_are_not_seven_tv() {
+        let emote = Emote::twitch("25", "Kappa");
+        assert!(!emote.seven_tv);
+        assert_eq!(emote.owner, None);
     }
 
     #[test]

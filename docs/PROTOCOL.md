@@ -279,6 +279,28 @@ The POST body is a one-element JSON array holding that operation. The useful res
 
 `muteInfo` is null when the VOD has no muted ranges. Offsets and durations are seconds from the start. Treat this as optional metadata: if the query fails, play the VOD and paint no red ranges. The hash belongs to Twitch's web player and can change without notice.
 
+### Chat replay
+
+VOD chat replay is the web player's persisted GQL comment query, not IRC:
+
+```
+operationName: VideoCommentsByOffsetOrCursor
+sha256Hash: b70a3591ff0f4e0313d126c6a1502d79a1c02baebb288227c582044aa76adf6a
+variables: { videoID: "<numeric video id>", contentOffsetSeconds: <seconds> }
+```
+
+POST `https://gql.twitch.tv/gql` with header `Client-ID: kimne78kx3ncx6brgo4mv6wki5h1ko`, the public client id of Twitch's own web player, not a secret. The body is a one-element JSON array holding that operation and `extensions` with version 1 and the hash. `contentOffsetSeconds` is an integer: a fractional value is rejected with `Int cannot represent non-integer value`, so the playhead is floored to a whole second.
+
+One fetch returns a window of comments around that second, not only the comments at or after it: at second 1000 the first comment can sit at 915 and the last near 1207. Spectate pages with another integer offset, the page's last whole second (one second on when a page was entirely overlap or before the seek point), drops the overlap by message id, and ignores comments more than five seconds before the seek point so a resumed VOD does not dump old chat. It asks for another page when its queue runs low rather than per message, because Twitch rate limits bursts. The operation's `cursor` variable is the cleaner paging surface, but a plain client's second cursor page failed an integrity check in a live test while integer offset pages kept working, so Spectate stays on offsets. The useful response fields are:
+
+```
+[0].data.video.comments.edges[].node
+  { id, contentOffsetSeconds, commenter { displayName, login },
+    message { fragments[], userColor, userBadges[] } }
+```
+
+A null commenter or message is skipped, and a null `video` or `comments` is an empty page. An empty page at an offset is not necessarily the end: it can be a quiet stretch or a VOD whose chat starts late, so Spectate probes forward by a minute, up to the VOD's length, before it stops the replay. Twitch can also reject the very end with a service error even when a nearby page works; a fresh start that lands there steps back a minute once, and a failure still at the end stops the replay. The hash belongs to the web player and can change without notice, like the seekbar hash.
+
 ### Seek previews
 
 The storyboard location is public and needs no persisted hash:
