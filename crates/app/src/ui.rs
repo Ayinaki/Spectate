@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    App, Application, Bounds, ClickEvent, ClipboardItem, Context, Div, FocusHandle, FontWeight,
-    ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, Pixels, Point, Render, RenderImage, SharedString, Stateful,
+    App, Application, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle,
+    FontWeight, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage, SharedString, Stateful,
     StatefulInteractiveElement, Subscription, Svg, TitlebarOptions, UniformListScrollHandle,
     Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations,
     WindowHandle, WindowKind, WindowOptions, canvas, div, img, point, px, rgb, size, svg,
@@ -63,6 +63,9 @@ const CONTROLS_ANIMATION: Duration = Duration::from_millis(240);
 const FILL_ANIMATION: Duration = Duration::from_millis(280);
 const QUALITY_ANIMATION: Duration = Duration::from_millis(180);
 const CHAT_ANIMATION: Duration = Duration::from_millis(200);
+/// The splash holds at full opacity before it fades out.
+const BOOT_HOLD: Duration = Duration::from_millis(700);
+const BOOT_FADE: Duration = Duration::from_millis(260);
 const SIDEBAR_ANIMATION: Duration = Duration::from_millis(180);
 const FOLLOW_CARD_DELAY: Duration = Duration::from_millis(300);
 /// The hover card keeps one size so its window shadow always sits on the card,
@@ -346,8 +349,13 @@ struct SpectateApp {
     vods_amount: f32,
     /// The running slide of the right column, in flight while the time is set.
     vods_anim: Option<(Instant, f32)>,
-    /// The open right-click menu on a followed channel, placed at the pointer.
-    follow_menu: Option<FollowMenu>,
+    /// Whether a followed channel's right-click menu is open. Its window is
+    /// separate from the shell so the video's window cannot cut it off.
+    follow_menu: bool,
+    /// The popup window that shows the menu, closed from the background poll.
+    follow_menu_window: Option<WindowHandle<FollowMenuView>>,
+    /// When this launch started, so the splash can hold and then fade.
+    boot_at: Instant,
     /// Video id whose history row has a context menu open.
     vod_menu: Option<String>,
     current_vod: Option<Vod>,
@@ -429,13 +437,72 @@ struct FollowCardView {
     preview: Option<Arc<RenderImage>>,
 }
 
-/// The right-click menu on a followed channel. The point is the window
-/// position of the press, clamped into the window when it renders.
-struct FollowMenu {
+struct FollowMenuView {
     login: String,
     name: String,
-    x: f32,
-    y: f32,
+    favorite: bool,
+    app: Entity<SpectateApp>,
+}
+
+impl Render for FollowMenuView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let favorite_app = self.app.clone();
+        let favorite_login = self.login.clone();
+        let vods_app = self.app.clone();
+        let vods_login = self.login.clone();
+
+        div()
+            .w_full()
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .rounded(px(4.0))
+            .bg(rgb(RAISED))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .text_size(px(9.0))
+                    .text_color(rgb(DIM))
+                    .truncate()
+                    .child(SharedString::from(self.name.clone())),
+            )
+            .child(
+                div()
+                    .id("follow-menu-favorite")
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(3.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(TEXT))
+                    .hover(|style| style.bg(rgb(HOVER)))
+                    .on_click(move |_, _, cx| {
+                        favorite_app.update(cx, |app, cx| app.toggle_favorite(&favorite_login, cx));
+                    })
+                    .child(if self.favorite {
+                        "Remove from favourites"
+                    } else {
+                        "Add to favourites"
+                    }),
+            )
+            .child(
+                div()
+                    .id("follow-menu-vods")
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(3.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(TEXT))
+                    .hover(|style| style.bg(rgb(HOVER)))
+                    .on_click(move |_, _, cx| {
+                        vods_app.update(cx, |app, cx| app.open_vods_from_menu(&vods_login, cx));
+                    })
+                    .child("Open VODs"),
+            )
+    }
 }
 
 struct ScrubHover {
@@ -649,7 +716,9 @@ impl SpectateApp {
             vods_history: false,
             vods_amount: 0.0,
             vods_anim: None,
-            follow_menu: None,
+            follow_menu: false,
+            follow_menu_window: None,
+            boot_at: Instant::now(),
             vod_menu: None,
             current_vod: None,
             vod_sequence: Vec::new(),
@@ -2166,8 +2235,8 @@ impl SpectateApp {
             return;
         }
 
-        if event.keystroke.key == "escape" && self.follow_menu.take().is_some() {
-            cx.notify();
+        if event.keystroke.key == "escape" && self.follow_menu {
+            self.close_follow_menu(cx);
             cx.stop_propagation();
             return;
         }
@@ -3300,17 +3369,116 @@ impl SpectateApp {
         name: &str,
         x: f32,
         y: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.follow_menu = Some(FollowMenu {
-            login: login.to_string(),
-            name: name.to_string(),
-            x,
-            y,
-        });
+        self.close_follow_menu(cx);
+        if let Some(handle) = self.follow_menu_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
         self.follow_hover = None;
         self.close_follow_card(cx);
+        self.follow_menu = true;
+
+        // A menu drawn in the shell is cut off where the video's window starts,
+        // so it opens in its own window above the video instead.
+        let origin = window.bounds().origin;
+        let mut left = f32::from(origin.x) + x;
+        let mut top = f32::from(origin.y) + y;
+        let display = cx.displays().into_iter().find(|display| {
+            let bounds = display.bounds();
+            origin.x >= bounds.origin.x
+                && origin.x < bounds.origin.x + bounds.size.width
+                && origin.y >= bounds.origin.y
+                && origin.y < bounds.origin.y + bounds.size.height
+        });
+        let display_id = display.as_ref().map(|display| display.id());
+        if let Some(bounds) = display.map(|display| display.bounds()) {
+            let min_left = f32::from(bounds.origin.x) + 4.0;
+            let max_left =
+                f32::from(bounds.origin.x) + f32::from(bounds.size.width) - FOLLOW_MENU_WIDTH - 4.0;
+            left = left.clamp(min_left, max_left.max(min_left));
+            let min_top = f32::from(bounds.origin.y) + 4.0;
+            let max_top = f32::from(bounds.origin.y) + f32::from(bounds.size.height)
+                - FOLLOW_MENU_HEIGHT
+                - 4.0;
+            top = top.clamp(min_top, max_top.max(min_top));
+        }
+
+        let bounds = Bounds {
+            origin: point(px(left), px(top)),
+            size: size(px(FOLLOW_MENU_WIDTH), px(FOLLOW_MENU_HEIGHT)),
+        };
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
+            focus: false,
+            show: true,
+            kind: WindowKind::PopUp,
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_decorations: Some(WindowDecorations::Client),
+            titlebar: None,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        };
+
+        let favorite = self
+            .settings
+            .favorite_channels
+            .contains(&spectate_store::channel_key(login));
+        let menu_login = login.to_string();
+        let menu_name = name.to_string();
+        let app = cx.entity();
+        let previous_foreground = win32::foreground_window();
+        let opened = cx.open_window(options, move |window, cx| {
+            if let Some(hwnd) = win32::window_handle(window) {
+                win32::make_preview_window(hwnd);
+            }
+            window.set_window_title("Spectate menu");
+            cx.new(|_| FollowMenuView {
+                login: menu_login,
+                name: menu_name,
+                favorite,
+                app,
+            })
+        });
+
+        match opened {
+            Ok(handle) => {
+                if let Some(previous) = previous_foreground {
+                    win32::restore_foreground_window(previous);
+                }
+                if let Some(hwnd) = handle
+                    .update(cx, |_, window, _| win32::window_handle(window))
+                    .ok()
+                    .flatten()
+                {
+                    win32::raise_preview_window(hwnd);
+                }
+                self.follow_menu_window = Some(handle);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not open the follow menu");
+                self.follow_menu = false;
+            }
+        }
         cx.notify();
+    }
+
+    /// Hides the menu now. The window is removed from the poll, so it is never
+    /// removed while its own click handler is still running.
+    fn close_follow_menu(&mut self, cx: &mut Context<Self>) {
+        self.follow_menu = false;
+        cx.notify();
+    }
+
+    fn open_vods_from_menu(&mut self, login: &str, cx: &mut Context<Self>) {
+        self.close_follow_menu(cx);
+        self.follow_hover = None;
+        self.close_follow_card(cx);
+        self.open_vods_for(login.to_string(), cx);
     }
 
     fn toggle_favorite(&mut self, login: &str, cx: &mut Context<Self>) {
@@ -3318,7 +3486,7 @@ impl SpectateApp {
         if !self.settings.favorite_channels.remove(&key) {
             self.settings.favorite_channels.insert(key);
         }
-        self.follow_menu = None;
+        self.close_follow_menu(cx);
         self.sort_followed();
         self.persist_settings("favourites");
         cx.notify();
@@ -4236,9 +4404,17 @@ impl SpectateApp {
                 self.close_follow_card(cx);
                 notify = true;
             }
-            if self.follow_menu.take().is_some() {
+            if self.follow_menu {
+                self.close_follow_menu(cx);
                 notify = true;
             }
+        }
+
+        if !self.follow_menu
+            && let Some(handle) = self.follow_menu_window.take()
+        {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            notify = true;
         }
 
         let promote = self
@@ -6557,28 +6733,10 @@ impl Render for SpectateApp {
         // The VOD buttons sit on the title row, so what they step through is
         // the title beside them instead of the player's settings row.
         let (older_vod, newer_vod) = self.vod_neighbors();
-        let vod_nav_button = |label: &'static str| {
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(22.0))
-                .px(px(8.0))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(rgb(BORDER))
-                .bg(rgb(PANEL))
-                .text_size(px(10.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(MUTED))
-                .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-                .child(label)
-        };
-        let mut vod_nav = div().flex_none().flex().items_center().gap(px(4.0));
+        let mut vod_nav = div().flex_none().flex().items_center().gap(px(6.0));
         if let Some(older) = older_vod {
             vod_nav = vod_nav.child(
-                vod_nav_button(if compact { "Previous" } else { "Previous VOD" })
+                bar_button(if compact { "Previous" } else { "Previous VOD" }, false)
                     .id("vod-previous")
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.play_vod(older.clone(), cx)
@@ -6587,7 +6745,7 @@ impl Render for SpectateApp {
         }
         if let Some(newer) = newer_vod {
             vod_nav = vod_nav.child(
-                vod_nav_button(if compact { "Next" } else { "Next VOD" })
+                bar_button(if compact { "Next" } else { "Next VOD" }, false)
                     .id("vod-next")
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.play_vod(newer.clone(), cx)
@@ -7896,91 +8054,30 @@ impl Render for SpectateApp {
                 .child(card)
         });
 
-        let follow_menu = self.follow_menu.as_ref().map(|menu| {
-            let favorite = self
-                .settings
-                .favorite_channels
-                .contains(&spectate_store::channel_key(&menu.login));
-            let favorite_login = menu.login.clone();
-            let vods_login = menu.login.clone();
-            let menu_name = menu.name.clone();
-            let window_width = f32::from(self.window_bounds.size.width);
-            let window_height = f32::from(self.window_bounds.size.height);
-            let left = menu.x.min(window_width - FOLLOW_MENU_WIDTH - 4.0).max(4.0);
-            let top = menu
-                .y
-                .min(window_height - FOLLOW_MENU_HEIGHT - 4.0)
-                .max(4.0);
-
+        let boot_amount = splash_amount(self.boot_at.elapsed());
+        if boot_amount > 0.0 {
+            window.request_animation_frame();
+        }
+        let boot_splash = (boot_amount > 0.0).then(|| {
             div()
-                .id("follow-menu-backdrop")
+                .id("boot-splash")
+                .occlude()
                 .absolute()
                 .top(px(0.0))
                 .left(px(0.0))
                 .size_full()
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.follow_menu = None;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .id("follow-menu")
-                        .occlude()
-                        .absolute()
-                        .left(px(left))
-                        .top(px(top))
-                        .w(px(FOLLOW_MENU_WIDTH))
-                        .p(px(6.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(rgb(RAISED))
-                        .border_1()
-                        .border_color(rgb(BORDER))
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(3.0))
-                                .text_size(px(9.0))
-                                .text_color(rgb(DIM))
-                                .truncate()
-                                .child(SharedString::from(menu_name)),
-                        )
-                        .child(
-                            div()
-                                .id("follow-menu-favorite")
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.toggle_favorite(&favorite_login, cx)
-                                }))
-                                .px(px(6.0))
-                                .py(px(4.0))
-                                .rounded(px(3.0))
-                                .text_size(px(11.0))
-                                .text_color(rgb(TEXT))
-                                .hover(|style| style.bg(rgb(HOVER)))
-                                .child(if favorite {
-                                    "Remove from favourites"
-                                } else {
-                                    "Add to favourites"
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("follow-menu-vods")
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.follow_menu = None;
-                                    this.open_vods_for(vods_login.clone(), cx);
-                                }))
-                                .px(px(6.0))
-                                .py(px(4.0))
-                                .rounded(px(3.0))
-                                .text_size(px(11.0))
-                                .text_color(rgb(TEXT))
-                                .hover(|style| style.bg(rgb(HOVER)))
-                                .child("Open VODs"),
-                        ),
-                )
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(16.0))
+                .bg(rgb(BG))
+                .opacity(boot_amount)
+                .child(brand_art(self.brand_mark.as_ref(), BRAND_MARK_HEIGHT * 2.0))
+                .child(brand_art(
+                    self.brand_wordmark.as_ref(),
+                    BRAND_WORDMARK_HEIGHT * 2.0,
+                ))
         });
 
         let mut root = div()
@@ -7994,17 +8091,25 @@ impl Render for SpectateApp {
             .text_color(rgb(TEXT))
             .track_focus(&self.screen_focus)
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    if this.follow_menu {
+                        this.close_follow_menu(cx);
+                    }
+                }),
+            )
             .on_mouse_up(MouseButton::Left, cx.listener(Self::end_titlebar_drag))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_titlebar_drag))
             .on_key_down(cx.listener(Self::on_global_key));
 
         root = root.child(top_bar);
         root = root.child(content);
-        if let Some(menu) = follow_menu {
-            root = root.child(menu);
-        }
         if let Some(modal) = login_modal {
             root = root.child(modal);
+        }
+        if let Some(splash) = boot_splash {
+            root = root.child(splash);
         }
 
         root
@@ -8557,12 +8662,13 @@ fn follow_row(
             .id(SharedString::from(format!("followed-{}", channel.id)))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     this.open_follow_menu(
                         &menu_login,
                         &menu_name,
                         f32::from(event.position.x),
                         f32::from(event.position.y),
+                        window,
                         cx,
                     );
                     cx.stop_propagation();
@@ -8603,12 +8709,13 @@ fn follow_row(
         .id(SharedString::from(format!("followed-{}", channel.id)))
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 this.open_follow_menu(
                     &menu_login,
                     &menu_name,
                     f32::from(event.position.x),
                     f32::from(event.position.y),
+                    window,
                     cx,
                 );
                 cx.stop_propagation();
@@ -8831,6 +8938,18 @@ fn tag_pill(label: String) -> Div {
         .text_size(px(9.0))
         .text_color(rgb(MUTED))
         .child(SharedString::from(label))
+}
+
+/// The splash holds, then fades away over the shell.
+fn splash_amount(elapsed: Duration) -> f32 {
+    if elapsed < BOOT_HOLD {
+        1.0
+    } else if elapsed < BOOT_HOLD + BOOT_FADE {
+        let fade = (elapsed - BOOT_HOLD).as_secs_f32() / BOOT_FADE.as_secs_f32();
+        (1.0 - fade).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 fn ease_in_out(t: f32) -> f32 {
@@ -9463,5 +9582,20 @@ mod tests {
         assert_eq!(super::muted_range_at(&segments, 60.0), Some((60.0, 90.0)));
         assert_eq!(super::muted_range_at(&segments, 89.5), Some((60.0, 90.0)));
         assert_eq!(super::muted_range_at(&segments, 90.0), None);
+    }
+
+    #[test]
+    fn the_splash_holds_then_fades_out() {
+        assert_eq!(super::splash_amount(std::time::Duration::ZERO), 1.0);
+        assert_eq!(super::splash_amount(super::BOOT_HOLD), 1.0);
+
+        let half = super::BOOT_HOLD + super::BOOT_FADE / 2;
+        let amount = super::splash_amount(half);
+        assert!(amount > 0.0 && amount < 1.0);
+
+        assert_eq!(
+            super::splash_amount(super::BOOT_HOLD + super::BOOT_FADE),
+            0.0
+        );
     }
 }

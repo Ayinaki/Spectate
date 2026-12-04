@@ -42,11 +42,12 @@ Still open: completing the pairing login with a real Twitch account, a full play
 
 ## What works
 
+- A launch splash: the brand mark and wordmark centred on the app background, held for about 700ms, then faded out over about 260ms while the shell appears underneath.
 - Live playback through an mpv video window, with hardware decode on by default and a switch in the Stats panel.
 - Quality switching for live and VODs from the channel bar, with a VOD switch keeping its playhead and pause state. The player bar shows the decoded resolution with the controls, and a stats panel has the full stream details.
 - 2K (1440p) renditions when the streamer offers them and the viewer is signed in with a Twitch web session token. Twitch withholds 2K from anonymous players; a pairing-only login falls back to the lower listing.
 - Read-only IRC chat with badges, native emotes, and 7TV channel and global sets, with a chat sidebar that slides in and out.
-- Followed channels and an account row after a Twitch pairing-code login. Tokens are sealed with Windows DPAPI. Right-clicking a followed channel offers Add to favourites or Remove from favourites and Open VODs; live favourites lead the live list, offline favourites lead the offline list, and Open VODs opens that channel's archive without starting a stream.
+- Followed channels and an account row after a Twitch pairing-code login. Tokens are sealed with Windows DPAPI. Right-clicking a followed channel offers Add to favourites or Remove from favourites and Open VODs; live favourites lead the live list, offline favourites lead the offline list, and Open VODs opens that channel's archive without starting a stream. The menu opens as its own small window above the video, so it is not cut off at the edge of the sidebar or the video.
 - VODs: watch history, channel archives, and seek previews that name the muted range under the pointer.
 - Borderless fullscreen and a windowed fill mode.
 - Ad breaks: Spectate opens a fresh full-quality session when the current one is in a break. If every full-quality session is in the break, it falls back to a labelled 360p preview and keeps retrying.
@@ -60,7 +61,7 @@ F11 toggles borderless fullscreen and F12 the windowed fill; Esc leaves either, 
 
 The player bar has play or pause, mute, a 0 to 100 volume slider, fullscreen, and stop, with fill at wide widths. A VOD adds 10 second jumps and a Skip muted toggle at wide widths. Skip muted seeks once past the whole muted stretch, joining ranges Twitch split into touching parts. Its seek bar drags its thumb, opens the preview tile on hover, and paints Twitch's muted ranges red. The preview names the hovered time and, when a muted range covers it, says Muted 1:20:00 to 1:25:00 in the signal colour.
 
-The channel bar carries the quality picker once a channel resolves, the VODs button for the channel's archive list, and the chat toggle, which hides while the VODs list is open or a VOD plays. A VOD's title row also carries Previous VOD and Next VOD buttons, labelled Previous and Next at narrow widths; each appears only when the open archive has a neighbour, and they step through that archive newest first. The top bar's History button opens the last 50 VODs that started. That panel slides into the right column over 200ms instead of appearing in one frame; when the chat already shows, the two swap in place at the same width, and closing it slides out when the chat is hidden.
+The channel bar carries the quality picker once a channel resolves, the VODs button for the channel's archive list, and the chat toggle, which hides while the VODs list is open or a VOD plays. A VOD's title row also carries Previous VOD and Next VOD buttons, labelled Previous and Next at narrow widths; each appears only when the open archive has a neighbour, and they step through that archive newest first. Both use the same button style as the Quality and VODs actions. The top bar's History button opens the last 50 VODs that started. That panel slides into the right column over 200ms instead of appearing in one frame; when the chat already shows, the two swap in place at the same width, and closing it slides out when the chat is hidden.
 
 ## Why this exists
 
