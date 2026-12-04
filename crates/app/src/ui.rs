@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -66,6 +66,11 @@ const CHAT_ANIMATION: Duration = Duration::from_millis(200);
 /// The splash holds at full opacity before it fades out.
 const BOOT_HOLD: Duration = Duration::from_millis(700);
 const BOOT_FADE: Duration = Duration::from_millis(260);
+/// The splash waits this long after the first follow refresh and its avatars
+/// settle before it fades, so the last image can paint behind it.
+const BOOT_SETTLE: Duration = Duration::from_millis(300);
+/// A first follow refresh slower than this lets the splash fade anyway.
+const BOOT_CEILING: Duration = Duration::from_secs(4);
 const SIDEBAR_ANIMATION: Duration = Duration::from_millis(180);
 const FOLLOW_CARD_DELAY: Duration = Duration::from_millis(300);
 /// The hover card keeps one size so its window shadow always sits on the card,
@@ -356,6 +361,11 @@ struct SpectateApp {
     follow_menu_window: Option<WindowHandle<FollowMenuView>>,
     /// When this launch started, so the splash can hold and then fade.
     boot_at: Instant,
+    /// When the first follow refresh settled, so the splash can wait for it.
+    boot_ready_at: Option<Instant>,
+    /// Avatar image keys queued by the first refresh. The splash holds until
+    /// they load or fail, so the followed list appears with its pictures.
+    boot_avatar_keys: Vec<String>,
     /// Video id whose history row has a context menu open.
     vod_menu: Option<String>,
     current_vod: Option<Vod>,
@@ -728,6 +738,8 @@ impl SpectateApp {
             follow_menu: false,
             follow_menu_window: None,
             boot_at: Instant::now(),
+            boot_ready_at: None,
+            boot_avatar_keys: Vec::new(),
             vod_menu: None,
             current_vod: None,
             vod_sequence: Vec::new(),
@@ -1163,6 +1175,7 @@ impl SpectateApp {
 
     fn restore_auth(&mut self, cx: &mut Context<Self>) {
         let Some(stored) = StoredAuth::load() else {
+            self.finish_boot(cx);
             return;
         };
 
@@ -1362,6 +1375,7 @@ impl SpectateApp {
                 }
             }
             Err(err) => {
+                self.finish_boot(cx);
                 let unauthorized = matches!(err, spectate_twitch::Error::Unauthorized);
                 if unauthorized {
                     self.auth = None;
@@ -1897,8 +1911,51 @@ impl SpectateApp {
                 .map(|channel| channel.avatar_url.clone()),
         );
 
+        let boot_waiting = self.boot_ready_at.is_none();
+        let mut keys = Vec::new();
         for url in urls {
-            self.ensure_image(avatar_key(&url), small_avatar_url(&url), cx);
+            if url.is_empty() {
+                continue;
+            }
+            let key = avatar_key(&url);
+            self.ensure_image(key.clone(), small_avatar_url(&url), cx);
+            if boot_waiting {
+                keys.push(key);
+            }
+        }
+        if boot_waiting {
+            if keys.is_empty() {
+                self.finish_boot(cx);
+            } else {
+                self.boot_avatar_keys = keys;
+                self.mark_boot_ready_when_avatars_settle(cx);
+            }
+        }
+    }
+
+    /// Marks the splash ready to fade. The first call wins, so a later login
+    /// cannot restart a fade that already ran.
+    fn finish_boot(&mut self, cx: &mut Context<Self>) {
+        if self.boot_ready_at.is_none() {
+            self.boot_ready_at = Some(Instant::now());
+            self.boot_avatar_keys.clear();
+            cx.notify();
+        }
+    }
+
+    /// The first refresh queues a small avatar image per followed channel. The
+    /// splash holds until they settle, and BOOT_CEILING releases it if one
+    /// never does.
+    fn mark_boot_ready_when_avatars_settle(&mut self, cx: &mut Context<Self>) {
+        if self.boot_ready_at.is_some() || self.boot_avatar_keys.is_empty() {
+            return;
+        }
+        if self
+            .boot_avatar_keys
+            .iter()
+            .all(|key| self.images.settled(key))
+        {
+            self.finish_boot(cx);
         }
     }
 
@@ -3516,7 +3573,7 @@ impl SpectateApp {
     }
 
     fn sort_followed(&mut self) {
-        sort_followed_channels(&mut self.followed);
+        sort_followed_channels(&self.settings.favorite_channels, &mut self.followed);
     }
 
     fn open_follow_card(&mut self, channel: &FollowedChannel, y: f32, cx: &mut Context<Self>) {
@@ -4817,6 +4874,7 @@ impl SpectateApp {
                         this.images.fail_load(key);
                     }
                 }
+                this.mark_boot_ready_when_avatars_settle(cx);
                 cx.notify();
             })
             .ok();
@@ -8069,7 +8127,11 @@ impl Render for SpectateApp {
                 .child(card)
         });
 
-        let boot_amount = splash_amount(self.boot_at.elapsed());
+        let boot_amount = splash_amount(
+            self.boot_at.elapsed(),
+            self.boot_ready_at
+                .map(|ready| ready.saturating_duration_since(self.boot_at)),
+        );
         if boot_amount > 0.0 {
             window.request_animation_frame();
         }
@@ -8625,10 +8687,13 @@ fn muted_range_at(segments: &[MutedSegment], time: f64) -> Option<(f64, f64)> {
 
 /// Live channels lead the list, and a favourite leads its own half: live
 /// favourites by viewers, offline favourites in the name order underneath.
-fn sort_followed_channels(followed: &mut [FollowedChannel]) {
+fn sort_followed_channels(favorites: &BTreeSet<String>, followed: &mut [FollowedChannel]) {
     followed.sort_by(|a, b| {
+        let a_favorite = favorites.contains(&spectate_store::channel_key(&a.login));
+        let b_favorite = favorites.contains(&spectate_store::channel_key(&b.login));
         b.live
             .cmp(&a.live)
+            .then_with(|| b_favorite.cmp(&a_favorite))
             .then_with(|| {
                 if a.live {
                     b.viewers.cmp(&a.viewers)
@@ -8667,7 +8732,10 @@ fn follow_row(
                     .absolute()
                     .top(px(-3.0))
                     .right(px(-3.0))
-                    .child(icon_svg(icons::STAR, SIGNAL, 10.0)),
+                    .p(px(1.0))
+                    .rounded_full()
+                    .bg(rgb(PANEL))
+                    .child(icon_svg(icons::STAR, SIGNAL, 12.0)),
             );
         }
         if channel.live {
@@ -8793,7 +8861,7 @@ fn follow_row(
                         .gap(px(3.0))
                         .children(
                             favorite.then(|| {
-                                div().flex_none().child(icon_svg(icons::STAR, SIGNAL, 9.0))
+                                div().flex_none().child(icon_svg(icons::STAR, SIGNAL, 12.0))
                             }),
                         )
                         .child(
@@ -8984,12 +9052,18 @@ fn tag_pill(label: String) -> Div {
         .child(SharedString::from(label))
 }
 
-/// The splash holds, then fades away over the shell.
-fn splash_amount(elapsed: Duration) -> f32 {
-    if elapsed < BOOT_HOLD {
+/// How opaque the boot splash is. It holds until the first follow refresh lands
+/// and then fades, or fades at BOOT_CEILING when that refresh is too slow.
+fn splash_amount(elapsed: Duration, ready_at: Option<Duration>) -> f32 {
+    // No sooner than BOOT_HOLD, and never later than BOOT_CEILING.
+    let fade_start = ready_at
+        .map(|ready| ready + BOOT_SETTLE)
+        .unwrap_or(BOOT_CEILING)
+        .clamp(BOOT_HOLD, BOOT_CEILING);
+    if elapsed < fade_start {
         1.0
-    } else if elapsed < BOOT_HOLD + BOOT_FADE {
-        let fade = (elapsed - BOOT_HOLD).as_secs_f32() / BOOT_FADE.as_secs_f32();
+    } else if elapsed < fade_start + BOOT_FADE {
+        let fade = (elapsed - fade_start).as_secs_f32() / BOOT_FADE.as_secs_f32();
         (1.0 - fade).clamp(0.0, 1.0)
     } else {
         0.0
@@ -9595,7 +9669,9 @@ mod tests {
     }
 
     #[test]
-    fn live_channels_lead_the_followed_list() {
+    fn favourites_lead_their_own_half_of_the_followed_list() {
+        let favorites =
+            std::collections::BTreeSet::from(["live-fav".to_string(), "offline-fav".to_string()]);
         let mut followed = vec![
             followed_channel("busy", true, 9000),
             followed_channel("live-fav", true, 20),
@@ -9604,13 +9680,13 @@ mod tests {
             followed_channel("alpha", false, 0),
         ];
 
-        super::sort_followed_channels(&mut followed);
+        super::sort_followed_channels(&favorites, &mut followed);
 
         let logins: Vec<&str> = followed
             .iter()
             .map(|channel| channel.login.as_str())
             .collect();
-        assert_eq!(logins, ["busy", "live-fav", "alpha", "offline-fav", "zulu"]);
+        assert_eq!(logins, ["live-fav", "busy", "offline-fav", "alpha", "zulu"]);
     }
 
     #[test]
@@ -9627,16 +9703,36 @@ mod tests {
     }
 
     #[test]
-    fn the_splash_holds_then_fades_out() {
-        assert_eq!(super::splash_amount(std::time::Duration::ZERO), 1.0);
-        assert_eq!(super::splash_amount(super::BOOT_HOLD), 1.0);
-
-        let half = super::BOOT_HOLD + super::BOOT_FADE / 2;
-        let amount = super::splash_amount(half);
-        assert!(amount > 0.0 && amount < 1.0);
-
+    fn the_splash_holds_for_the_first_follow_refresh_then_fades_out() {
+        assert_eq!(super::splash_amount(std::time::Duration::ZERO, None), 1.0);
+        assert_eq!(super::splash_amount(super::BOOT_CEILING, None), 1.0);
         assert_eq!(
-            super::splash_amount(super::BOOT_HOLD + super::BOOT_FADE),
+            super::splash_amount(super::BOOT_CEILING + super::BOOT_FADE, None),
+            0.0
+        );
+
+        let ready = std::time::Duration::from_millis(1200);
+        let fade_start = ready + super::BOOT_SETTLE;
+        assert_eq!(super::splash_amount(ready, Some(ready)), 1.0);
+        let half = super::splash_amount(fade_start + super::BOOT_FADE / 2, Some(ready));
+        assert!(half > 0.0 && half < 1.0);
+        assert_eq!(
+            super::splash_amount(fade_start + super::BOOT_FADE, Some(ready)),
+            0.0
+        );
+
+        // A fast login still keeps the splash's minimum hold.
+        let early = std::time::Duration::from_millis(100);
+        assert_eq!(
+            super::splash_amount(std::time::Duration::from_millis(500), Some(early)),
+            1.0
+        );
+
+        // Readiness past the ceiling still fades at the ceiling.
+        let late = super::BOOT_CEILING + std::time::Duration::from_secs(2);
+        assert_eq!(super::splash_amount(super::BOOT_CEILING, Some(late)), 1.0);
+        assert_eq!(
+            super::splash_amount(super::BOOT_CEILING + super::BOOT_FADE, Some(late)),
             0.0
         );
     }
