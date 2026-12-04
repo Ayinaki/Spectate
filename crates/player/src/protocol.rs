@@ -26,7 +26,10 @@ impl Command {
             Self::LoadFile(url) => json!(["loadfile", url, "replace"]),
             Self::SetPaused(paused) => json!(["set_property", "pause", paused]),
             Self::SetVolume(volume) => json!(["set_property", "volume", volume]),
-            Self::Seek(seconds) => json!(["seek", seconds, "absolute"]),
+            // A keyframe seek can land behind the target and leave playback
+            // inside the muted range it was meant to skip. Exact keeps one
+            // skip to one seek.
+            Self::Seek(seconds) => json!(["seek", seconds, "absolute+exact"]),
             Self::SetHardwareDecode(enabled) => {
                 json!([
                     "set_property",
@@ -122,7 +125,7 @@ mod tests {
         );
         assert_eq!(
             Command::Seek(91.5).to_line(),
-            "{\"command\":[\"seek\",91.5,\"absolute\"]}\n"
+            "{\"command\":[\"seek\",91.5,\"absolute+exact\"]}\n"
         );
         assert_eq!(
             Command::SetHardwareDecode(false).to_line(),

@@ -340,6 +340,11 @@ struct SpectateApp {
     /// Video id whose history row has a context menu open.
     vod_menu: Option<String>,
     current_vod: Option<Vod>,
+    /// Newest-first archive order for the playing VOD, so the player bar can
+    /// step to the adjacent archive.
+    vod_sequence: Vec<Vod>,
+    vod_sequence_channel: String,
+    vod_sequence_generation: u64,
     chat_room_id: Option<String>,
     seven_tv_channel_id: Option<String>,
     seven_tv_channel: EmoteSet,
@@ -607,6 +612,9 @@ impl SpectateApp {
             vods_history: false,
             vod_menu: None,
             current_vod: None,
+            vod_sequence: Vec::new(),
+            vod_sequence_channel: String::new(),
+            vod_sequence_generation: 0,
             chat_room_id: None,
             seven_tv_channel_id: None,
             seven_tv_channel: EmoteSet::default(),
@@ -2521,6 +2529,7 @@ impl SpectateApp {
         self.status = SharedString::from("Resolving VOD...");
         self.status_is_error = false;
         self.start_metadata(channel.clone(), cx);
+        self.load_vod_sequence(&channel, &video_id, cx);
         self.fit_video();
         cx.notify();
 
@@ -2564,6 +2573,71 @@ impl SpectateApp {
             .ok();
         })
         .detach();
+    }
+
+    /// The archive list is the sequence for the player bar's VOD buttons.
+    /// Opening a VOD from the archive reuses that list; a VOD opened from
+    /// history fetches the channel's archives once.
+    fn load_vod_sequence(&mut self, channel: &str, video_id: &str, cx: &mut Context<Self>) {
+        if self.vod_sequence_channel == channel
+            && self.vod_sequence.iter().any(|vod| vod.id == video_id)
+        {
+            return;
+        }
+        if self.vods_channel == channel && !self.vods.is_empty() {
+            self.vod_sequence = self.vods.clone();
+            self.vod_sequence_channel = channel.to_string();
+            return;
+        }
+
+        self.vod_sequence.clear();
+        self.vod_sequence_channel = channel.to_string();
+        self.vod_sequence_generation += 1;
+        let generation = self.vod_sequence_generation;
+        let channel = channel.to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { Client::new().channel_vods(&channel) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.vod_sequence_generation != generation {
+                    return;
+                }
+                if let Ok(vods) = result {
+                    for vod in &vods {
+                        this.ensure_image(format!("vod:{}", vod.id), vod.thumbnail_url.clone(), cx);
+                    }
+                    this.vod_sequence = vods;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The archive is newest first, so the next row is older and the previous
+    /// row is newer. A VOD outside the latest 100 has no neighbor.
+    fn vod_neighbors(&self) -> (Option<Vod>, Option<Vod>) {
+        let Some(current) = self.current_vod.as_ref() else {
+            return (None, None);
+        };
+        let Some(index) = self
+            .vod_sequence
+            .iter()
+            .position(|vod| vod.id == current.id)
+        else {
+            return (None, None);
+        };
+
+        (
+            self.vod_sequence.get(index + 1).cloned(),
+            index
+                .checked_sub(1)
+                .and_then(|index| self.vod_sequence.get(index))
+                .cloned(),
+        )
     }
 
     fn vod_channel(&self) -> Option<String> {
@@ -5010,6 +5084,7 @@ impl SpectateApp {
             stats.volume.unwrap_or(self.last_volume)
         };
         let is_vod = self.current_vod.is_some();
+        let (older_vod, newer_vod) = self.vod_neighbors();
         let compact = self.video_pane_width(window) < 640.0;
         let duration = self.duration_seconds();
         let position = self
@@ -5163,6 +5238,21 @@ impl SpectateApp {
                             cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(10.0, cx)),
                         ),
                 );
+            if let Some(older) = older_vod {
+                buttons = buttons.child(
+                    player_button(if compact { "Prev" } else { "Previous" })
+                        .id("vod-previous")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.play_vod(older.clone(), cx)
+                        })),
+                );
+            }
+            if let Some(newer) = newer_vod {
+                buttons =
+                    buttons.child(player_button("Next").id("vod-next").on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| this.play_vod(newer.clone(), cx),
+                    )));
+            }
             if !compact {
                 buttons = buttons.child(
                     player_button("Skip muted")
@@ -5530,78 +5620,10 @@ impl Render for SpectateApp {
         let paused = stats.paused.unwrap_or(false);
 
         let live_count = self.followed.iter().filter(|channel| channel.live).count();
-        let account = if let Some(auth) = self.auth.as_ref() {
-            let image = self.images.get(&avatar_key(&auth.avatar_url)).cloned();
-            let mut account = div()
-                .id("account")
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(round_avatar(image, initial(&auth.display_name), 28.0));
-            let narrow_with_update =
-                window_width < 1000.0 && !matches!(self.update, UpdateState::Hidden);
-            if !compact && !narrow_with_update {
-                account = account.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .max_w(px(150.0))
-                        .overflow_hidden()
-                        .gap(px(1.0))
-                        .child(
-                            div()
-                                .max_w(px(150.0))
-                                .truncate()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::BOLD)
-                                .child(SharedString::from(auth.display_name.clone())),
-                        )
-                        .child(
-                            div()
-                                .max_w(px(150.0))
-                                .truncate()
-                                .text_size(px(9.0))
-                                .text_color(rgb(MUTED))
-                                .child(SharedString::from(if self.followed_loading {
-                                    "Refreshing follows...".to_string()
-                                } else {
-                                    format!("{live_count} live")
-                                })),
-                        ),
-                );
-            }
-            // A token without the follows scope can only be fixed by a new
-            // login, so keep that action next to the account instead of
-            // behind Log out.
-            if !auth.can_follow && !compact {
-                account = account.child(
-                    div()
-                        .id("re-login")
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.logout(cx);
-                            this.open_login(window, cx);
-                        }))
-                        .px(px(6.0))
-                        .py(px(3.0))
-                        .rounded(px(3.0))
-                        .text_size(px(10.0))
-                        .text_color(rgb(MUTED))
-                        .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-                        .child("Log in again"),
-                );
-            }
-            account.child(
-                div()
-                    .id("logout")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.logout(cx)))
-                    .px(px(6.0))
-                    .py(px(3.0))
-                    .rounded(px(3.0))
-                    .text_size(px(10.0))
-                    .text_color(rgb(MUTED))
-                    .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-                    .child("Log out"),
-            )
+        let account = if self.auth.is_some() {
+            // The account row lives in the sidebar footer. Keeping an empty
+            // slot here leaves the update and history buttons in place.
+            div().id("account-empty")
         } else {
             div()
                 .id("open-login")
@@ -6035,13 +6057,22 @@ impl Render for SpectateApp {
         let sidebar_footer = if let Some(auth) = self.auth.as_ref() {
             let image = self.images.get(&avatar_key(&auth.avatar_url)).cloned();
             if collapsed {
+                // The rail has room for one control. Expanding on the avatar
+                // keeps the account actions, including Log out, reachable.
                 div()
                     .p(px(8.0))
                     .border_t_1()
                     .border_color(rgb(BORDER))
                     .flex()
                     .justify_center()
-                    .child(round_avatar(image, initial(&auth.display_name), 30.0))
+                    .child(
+                        div()
+                            .id("account-expand")
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_sidebar(cx)),
+                            )
+                            .child(round_avatar(image, initial(&auth.display_name), 30.0)),
+                    )
             } else {
                 div()
                     .p(px(10.0))
@@ -6063,12 +6094,24 @@ impl Render for SpectateApp {
                                     .truncate()
                                     .child(SharedString::from(auth.display_name.clone())),
                             )
-                            .child(
+                            .child(if auth.can_follow {
                                 div()
+                                    .id("viewer-caption")
                                     .text_size(px(9.0))
                                     .text_color(rgb(DIM))
-                                    .child("Twitch viewer"),
-                            ),
+                                    .child("Twitch viewer")
+                            } else {
+                                div()
+                                    .id("re-login-side")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.logout(cx);
+                                        this.open_login(window, cx);
+                                    }))
+                                    .text_size(px(9.0))
+                                    .text_color(rgb(MUTED))
+                                    .hover(|style| style.text_color(rgb(TEXT)))
+                                    .child("Log in again")
+                            }),
                     )
                     .child(
                         div()
@@ -7828,13 +7871,35 @@ fn remember_vod(history: &mut Vec<VodHistoryEntry>, entry: VodHistoryEntry) {
     history.truncate(VOD_HISTORY_LIMIT);
 }
 
-/// End of the muted range the position falls inside. The tail guard keeps a
-/// seek that lands just past a range from being treated as a new entry.
+/// End of the muted stretch the position falls inside. Twitch can split one
+/// stretch into touching ranges, so the loop extends to the end of the whole
+/// stretch and one seek leaves it. The tail guard keeps a seek that lands just
+/// past a range from being treated as a new entry.
 fn muted_end_after(segments: &[MutedSegment], position: f64) -> Option<f64> {
-    segments.iter().find_map(|segment| {
-        let end = segment.offset + segment.duration;
-        (position >= segment.offset && position < end - 0.25).then_some(end)
-    })
+    let mut end: Option<f64> = None;
+    for segment in segments {
+        let segment_end = segment.offset + segment.duration;
+        if position >= segment.offset && position < segment_end - 0.25 {
+            end = Some(end.map_or(segment_end, |end| end.max(segment_end)));
+        }
+    }
+    let mut end = end?;
+
+    loop {
+        let mut extended = end;
+        for segment in segments {
+            let segment_end = segment.offset + segment.duration;
+            if segment.offset <= end + 0.25 && segment_end > extended {
+                extended = segment_end;
+            }
+        }
+        if extended == end {
+            break;
+        }
+        end = extended;
+    }
+
+    Some(end)
 }
 
 /// True while the position is inside a muted segment.
@@ -8843,6 +8908,29 @@ mod tests {
         assert_eq!(super::muted_end_after(&segments, 14.9), None);
         assert_eq!(super::muted_end_after(&segments, 15.0), None);
         assert_eq!(super::muted_end_after(&segments, 31.0), Some(40.0));
+    }
+
+    #[test]
+    fn a_split_muted_stretch_is_skipped_in_one_seek() {
+        let segments = [
+            super::MutedSegment {
+                offset: 10.0,
+                duration: 5.0,
+            },
+            super::MutedSegment {
+                offset: 15.0,
+                duration: 20.0,
+            },
+            super::MutedSegment {
+                offset: 34.0,
+                duration: 6.0,
+            },
+        ];
+
+        assert_eq!(super::muted_end_after(&segments, 12.0), Some(40.0));
+        assert_eq!(super::muted_end_after(&segments, 14.6), Some(40.0));
+        assert_eq!(super::muted_end_after(&segments, 20.0), Some(40.0));
+        assert_eq!(super::muted_end_after(&segments, 40.0), None);
     }
 
     #[test]
