@@ -58,7 +58,7 @@ The channel field takes a login; pasting a Twitch URL or a `#` channel pulls out
 
 F11 toggles borderless fullscreen and F12 the windowed fill; Esc leaves either, closes the quality or stats panel, or resets the channel field.
 
-The player bar has play or pause, mute, a 0 to 100 volume slider, fullscreen, and stop, with fill at wide widths. A VOD adds 10 second jumps and a Skip muted toggle at wide widths, and its seek bar drags its thumb, opens the preview tile on hover, and paints Twitch's muted ranges red.
+The player bar has play or pause, mute, a 0 to 100 volume slider, fullscreen, and stop, with fill at wide widths. A VOD adds 10 second jumps and a Skip muted toggle at wide widths, plus Previous and Next buttons that step through the channel's archive order. Skip muted seeks once past the whole muted stretch, joining ranges Twitch split into touching parts. Its seek bar drags its thumb, opens the preview tile on hover, and paints Twitch's muted ranges red.
 
 The channel bar carries the quality picker once a channel resolves, the VODs button for the channel's archive list, and the chat toggle, which hides while the VODs list is open or a VOD plays. The top bar's History button opens the last 50 VODs that started.
 
