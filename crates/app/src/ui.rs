@@ -88,7 +88,8 @@ const FOLLOW_MENU_HEIGHT: f32 = 84.0;
 
 // Warm graphite surfaces, a bone text ramp, and one saturated signal. Primary
 // actions are bone with dark ink, so the shell stays neutral and the live
-// state is the only thing that reads as loud.
+// state is the only thing that reads as loud. The one other accent is the
+// Twitch purple on the favourite star.
 const BG: u32 = 0x0b0b0c;
 const PANEL: u32 = 0x121213;
 const RAISED: u32 = 0x1a1a1c;
@@ -103,6 +104,8 @@ const DIM: u32 = 0x8a837a;
 const INK: u32 = 0x121110;
 const SIGNAL: u32 = 0xcf4a33;
 const SIGNAL_DIM: u32 = 0x5c2c24;
+/// Twitch purple, used only for the favourite star.
+const FAVORITE: u32 = 0x9146ff;
 const ERROR: u32 = 0xf2877a;
 const FOCUS: u32 = 0x7f786d;
 const SELECTION: u32 = 0x3d3a35;
@@ -8735,7 +8738,7 @@ fn follow_row(
                     .p(px(1.0))
                     .rounded_full()
                     .bg(rgb(PANEL))
-                    .child(icon_svg(icons::STAR, SIGNAL, 12.0)),
+                    .child(icon_svg(icons::STAR, FAVORITE, 12.0)),
             );
         }
         if channel.live {
@@ -8859,11 +8862,11 @@ fn follow_row(
                         .flex()
                         .items_center()
                         .gap(px(3.0))
-                        .children(
-                            favorite.then(|| {
-                                div().flex_none().child(icon_svg(icons::STAR, SIGNAL, 12.0))
-                            }),
-                        )
+                        .children(favorite.then(|| {
+                            div()
+                                .flex_none()
+                                .child(icon_svg(icons::STAR, FAVORITE, 12.0))
+                        }))
                         .child(
                             div()
                                 .flex_1()
