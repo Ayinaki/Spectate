@@ -36,7 +36,7 @@ The build is unsigned, so Windows may show a SmartScreen warning.
 
 ## Status
 
-Current release: 0.1.1. The v1 feature set is in and has run against live Twitch. Playback, metadata, quality switching, F11 and Esc, chat delivery, both 7TV sets, a mid-break switch to a clean 720p60 session, invalid-token handling, and the public profile query have all been checked live. VODs, seek previews, VOD chat replay, pairing login, followed channels, and settings are implemented.
+Current release: 0.1.2. The v1 feature set is in and has run against live Twitch. Playback, metadata, quality switching, F11 and Esc, chat delivery, both 7TV sets, a mid-break switch to a clean 720p60 session, invalid-token handling, and the public profile query have all been checked live. VODs, seek previews, VOD chat replay, pairing login, followed channels, and settings are implemented.
 
 Still open: completing the pairing login with a real Twitch account, a full player-bar pass, long-duration runs, monitor-to-monitor DPI movement, a busy animated-emote pass, and refresh recovery. `docs/PLAN.md` tracks the rest.
 
@@ -46,9 +46,9 @@ Still open: completing the pairing login with a real Twitch account, a full play
 - Live playback through an mpv video window, with hardware decode on by default and a switch in the Stats panel.
 - Quality switching for live and VODs from the channel bar, with a VOD switch keeping its playhead and pause state. The player bar shows the decoded resolution with the controls, and a stats panel has the full stream details.
 - 2K (1440p) renditions when the streamer offers them and the viewer is signed in with a Twitch web session token. Twitch withholds 2K from anonymous players; a pairing-only login falls back to the lower listing.
-- Read-only IRC chat with badges, native emotes, and 7TV channel and global sets, with a chat sidebar that slides in and out. The chat list scrolls: it keeps up to 200 messages and sticks to the newest one only while the list is scrolled to the bottom. Resting on a 7TV emote for 220ms opens a 208px card with the emote image, its name, the uploader, and the line "7TV Channel Emotes" for the channel set or "7TV Global Emotes" for the global set, in its own non-activating window above the video; scrolling chat closes it, and native Twitch emotes have no card.
-- Followed channels and an account row after a Twitch pairing-code login. Tokens are sealed with Windows DPAPI. Right-clicking a followed channel offers Add to favourites or Remove from favourites and Open VODs; live favourites sort above the other live channels in the live group and offline favourites sort above the offline group, and Open VODs opens that channel's archive without starting a stream. The menu opens as its own small window above the video, so it is not cut off at the edge of the sidebar or the video. A favourited channel shows an easy-to-see star in the brand purple: beside its name when the sidebar is expanded, and in the avatar's top corner in the collapsed rail.
-- VODs: watch history, channel archives, seek previews that name the whole muted stretch under the pointer, and an optional chat replay that follows the playback position. Chat replay is off by default.
+- Read-only IRC chat with badges, native emotes, and 7TV channel and global sets, with a chat sidebar that slides in and out. The chat list scrolls: it keeps up to 200 messages and sticks to the newest one while it is scrolled to the bottom. A wheel scroll up pauses the follow, with a Chat paused due to scroll pill and a return button that counts the messages since; scrolling back to the bottom or clicking the button follows again, and new messages while paused do not snap the list down. Resting on a 7TV emote for 220ms opens a 208px card with the emote's largest decodable image (preferring 4x), its name, the uploader, and the line "7TV Channel Emotes" for the channel set or "7TV Global Emotes" for the global set, in its own non-activating window above the video; scrolling chat closes it, and native Twitch emotes have no card.
+- Followed channels and an account row after a Twitch pairing-code login. Tokens are sealed with Windows DPAPI. Right-clicking a followed channel offers Add to favourites or Remove from favourites and Open VODs; live favourites sort above the other live channels in the live group and offline favourites sort above the offline group, and Open VODs opens that channel's archive without starting a stream. The menu opens as its own small window beside the sidebar above the video, so it sits clear of the followed rows and is not cut off at the edge of the sidebar or the video. A right-click on another channel closes it and opens that row's menu. A favourited channel shows an easy-to-see star in the brand purple: beside its name when the sidebar is expanded, and in the avatar's top corner in the collapsed rail.
+- VODs: watch history, channel archives, seek previews that name the whole muted stretch under the pointer, and an optional chat replay that follows the playback position. Chat replay is off by default. Right-clicking a watch history row offers Remove from watch history.
 - Borderless fullscreen and a windowed fill mode.
 - Ad breaks: Spectate opens a fresh full-quality session when the current one is in a break. If every full-quality session is in the break, it falls back to a labelled 360p preview and keeps retrying.
 - Settings survive restarts: sidebar state, per-channel quality and volume, and VOD positions.
@@ -98,7 +98,7 @@ To measure playback against a real channel without opening a window, run `cargo 
 Install Inno Setup 6.3 or newer and 7-Zip, then build the installer and its checksum:
 
 ```
-VERSION=0.1.1 bash scripts/package-windows.sh
+VERSION=0.1.2 bash scripts/package-windows.sh
 ```
 
 The version must match `crates/app/Cargo.toml`, and the output lands in `dist/`. Set `ISCC` if Inno Setup is not in a default location. The Installer workflow runs the same script on Windows and uploads the files as an artifact without creating a release; the Release workflow attaches them to a tagged release.

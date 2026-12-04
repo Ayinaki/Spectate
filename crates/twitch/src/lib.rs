@@ -62,6 +62,8 @@ pub enum Error {
     NoVariants,
     #[error("the Twitch login is missing or expired")]
     Unauthorized,
+    #[error("request cancelled")]
+    Cancelled,
 }
 
 impl From<ureq::Error> for Error {

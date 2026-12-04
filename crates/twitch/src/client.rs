@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rand::Rng;
@@ -40,7 +42,12 @@ pub struct Client {
     auth: Option<AccessToken>,
     /// Whether `auth` is a web login. A pairing token can play but is capped.
     web_login: bool,
+    /// Set by the app when this request's result is no longer wanted.
+    cancel: Option<Arc<AtomicBool>>,
 }
+
+/// Metadata and profile reads are small and independent of playback.
+const METADATA_TIMEOUT: Duration = Duration::from_secs(8);
 
 impl Client {
     pub fn new() -> Self {
@@ -55,7 +62,40 @@ impl Client {
             agent: config.into(),
             auth: None,
             web_login: false,
+            cancel: None,
         }
+    }
+
+    /// A client for stream metadata and channel profiles. These requests are
+    /// small, so a slow one should not hold a background worker for the full
+    /// 20 second playback timeout.
+    pub fn for_metadata() -> Self {
+        Self::with_global_timeout(METADATA_TIMEOUT)
+    }
+
+    /// Build a client with a shorter global timeout. The connect timeout stays
+    /// at five seconds, capped by the global timeout for tiny budgets.
+    pub fn with_global_timeout(timeout: Duration) -> Self {
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .timeout_connect(Some(Duration::from_secs(5).min(timeout)))
+            .http_status_as_error(false)
+            .build();
+
+        Self {
+            agent: config.into(),
+            auth: None,
+            web_login: false,
+            cancel: None,
+        }
+    }
+
+    /// Attach a cancellation flag. Once it is set, a retry stops and the
+    /// request returns `Error::Cancelled`; an in-flight blocking call still
+    /// runs to its own timeout.
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
     }
 
     /// Attribute playback token requests to a Twitch web session. Only a web
@@ -426,6 +466,7 @@ impl Client {
     }
 
     fn post_form_raw(&self, url: &str, body: &str) -> Result<(u16, String), Error> {
+        self.check_cancel()?;
         let mut response = self
             .agent
             .post(url)
@@ -525,20 +566,43 @@ impl Client {
         result.map_err(auth_error)
     }
 
+    fn check_cancel(&self) -> Result<(), Error> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+        {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+
     /// One retry on transport errors and 5xx, with a short jittered pause.
+    /// Cancellation is checked before each attempt and around the pause.
     fn with_retry<T>(&self, attempt: impl Fn() -> Result<T, Error>) -> Result<T, Error> {
         let mut retried = false;
 
         loop {
+            self.check_cancel()?;
             match attempt() {
                 Ok(value) => return Ok(value),
                 Err(err) if !retried && retryable(&err) => {
                     retried = true;
-                    backoff();
+                    self.backoff()?;
                 }
                 Err(err) => return Err(err),
             }
         }
+    }
+
+    fn backoff(&self) -> Result<(), Error> {
+        let millis = 250 + rand::rng().random_range(0..250u64);
+        let deadline = std::time::Instant::now() + Duration::from_millis(millis);
+        while std::time::Instant::now() < deadline {
+            self.check_cancel()?;
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        self.check_cancel()
     }
 }
 
@@ -601,14 +665,35 @@ fn retryable(err: &Error) -> bool {
     }
 }
 
-fn backoff() {
-    let millis = 250 + rand::rng().random_range(0..250u64);
-    std::thread::sleep(Duration::from_millis(millis));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_cancelled_client_does_not_start_an_attempt() {
+        let cancel = Arc::new(AtomicBool::new(true));
+        let client = Client::new().with_cancel(cancel);
+
+        let result = client.with_retry(|| -> Result<(), Error> {
+            panic!("a cancelled request must not run");
+        });
+
+        assert!(matches!(result, Err(Error::Cancelled)));
+    }
+
+    #[test]
+    fn cancellation_after_a_retryable_error_skips_the_backoff() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let client = Client::new().with_cancel(cancel.clone());
+
+        let result = client.with_retry(|| -> Result<(), Error> {
+            cancel.store(true, Ordering::Relaxed);
+            Err(Error::Http("temporary".to_string()))
+        });
+
+        assert!(matches!(result, Err(Error::Cancelled)));
+    }
 
     #[test]
     fn unauthorized_status_maps_to_the_login_error() {

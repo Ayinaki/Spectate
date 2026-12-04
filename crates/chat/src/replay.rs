@@ -18,6 +18,16 @@ pub struct ReplayMessage {
     pub message: ChatMessage,
 }
 
+/// One page of VOD comments and the channel the VOD belongs to. A page with a
+/// video carries `video.creator`, so the replay can start its 7TV sets from the
+/// page without waiting for a separate profile request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayPage {
+    /// The VOD channel's numeric Twitch id, when the response carries one.
+    pub channel_id: Option<String>,
+    pub messages: Vec<ReplayMessage>,
+}
+
 /// A page covers a window around its offset and overlaps the previous page. Keep
 /// the page's last whole second so the next fetch can include the rest of that
 /// second, and only step one second when a page was all overlap or all before
@@ -60,11 +70,11 @@ impl ChatReplay {
     /// Fetch one page at a whole playback second. The offset query returns a
     /// window of comments around the offset, so callers advance past the last
     /// comment they kept and drop the overlap by message id.
-    pub fn fetch(&self, video_id: &str, offset_seconds: u64) -> Result<Vec<ReplayMessage>, Error> {
+    pub fn fetch(&self, video_id: &str, offset_seconds: u64) -> Result<ReplayPage, Error> {
         let id = normalize_video_id(video_id)?;
         let body = replay_request(&id, offset_seconds);
         let text = self.post(&body)?;
-        parse_replay(&text)
+        parse_page(&text)
     }
 
     fn post(&self, body: &str) -> Result<String, Error> {
@@ -129,7 +139,9 @@ fn normalize_video_id(video_id: &str) -> Result<String, Error> {
     Ok(id.to_string())
 }
 
-pub fn parse_replay(text: &str) -> Result<Vec<ReplayMessage>, Error> {
+/// Parse one replay page. `video.creator.id` is the VOD's channel, carried by
+/// a page with a video even when the page itself has no comments.
+pub fn parse_page(text: &str) -> Result<ReplayPage, Error> {
     let responses: Vec<ReplayResponse> = serde_json::from_str(text)?;
     let Some(response) = responses.into_iter().next() else {
         return Err(Error::Twitch("no chat replay response".to_string()));
@@ -141,19 +153,31 @@ pub fn parse_replay(text: &str) -> Result<Vec<ReplayMessage>, Error> {
         return Err(Error::Twitch(error.message));
     }
     // A VOD can have no chat at all, which the query reports as a null list.
-    let Some(comments) = response
-        .data
-        .and_then(|data| data.video)
-        .and_then(|video| video.comments)
-    else {
-        return Ok(Vec::new());
+    let Some(video) = response.data.and_then(|data| data.video) else {
+        return Ok(ReplayPage {
+            channel_id: None,
+            messages: Vec::new(),
+        });
+    };
+    let channel_id = video
+        .creator
+        .map(|creator| creator.id.trim().to_owned())
+        .filter(|id| !id.is_empty());
+    let Some(comments) = video.comments else {
+        return Ok(ReplayPage {
+            channel_id,
+            messages: Vec::new(),
+        });
     };
 
-    Ok(comments
-        .edges
-        .into_iter()
-        .filter_map(|edge| to_replay(edge.node))
-        .collect())
+    Ok(ReplayPage {
+        channel_id,
+        messages: comments
+            .edges
+            .into_iter()
+            .filter_map(|edge| to_replay(edge.node))
+            .collect(),
+    })
 }
 
 fn to_replay(node: RawComment) -> Option<ReplayMessage> {
@@ -257,6 +281,14 @@ struct ReplayData {
 struct ReplayVideo {
     #[serde(default)]
     comments: Option<ReplayComments>,
+    #[serde(default)]
+    creator: Option<ReplayCreator>,
+}
+
+#[derive(Deserialize)]
+struct ReplayCreator {
+    #[serde(default)]
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -330,7 +362,7 @@ struct GqlError {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatReplay, next_page_offset, parse_replay, probe_page_offset, replay_request};
+    use super::{ChatReplay, next_page_offset, parse_page, probe_page_offset, replay_request};
     use serde_json::Value;
 
     /// Recorded from video 2948219250 (shroud) at offset 0 on 2026-12-04.
@@ -404,7 +436,7 @@ mod tests {
 
     #[test]
     fn parses_a_replay_page_in_playback_order() {
-        let messages = parse_replay(PAGE).unwrap();
+        let messages = parse_page(PAGE).unwrap().messages;
         assert_eq!(messages.len(), 2);
 
         let first = &messages[0].message;
@@ -430,13 +462,28 @@ mod tests {
     }
 
     #[test]
+    fn a_page_carries_the_vod_channel() {
+        let page = parse_page(PAGE).unwrap();
+        assert_eq!(page.channel_id.as_deref(), Some("37402112"));
+        assert_eq!(page.messages.len(), 2);
+
+        let text = r#"[{"data":{"video":{"id":"2948219250","creator":{"id":"37402112"},"comments":null}}}]"#;
+        let page = parse_page(text).unwrap();
+        assert_eq!(page.channel_id.as_deref(), Some("37402112"));
+        assert!(page.messages.is_empty());
+
+        let text = r#"[{"data":{"video":{"id":"2948219250","comments":null}}}]"#;
+        assert_eq!(parse_page(text).unwrap().channel_id, None);
+    }
+
+    #[test]
     fn a_null_commenter_is_skipped() {
         let text = r#"[{"data":{"video":{"id":"1","comments":{"edges":[
             {"node":{"id":"a","commenter":null,"contentOffsetSeconds":5,"message":{"fragments":[{"text":"hi"}],"userBadges":[]}}},
             {"node":{"id":"b","commenter":{"login":"x","displayName":"X"},"contentOffsetSeconds":6,"message":{"fragments":[{"text":"yo"}],"userBadges":[]}}}
         ]}}}}]"#;
 
-        let messages = parse_replay(text).unwrap();
+        let messages = parse_page(text).unwrap().messages;
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].message.id, "b");
     }
@@ -444,15 +491,14 @@ mod tests {
     #[test]
     fn a_vod_without_comments_is_an_empty_page() {
         let text = r#"[{"data":{"video":{"id":"2948219250","comments":null}}}]"#;
-        assert!(parse_replay(text).unwrap().is_empty());
+        assert!(parse_page(text).unwrap().messages.is_empty());
         let text = r#"[{"data":{"video":null}}]"#;
-        assert!(parse_replay(text).unwrap().is_empty());
+        assert!(parse_page(text).unwrap().messages.is_empty());
     }
 
     #[test]
     fn surfaces_the_gql_error() {
-        let err =
-            parse_replay(r#"[{"errors":[{"message":"failed integrity check"}]}]"#).unwrap_err();
+        let err = parse_page(r#"[{"errors":[{"message":"failed integrity check"}]}]"#).unwrap_err();
         assert!(err.to_string().contains("failed integrity check"));
     }
 

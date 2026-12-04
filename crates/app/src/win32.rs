@@ -989,45 +989,31 @@ fn apply_obs_style_change(
 }
 
 #[cfg(windows)]
-pub fn refresh_video_window(video: isize) {
-    use std::thread::sleep;
-    use std::time::Duration;
+static VIDEO_REFRESH_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-    use windows::Win32::Foundation::{HWND, RECT};
+/// Clears the coalescing flag on every exit path, including a thread that
+/// exits before it can restore a window.
+#[cfg(windows)]
+struct RefreshPending;
+
+#[cfg(windows)]
+impl Drop for RefreshPending {
+    fn drop(&mut self) {
+        VIDEO_REFRESH_PENDING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+unsafe fn restore_video_window(video: windows::Win32::Foundation::HWND, width: i32, height: i32) {
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
         RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
     };
 
-    let video = HWND(video);
-    let mut rect = RECT::default();
-    if unsafe { GetWindowRect(video, &mut rect) }.is_err() {
-        return;
-    }
-
-    let width = rect.right - rect.left;
-    let height = rect.bottom - rect.top;
-    if width < 3 || height < 3 {
-        return;
-    }
-
-    // A same-size show leaves mpv's child unpainted. Change the size by two
-    // pixels, give mpv a moment to handle the resize, then restore it and
-    // force a redraw of the video window and its child.
-    unsafe {
-        let _ = SetWindowPos(
-            video,
-            HWND(0),
-            0,
-            0,
-            width - 2,
-            height,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-    sleep(Duration::from_millis(40));
     unsafe {
         let _ = SetWindowPos(
             video,
@@ -1044,6 +1030,97 @@ pub fn refresh_video_window(video: isize) {
             None,
             RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
         );
+    }
+}
+
+/// A same-size show can leave mpv's child unpainted. Shrink the host by two
+/// pixels now, then restore it from a short-lived thread after 40ms and redraw.
+/// The UI caller never sleeps. Repeated calls while a refresh is pending are
+/// collapsed, which also keeps the resize work from piling up during a burst of
+/// playback events.
+#[cfg(windows)]
+pub fn refresh_video_window(video: isize) {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+    };
+
+    if VIDEO_REFRESH_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let pending = RefreshPending;
+
+    let video = HWND(video);
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(video, &mut rect) }.is_err() {
+        return;
+    }
+
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width < 3 || height < 3 {
+        return;
+    }
+
+    let shrunk = unsafe {
+        SetWindowPos(
+            video,
+            HWND(0),
+            0,
+            0,
+            width - 2,
+            height,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+    if shrunk.is_err() {
+        return;
+    }
+
+    let spawned = std::thread::Builder::new()
+        .name("video-refresh".to_string())
+        .spawn(move || {
+            let _pending = pending;
+            std::thread::sleep(Duration::from_millis(40));
+            if unsafe { !IsWindow(video).as_bool() } {
+                return;
+            }
+
+            // If the host changed size while this refresh was pending, leave
+            // the new fit alone and only ask for a repaint. Restoring the
+            // captured size would undo that newer layout.
+            let mut current = RECT::default();
+            if unsafe { GetWindowRect(video, &mut current) }.is_err() {
+                return;
+            }
+            if current.right - current.left == width - 2 && current.bottom - current.top == height {
+                unsafe {
+                    restore_video_window(video, width, height);
+                }
+            } else {
+                unsafe {
+                    use windows::Win32::Graphics::Gdi::{
+                        RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
+                    };
+                    let _ = RedrawWindow(
+                        video,
+                        None,
+                        None,
+                        RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+                    );
+                }
+            }
+        });
+
+    if spawned.is_err() {
+        // The guard was dropped with the failed closure, so restore directly
+        // rather than leave the host two pixels narrow.
+        unsafe {
+            restore_video_window(video, width, height);
+        }
     }
 }
 

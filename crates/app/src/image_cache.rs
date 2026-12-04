@@ -1,6 +1,6 @@
-//! Bounded decoded-image cache with LRU eviction and a retry window for failed
-//! downloads. Keeping this generic and clock-free makes the eviction rules
-//! testable without GPUI or a network.
+//! Bounded decoded-image cache with LRU eviction, a byte budget, and a retry
+//! window for failed downloads. Keeping this generic and clock-free makes the
+//! eviction rules testable without GPUI or a network.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -8,23 +8,33 @@ use std::time::{Duration, Instant};
 struct Entry<T> {
     value: T,
     used: u64,
+    bytes: usize,
 }
 
 pub struct ImageCache<T> {
     limit: usize,
+    max_bytes: usize,
     retry_after: Duration,
     clock: u64,
+    total_bytes: usize,
     entries: HashMap<String, Entry<T>>,
     loading: HashMap<String, Instant>,
     failed: HashMap<String, Instant>,
 }
 
 impl<T> ImageCache<T> {
+    #[cfg(test)]
     pub fn new(limit: usize, retry_after: Duration) -> Self {
+        Self::new_with_budget(limit, usize::MAX, retry_after)
+    }
+
+    pub fn new_with_budget(limit: usize, max_bytes: usize, retry_after: Duration) -> Self {
         Self {
             limit: limit.max(1),
+            max_bytes,
             retry_after,
             clock: 0,
+            total_bytes: 0,
             entries: HashMap::new(),
             loading: HashMap::new(),
             failed: HashMap::new(),
@@ -60,24 +70,46 @@ impl<T> ImageCache<T> {
         true
     }
 
-    /// Store a completed download. A completion for a key removed while it was
-    /// in flight is dropped, so switching channels cannot leak old emotes back
-    /// into the cache.
+    /// Store a completed download without charging the byte budget.
+    #[cfg(test)]
     pub fn finish_load(&mut self, key: String, value: T) {
+        self.finish_load_weighted(key, value, 0);
+    }
+
+    /// Store a completed download and charge its decoded size to the budget.
+    /// A completion for a key removed while it was in flight is dropped.
+    pub fn finish_load_weighted(&mut self, key: String, value: T, bytes: usize) {
         if self.loading.remove(&key).is_none() {
             return;
         }
-        if self.entries.len() >= self.limit
-            && let Some(oldest) = self
+        if bytes > self.max_bytes {
+            self.failed.insert(key, Instant::now());
+            return;
+        }
+
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+
+        while self.entries.len() >= self.limit
+            || self.total_bytes.saturating_add(bytes) > self.max_bytes
+        {
+            let Some(oldest) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, entry)| entry.used)
                 .map(|(key, _)| key.clone())
-        {
-            self.entries.remove(&oldest);
+            else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            }
         }
+
         let used = self.tick();
-        self.entries.insert(key, Entry { value, used });
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(key, Entry { value, used, bytes });
     }
 
     pub fn fail_load(&mut self, key: String) {
@@ -92,8 +124,23 @@ impl<T> ImageCache<T> {
         self.entries.contains_key(key) || self.failed.contains_key(key)
     }
 
+    /// Whether a download is in flight for this key.
+    pub fn is_loading(&self, key: &str) -> bool {
+        self.loading.contains_key(key)
+    }
+
     pub fn remove_prefix(&mut self, prefix: &str) {
-        self.entries.retain(|key, _| !key.starts_with(prefix));
+        let removed: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|key| key.starts_with(prefix))
+            .cloned()
+            .collect();
+        for key in removed {
+            if let Some(entry) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+            }
+        }
         self.loading.retain(|key, _| !key.starts_with(prefix));
         self.failed.retain(|key, _| !key.starts_with(prefix));
     }
@@ -104,8 +151,13 @@ impl<T> ImageCache<T> {
     }
 
     #[cfg(test)]
-    fn loading_len(&self) -> usize {
+    pub fn loading_count(&self) -> usize {
         self.loading.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 }
 
@@ -121,6 +173,11 @@ mod tests {
     fn load(cache: &mut ImageCache<u32>, key: &str, value: u32) {
         assert!(cache.begin_load(key.to_string()));
         cache.finish_load(key.to_string(), value);
+    }
+
+    fn load_bytes(cache: &mut ImageCache<u32>, key: &str, value: u32, bytes: usize) {
+        assert!(cache.begin_load(key.to_string()));
+        cache.finish_load_weighted(key.to_string(), value, bytes);
     }
 
     #[test]
@@ -139,6 +196,55 @@ mod tests {
     }
 
     #[test]
+    fn evicts_until_the_byte_budget_fits() {
+        let mut cache = ImageCache::new_with_budget(10, 10, Duration::ZERO);
+        load_bytes(&mut cache, "a", 1, 6);
+        load_bytes(&mut cache, "b", 2, 6);
+
+        assert_eq!(cache.get("a"), None);
+        assert_eq!(cache.get("b"), Some(&2));
+        assert_eq!(cache.total_bytes(), 6);
+    }
+
+    #[test]
+    fn byte_eviction_uses_the_lru_order() {
+        let mut cache = ImageCache::new_with_budget(10, 10, Duration::ZERO);
+        load_bytes(&mut cache, "a", 1, 6);
+        load_bytes(&mut cache, "b", 2, 4);
+        assert_eq!(cache.get("a"), Some(&1));
+
+        load_bytes(&mut cache, "c", 3, 4);
+
+        assert_eq!(cache.get("a"), Some(&1));
+        assert_eq!(cache.get("b"), None);
+        assert_eq!(cache.get("c"), Some(&3));
+        assert_eq!(cache.total_bytes(), 10);
+    }
+
+    #[test]
+    fn drops_a_single_image_larger_than_the_budget() {
+        let mut cache = ImageCache::new_with_budget(10, 5, Duration::from_secs(60));
+        load_bytes(&mut cache, "huge", 1, 6);
+
+        assert_eq!(cache.get("huge"), None);
+        assert_eq!(cache.total_bytes(), 0);
+        assert!(cache.settled("huge"));
+        assert!(!cache.begin_load("huge".to_string()));
+    }
+
+    #[test]
+    fn removing_a_prefix_releases_its_bytes() {
+        let mut cache = ImageCache::new_with_budget(10, 10, Duration::ZERO);
+        load_bytes(&mut cache, "emote:a", 1, 4);
+        load_bytes(&mut cache, "emote:b", 2, 4);
+        cache.remove_prefix("emote:");
+
+        assert_eq!(cache.total_bytes(), 0);
+        load_bytes(&mut cache, "avatar:c", 3, 10);
+        assert_eq!(cache.total_bytes(), 10);
+    }
+
+    #[test]
     fn a_stale_completion_is_dropped_after_removal() {
         let mut cache = cache();
         assert!(cache.begin_load("emote:1".to_string()));
@@ -147,7 +253,7 @@ mod tests {
         cache.finish_load("emote:1".to_string(), 1);
 
         assert_eq!(cache.get("emote:1"), None);
-        assert_eq!(cache.loading_len(), 0);
+        assert_eq!(cache.loading_count(), 0);
     }
 
     #[test]
@@ -171,6 +277,16 @@ mod tests {
         cache.fail_load("b".to_string());
         assert!(cache.settled("b"));
         assert!(!cache.settled("c"));
+    }
+
+    #[test]
+    fn is_loading_tracks_the_reserved_key() {
+        let mut cache: ImageCache<u32> = ImageCache::new(2, Duration::from_secs(60));
+        assert!(!cache.is_loading("a"));
+        assert!(cache.begin_load("a".to_string()));
+        assert!(cache.is_loading("a"));
+        cache.finish_load("a".to_string(), 1);
+        assert!(!cache.is_loading("a"));
     }
 
     #[test]

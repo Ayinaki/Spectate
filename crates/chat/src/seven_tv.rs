@@ -1,4 +1,6 @@
 use std::io::Read;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rand::Rng;
@@ -9,21 +11,33 @@ use crate::{Error, USER_AGENT};
 
 const API_BASE: &str = "https://7tv.io/v3";
 const ZERO_WIDTH_FLAG: i64 = 256;
+/// Emote downloads are bounded; a broken body must not grow without limit.
+pub const MAX_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct SevenTv {
     agent: ureq::Agent,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl SevenTv {
     pub fn new() -> Self {
         let config = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(15)))
+            .timeout_global(Some(Duration::from_secs(8)))
             .timeout_connect(Some(Duration::from_secs(5)))
             .build();
 
         Self {
             agent: config.into(),
+            cancel: None,
         }
+    }
+
+    /// Attach a cancellation flag. Once it is set, a retry stops and the
+    /// request returns `Error::Cancelled`; an in-flight blocking call still
+    /// runs to its own timeout.
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
     }
 
     pub fn channel_set(&self, channel_id: &str) -> Result<EmoteSet, Error> {
@@ -67,22 +81,36 @@ impl SevenTv {
     }
 
     pub fn download(&self, url: &str) -> Result<Vec<u8>, Error> {
+        self.download_limited(url, MAX_DOWNLOAD_BYTES)
+    }
+
+    /// Download at most `limit` bytes. A declared `Content-Length` above the
+    /// limit is rejected before reading, and an underestimated body is cut off
+    /// by a bounded reader.
+    pub fn download_limited(&self, url: &str, limit: usize) -> Result<Vec<u8>, Error> {
         let mut retried = false;
+        self.check_cancel()?;
 
         loop {
+            self.check_cancel()?;
             match self.agent.get(url).header("User-Agent", USER_AGENT).call() {
                 Ok(mut response) => {
-                    let mut bytes = Vec::new();
-                    response
-                        .body_mut()
-                        .as_reader()
-                        .read_to_end(&mut bytes)
-                        .map_err(|err| Error::Http(err.to_string()))?;
+                    if let Some(length) = response
+                        .headers()
+                        .get("content-length")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<usize>().ok())
+                        && length > limit
+                    {
+                        return Err(Error::DownloadTooLarge(limit));
+                    }
+                    let bytes = read_limited(response.body_mut().as_reader(), limit)?;
+                    self.check_cancel()?;
                     return Ok(bytes);
                 }
                 Err(err) if !retried && retryable(&err) => {
                     retried = true;
-                    backoff();
+                    self.backoff()?;
                 }
                 Err(err) => return Err(err.into()),
             }
@@ -91,8 +119,10 @@ impl SevenTv {
 
     fn get_text(&self, url: &str) -> Result<String, Error> {
         let mut retried = false;
+        self.check_cancel()?;
 
         loop {
+            self.check_cancel()?;
             match self.agent.get(url).header("User-Agent", USER_AGENT).call() {
                 Ok(mut response) => {
                     return response
@@ -102,11 +132,32 @@ impl SevenTv {
                 }
                 Err(err) if !retried && retryable(&err) => {
                     retried = true;
-                    backoff();
+                    self.backoff()?;
                 }
                 Err(err) => return Err(err.into()),
             }
         }
+    }
+
+    fn check_cancel(&self) -> Result<(), Error> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+        {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn backoff(&self) -> Result<(), Error> {
+        let millis = 250 + rand::rng().random_range(0..250u64);
+        let deadline = std::time::Instant::now() + Duration::from_millis(millis);
+        while std::time::Instant::now() < deadline {
+            self.check_cancel()?;
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        self.check_cancel()
     }
 }
 
@@ -118,6 +169,22 @@ impl Default for SevenTv {
 
 pub fn download(url: &str) -> Result<Vec<u8>, Error> {
     SevenTv::new().download(url)
+}
+
+pub fn download_limited(url: &str, limit: usize) -> Result<Vec<u8>, Error> {
+    SevenTv::new().download_limited(url, limit)
+}
+
+fn read_limited(mut reader: impl Read, limit: usize) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(Error::DownloadTooLarge(limit));
+    }
+    Ok(bytes)
 }
 
 pub struct EmoteLookup {
@@ -171,11 +238,14 @@ fn to_emote(raw: RawEmote, global: bool) -> Option<Emote> {
         normalize_host(&raw.data.host.url)
     };
     let owner = raw.owner.and_then(owner_name);
+    let preview_url = pick_card_file(&raw.data)
+        .map(|preview| format!("{}/{}", base.trim_end_matches('/'), preview.name));
 
     Some(Emote {
         id: raw.id,
         name: raw.name,
         url: format!("{}/{}", base.trim_end_matches('/'), file.name),
+        preview_url,
         zero_width: raw.flags & ZERO_WIDTH_FLAG != 0,
         width: file.width.max(1),
         height: file.height.max(1),
@@ -185,19 +255,53 @@ fn to_emote(raw: RawEmote, global: bool) -> Option<Emote> {
     })
 }
 
+/// Chat needs motion more than resolution, so any animated GIF wins over a
+/// larger still WebP. Still emotes take the 2x WebP when the set has one.
 fn pick_file(data: &RawData) -> Option<&RawFile> {
     let wanted = if data.animated { "GIF" } else { "WEBP" };
-    data.host
-        .files
+    let files = &data.host.files;
+    files
         .iter()
-        .find(|file| file.format.eq_ignore_ascii_case(wanted) && file.name.starts_with("2x."))
+        .find(|file| file.name.starts_with("2x.") && file.format.eq_ignore_ascii_case(wanted))
         .or_else(|| {
-            data.host
-                .files
+            files
                 .iter()
                 .find(|file| file.format.eq_ignore_ascii_case(wanted))
         })
-        .or_else(|| data.host.files.first())
+        .or_else(|| {
+            files
+                .iter()
+                .find(|file| file.name.starts_with("2x.") && decodable_file(file))
+        })
+        .or_else(|| files.iter().find(|file| decodable_file(file)))
+        .or_else(|| files.first())
+}
+
+/// The card needs the larger 4x asset, so it takes any decodable 4x file
+/// before falling back to a smaller one.
+fn pick_card_file(data: &RawData) -> Option<&RawFile> {
+    let wanted = if data.animated { "GIF" } else { "WEBP" };
+    let files = &data.host.files;
+    files
+        .iter()
+        .find(|file| file.name.starts_with("4x.") && file.format.eq_ignore_ascii_case(wanted))
+        .or_else(|| {
+            files
+                .iter()
+                .find(|file| file.name.starts_with("4x.") && decodable_file(file))
+        })
+        .or_else(|| {
+            files
+                .iter()
+                .find(|file| file.format.eq_ignore_ascii_case(wanted))
+        })
+        .or_else(|| files.iter().find(|file| decodable_file(file)))
+        .or_else(|| files.first())
+}
+
+/// The app's decoder handles WebP, GIF, PNG and JPEG, but not AVIF.
+fn decodable_file(file: &RawFile) -> bool {
+    !file.format.eq_ignore_ascii_case("AVIF")
 }
 
 fn owner_name(owner: RawOwner) -> Option<String> {
@@ -225,11 +329,6 @@ fn retryable(err: &ureq::Error) -> bool {
         ureq::Error::StatusCode(status) => *status >= 500,
         _ => false,
     }
-}
-
-fn backoff() {
-    let millis = 250 + rand::rng().random_range(0..250u64);
-    std::thread::sleep(Duration::from_millis(millis));
 }
 
 #[derive(Deserialize)]
@@ -304,7 +403,14 @@ struct RawFile {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_emote_owner, parse_global, parse_set, parse_user_response};
+    use std::io::Cursor;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use super::{
+        Error, SevenTv, parse_emote_owner, parse_global, parse_set, parse_user_response,
+        read_limited,
+    };
 
     const SET: &str = r#"{
         "emotes": [
@@ -318,7 +424,9 @@ mod tests {
                         "url": "//cdn.7tv.app/emote/01ABC",
                         "files": [
                             {"name": "1x.webp", "format": "WEBP", "width": 32, "height": 32},
-                            {"name": "2x.gif", "format": "GIF", "width": 64, "height": 64}
+                            {"name": "2x.gif", "format": "GIF", "width": 64, "height": 64},
+                            {"name": "4x.webp", "format": "WEBP", "width": 128, "height": 128},
+                            {"name": "4x.gif", "format": "GIF", "width": 128, "height": 128}
                         ]
                     }
                 }
@@ -332,7 +440,8 @@ mod tests {
                     "host": {
                         "url": "//cdn.7tv.app/emote/02DEF",
                         "files": [
-                            {"name": "2x.webp", "format": "WEBP", "width": 64, "height": 64}
+                            {"name": "2x.webp", "format": "WEBP", "width": 64, "height": 64},
+                            {"name": "4x.webp", "format": "WEBP", "width": 128, "height": 128}
                         ]
                     }
                 }
@@ -346,12 +455,80 @@ mod tests {
         let cat = set.get("catJAM").unwrap();
         assert!(cat.zero_width);
         assert_eq!(cat.url, "https://cdn.7tv.app/emote/01ABC/2x.gif");
+        assert_eq!(
+            cat.preview_url.as_deref(),
+            Some("https://cdn.7tv.app/emote/01ABC/4x.gif")
+        );
         assert_eq!((cat.width, cat.height), (64, 64));
         assert!(cat.seven_tv);
 
         let pepe = set.get("Pepe").unwrap();
         assert!(!pepe.zero_width);
         assert_eq!(pepe.url, "https://cdn.7tv.app/emote/02DEF/2x.webp");
+        assert_eq!(
+            pepe.preview_url.as_deref(),
+            Some("https://cdn.7tv.app/emote/02DEF/4x.webp")
+        );
+    }
+
+    #[test]
+    fn an_animated_chat_prefers_a_smaller_gif_over_a_larger_still() {
+        let set = parse_set(r#"{"emotes":[{"id":"06PQR","name":"Moving","flags":0,"data":{"animated":true,"host":{"url":"//cdn.7tv.app/emote/06PQR","files":[{"name":"1x.gif","format":"GIF","width":32,"height":32},{"name":"2x.webp","format":"WEBP","width":64,"height":64},{"name":"4x.webp","format":"WEBP","width":128,"height":128}]}}}]}"#)
+            .unwrap();
+        let emote = set.get("Moving").unwrap();
+        assert_eq!(emote.url, "https://cdn.7tv.app/emote/06PQR/1x.gif");
+        assert_eq!(
+            emote.preview_url.as_deref(),
+            Some("https://cdn.7tv.app/emote/06PQR/4x.webp")
+        );
+    }
+
+    #[test]
+    fn an_animated_card_prefers_a_larger_file_over_a_smaller_gif() {
+        let set = parse_set(r#"{"emotes":[{"id":"04JKL","name":"Wide","flags":0,"data":{"animated":true,"host":{"url":"//cdn.7tv.app/emote/04JKL","files":[{"name":"1x.gif","format":"GIF","width":32,"height":32},{"name":"4x.webp","format":"WEBP","width":128,"height":128}]}}}]}"#)
+            .unwrap();
+        assert_eq!(
+            set.get("Wide").unwrap().preview_url.as_deref(),
+            Some("https://cdn.7tv.app/emote/04JKL/4x.webp")
+        );
+    }
+
+    #[test]
+    fn an_avif_file_is_not_a_fallback_for_a_supported_format() {
+        let set = parse_set(r#"{"emotes":[{"id":"05MNO","name":"NoAvif","flags":0,"data":{"animated":false,"host":{"url":"//cdn.7tv.app/emote/05MNO","files":[{"name":"2x.avif","format":"AVIF","width":64,"height":64},{"name":"1x.webp","format":"WEBP","width":32,"height":32}]}}}]}"#)
+            .unwrap();
+        let emote = set.get("NoAvif").unwrap();
+        assert_eq!(emote.url, "https://cdn.7tv.app/emote/05MNO/1x.webp");
+        assert_eq!(
+            emote.preview_url.as_deref(),
+            Some("https://cdn.7tv.app/emote/05MNO/1x.webp")
+        );
+    }
+
+    #[test]
+    fn a_missing_4x_card_uses_the_largest_available_format() {
+        let set = parse_set(r#"{"emotes":[{"id":"03GHI","name":"Still","flags":0,"data":{"animated":false,"host":{"url":"//cdn.7tv.app/emote/03GHI","files":[{"name":"2x.webp","format":"WEBP","width":64,"height":64}]}}}]}"#)
+            .unwrap();
+        assert_eq!(
+            set.get("Still").unwrap().preview_url.as_deref(),
+            Some("https://cdn.7tv.app/emote/03GHI/2x.webp")
+        );
+    }
+
+    #[test]
+    fn a_cancelled_7tv_client_does_not_start_a_download() {
+        let client = SevenTv::new().with_cancel(Arc::new(AtomicBool::new(true)));
+        let result = client.download_limited("http://127.0.0.1:1/emote", 64);
+        assert!(matches!(result, Err(Error::Cancelled)));
+    }
+
+    #[test]
+    fn the_download_reader_stops_at_the_limit() {
+        let exact = read_limited(Cursor::new(vec![7u8; 16]), 16).unwrap();
+        assert_eq!(exact.len(), 16);
+
+        let oversized = read_limited(Cursor::new(vec![7u8; 17]), 16);
+        assert!(matches!(oversized, Err(Error::DownloadTooLarge(16))));
     }
 
     #[test]
