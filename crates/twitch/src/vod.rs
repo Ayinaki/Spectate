@@ -32,6 +32,37 @@ pub struct MutedSegment {
     pub duration: f64,
 }
 
+/// Merges touching or overlapping muted ranges into one range each, in time
+/// order. Twitch can split one muted stretch into several touching nodes, and
+/// the seek-bar label reads better with the whole stretch as one range.
+pub fn merge_muted(segments: &[MutedSegment]) -> Vec<MutedSegment> {
+    let mut ranges: Vec<MutedSegment> = segments
+        .iter()
+        .filter(|segment| {
+            segment.offset.is_finite() && segment.duration.is_finite() && segment.duration > 0.0
+        })
+        .copied()
+        .collect();
+    ranges.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+
+    let mut merged: Vec<MutedSegment> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let end = range.offset + range.duration;
+        if let Some(last) = merged.last_mut() {
+            let last_end = last.offset + last.duration;
+            if range.offset <= last_end + 0.25 {
+                if end > last_end {
+                    last.duration = end - last.offset;
+                }
+                continue;
+            }
+        }
+        merged.push(range);
+    }
+
+    merged
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Vod {
     pub id: String,
@@ -385,6 +416,118 @@ mod tests {
         assert_eq!(segments[0].duration, 180.0);
         assert_eq!(segments[1].offset, 3600.5);
         assert_eq!(segments[1].duration, 90.25);
+    }
+
+    #[test]
+    fn touching_muted_ranges_merge_into_one() {
+        let text = r#"[{
+            "data": {
+                "video": {
+                    "id": "2943617316",
+                    "lengthSeconds": 7200,
+                    "muteInfo": {
+                        "mutedSegmentConnection": {
+                            "nodes": [
+                                { "offset": 3060, "duration": 3 },
+                                { "offset": 3063, "duration": 3 },
+                                { "offset": 3066, "duration": 3 }
+                            ]
+                        }
+                    }
+                }
+            }
+        }]"#;
+
+        let segments = parse_vod_muted(text, "2943617316").unwrap();
+        let merged = super::merge_muted(&segments);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].offset, 3060.0);
+        assert_eq!(merged[0].duration, 9.0);
+    }
+
+    #[test]
+    fn a_gap_keeps_two_muted_ranges() {
+        let segments = [
+            super::MutedSegment {
+                offset: 10.0,
+                duration: 5.0,
+            },
+            super::MutedSegment {
+                offset: 20.0,
+                duration: 5.0,
+            },
+        ];
+
+        let merged = super::merge_muted(&segments);
+        assert_eq!(merged, segments);
+    }
+
+    #[test]
+    fn unsorted_muted_ranges_are_sorted_before_merging() {
+        let segments = [
+            super::MutedSegment {
+                offset: 30.0,
+                duration: 3.0,
+            },
+            super::MutedSegment {
+                offset: 10.0,
+                duration: 2.0,
+            },
+            super::MutedSegment {
+                offset: 11.0,
+                duration: 4.0,
+            },
+        ];
+
+        let merged = super::merge_muted(&segments);
+        assert_eq!(merged.len(), 2);
+        assert_eq!((merged[0].offset, merged[0].duration), (10.0, 5.0));
+        assert_eq!((merged[1].offset, merged[1].duration), (30.0, 3.0));
+    }
+
+    #[test]
+    fn unusable_muted_ranges_are_dropped() {
+        let segments = [
+            super::MutedSegment {
+                offset: 0.0,
+                duration: 0.0,
+            },
+            super::MutedSegment {
+                offset: 1.0,
+                duration: f64::NAN,
+            },
+            super::MutedSegment {
+                offset: 2.0,
+                duration: 3.0,
+            },
+        ];
+
+        let merged = super::merge_muted(&segments);
+        assert_eq!(merged.len(), 1);
+        assert_eq!((merged[0].offset, merged[0].duration), (2.0, 3.0));
+    }
+
+    #[test]
+    fn merging_parsed_segments_is_a_no_op() {
+        let text = r#"[{
+            "data": {
+                "video": {
+                    "id": "2943617316",
+                    "lengthSeconds": 19911,
+                    "muteInfo": {
+                        "mutedSegmentConnection": {
+                            "nodes": [
+                                { "offset": 1800, "duration": 180 },
+                                { "offset": 3600.5, "duration": 90.25 }
+                            ]
+                        }
+                    }
+                }
+            }
+        }]"#;
+
+        let segments = parse_vod_muted(text, "2943617316").unwrap();
+        assert_eq!(super::merge_muted(&segments), segments);
     }
 
     #[test]

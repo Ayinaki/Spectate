@@ -3,6 +3,7 @@
 mod client;
 mod emotes;
 mod irc;
+mod replay;
 mod seven_tv;
 
 pub const USER_AGENT: &str = concat!("Spectate/", env!("CARGO_PKG_VERSION"));
@@ -10,7 +11,10 @@ pub const USER_AGENT: &str = concat!("Spectate/", env!("CARGO_PKG_VERSION"));
 pub use client::{ChatConnection, ChatEvent};
 pub use emotes::{Emote, EmoteSet, Fragment, resolve};
 pub use irc::{Author, Badge, ChatMessage, NativeEmote, ParsedLine, parse_line};
-pub use seven_tv::{EmoteLookup, SevenTv, download, parse_global, parse_set, parse_user_response};
+pub use replay::{ChatReplay, ReplayMessage, next_page_offset, probe_page_offset};
+pub use seven_tv::{
+    EmoteLookup, SevenTv, download, parse_emote_owner, parse_global, parse_set, parse_user_response,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -26,6 +30,8 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("7TV returned a user without an emote set")]
     MissingEmoteSet,
+    #[error("{0}")]
+    Twitch(String),
 }
 
 impl From<ureq::Error> for Error {

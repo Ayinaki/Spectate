@@ -44,6 +44,9 @@ pub struct Settings {
     pub vod_history: Vec<VodHistoryEntry>,
     /// Seek past Twitch's muted ranges while a VOD plays.
     pub vod_skip_muted: bool,
+    /// Show a VOD's chat replay beside the video, following the playback
+    /// position. Off by default, so live chat keeps its own column.
+    pub vod_chat: bool,
     /// Per-channel choices, keyed by the normalized channel login.
     #[serde(default)]
     pub channel_prefs: HashMap<String, ChannelPrefs>,
@@ -92,6 +95,7 @@ impl Default for Settings {
             vod_positions: HashMap::new(),
             vod_history: Vec::new(),
             vod_skip_muted: false,
+            vod_chat: false,
             channel_prefs: HashMap::new(),
             favorite_channels: BTreeSet::new(),
         }
@@ -231,6 +235,7 @@ mod tests {
                 game: Some("Escape from Tarkov".to_string()),
             }],
             vod_skip_muted: true,
+            vod_chat: true,
             channel_prefs: HashMap::from([(
                 "tarik".to_string(),
                 ChannelPrefs {
@@ -287,6 +292,7 @@ mod tests {
         assert!(settings.vod_positions.is_empty());
         assert!(settings.vod_history.is_empty());
         assert!(!settings.vod_skip_muted);
+        assert!(!settings.vod_chat);
         assert!(settings.channel_prefs.is_empty());
         assert!(settings.favorite_channels.is_empty());
 

@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -10,20 +10,23 @@ use gpui::prelude::*;
 use gpui::{
     App, Application, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle,
     FontWeight, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage, SharedString, Stateful,
-    StatefulInteractiveElement, Subscription, Svg, TitlebarOptions, UniformListScrollHandle,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations,
-    WindowHandle, WindowKind, WindowOptions, canvas, div, img, point, px, rgb, size, svg,
-    uniform_list,
+    MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement, Subscription, Svg, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+    WindowDecorations, WindowHandle, WindowKind, WindowOptions, canvas, div, img, point, px, rgb,
+    size, svg, uniform_list,
 };
-use spectate_chat::{ChatConnection, ChatEvent, ChatMessage, EmoteSet, Fragment, SevenTv, resolve};
+use spectate_chat::{
+    ChatConnection, ChatEvent, ChatMessage, ChatReplay, Emote, EmoteSet, Fragment, ReplayMessage,
+    SevenTv, next_page_offset, probe_page_offset, resolve,
+};
 use spectate_player::{BackendStats, Event, Mpv, MpvOptions, Url, VideoBackend};
 use spectate_proxy::{Proxy, ProxyConfig};
 use spectate_store::{MAX_VOLUME, Settings, VodHistoryEntry, WindowSize};
 use spectate_twitch::{
     AccessToken, ChannelProfile, Client, Credentials, DevicePoll, FollowedChannel, MasterPlaylist,
     MediaPlaylist, MutedSegment, Resolved, Storyboard, StoryboardTile, StreamMetadata,
-    TokenValidation, Variant, Vod,
+    TokenValidation, Variant, Vod, merge_muted,
 };
 
 use crate::auth::StoredAuth;
@@ -54,7 +57,6 @@ const SCRUB_PREVIEW_IMAGE_HEIGHT: f32 = 124.0;
 const SCRUB_PREVIEW_LABEL_HEIGHT: f32 = 18.0;
 const SCRUB_PREVIEW_HEIGHT: f32 = SCRUB_PREVIEW_IMAGE_HEIGHT + SCRUB_PREVIEW_LABEL_HEIGHT;
 const CHAT_LIMIT: usize = 200;
-const CHAT_RENDER_LIMIT: usize = 80;
 const IMAGE_CACHE_LIMIT: usize = 400;
 const IMAGE_RETRY_AFTER: Duration = Duration::from_secs(300);
 const SETTINGS_SAVE_DELAY: Duration = Duration::from_millis(500);
@@ -63,6 +65,22 @@ const CONTROLS_ANIMATION: Duration = Duration::from_millis(240);
 const FILL_ANIMATION: Duration = Duration::from_millis(280);
 const QUALITY_ANIMATION: Duration = Duration::from_millis(180);
 const CHAT_ANIMATION: Duration = Duration::from_millis(200);
+/// How long the pointer rests on a 7TV emote before its card opens.
+const EMOTE_CARD_DELAY: Duration = Duration::from_millis(220);
+/// The 7TV card keeps one size so its window shadow sits on the card.
+const EMOTE_CARD_WIDTH: f32 = 208.0;
+const EMOTE_CARD_IMAGE_HEIGHT: f32 = 156.0;
+const EMOTE_CARD_BODY_HEIGHT: f32 = 72.0;
+const EMOTE_CARD_HEIGHT: f32 = EMOTE_CARD_IMAGE_HEIGHT + EMOTE_CARD_BODY_HEIGHT;
+/// The splash's indeterminate bar: one sweep every cycle.
+const SPLASH_BAR_WIDTH: f32 = 168.0;
+const SPLASH_BAR_HEIGHT: f32 = 3.0;
+const SPLASH_BAR_FILL: f32 = 56.0;
+const SPLASH_BAR_CYCLE: Duration = Duration::from_millis(1100);
+/// A VOD chat page smaller than this asks for the next page soon.
+const REPLAY_QUEUE_MIN: usize = 30;
+/// The replay refetches from the new position after a jump this large.
+const REPLAY_SEEK_THRESHOLD: f64 = 4.0;
 /// The splash holds at full opacity before it fades out.
 const BOOT_HOLD: Duration = Duration::from_millis(700);
 const BOOT_FADE: Duration = Duration::from_millis(260);
@@ -337,6 +355,25 @@ struct SpectateApp {
     chat_messages: VecDeque<ChatMessage>,
     /// Messages received since the last clear, used for stable row stripes.
     chat_sequence: u64,
+    /// The chat list's scroll position, kept across renders.
+    chat_scroll: ScrollHandle,
+    /// Whether chat sticks to the newest message. Set from the real offset
+    /// on each poll, so scrolling up stops the follow.
+    chat_follow: bool,
+    /// The last chat offset seen by the poll, so a scroll closes the card.
+    chat_offset_at: Option<Point<Pixels>>,
+    /// The 7TV emote under the pointer, before its card opens.
+    emote_hover: Option<EmoteHover>,
+    /// The open 7TV card, in its own window above the video.
+    emote_card: Option<WindowHandle<EmoteCardView>>,
+    /// Uploaders fetched from the emote detail endpoint, cached per id.
+    emote_owners: HashMap<String, Option<String>>,
+    /// The channel id of the VOD session, kept for a replay toggle.
+    vod_channel_id: Option<String>,
+    /// VOD chat replay while a VOD plays.
+    vod_replay: Option<VodReplay>,
+    /// One chat replay client, so pages reuse its connection.
+    replay_client: Arc<ChatReplay>,
     chat_collapsed: bool,
     /// The chat column's target visibility, and the amount the column and
     /// video margins animate with. The contents keep their full width and are
@@ -443,6 +480,128 @@ struct FollowHover {
     y: f32,
     since: Instant,
     shown: bool,
+}
+
+struct EmoteHover {
+    emote: Emote,
+    /// Window-relative pointer position when the hover started.
+    point: Point<Pixels>,
+    since: Instant,
+    shown: bool,
+}
+
+struct EmoteCardView {
+    id: String,
+    name: String,
+    owner: Option<String>,
+    image: Option<Arc<RenderImage>>,
+    global: bool,
+}
+
+/// One VOD's chat replay. Pages are fetched by offset from the playback
+/// position, and a jump discards the old page through the generation.
+struct VodReplay {
+    video_id: String,
+    queue: VecDeque<ReplayMessage>,
+    /// Whole playback second of the last page kept, plus the page overlap
+    /// dropped by message id.
+    last_offset: f64,
+    start_offset: f64,
+    /// The VOD's length, so an empty page can be probed forward.
+    length: f64,
+    previous_ids: BTreeSet<String>,
+    position: f64,
+    started: bool,
+    fetching: bool,
+    exhausted: bool,
+    errors: u8,
+    retry_at: Option<Instant>,
+    generation: u64,
+}
+
+impl Render for EmoteCardView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        emote_card(
+            &self.name,
+            self.owner.as_deref(),
+            self.image.clone(),
+            self.global,
+        )
+    }
+}
+
+fn emote_card(
+    name: &str,
+    owner: Option<&str>,
+    image: Option<Arc<RenderImage>>,
+    global: bool,
+) -> Div {
+    let mut frame = div()
+        .w_full()
+        .h(px(EMOTE_CARD_IMAGE_HEIGHT))
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .bg(rgb(0x000000));
+    if let Some(image) = image {
+        frame = frame.child(
+            img(ImageSource::Render(image))
+                .w_full()
+                .h_full()
+                .object_fit(ObjectFit::Cover),
+        );
+    } else {
+        frame = frame.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(MUTED))
+                .child(SharedString::from(name.to_string())),
+        );
+    }
+
+    div()
+        .w(px(EMOTE_CARD_WIDTH))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .rounded(px(6.0))
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .child(frame)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(1.0))
+                .py(px(8.0))
+                .px(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(TEXT))
+                        .child(SharedString::from(name.to_string())),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(MUTED))
+                        .child(SharedString::from(owner.unwrap_or("7TV").to_string())),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(DIM))
+                        .child(if global {
+                            "7TV Global Emotes"
+                        } else {
+                            "7TV Channel Emotes"
+                        }),
+                ),
+        )
 }
 
 struct FollowCardView {
@@ -725,6 +884,15 @@ impl SpectateApp {
             chat_status: SharedString::from("Chat offline"),
             chat_messages: VecDeque::new(),
             chat_sequence: 0,
+            chat_scroll: ScrollHandle::new(),
+            chat_follow: true,
+            chat_offset_at: None,
+            emote_hover: None,
+            emote_card: None,
+            emote_owners: HashMap::new(),
+            vod_channel_id: None,
+            vod_replay: None,
+            replay_client: Arc::new(ChatReplay::new()),
             chat_collapsed: false,
             chat_open: chat_visible_at_start,
             chat_amount: if chat_visible_at_start { 1.0 } else { 0.0 },
@@ -972,7 +1140,7 @@ impl SpectateApp {
                 Ok(path) => {
                     // The installer replaces mpv too, so stop the child first.
                     this.stop_playback();
-                    this.stop_chat();
+                    this.stop_chat(cx);
                     this.fit_video();
                     match update::launch(&path) {
                         Ok(()) => {
@@ -1042,7 +1210,7 @@ impl SpectateApp {
     }
 
     fn chat_visible_for(&self, width: f32) -> bool {
-        if self.current_vod.is_some() || self.vods_open {
+        if self.vods_open || (self.current_vod.is_some() && !self.settings.vod_chat) {
             return false;
         }
         if self.chat_forced_open {
@@ -1173,6 +1341,23 @@ impl SpectateApp {
             self.chat_forced_open = true;
             self.chat_collapsed = false;
         }
+        self.chat_follow = true;
+        self.chat_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn toggle_vod_chat(&mut self, cx: &mut Context<Self>) {
+        self.settings.vod_chat = !self.settings.vod_chat;
+        self.persist_settings("VOD chat replay");
+        if self.settings.vod_chat {
+            self.chat_forced_open = false;
+            self.chat_collapsed = false;
+            self.start_vod_replay(cx);
+        } else {
+            self.stop_vod_replay();
+            self.stop_chat(cx);
+        }
+        self.fit_video();
         cx.notify();
     }
 
@@ -2670,7 +2855,7 @@ impl SpectateApp {
         self.status_is_error = false;
         self.stop_playback();
         self.session = None;
-        self.stop_chat();
+        self.stop_chat(cx);
         self.set_vods_open(false);
         self.vods_loading = false;
         self.vods_generation += 1;
@@ -2717,7 +2902,7 @@ impl SpectateApp {
         self.persist_settings("channel");
         self.stop_playback();
         self.session = None;
-        self.stop_chat();
+        self.stop_chat(cx);
         self.chat_status = SharedString::from("Loading VOD...");
         self.set_vods_open(false);
         self.vods_loading = false;
@@ -3341,6 +3526,10 @@ impl SpectateApp {
                             small_avatar_url(&profile.avatar_url),
                             cx,
                         );
+                        if this.current_vod.is_some() && this.settings.vod_chat {
+                            this.vod_channel_id = Some(profile.id.clone());
+                            this.start_seven_tv(profile.id.clone(), cx);
+                        }
                         this.channel_profile = Some(profile);
                     }
                     Err(err) => {
@@ -3665,6 +3854,174 @@ impl SpectateApp {
     fn close_follow_card(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.follow_card.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    fn hover_chat_emote(
+        &mut self,
+        emote: Emote,
+        hovered: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !hovered {
+            if self
+                .emote_hover
+                .as_ref()
+                .is_some_and(|hover| hover.emote.id == emote.id)
+            {
+                self.emote_hover = None;
+                self.close_emote_card(cx);
+                cx.notify();
+            }
+            return;
+        }
+
+        if !emote.seven_tv
+            || self
+                .emote_hover
+                .as_ref()
+                .is_some_and(|hover| hover.emote.id == emote.id)
+        {
+            return;
+        }
+
+        self.close_emote_card(cx);
+        self.emote_hover = Some(EmoteHover {
+            emote,
+            point: window.mouse_position(),
+            since: Instant::now(),
+            shown: false,
+        });
+        cx.notify();
+    }
+
+    fn close_emote_card(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.emote_card.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    fn open_emote_card(&mut self, cx: &mut Context<Self>) {
+        let Some(hover) = self.emote_hover.as_mut() else {
+            return;
+        };
+        hover.shown = true;
+        let emote = hover.emote.clone();
+        let anchor = hover.point;
+
+        let width = EMOTE_CARD_WIDTH;
+        let height = EMOTE_CARD_HEIGHT;
+        let origin = self.window_bounds.origin;
+        let mut left = f32::from(origin.x) + f32::from(anchor.x) - width * 0.5;
+        let mut top = f32::from(origin.y) + f32::from(anchor.y) - height - 14.0;
+
+        let display = cx.displays().into_iter().find(|display| {
+            let bounds = display.bounds();
+            origin.x >= bounds.origin.x
+                && origin.x < bounds.origin.x + bounds.size.width
+                && origin.y >= bounds.origin.y
+                && origin.y < bounds.origin.y + bounds.size.height
+        });
+        let display_id = display.as_ref().map(|display| display.id());
+        let display_bounds = display.map(|display| display.bounds());
+
+        if let Some(bounds) = display_bounds {
+            let min_left = f32::from(bounds.origin.x) + 8.0;
+            let max_left = f32::from(bounds.origin.x) + f32::from(bounds.size.width) - width - 8.0;
+            left = left.clamp(min_left, max_left.max(min_left));
+            let min_top = f32::from(bounds.origin.y) + 8.0;
+            if top < min_top {
+                top = f32::from(origin.y) + f32::from(anchor.y) + 18.0;
+            }
+            let max_top = f32::from(bounds.origin.y) + f32::from(bounds.size.height) - height - 8.0;
+            top = top.min(max_top.max(min_top)).max(min_top);
+        }
+
+        let emote_id = emote.id.clone();
+        let image = self.images.get(&format!("emote:{}", emote.id)).cloned();
+        let mut owner = emote.owner.clone();
+        if owner.is_none() {
+            owner = self.emote_owners.get(&emote.id).cloned().flatten();
+        }
+        if emote.owner.is_none() && !self.emote_owners.contains_key(&emote.id) {
+            self.emote_owners.insert(emote.id.clone(), None);
+            let emote_id = emote.id.clone();
+            cx.spawn(async move |this, cx| {
+                let fetch_id = emote_id.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { SevenTv::new().emote_owner(&fetch_id) })
+                    .await;
+
+                this.update(cx, |this, cx| {
+                    let owner = result.ok().flatten();
+                    this.emote_owners.insert(emote_id.clone(), owner.clone());
+                    if let Some(handle) = this.emote_card.as_ref() {
+                        let _ = handle.update(cx, |view, _, cx| {
+                            if view.id == emote_id {
+                                view.owner = owner.clone();
+                                cx.notify();
+                            }
+                        });
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+
+        let name = emote.name.clone();
+        let bounds = Bounds {
+            origin: point(px(left), px(top)),
+            size: size(px(width), px(height)),
+        };
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
+            focus: false,
+            show: true,
+            kind: WindowKind::PopUp,
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_decorations: Some(WindowDecorations::Client),
+            titlebar: None,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        };
+
+        let previous_foreground = win32::foreground_window();
+        let opened = cx.open_window(options, move |window, cx| {
+            if let Some(hwnd) = win32::window_handle(window) {
+                win32::make_preview_window(hwnd);
+            }
+            window.set_window_title("Spectate emote");
+            cx.new(|_| EmoteCardView {
+                id: emote_id.clone(),
+                name,
+                owner,
+                image,
+                global: emote.global,
+            })
+        });
+
+        match opened {
+            Ok(handle) => {
+                if let Some(previous) = previous_foreground {
+                    win32::restore_foreground_window(previous);
+                }
+                if let Some(hwnd) = handle
+                    .update(cx, |_, window, _| win32::window_handle(window))
+                    .ok()
+                    .flatten()
+                {
+                    win32::raise_preview_window(hwnd);
+                }
+                self.emote_card = Some(handle);
+            }
+            Err(err) => tracing::warn!(error = %err, "could not open the emote card"),
         }
     }
 
@@ -4053,8 +4410,13 @@ impl SpectateApp {
         let first_url = proxy_url.as_ref().unwrap_or(&selected.url);
         self.start_playback(first_url, &channel, cx);
         if is_vod {
-            self.stop_chat();
-            self.chat_status = SharedString::from("VOD playback. Chat replay is not available.");
+            self.stop_chat(cx);
+            self.vod_channel_id = channel_id.clone();
+            if self.settings.vod_chat {
+                self.start_vod_replay(cx);
+            } else {
+                self.chat_status = SharedString::from("VOD chat replay is off.");
+            }
             self.set_vods_open(false);
             self.fit_video();
 
@@ -4100,11 +4462,13 @@ impl SpectateApp {
                         if let Some(session) = this.session.as_mut() {
                             match muted {
                                 Ok(segments) => {
+                                    let muted = merge_muted(&segments);
                                     tracing::info!(
                                         segments = segments.len(),
+                                        stretches = muted.len(),
                                         "VOD muted ranges loaded"
                                     );
-                                    session.muted = segments;
+                                    session.muted = muted;
                                 }
                                 Err(err) => {
                                     tracing::warn!(error = %err, "could not load VOD muted ranges");
@@ -4326,7 +4690,7 @@ impl SpectateApp {
         self.stream_info_generation += 1;
         self.session = None;
         self.stop_playback();
-        self.stop_chat();
+        self.stop_chat(cx);
         self.set_vods_open(false);
         self.vods_loading = false;
         self.vods_generation += 1;
@@ -4348,6 +4712,13 @@ impl SpectateApp {
         self.proxy_shown = None;
         if self.mpv.take().is_some() {
             tracing::info!("playback stopped");
+        }
+        if self.vod_replay.take().is_some() {
+            self.chat_messages.clear();
+            self.chat_sequence = 0;
+            self.chat_status = SharedString::from("Chat offline");
+            self.chat_follow = true;
+            self.chat_offset_at = None;
         }
 
         self.playing_channel = None;
@@ -4493,6 +4864,35 @@ impl SpectateApp {
             }
         }
 
+        // The chat follows the newest message only while it is actually at
+        // the bottom, and a real scroll (not that follow) closes the card.
+        if self.chat_visible_for(f32::from(self.window_bounds.size.width)) {
+            let at_bottom = chat_follows(
+                self.chat_scroll.max_offset().height,
+                self.chat_scroll.offset().y,
+            );
+            let offset = self.chat_scroll.offset();
+            if self.chat_offset_at != Some(offset) {
+                self.chat_offset_at = Some(offset);
+                if !at_bottom && self.emote_hover.take().is_some() {
+                    self.close_emote_card(cx);
+                    notify = true;
+                }
+            }
+            self.chat_follow = at_bottom;
+        } else if self.emote_hover.take().is_some() || self.emote_card.is_some() {
+            self.close_emote_card(cx);
+            notify = true;
+        }
+        if self
+            .emote_hover
+            .as_ref()
+            .is_some_and(|hover| !hover.shown && hover.since.elapsed() >= EMOTE_CARD_DELAY)
+        {
+            self.open_emote_card(cx);
+            notify = true;
+        }
+
         let promote = !self.follow_menu
             && self
                 .follow_hover
@@ -4616,6 +5016,7 @@ impl SpectateApp {
                             }
                             self.session = None;
                             self.stop_playback();
+                            self.stop_chat(cx);
                             self.status = SharedString::from("VOD ended.");
                             self.status_is_error = false;
                         } else {
@@ -4669,15 +5070,7 @@ impl SpectateApp {
                     }
                 }
                 ChatEvent::Message(message) => {
-                    self.chat_sequence = self.chat_sequence.wrapping_add(1);
-                    self.chat_messages.push_back(message.clone());
-                    while self.chat_messages.len() > CHAT_LIMIT {
-                        self.chat_messages.pop_front();
-                    }
-                    if self.chat_messages.len() == 1 {
-                        tracing::info!("chat message received");
-                    }
-                    self.queue_message_images(&message, cx);
+                    self.push_chat_message(message, cx);
                     notify = true;
                 }
             }
@@ -4720,6 +5113,10 @@ impl SpectateApp {
             notify = true;
         }
 
+        if self.poll_vod_replay(cx) {
+            notify = true;
+        }
+
         self.sync_muted_badge();
         self.sync_scrub_preview(cx);
         self.flush_settings_if_idle(cx);
@@ -4748,7 +5145,7 @@ impl SpectateApp {
             return;
         }
 
-        self.stop_chat();
+        self.stop_chat(cx);
         self.chat_channel = Some(channel.to_string());
         self.chat_status = SharedString::from("Connecting...");
 
@@ -4764,7 +5161,7 @@ impl SpectateApp {
         cx.notify();
     }
 
-    fn stop_chat(&mut self) {
+    fn stop_chat(&mut self, cx: &mut Context<Self>) {
         self.chat = None;
         self.chat_channel = None;
         self.chat_status = SharedString::from("Chat offline");
@@ -4776,6 +5173,260 @@ impl SpectateApp {
         self.seven_tv_channel = EmoteSet::default();
         self.seven_tv_global = EmoteSet::default();
         self.images.remove_prefix("emote:");
+        self.emote_hover = None;
+        self.close_emote_card(cx);
+        self.vod_replay = None;
+        self.chat_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.chat_follow = true;
+    }
+
+    /// Start replaying the open VOD's chat. The first page follows the real
+    /// playback position, so a resumed VOD starts in the right chat.
+    fn start_vod_replay(&mut self, cx: &mut Context<Self>) {
+        let Some(video_id) = self.current_vod.as_ref().map(|vod| vod.id.clone()) else {
+            return;
+        };
+        if self
+            .vod_replay
+            .as_ref()
+            .is_some_and(|replay| replay.video_id == video_id)
+        {
+            return;
+        }
+        let length = self
+            .current_vod
+            .as_ref()
+            .map_or(0.0, |vod| vod.length_seconds as f64);
+
+        if let Some(channel_id) = self.vod_channel_id.clone() {
+            self.start_seven_tv(channel_id, cx);
+        }
+
+        self.chat_messages.clear();
+        self.chat_sequence = 0;
+        self.chat_follow = true;
+        self.chat_scroll.scroll_to_bottom();
+        self.chat_status = SharedString::from("Replay");
+        self.vod_replay = Some(VodReplay {
+            video_id,
+            queue: VecDeque::new(),
+            last_offset: 0.0,
+            start_offset: 0.0,
+            length,
+            previous_ids: BTreeSet::new(),
+            position: 0.0,
+            started: false,
+            fetching: false,
+            exhausted: false,
+            errors: 0,
+            retry_at: None,
+            generation: 0,
+        });
+        cx.notify();
+    }
+
+    fn stop_vod_replay(&mut self) {
+        self.vod_replay = None;
+    }
+
+    /// Delivers the replay comments the playhead has passed and keeps the
+    /// queue ahead of it. A jump of a few seconds is a seek, so the queue and
+    /// the in-flight page are dropped.
+    fn poll_vod_replay(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.settings.vod_chat || self.current_vod.is_none() {
+            return false;
+        }
+        let Some(position) = self.mpv.as_ref().and_then(|mpv| mpv.stats().time_pos) else {
+            return false;
+        };
+        if !position.is_finite() {
+            return false;
+        }
+        let Some(replay) = self.vod_replay.as_mut() else {
+            return false;
+        };
+
+        let reset = !replay.started || (position - replay.position).abs() > REPLAY_SEEK_THRESHOLD;
+        if reset {
+            replay.started = true;
+            replay.position = position;
+            replay.generation += 1;
+            replay.queue.clear();
+            replay.last_offset = position;
+            replay.start_offset = position;
+            replay.previous_ids.clear();
+            replay.exhausted = false;
+            replay.errors = 0;
+            replay.retry_at = None;
+            replay.fetching = false;
+        } else {
+            replay.position = position;
+        }
+
+        let mut delivered = Vec::new();
+        while replay
+            .queue
+            .front()
+            .is_some_and(|message| message.offset <= position + 0.4)
+        {
+            if let Some(message) = replay.queue.pop_front() {
+                delivered.push(message);
+            }
+        }
+
+        let need_more = replay.queue.len() < REPLAY_QUEUE_MIN
+            && !replay.exhausted
+            && !replay.fetching
+            && replay.retry_at.is_none_or(|at| at <= Instant::now());
+        let next_offset = replay.last_offset.floor() as u64;
+
+        let pushed = !delivered.is_empty();
+        for message in delivered {
+            self.push_chat_message(message.message, cx);
+        }
+        if reset {
+            self.request_replay_page(position.floor() as u64, cx);
+        } else if need_more {
+            self.request_replay_page(next_offset, cx);
+        }
+
+        pushed
+    }
+
+    fn request_replay_page(&mut self, offset: u64, cx: &mut Context<Self>) {
+        let Some(replay) = self.vod_replay.as_mut() else {
+            return;
+        };
+        if replay.fetching || replay.exhausted {
+            return;
+        }
+        let video_id = replay.video_id.clone();
+        let generation = replay.generation;
+        let client = self.replay_client.clone();
+        replay.fetching = true;
+
+        cx.spawn(async move |this, cx| {
+            let fetch_id = video_id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.fetch(&fetch_id, offset) })
+                .await;
+
+            this.update(cx, |this, cx| {
+                this.handle_replay_page(generation, video_id, result, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn handle_replay_page(
+        &mut self,
+        generation: u64,
+        video_id: String,
+        result: Result<Vec<ReplayMessage>, spectate_chat::Error>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(replay) = self.vod_replay.as_mut() else {
+            return;
+        };
+        if replay.generation != generation || replay.video_id != video_id {
+            return;
+        }
+
+        replay.fetching = false;
+        match result {
+            Ok(messages) => {
+                let count = messages.len();
+                let page_last = messages
+                    .iter()
+                    .map(|message| message.offset)
+                    .fold(replay.last_offset, f64::max);
+                let mut ids = BTreeSet::new();
+                let mut fresh = 0;
+                for message in messages {
+                    ids.insert(message.message.id.clone());
+                    if replay.previous_ids.contains(&message.message.id)
+                        || message.offset + 5.0 < replay.start_offset
+                    {
+                        continue;
+                    }
+                    fresh += 1;
+                    replay.queue.push_back(message);
+                }
+                if !ids.is_empty() {
+                    replay.previous_ids = ids;
+                }
+                replay.errors = 0;
+                replay.last_offset = next_page_offset(replay.last_offset, page_last, fresh);
+                if count == 0 {
+                    // A quiet stretch or a VOD whose chat starts late is not
+                    // the end; probe forward until the VOD's length.
+                    if let Some(next) = probe_page_offset(replay.last_offset, replay.length) {
+                        replay.last_offset = next;
+                        replay.retry_at = Some(Instant::now() + Duration::from_secs(2));
+                    } else {
+                        replay.exhausted = true;
+                        replay.retry_at = None;
+                    }
+                } else {
+                    replay.exhausted = false;
+                    replay.retry_at = None;
+                }
+                tracing::debug!(count, "VOD chat page loaded");
+            }
+            Err(err) => {
+                let near_end = replay.length > 0.0 && replay.last_offset + 30.0 >= replay.length;
+                if near_end {
+                    // Twitch can reject the very end of a VOD even though a
+                    // nearby page works. Step back once on a fresh start, then
+                    // treat a failure at the end as the end.
+                    let at_start = (replay.position - replay.last_offset).abs() < 0.01;
+                    if replay.errors == 0 && at_start && replay.last_offset > 60.0 {
+                        replay.errors = 1;
+                        replay.last_offset -= 60.0;
+                        replay.retry_at = Some(Instant::now() + Duration::from_secs(5));
+                    } else {
+                        replay.exhausted = true;
+                        replay.retry_at = None;
+                    }
+                } else if replay.errors < 2 {
+                    replay.errors += 1;
+                    replay.retry_at = Some(Instant::now() + Duration::from_secs(10));
+                } else {
+                    replay.errors = 0;
+                    replay.last_offset += 60.0;
+                    replay.retry_at = Some(Instant::now() + Duration::from_secs(10));
+                }
+                tracing::warn!(error = %err, "could not load VOD chat");
+            }
+        }
+
+        if self.poll_vod_replay(cx) {
+            cx.notify();
+        }
+    }
+
+    fn push_chat_message(&mut self, message: ChatMessage, cx: &mut Context<Self>) {
+        self.chat_sequence = self.chat_sequence.wrapping_add(1);
+        self.chat_messages.push_back(message.clone());
+        while self.chat_messages.len() > CHAT_LIMIT {
+            self.chat_messages.pop_front();
+        }
+        if self.chat_messages.len() == 1 {
+            tracing::info!("chat message received");
+        }
+        self.queue_message_images(&message, cx);
+        // Read the real offset before the auto-follow, so a scroll up made
+        // since the last poll is not undone by a message arriving before it.
+        let at_bottom = chat_follows(
+            self.chat_scroll.max_offset().height,
+            self.chat_scroll.offset().y,
+        );
+        self.chat_follow = at_bottom;
+        if at_bottom {
+            self.chat_scroll.scroll_to_bottom();
+        }
     }
 
     fn start_seven_tv(&mut self, channel_id: String, cx: &mut Context<Self>) {
@@ -5622,6 +6273,18 @@ impl SpectateApp {
                             this.sync_muted_badge();
                             cx.notify();
                         })),
+                );
+                buttons = buttons.child(
+                    player_button("Chat replay")
+                        .id("toggle-vod-chat")
+                        .bg(if self.settings.vod_chat {
+                            rgb(SELECTED)
+                        } else {
+                            rgb(RAISED)
+                        })
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_vod_chat(cx)),
+                        ),
                 );
             }
         }
@@ -6727,7 +7390,7 @@ impl Render for SpectateApp {
                 .id("toggle-vods")
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_vods(cx))),
         );
-        if !self.vods_open && self.current_vod.is_none() {
+        if !self.vods_open && (self.current_vod.is_none() || self.settings.vod_chat) {
             channel_actions = channel_actions.child(
                 bar_button(
                     if chat_visible {
@@ -7152,11 +7815,11 @@ impl Render for SpectateApp {
         };
 
         let mut rendered_messages = Vec::new();
-        let start = self.chat_messages.len().saturating_sub(CHAT_RENDER_LIMIT);
         let first_sequence = self
             .chat_sequence
             .saturating_sub(self.chat_messages.len() as u64);
-        for (index, message) in self.chat_messages.iter().skip(start).enumerate() {
+        for (index, message) in self.chat_messages.iter().enumerate() {
+            let mut emote_ordinal = 0usize;
             let mut row = div()
                 .flex()
                 .flex_none()
@@ -7168,7 +7831,7 @@ impl Render for SpectateApp {
                 .w(px((chat_width - 18.0).max(1.0)))
                 .text_size(px(12.0))
                 .line_height(px(17.0));
-            if (first_sequence + (start + index) as u64) % 2 == 1 {
+            if (first_sequence + index as u64) % 2 == 1 {
                 row = row.bg(rgb(CHAT_ALT));
             }
 
@@ -7232,12 +7895,32 @@ impl Render for SpectateApp {
                         {
                             let width = (26.0 * emote.width as f32 / emote.height.max(1) as f32)
                                 .clamp(12.0, 96.0);
+                            let hovered_emote = emote.clone();
+                            let ordinal = emote_ordinal;
+                            emote_ordinal += 1;
                             row = row.child(
-                                img(ImageSource::Render(image))
+                                div()
                                     .ml(px(zero_width_offset))
-                                    .w(px(width))
-                                    .h(px(26.0))
-                                    .object_fit(ObjectFit::Contain),
+                                    .id(SharedString::from(format!(
+                                        "emote-hover:{}:{ordinal}:{}",
+                                        message.id, emote.id
+                                    )))
+                                    .on_hover(cx.listener(
+                                        move |this, hovered: &bool, window, cx| {
+                                            this.hover_chat_emote(
+                                                hovered_emote.clone(),
+                                                *hovered,
+                                                window,
+                                                cx,
+                                            )
+                                        },
+                                    ))
+                                    .child(
+                                        img(ImageSource::Render(image))
+                                            .w(px(width))
+                                            .h(px(26.0))
+                                            .object_fit(ObjectFit::Contain),
+                                    ),
                             );
                         } else {
                             row = row.child(
@@ -7256,6 +7939,7 @@ impl Render for SpectateApp {
 
         let chat_list = if rendered_messages.is_empty() {
             div()
+                .id("chat-empty")
                 .flex_1()
                 .min_h(px(0.0))
                 .flex()
@@ -7267,6 +7951,8 @@ impl Render for SpectateApp {
                 .child(div().text_size(px(12.0)).text_color(rgb(MUTED)).child(
                     if self.chat.is_some() {
                         "Waiting for chat messages..."
+                    } else if self.vod_replay.is_some() {
+                        "Waiting for replay chat..."
                     } else {
                         "Chat is not connected."
                     },
@@ -7279,12 +7965,14 @@ impl Render for SpectateApp {
                 )
         } else {
             div()
+                .id("chat-scroll")
                 .flex_1()
                 .min_h(px(0.0))
+                .w_full()
                 .flex()
                 .flex_col()
-                .justify_end()
-                .overflow_hidden()
+                .overflow_y_scroll()
+                .track_scroll(&self.chat_scroll)
                 .gap(px(1.0))
                 .children(rendered_messages)
         };
@@ -8158,6 +8846,7 @@ impl Render for SpectateApp {
                     self.brand_wordmark.as_ref(),
                     BRAND_WORDMARK_HEIGHT * 2.0,
                 ))
+                .child(splash_bar(self.boot_at.elapsed()))
         });
 
         let mut root = div()
@@ -8681,6 +9370,12 @@ fn should_lay_out_rail(target_is_rail: bool, animating: bool) -> bool {
 }
 
 /// The muted range that covers a playback time, if Twitch muted that moment.
+/// The chat follows the newest message only at the bottom. The scroll offset
+/// is clamped to [-max, 0], so the bottom is the two values adding to zero.
+fn chat_follows(max_offset: Pixels, offset: Pixels) -> bool {
+    max_offset + offset <= px(2.0)
+}
+
 fn muted_range_at(segments: &[MutedSegment], time: f64) -> Option<(f64, f64)> {
     segments.iter().find_map(|segment| {
         (time >= segment.offset && time < segment.offset + segment.duration)
@@ -9071,6 +9766,39 @@ fn splash_amount(elapsed: Duration, ready_at: Option<Duration>) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Where the splash bar's fill sits in its track, one ping-pong sweep per
+/// cycle, so the bar shows the app is still working without a real percent.
+fn splash_bar_left(elapsed: Duration) -> f32 {
+    let cycle = SPLASH_BAR_CYCLE.as_secs_f32();
+    let phase = (elapsed.as_secs_f32() % cycle) / cycle;
+    let t = if phase <= 0.5 {
+        phase * 2.0
+    } else {
+        2.0 - phase * 2.0
+    };
+    (SPLASH_BAR_WIDTH - SPLASH_BAR_FILL) * ease_in_out(t)
+}
+
+fn splash_bar(elapsed: Duration) -> impl IntoElement {
+    div()
+        .w(px(SPLASH_BAR_WIDTH))
+        .h(px(SPLASH_BAR_HEIGHT))
+        .rounded(px(SPLASH_BAR_HEIGHT / 2.0))
+        .bg(rgb(TRACK))
+        .relative()
+        .overflow_hidden()
+        .child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(splash_bar_left(elapsed)))
+                .h_full()
+                .w(px(SPLASH_BAR_FILL))
+                .rounded(px(SPLASH_BAR_HEIGHT / 2.0))
+                .bg(rgb(SIGNAL)),
+        )
 }
 
 fn ease_in_out(t: f32) -> f32 {
@@ -9738,5 +10466,55 @@ mod tests {
             super::splash_amount(super::BOOT_CEILING + super::BOOT_FADE, Some(late)),
             0.0
         );
+    }
+
+    #[test]
+    fn the_chat_follows_only_at_the_bottom() {
+        assert!(super::chat_follows(super::px(100.0), super::px(-100.0)));
+        assert!(super::chat_follows(super::px(0.0), super::px(0.0)));
+        assert!(super::chat_follows(super::px(100.0), super::px(-99.0)));
+        assert!(!super::chat_follows(super::px(100.0), super::px(0.0)));
+        assert!(!super::chat_follows(super::px(100.0), super::px(-50.0)));
+    }
+
+    #[test]
+    fn the_splash_bar_sweeps_and_returns() {
+        assert_eq!(super::splash_bar_left(std::time::Duration::ZERO), 0.0);
+        let half = super::SPLASH_BAR_CYCLE / 2;
+        assert_eq!(
+            super::splash_bar_left(half),
+            super::SPLASH_BAR_WIDTH - super::SPLASH_BAR_FILL
+        );
+        assert_eq!(super::splash_bar_left(super::SPLASH_BAR_CYCLE), 0.0);
+        let quarter = super::splash_bar_left(super::SPLASH_BAR_CYCLE / 4);
+        assert!(quarter > 0.0 && quarter < super::SPLASH_BAR_WIDTH - super::SPLASH_BAR_FILL);
+    }
+
+    #[test]
+    fn the_muted_label_names_the_whole_stretch() {
+        let segments = [
+            super::MutedSegment {
+                offset: 10.0,
+                duration: 5.0,
+            },
+            super::MutedSegment {
+                offset: 15.0,
+                duration: 20.0,
+            },
+            super::MutedSegment {
+                offset: 34.0,
+                duration: 6.0,
+            },
+            super::MutedSegment {
+                offset: 100.0,
+                duration: 10.0,
+            },
+        ];
+        let merged = super::merge_muted(&segments);
+
+        assert_eq!(super::muted_range_at(&merged, 12.0), Some((10.0, 40.0)));
+        assert_eq!(super::muted_range_at(&merged, 36.0), Some((10.0, 40.0)));
+        assert_eq!(super::muted_range_at(&merged, 105.0), Some((100.0, 110.0)));
+        assert_eq!(super::muted_range_at(&merged, 50.0), None);
     }
 }
