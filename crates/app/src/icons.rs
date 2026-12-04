@@ -25,6 +25,7 @@ pub const EXPAND: &str = "icons/expand.svg";
 pub const COLLAPSE: &str = "icons/collapse.svg";
 pub const FILL: &str = "icons/maximize.svg";
 pub const STAR: &str = "icons/star.svg";
+pub const ARROW_DOWN: &str = "icons/arrow-down.svg";
 
 const ICONS: &[(&str, &[u8])] = &[
     (STOP, include_bytes!("../../../assets/icons/square.svg")),
@@ -80,6 +81,10 @@ const ICONS: &[(&str, &[u8])] = &[
     ),
     (FILL, include_bytes!("../../../assets/icons/maximize.svg")),
     (STAR, include_bytes!("../../../assets/icons/star.svg")),
+    (
+        ARROW_DOWN,
+        include_bytes!("../../../assets/icons/arrow-down.svg"),
+    ),
 ];
 
 /// The icon set is small and fixed, so embedding it avoids a runtime asset

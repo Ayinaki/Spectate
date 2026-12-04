@@ -294,10 +294,14 @@ POST `https://gql.twitch.tv/gql` with header `Client-ID: kimne78kx3ncx6brgo4mv6w
 One fetch returns a window of comments around that second, not only the comments at or after it: at second 1000 the first comment can sit at 915 and the last near 1207. Spectate pages with another integer offset, the page's last whole second (one second on when a page was entirely overlap or before the seek point), drops the overlap by message id, and ignores comments more than five seconds before the seek point so a resumed VOD does not dump old chat. It asks for another page when its queue runs low rather than per message, because Twitch rate limits bursts. The operation's `cursor` variable is the cleaner paging surface, but a plain client's second cursor page failed an integrity check in a live test while integer offset pages kept working, so Spectate stays on offsets. The useful response fields are:
 
 ```
-[0].data.video.comments.edges[].node
-  { id, contentOffsetSeconds, commenter { displayName, login },
-    message { fragments[], userColor, userBadges[] } }
+[0].data.video
+  { creator { id },
+    comments.edges[].node
+      { id, contentOffsetSeconds, commenter { displayName, login },
+        message { fragments[], userColor, userBadges[] } } }
 ```
+
+`video.creator.id` is the VOD channel's numeric Twitch id and is present even when `comments` is null. Spectate uses it to start the channel and global 7TV sets from the first replay page.
 
 A null commenter or message is skipped, and a null `video` or `comments` is an empty page. An empty page at an offset is not necessarily the end: it can be a quiet stretch or a VOD whose chat starts late, so Spectate probes forward by a minute, up to the VOD's length, before it stops the replay. Twitch can also reject the very end with a service error even when a nearby page works; a fresh start that lands there steps back a minute once, and a failure still at the end stops the replay. The hash belongs to the web player and can change without notice, like the seekbar hash.
 
@@ -464,7 +468,7 @@ The response carries `emote_set` with an `emotes` array. Version 3 can return `e
 
 The global set is `GET https://7tv.io/v3/emote-sets/global`, with the same `emotes` shape. Resolve channel names first, then global. A channel emote and a global emote with the same name are different images; the channel one wins.
 
-An emote carries `id`, `name`, `flags`, and `data.host`. `data.host.url` is a protocol-relative base such as `//cdn.7tv.app/emote/{id}`. `data.host.files` lists formats (`avif`, `webp`, `png`, `gif`) and sizes (1x to 4x). Pick static WebP for still emotes and WebP or GIF for animated ones, at 2x or 3x for a chat panel on a high-DPI display.
+An emote carries `id`, `name`, `flags`, and `data.host`. `data.host.url` is a protocol-relative base such as `//cdn.7tv.app/emote/{id}`. `data.host.files` lists formats (`avif`, `webp`, `png`, `gif`) and sizes (1x to 4x). Pick static WebP for still emotes and an animated GIF for animated ones, preferring 2x for the chat rows. The hover card uses the 4x file when the set has one, WebP for still emotes and GIF for animated ones, and otherwise falls back to the largest decodable file; the app's decoder does not handle AVIF.
 
 Zero-width emotes have a flag set in `flags`; clients test bit 256. They draw on top of the previous emote instead of taking a space, which is the one case where a word-to-image map is not enough.
 
@@ -474,7 +478,7 @@ For live emote-set changes, the EventAPI at `wss://events.7tv.io/v3` takes subsc
 
 Third-party clients report a rate limit of roughly 10 requests per second. That is generous for set fetches and tight for per-user lookups, so cache sets per channel and images by emote ID.
 
-Spectate fetches the channel and global sets when playback resolves, using `channel_id` from the playback token so the first load does not wait for chat. The split fetch runs when the v3 user response has `emote_set: null`. Images are fetched inside the app with `ureq`: 2x WebP for still emotes, 2x GIF for animated ones, decoded with the `image` crate into multi-frame `gpui::RenderImage` values. The cache is capped at 400 images; a failed image stays failed for the session and the emote name is drawn instead.
+Spectate fetches the channel and global sets when playback resolves, using `channel_id` from the playback token for a stream, so its set load does not wait for chat, and the first replay page's `video.creator.id` for a VOD. A VOD token carries no channel id, and a VOD page carries `video.creator.id` even when it has no comments, so the replay starts the sets from its first page. The split fetch runs when the v3 user response has `emote_set: null`. Images are fetched inside the app with `ureq`: 2x WebP for still emotes, 2x GIF for animated ones, decoded with the `image` crate into multi-frame `gpui::RenderImage` values. The cache is capped at 400 images; a failed image stays failed for the session and the emote name is drawn instead.
 
 ## Metadata
 

@@ -10,11 +10,11 @@ use gpui::prelude::*;
 use gpui::{
     App, Application, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle,
     FontWeight, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement, Subscription, Svg, TitlebarOptions,
-    UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
-    WindowDecorations, WindowHandle, WindowKind, WindowOptions, canvas, div, img, point, px, rgb,
-    size, svg, uniform_list,
+    MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollHandle,
+    ScrollWheelEvent, SharedString, Stateful, StatefulInteractiveElement, Subscription, Svg,
+    TitlebarOptions, UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowDecorations, WindowHandle, WindowKind, WindowOptions, canvas, div,
+    img, point, px, rgb, size, svg, uniform_list,
 };
 use spectate_chat::{
     ChatConnection, ChatEvent, ChatMessage, ChatReplay, Emote, EmoteSet, Fragment, ReplayMessage,
@@ -57,6 +57,8 @@ const SCRUB_PREVIEW_IMAGE_HEIGHT: f32 = 124.0;
 const SCRUB_PREVIEW_LABEL_HEIGHT: f32 = 18.0;
 const SCRUB_PREVIEW_HEIGHT: f32 = SCRUB_PREVIEW_IMAGE_HEIGHT + SCRUB_PREVIEW_LABEL_HEIGHT;
 const CHAT_LIMIT: usize = 200;
+/// The chat list's row gap, also counted when a trimmed row shifts the offset.
+const CHAT_ROW_GAP: f32 = 1.0;
 const IMAGE_CACHE_LIMIT: usize = 400;
 const IMAGE_CACHE_BYTES: usize = 96 * 1024 * 1024;
 const IMAGE_LOADS: usize = 8;
@@ -370,9 +372,17 @@ struct SpectateApp {
     chat_sequence: u64,
     /// The chat list's scroll position, kept across renders.
     chat_scroll: ScrollHandle,
-    /// Whether chat sticks to the newest message. Set from the real offset
-    /// on each poll, so scrolling up stops the follow.
+    /// Whether chat sticks to the newest message. A wheel scroll up pauses
+    /// it, so the older messages stay put while the chat keeps arriving.
     chat_follow: bool,
+    /// Messages received while chat is paused, for the return button.
+    chat_unread: u64,
+    /// Whether the wheel turned since the last poll, so a scroll that
+    /// reached the bottom follows again and content growth does not.
+    chat_scrolled: bool,
+    /// Sequence of the first chat row in the last painted list, so a trim
+    /// between frames still indexes the rows it is removing.
+    chat_layout_first: u64,
     /// The last chat offset seen by the poll, so a scroll closes the card.
     chat_offset_at: Option<Point<Pixels>>,
     /// The 7TV emote under the pointer, before its card opens.
@@ -566,16 +576,18 @@ fn emote_card(
     if let Some(image) = image {
         frame = frame.child(
             img(ImageSource::Render(image))
+                .id("emote-card-image")
                 .w_full()
                 .h_full()
-                .object_fit(ObjectFit::Cover),
+                .object_fit(ObjectFit::ScaleDown),
         );
     } else {
         frame = frame.child(
             div()
-                .text_size(px(11.0))
-                .text_color(rgb(MUTED))
-                .child(SharedString::from(name.to_string())),
+                .w(px(64.0))
+                .h(px(64.0))
+                .rounded(px(4.0))
+                .bg(rgb(BORDER)),
         );
     }
 
@@ -621,6 +633,17 @@ fn emote_card(
                         }),
                 ),
         )
+}
+
+/// The cache key for the larger hover-card image of a 7TV emote.
+fn emote_card_key(id: &str) -> String {
+    format!("emote:{id}:card")
+}
+
+/// The emote id inside a card cache key, or None for a chat image key.
+fn emote_card_id(key: &str) -> Option<&str> {
+    key.strip_prefix("emote:")
+        .and_then(|rest| rest.strip_suffix(":card"))
 }
 
 struct FollowCardView {
@@ -913,6 +936,9 @@ impl SpectateApp {
             chat_sequence: 0,
             chat_scroll: ScrollHandle::new(),
             chat_follow: true,
+            chat_unread: 0,
+            chat_scrolled: false,
+            chat_layout_first: 0,
             chat_offset_at: None,
             emote_hover: None,
             emote_card: None,
@@ -1374,8 +1400,9 @@ impl SpectateApp {
             self.chat_forced_open = true;
             self.chat_collapsed = false;
         }
-        self.chat_follow = true;
-        self.chat_scroll.scroll_to_bottom();
+        self.reset_chat_follow();
+        self.trim_chat();
+        self.scroll_chat_to_bottom();
         cx.notify();
     }
 
@@ -3333,6 +3360,7 @@ impl SpectateApp {
                     row = row.on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            this.close_follow_menu(cx);
                             this.vod_menu = if this.vod_menu.as_deref() == Some(menu_id.as_str()) {
                                 None
                             } else {
@@ -3464,6 +3492,10 @@ impl SpectateApp {
             let menu_id = menu_id.clone();
             panel = panel
                 .child(
+                    // A left press dismisses the menu and stops there. A right
+                    // press has no listener here, so outside the menu panel it
+                    // reaches the history row under the pointer, which replaces
+                    // the open menu instead of being blocked until it is gone.
                     div()
                         .id("vod-menu-backdrop")
                         .absolute()
@@ -3473,6 +3505,7 @@ impl SpectateApp {
                         .h_full()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.vod_menu = None;
+                            cx.stop_propagation();
                             cx.notify();
                         })),
                 )
@@ -3608,10 +3641,6 @@ impl SpectateApp {
                             small_avatar_url(&profile.avatar_url),
                             cx,
                         );
-                        if this.current_vod.is_some() && this.settings.vod_chat {
-                            this.vod_channel_id = Some(profile.id.clone());
-                            this.start_seven_tv(profile.id.clone(), cx);
-                        }
                         this.channel_profile = Some(profile);
                     }
                     Err(spectate_twitch::Error::Cancelled) => {}
@@ -3733,7 +3762,6 @@ impl SpectateApp {
         &mut self,
         login: &str,
         name: &str,
-        x: f32,
         y: f32,
         window: &Window,
         cx: &mut Context<Self>,
@@ -3741,12 +3769,15 @@ impl SpectateApp {
         self.close_follow_menu(cx);
         self.follow_hover = None;
         self.close_follow_card(cx);
+        self.vod_menu = None;
         self.follow_menu = true;
 
         // A menu drawn in the shell is cut off where the video's window starts,
-        // so it opens in its own window above the video instead.
+        // so it opens in its own window above the video instead. It sits beside
+        // the sidebar, like the hover card, so it leaves the followed rows
+        // clear: a right-click on another row has to reach that row.
         let origin = window.bounds().origin;
-        let mut left = f32::from(origin.x) + x;
+        let mut left = f32::from(origin.x) + self.sidebar_width() + 4.0;
         let mut top = f32::from(origin.y) + y;
         let display = cx.displays().into_iter().find(|display| {
             let bounds = display.bounds();
@@ -3977,6 +4008,7 @@ impl SpectateApp {
         }
 
         self.close_emote_card(cx);
+        self.ensure_emote_card_image(&emote, cx);
         self.emote_hover = Some(EmoteHover {
             emote,
             point: window.mouse_position(),
@@ -4029,7 +4061,7 @@ impl SpectateApp {
         }
 
         let emote_id = emote.id.clone();
-        let image = self.images.get(&format!("emote:{}", emote.id)).cloned();
+        let image = self.images.get(&emote_card_key(&emote.id)).cloned();
         let mut owner = emote.owner.clone();
         if owner.is_none() {
             owner = self.emote_owners.get(&emote.id).cloned().flatten();
@@ -4880,8 +4912,9 @@ impl SpectateApp {
         if self.vod_replay.take().is_some() {
             self.chat_messages.clear();
             self.chat_sequence = 0;
+            self.chat_layout_first = 0;
             self.chat_status = SharedString::from("Chat offline");
-            self.chat_follow = true;
+            self.reset_chat_follow();
             self.chat_offset_at = None;
         }
 
@@ -5030,8 +5063,10 @@ impl SpectateApp {
             }
         }
 
-        // The chat follows the newest message only while it is actually at
-        // the bottom, and a real scroll (not that follow) closes the card.
+        // The chat follows the newest message until a wheel scroll up pauses
+        // it. While it follows, content above the newest row growing as images
+        // load is pinned again here. A wheel scroll back to the bottom resumes
+        // the follow; new messages on their own do not.
         if self.chat_visible_for(f32::from(self.window_bounds.size.width)) {
             let at_bottom = chat_follows(
                 self.chat_scroll.max_offset().height,
@@ -5045,8 +5080,18 @@ impl SpectateApp {
                     notify = true;
                 }
             }
-            self.chat_follow = at_bottom;
+            let scrolled = std::mem::take(&mut self.chat_scrolled);
+            if self.chat_follow {
+                if !at_bottom {
+                    self.scroll_chat_to_bottom();
+                }
+            } else if chat_resumes(self.chat_follow, scrolled, at_bottom) {
+                self.reset_chat_follow();
+                self.trim_chat();
+                notify = true;
+            }
         } else if self.emote_hover.take().is_some() || self.emote_card.is_some() {
+            self.chat_scrolled = false;
             self.close_emote_card(cx);
             notify = true;
         }
@@ -5336,6 +5381,7 @@ impl SpectateApp {
         self.chat_status = SharedString::from("Chat offline");
         self.chat_messages.clear();
         self.chat_sequence = 0;
+        self.chat_layout_first = 0;
         self.chat_room_id = None;
         self.seven_tv_channel_id = None;
         self.seven_tv_generation += 1;
@@ -5348,7 +5394,7 @@ impl SpectateApp {
         self.close_emote_card(cx);
         self.vod_replay = None;
         self.chat_scroll.set_offset(point(px(0.0), px(0.0)));
-        self.chat_follow = true;
+        self.reset_chat_follow();
     }
 
     /// Start replaying the open VOD's chat. The first page follows the real
@@ -5369,14 +5415,18 @@ impl SpectateApp {
             .as_ref()
             .map_or(0.0, |vod| vod.length_seconds as f64);
 
+        // A VOD token carries no channel id. The first replay page carries
+        // the channel, so it starts the sets; this cached id only avoids
+        // another lookup when the replay is toggled back on.
         if let Some(channel_id) = self.vod_channel_id.clone() {
             self.start_seven_tv(channel_id, cx);
         }
 
         self.chat_messages.clear();
         self.chat_sequence = 0;
-        self.chat_follow = true;
-        self.chat_scroll.scroll_to_bottom();
+        self.chat_layout_first = 0;
+        self.reset_chat_follow();
+        self.scroll_chat_to_bottom();
         self.chat_status = SharedString::from("Replay");
         self.vod_replay = Some(VodReplay {
             video_id,
@@ -5495,7 +5545,7 @@ impl SpectateApp {
         &mut self,
         generation: u64,
         video_id: String,
-        result: Result<Vec<ReplayMessage>, spectate_chat::Error>,
+        result: Result<spectate_chat::ReplayPage, spectate_chat::Error>,
         cx: &mut Context<Self>,
     ) {
         let Some(replay) = self.vod_replay.as_mut() else {
@@ -5506,8 +5556,14 @@ impl SpectateApp {
         }
 
         replay.fetching = false;
+        let mut page_channel_id = None;
         match result {
-            Ok(messages) => {
+            Ok(page) => {
+                let spectate_chat::ReplayPage {
+                    channel_id,
+                    messages,
+                } = page;
+                page_channel_id = channel_id;
                 let count = messages.len();
                 let page_last = messages
                     .iter()
@@ -5573,6 +5629,11 @@ impl SpectateApp {
             }
         }
 
+        if let Some(channel_id) = page_channel_id {
+            self.vod_channel_id = Some(channel_id.clone());
+            self.start_seven_tv(channel_id, cx);
+        }
+
         if self.poll_vod_replay(cx) {
             cx.notify();
         }
@@ -5581,22 +5642,70 @@ impl SpectateApp {
     fn push_chat_message(&mut self, message: ChatMessage, cx: &mut Context<Self>) {
         self.chat_sequence = self.chat_sequence.wrapping_add(1);
         self.chat_messages.push_back(message.clone());
-        while self.chat_messages.len() > CHAT_LIMIT {
-            self.chat_messages.pop_front();
-        }
+        self.trim_chat();
         if self.chat_messages.len() == 1 {
             tracing::info!("chat message received");
         }
         self.queue_message_images(&message, cx);
-        // Read the real offset before the auto-follow, so a scroll up made
-        // since the last poll is not undone by a message arriving before it.
-        let at_bottom = chat_follows(
-            self.chat_scroll.max_offset().height,
-            self.chat_scroll.offset().y,
-        );
-        self.chat_follow = at_bottom;
-        if at_bottom {
+        if self.chat_follow {
+            // New content needs the deferred scroll: prepaint sees the row that
+            // was just added, while the explicit offset would use the old max.
             self.chat_scroll.scroll_to_bottom();
+        } else {
+            self.chat_unread = self.chat_unread.saturating_add(1);
+        }
+    }
+
+    /// Pins the chat to the newest message again, for the return button and a
+    /// scroll that reached the bottom.
+    fn follow_chat(&mut self, cx: &mut Context<Self>) {
+        self.reset_chat_follow();
+        self.trim_chat();
+        self.scroll_chat_to_bottom();
+        cx.notify();
+    }
+
+    /// Puts the chat back on the newest message with nothing counted or
+    /// pending. A paused chat keeps its own state until one of the resume
+    /// paths calls this.
+    fn reset_chat_follow(&mut self) {
+        self.chat_follow = true;
+        self.chat_unread = 0;
+        self.chat_scrolled = false;
+    }
+
+    /// Writes the bottom offset directly. `scroll_to_bottom` only sets a flag
+    /// consumed by the next prepaint, so a wheel up before that frame would be
+    /// undone by the pending pin.
+    fn scroll_chat_to_bottom(&self) {
+        let max = self.chat_scroll.max_offset().height;
+        self.chat_scroll
+            .set_offset(point(self.chat_scroll.offset().x, -max));
+    }
+
+    /// Drops the oldest chat rows beyond `CHAT_LIMIT`. A row that leaves shifts
+    /// the scroll offset by its height and the gap under it, so a paused
+    /// reader's place does not move. The sequence number of the front row maps
+    /// it to the last painted list, so several trims before that list is
+    /// replaced each read the row they actually remove.
+    fn trim_chat(&mut self) {
+        let mut removed = 0.0;
+        while self.chat_messages.len() > CHAT_LIMIT {
+            let front = self
+                .chat_sequence
+                .saturating_sub(self.chat_messages.len() as u64);
+            if let Some(index) = layout_index(front, self.chat_layout_first)
+                && let Some(bounds) = self.chat_scroll.bounds_for_item(index)
+            {
+                let next = self.chat_scroll.bounds_for_item(index + 1);
+                removed += removed_row_height(bounds, next);
+            }
+            self.chat_messages.pop_front();
+        }
+        if removed > 0.0 && !self.chat_follow {
+            let offset = self.chat_scroll.offset();
+            self.chat_scroll
+                .set_offset(point(offset.x, offset.y + px(removed)));
         }
     }
 
@@ -5681,6 +5790,24 @@ impl SpectateApp {
         self.ensure_image(format!("emote:{}", emote.id), emote.url, cx);
     }
 
+    /// Load the larger card image when a 7TV emote is hovered. The card opens
+    /// on the poll tick after the hover delay, so the download is already running.
+    fn ensure_emote_card_image(&mut self, emote: &spectate_chat::Emote, cx: &mut Context<Self>) {
+        let Some(url) = emote.preview_url.clone() else {
+            return;
+        };
+        self.ensure_image(emote_card_key(&emote.id), url, cx);
+    }
+
+    /// Whether an image is downloading or waiting for a decode slot.
+    fn image_is_pending(&self, key: &str) -> bool {
+        self.images.is_loading(key)
+            || self
+                .deferred_images
+                .iter()
+                .any(|(deferred, _)| deferred == key)
+    }
+
     fn ensure_image(&mut self, key: String, url: String, cx: &mut Context<Self>) {
         if url.is_empty() {
             return;
@@ -5691,7 +5818,13 @@ impl SpectateApp {
                 .iter()
                 .any(|(deferred, _)| deferred == &key)
             {
-                self.deferred_images.push_back((key, url));
+                // A hover card is already waiting on this image, so it goes
+                // ahead of the chat backlog.
+                if emote_card_id(&key).is_some() {
+                    self.deferred_images.push_front((key, url));
+                } else {
+                    self.deferred_images.push_back((key, url));
+                }
             }
             return;
         }
@@ -5704,6 +5837,7 @@ impl SpectateApp {
         } else {
             crate::image_decode::MAX_DIMENSION
         };
+        let card_id = emote_card_id(&key).map(str::to_owned);
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -5727,6 +5861,19 @@ impl SpectateApp {
                     Err(err) => {
                         tracing::debug!(error = %err, "could not decode an image");
                         this.images.fail_load(key);
+                    }
+                }
+                if let Some(card_id) = card_id {
+                    let image = this.images.get(&emote_card_key(&card_id)).cloned();
+                    if let Some(image) = image
+                        && let Some(handle) = this.emote_card.as_ref()
+                    {
+                        let _ = handle.update(cx, |view, _, cx| {
+                            if view.id == card_id {
+                                view.image = Some(image);
+                                cx.notify();
+                            }
+                        });
                     }
                 }
                 this.start_deferred_image(cx);
@@ -8049,7 +8196,9 @@ impl Render for SpectateApp {
         let first_sequence = self
             .chat_sequence
             .saturating_sub(self.chat_messages.len() as u64);
+        self.chat_layout_first = first_sequence;
         for (index, message) in self.chat_messages.iter().enumerate() {
+            let sequence = first_sequence + index as u64;
             let mut emote_ordinal = 0usize;
             let mut row = div()
                 .flex()
@@ -8062,7 +8211,7 @@ impl Render for SpectateApp {
                 .w(px((chat_width - 18.0).max(1.0)))
                 .text_size(px(12.0))
                 .line_height(px(17.0));
-            if (first_sequence + index as u64) % 2 == 1 {
+            if sequence % 2 == 1 {
                 row = row.bg(rgb(CHAT_ALT));
             }
 
@@ -8121,46 +8270,66 @@ impl Render for SpectateApp {
                         };
                         previous_emote = true;
 
-                        if let Some(image) =
-                            self.images.get(&format!("emote:{}", emote.id)).cloned()
-                        {
-                            let width = (26.0 * emote.width as f32 / emote.height.max(1) as f32)
-                                .clamp(12.0, 96.0);
-                            let hovered_emote = emote.clone();
-                            let ordinal = emote_ordinal;
-                            emote_ordinal += 1;
-                            row = row.child(
-                                div()
-                                    .ml(px(zero_width_offset))
+                        let width = (26.0 * emote.width as f32 / emote.height.max(1) as f32)
+                            .clamp(12.0, 96.0);
+                        let hovered_emote = emote.clone();
+                        let ordinal = emote_ordinal;
+                        emote_ordinal += 1;
+                        let image_key = format!("emote:{}", emote.id);
+                        let image = self.images.get(&image_key).cloned();
+                        let pending = image.is_none()
+                            && !self.images.settled(&image_key)
+                            && self.image_is_pending(&image_key);
+                        let mut slot = div()
+                            .ml(px(zero_width_offset))
+                            .w(px(width))
+                            .h(px(26.0))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .id(SharedString::from(format!(
+                                "emote-hover:{sequence}:{ordinal}:{}",
+                                emote.id
+                            )))
+                            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                                this.hover_chat_emote(hovered_emote.clone(), *hovered, window, cx)
+                            }));
+
+                        if let Some(image) = image {
+                            slot = slot.child(
+                                // GPUI only advances a multi-frame image when
+                                // the image itself has an id.
+                                img(ImageSource::Render(image))
                                     .id(SharedString::from(format!(
-                                        "emote-hover:{}:{ordinal}:{}",
-                                        message.id, emote.id
+                                        "emote-image:{sequence}:{ordinal}:{}",
+                                        emote.id
                                     )))
-                                    .on_hover(cx.listener(
-                                        move |this, hovered: &bool, window, cx| {
-                                            this.hover_chat_emote(
-                                                hovered_emote.clone(),
-                                                *hovered,
-                                                window,
-                                                cx,
-                                            )
-                                        },
-                                    ))
-                                    .child(
-                                        img(ImageSource::Render(image))
-                                            .w(px(width))
-                                            .h(px(26.0))
-                                            .object_fit(ObjectFit::Contain),
-                                    ),
+                                    .w_full()
+                                    .h_full()
+                                    .object_fit(ObjectFit::Contain),
                             );
+                        } else if pending {
+                            // Reserve the loaded emote's box so the row does
+                            // not grow when the image arrives, and show a dim
+                            // skeleton instead of the raw emote name.
+                            slot = slot
+                                .child(div().w_full().h_full().rounded(px(3.0)).bg(rgb(BORDER)));
                         } else {
-                            row = row.child(
+                            // A failed or evicted image needs an identifiable
+                            // fallback, but it still stays inside the slot.
+                            slot = slot.child(
                                 div()
-                                    .ml(px(zero_width_offset))
-                                    .text_color(rgb(MUTED))
-                                    .child(SharedString::from(emote.name)),
+                                    .w_full()
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .overflow_hidden()
+                                    .text_size(px(9.0))
+                                    .text_color(rgb(DIM))
+                                    .child(SharedString::from(emote.name.clone())),
                             );
                         }
+                        row = row.child(slot);
                     }
                 }
             }
@@ -8204,7 +8373,21 @@ impl Render for SpectateApp {
                 .flex_col()
                 .overflow_y_scroll()
                 .track_scroll(&self.chat_scroll)
-                .gap(px(1.0))
+                .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                    this.chat_scrolled = true;
+                    if !this.chat_follow
+                        || this.chat_scroll.max_offset().height <= px(0.0)
+                        || !scroll_wheel_up(event.delta)
+                    {
+                        return;
+                    }
+                    this.chat_follow = chat_after_wheel(this.chat_follow, true);
+                    this.chat_unread = 0;
+                    this.emote_hover = None;
+                    this.close_emote_card(cx);
+                    cx.notify();
+                }))
+                .gap(px(CHAT_ROW_GAP))
                 .children(rendered_messages)
         };
 
@@ -8217,7 +8400,78 @@ impl Render for SpectateApp {
         if self.stats_open {
             chat_body = chat_body.child(stats_panel);
         }
-        chat_body = chat_body.child(chat_list).child(
+
+        let mut chat_area = div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(chat_list);
+        if !self.chat_follow {
+            let return_label = chat_return_label(self.chat_unread);
+            chat_area = chat_area
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(6.0))
+                        .left(px(0.0))
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(RAISED))
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(TEXT))
+                                .child(icon_svg(icons::PAUSE, TEXT, 12.0))
+                                .child("Chat paused due to scroll"),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(px(8.0))
+                        .left(px(0.0))
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("chat-return")
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(RAISED))
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .hover(|style| style.bg(rgb(HOVER)))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(TEXT))
+                                .on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| this.follow_chat(cx)),
+                                )
+                                .child(icon_svg(icons::ARROW_DOWN, TEXT, 14.0))
+                                .child(SharedString::from(return_label)),
+                        ),
+                );
+        }
+        chat_body = chat_body.child(chat_area).child(
             div().px(px(12.0)).pb(px(12.0)).pt(px(6.0)).child(
                 div()
                     .h(px(30.0))
@@ -9099,19 +9353,21 @@ impl Render for SpectateApp {
         root = root.child(content);
         if self.follow_menu {
             // The menu is its own window above the video, so this layer only
-            // takes the press that dismisses it. Without it the same press
-            // would also start the row underneath.
+            // takes the left press that dismisses it. It runs first and stops
+            // the row underneath from starting. A right press has no listener
+            // here, so it reaches the row under the pointer, which closes this
+            // menu and opens its own.
             root = root.child(
                 div()
                     .id("follow-menu-backdrop")
-                    .occlude()
                     .absolute()
                     .top(px(0.0))
                     .left(px(0.0))
                     .size_full()
-                    .on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.close_follow_menu(cx)),
-                    ),
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.close_follow_menu(cx);
+                        cx.stop_propagation();
+                    })),
             );
         }
         if let Some(modal) = login_modal {
@@ -9619,13 +9875,56 @@ fn should_lay_out_rail(target_is_rail: bool, animating: bool) -> bool {
     target_is_rail && !animating
 }
 
-/// The muted range that covers a playback time, if Twitch muted that moment.
 /// The chat follows the newest message only at the bottom. The scroll offset
 /// is clamped to [-max, 0], so the bottom is the two values adding to zero.
 fn chat_follows(max_offset: Pixels, offset: Pixels) -> bool {
     max_offset + offset <= px(2.0)
 }
 
+/// The row's index in the last painted chat list. Sequence numbers keep the
+/// index right across trims that happen before the next layout.
+fn layout_index(front: u64, layout_first: u64) -> Option<usize> {
+    front.checked_sub(layout_first).map(|index| index as usize)
+}
+
+/// How far the rows below move up when a chat row leaves the top: the row and
+/// the gap under it. The next row's top gives both without a second constant.
+fn removed_row_height(removed: Bounds<Pixels>, next: Option<Bounds<Pixels>>) -> f32 {
+    match next {
+        Some(next) => f32::from(next.top() - removed.top()),
+        None => f32::from(removed.size.height) + CHAT_ROW_GAP,
+    }
+}
+
+/// The wheel turns forward for older messages. GPUI reports that as a
+/// positive y, in pixels or in lines.
+fn scroll_wheel_up(delta: ScrollDelta) -> bool {
+    f32::from(delta.pixel_delta(px(1.0)).y) > 0.0
+}
+
+/// A forward wheel tick pauses a chat that was following, and leaves a
+/// paused chat alone.
+fn chat_after_wheel(following: bool, up: bool) -> bool {
+    following && !up
+}
+
+/// A paused chat follows again only when a wheel tick brought it back to the
+/// bottom. New messages on their own never resume it.
+fn chat_resumes(following: bool, scrolled: bool, at_bottom: bool) -> bool {
+    !following && scrolled && at_bottom
+}
+
+/// The return button counts the messages that arrived while the chat was
+/// paused, and names the way back when none have.
+fn chat_return_label(unread: u64) -> String {
+    match unread {
+        0 => "Back to latest".to_string(),
+        1 => "1 new message".to_string(),
+        count => format!("{count} new messages"),
+    }
+}
+
+/// The muted range that covers a playback time, if Twitch muted that moment.
 fn muted_range_at(segments: &[MutedSegment], time: f64) -> Option<(f64, f64)> {
     segments.iter().find_map(|segment| {
         (time >= segment.offset && time < segment.offset + segment.duration)
@@ -9713,7 +10012,6 @@ fn follow_row(
                     this.open_follow_menu(
                         &menu_login,
                         &menu_name,
-                        f32::from(event.position.x),
                         f32::from(event.position.y),
                         window,
                         cx,
@@ -9760,7 +10058,6 @@ fn follow_row(
                 this.open_follow_menu(
                     &menu_login,
                     &menu_name,
-                    f32::from(event.position.x),
                     f32::from(event.position.y),
                     window,
                     cx,
@@ -10272,6 +10569,13 @@ fn mpv_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
 
+    #[test]
+    fn emote_card_keys_are_distinct_from_chat_keys() {
+        assert_eq!(super::emote_card_key("abc"), "emote:abc:card");
+        assert_eq!(super::emote_card_id("emote:abc:card"), Some("abc"));
+        assert_eq!(super::emote_card_id("emote:abc"), None);
+    }
+
     fn quality_variant(
         id: &str,
         bitrate_kbps: u32,
@@ -10673,6 +10977,67 @@ mod tests {
         assert!(super::chat_follows(super::px(100.0), super::px(-99.0)));
         assert!(!super::chat_follows(super::px(100.0), super::px(0.0)));
         assert!(!super::chat_follows(super::px(100.0), super::px(-50.0)));
+    }
+
+    #[test]
+    fn the_wheel_points_up_for_older_messages() {
+        assert!(super::scroll_wheel_up(super::ScrollDelta::Lines(
+            super::point(0.0, 1.0)
+        )));
+        assert!(!super::scroll_wheel_up(super::ScrollDelta::Lines(
+            super::point(0.0, -1.0)
+        )));
+        assert!(super::scroll_wheel_up(super::ScrollDelta::Pixels(
+            super::point(super::px(0.0), super::px(2.0))
+        )));
+        assert!(!super::scroll_wheel_up(super::ScrollDelta::Pixels(
+            super::point(super::px(0.0), super::px(-2.0))
+        )));
+    }
+
+    #[test]
+    fn the_return_button_counts_new_messages() {
+        assert_eq!(super::chat_return_label(0), "Back to latest");
+        assert_eq!(super::chat_return_label(1), "1 new message");
+        assert_eq!(super::chat_return_label(12), "12 new messages");
+    }
+
+    #[test]
+    fn a_batch_trim_reads_each_old_row_in_turn() {
+        assert_eq!(super::layout_index(10, 10), Some(0));
+        assert_eq!(super::layout_index(11, 10), Some(1));
+        assert_eq!(super::layout_index(12, 10), Some(2));
+        assert_eq!(super::layout_index(9, 10), None);
+    }
+
+    #[test]
+    fn a_trimmed_row_counts_its_gap() {
+        let row = super::Bounds {
+            origin: super::point(super::px(0.0), super::px(10.0)),
+            size: super::size(super::px(100.0), super::px(17.0)),
+        };
+        let next = super::Bounds {
+            origin: super::point(super::px(0.0), super::px(28.0)),
+            size: super::size(super::px(100.0), super::px(17.0)),
+        };
+        assert_eq!(super::removed_row_height(row, Some(next)), 18.0);
+        assert_eq!(super::removed_row_height(row, None), 18.0);
+    }
+
+    #[test]
+    fn a_wheel_up_pauses_a_following_chat() {
+        assert!(!super::chat_after_wheel(true, true));
+        assert!(super::chat_after_wheel(true, false));
+        assert!(!super::chat_after_wheel(false, true));
+        assert!(!super::chat_after_wheel(false, false));
+    }
+
+    #[test]
+    fn only_a_wheel_at_the_bottom_resumes_a_paused_chat() {
+        assert!(!super::chat_resumes(false, true, false));
+        assert!(!super::chat_resumes(false, false, true));
+        assert!(!super::chat_resumes(true, true, true));
+        assert!(super::chat_resumes(false, true, true));
     }
 
     #[test]

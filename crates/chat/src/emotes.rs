@@ -7,6 +7,9 @@ pub struct Emote {
     pub id: String,
     pub name: String,
     pub url: String,
+    /// The larger image for the hover card, preferring the 4x file.
+    /// Native Twitch emotes leave this empty because they have no card.
+    pub preview_url: Option<String>,
     pub zero_width: bool,
     pub width: u32,
     pub height: u32,
@@ -24,6 +27,7 @@ impl Emote {
             id: id.to_string(),
             name: name.to_string(),
             url: format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/2.0"),
+            preview_url: None,
             zero_width: false,
             width: 28,
             height: 28,

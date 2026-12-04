@@ -124,6 +124,11 @@ impl<T> ImageCache<T> {
         self.entries.contains_key(key) || self.failed.contains_key(key)
     }
 
+    /// Whether a download is in flight for this key.
+    pub fn is_loading(&self, key: &str) -> bool {
+        self.loading.contains_key(key)
+    }
+
     pub fn remove_prefix(&mut self, prefix: &str) {
         let removed: Vec<String> = self
             .entries
@@ -272,6 +277,16 @@ mod tests {
         cache.fail_load("b".to_string());
         assert!(cache.settled("b"));
         assert!(!cache.settled("c"));
+    }
+
+    #[test]
+    fn is_loading_tracks_the_reserved_key() {
+        let mut cache: ImageCache<u32> = ImageCache::new(2, Duration::from_secs(60));
+        assert!(!cache.is_loading("a"));
+        assert!(cache.begin_load("a".to_string()));
+        assert!(cache.is_loading("a"));
+        cache.finish_load("a".to_string(), 1);
+        assert!(!cache.is_loading("a"));
     }
 
     #[test]

@@ -238,11 +238,14 @@ fn to_emote(raw: RawEmote, global: bool) -> Option<Emote> {
         normalize_host(&raw.data.host.url)
     };
     let owner = raw.owner.and_then(owner_name);
+    let preview_url = pick_card_file(&raw.data)
+        .map(|preview| format!("{}/{}", base.trim_end_matches('/'), preview.name));
 
     Some(Emote {
         id: raw.id,
         name: raw.name,
         url: format!("{}/{}", base.trim_end_matches('/'), file.name),
+        preview_url,
         zero_width: raw.flags & ZERO_WIDTH_FLAG != 0,
         width: file.width.max(1),
         height: file.height.max(1),
@@ -252,19 +255,53 @@ fn to_emote(raw: RawEmote, global: bool) -> Option<Emote> {
     })
 }
 
+/// Chat needs motion more than resolution, so any animated GIF wins over a
+/// larger still WebP. Still emotes take the 2x WebP when the set has one.
 fn pick_file(data: &RawData) -> Option<&RawFile> {
     let wanted = if data.animated { "GIF" } else { "WEBP" };
-    data.host
-        .files
+    let files = &data.host.files;
+    files
         .iter()
-        .find(|file| file.format.eq_ignore_ascii_case(wanted) && file.name.starts_with("2x."))
+        .find(|file| file.name.starts_with("2x.") && file.format.eq_ignore_ascii_case(wanted))
         .or_else(|| {
-            data.host
-                .files
+            files
                 .iter()
                 .find(|file| file.format.eq_ignore_ascii_case(wanted))
         })
-        .or_else(|| data.host.files.first())
+        .or_else(|| {
+            files
+                .iter()
+                .find(|file| file.name.starts_with("2x.") && decodable_file(file))
+        })
+        .or_else(|| files.iter().find(|file| decodable_file(file)))
+        .or_else(|| files.first())
+}
+
+/// The card needs the larger 4x asset, so it takes any decodable 4x file
+/// before falling back to a smaller one.
+fn pick_card_file(data: &RawData) -> Option<&RawFile> {
+    let wanted = if data.animated { "GIF" } else { "WEBP" };
+    let files = &data.host.files;
+    files
+        .iter()
+        .find(|file| file.name.starts_with("4x.") && file.format.eq_ignore_ascii_case(wanted))
+        .or_else(|| {
+            files
+                .iter()
+                .find(|file| file.name.starts_with("4x.") && decodable_file(file))
+        })
+        .or_else(|| {
+            files
+                .iter()
+                .find(|file| file.format.eq_ignore_ascii_case(wanted))
+        })
+        .or_else(|| files.iter().find(|file| decodable_file(file)))
+        .or_else(|| files.first())
+}
+
+/// The app's decoder handles WebP, GIF, PNG and JPEG, but not AVIF.
+fn decodable_file(file: &RawFile) -> bool {
+    !file.format.eq_ignore_ascii_case("AVIF")
 }
 
 fn owner_name(owner: RawOwner) -> Option<String> {
@@ -387,7 +424,9 @@ mod tests {
                         "url": "//cdn.7tv.app/emote/01ABC",
                         "files": [
                             {"name": "1x.webp", "format": "WEBP", "width": 32, "height": 32},
-                            {"name": "2x.gif", "format": "GIF", "width": 64, "height": 64}
+                            {"name": "2x.gif", "format": "GIF", "width": 64, "height": 64},
+                            {"name": "4x.webp", "format": "WEBP", "width": 128, "height": 128},
+                            {"name": "4x.gif", "format": "GIF", "width": 128, "height": 128}
                         ]
                     }
                 }
@@ -401,7 +440,8 @@ mod tests {
                     "host": {
                         "url": "//cdn.7tv.app/emote/02DEF",
                         "files": [
-                            {"name": "2x.webp", "format": "WEBP", "width": 64, "height": 64}
+                            {"name": "2x.webp", "format": "WEBP", "width": 64, "height": 64},
+                            {"name": "4x.webp", "format": "WEBP", "width": 128, "height": 128}
                         ]
                     }
                 }
@@ -415,12 +455,64 @@ mod tests {
         let cat = set.get("catJAM").unwrap();
         assert!(cat.zero_width);
         assert_eq!(cat.url, "https://cdn.7tv.app/emote/01ABC/2x.gif");
+        assert_eq!(
+            cat.preview_url.as_deref(),
+            Some("https://cdn.7tv.app/emote/01ABC/4x.gif")
+        );
         assert_eq!((cat.width, cat.height), (64, 64));
         assert!(cat.seven_tv);
 
         let pepe = set.get("Pepe").unwrap();
         assert!(!pepe.zero_width);
         assert_eq!(pepe.url, "https://cdn.7tv.app/emote/02DEF/2x.webp");
+        assert_eq!(
+            pepe.preview_url.as_deref(),
+            Some("https://cdn.7tv.app/emote/02DEF/4x.webp")
+        );
+    }
+
+    #[test]
+    fn an_animated_chat_prefers_a_smaller_gif_over_a_larger_still() {
+        let set = parse_set(r#"{"emotes":[{"id":"06PQR","name":"Moving","flags":0,"data":{"animated":true,"host":{"url":"//cdn.7tv.app/emote/06PQR","files":[{"name":"1x.gif","format":"GIF","width":32,"height":32},{"name":"2x.webp","format":"WEBP","width":64,"height":64},{"name":"4x.webp","format":"WEBP","width":128,"height":128}]}}}]}"#)
+            .unwrap();
+        let emote = set.get("Moving").unwrap();
+        assert_eq!(emote.url, "https://cdn.7tv.app/emote/06PQR/1x.gif");
+        assert_eq!(
+            emote.preview_url.as_deref(),
+            Some("https://cdn.7tv.app/emote/06PQR/4x.webp")
+        );
+    }
+
+    #[test]
+    fn an_animated_card_prefers_a_larger_file_over_a_smaller_gif() {
+        let set = parse_set(r#"{"emotes":[{"id":"04JKL","name":"Wide","flags":0,"data":{"animated":true,"host":{"url":"//cdn.7tv.app/emote/04JKL","files":[{"name":"1x.gif","format":"GIF","width":32,"height":32},{"name":"4x.webp","format":"WEBP","width":128,"height":128}]}}}]}"#)
+            .unwrap();
+        assert_eq!(
+            set.get("Wide").unwrap().preview_url.as_deref(),
+            Some("https://cdn.7tv.app/emote/04JKL/4x.webp")
+        );
+    }
+
+    #[test]
+    fn an_avif_file_is_not_a_fallback_for_a_supported_format() {
+        let set = parse_set(r#"{"emotes":[{"id":"05MNO","name":"NoAvif","flags":0,"data":{"animated":false,"host":{"url":"//cdn.7tv.app/emote/05MNO","files":[{"name":"2x.avif","format":"AVIF","width":64,"height":64},{"name":"1x.webp","format":"WEBP","width":32,"height":32}]}}}]}"#)
+            .unwrap();
+        let emote = set.get("NoAvif").unwrap();
+        assert_eq!(emote.url, "https://cdn.7tv.app/emote/05MNO/1x.webp");
+        assert_eq!(
+            emote.preview_url.as_deref(),
+            Some("https://cdn.7tv.app/emote/05MNO/1x.webp")
+        );
+    }
+
+    #[test]
+    fn a_missing_4x_card_uses_the_largest_available_format() {
+        let set = parse_set(r#"{"emotes":[{"id":"03GHI","name":"Still","flags":0,"data":{"animated":false,"host":{"url":"//cdn.7tv.app/emote/03GHI","files":[{"name":"2x.webp","format":"WEBP","width":64,"height":64}]}}}]}"#)
+            .unwrap();
+        assert_eq!(
+            set.get("Still").unwrap().preview_url.as_deref(),
+            Some("https://cdn.7tv.app/emote/03GHI/2x.webp")
+        );
     }
 
     #[test]
