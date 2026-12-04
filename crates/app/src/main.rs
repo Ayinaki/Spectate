@@ -3,6 +3,7 @@
 mod auth;
 mod icons;
 mod image_cache;
+mod image_decode;
 mod layout;
 mod logging;
 mod placement;

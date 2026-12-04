@@ -2,7 +2,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command as ProcessCommand, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -124,6 +124,18 @@ pub struct Mpv {
 
 impl Mpv {
     pub fn spawn(options: MpvOptions) -> Result<Self> {
+        Self::spawn_cancellable(options, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Start mpv, but let the caller abandon a startup that is no longer
+    /// wanted. Cancellation is checked before the process spawn, after it, and
+    /// on every pipe-connect attempt; the child is killed and reaped on the
+    /// way out.
+    pub fn spawn_cancellable(options: MpvOptions, cancel: Arc<AtomicBool>) -> Result<Self> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+
         let mut child = ProcessCommand::new(&options.executable)
             .args(options.args())
             .stdin(Stdio::null())
@@ -132,17 +144,21 @@ impl Mpv {
             .spawn()
             .map_err(Error::Spawn)?;
 
+        if cancel.load(Ordering::Relaxed) {
+            stop_child(&mut child);
+            return Err(Error::Cancelled);
+        }
+
         let pipe_path = options.pipe_path();
 
         // Two clients on the same pipe: one subscribes and only reads events,
         // the other only writes commands and reads their replies. Sharing one
         // handle between a blocked reader and a writer wedges this pipe on
         // Windows, which is what froze playback.
-        let observer = match connect(&pipe_path, Duration::from_secs(5)) {
+        let observer = match connect(&pipe_path, Duration::from_secs(5), &cancel) {
             Ok(file) => file,
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_child(&mut child);
                 return Err(err);
             }
         };
@@ -156,8 +172,7 @@ impl Mpv {
             .write_all(observes.as_bytes())
             .and_then(|_| observer.get_mut().flush())
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_child(&mut child);
             return Err(Error::Io(err));
         }
 
@@ -180,11 +195,10 @@ impl Mpv {
             }
         });
 
-        let command_pipe = match connect(&pipe_path, Duration::from_secs(5)) {
+        let command_pipe = match connect(&pipe_path, Duration::from_secs(5), &cancel) {
             Ok(file) => file,
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_child(&mut child);
                 return Err(err);
             }
         };
@@ -213,8 +227,7 @@ impl Mpv {
                 }
             })
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_child(&mut child);
             return Err(Error::Spawn(err));
         }
 
@@ -314,10 +327,13 @@ impl Drop for Mpv {
     }
 }
 
-fn connect(path: &str, timeout: Duration) -> Result<File> {
+fn connect(path: &str, timeout: Duration, cancel: &AtomicBool) -> Result<File> {
     let deadline = Instant::now() + timeout;
 
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
         match OpenOptions::new().read(true).write(true).open(path) {
             Ok(file) => return Ok(file),
             Err(err) => {
@@ -329,6 +345,11 @@ fn connect(path: &str, timeout: Duration) -> Result<File> {
             }
         }
     }
+}
+
+fn stop_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn apply_event(stats: &Mutex<BackendStats>, event: &Event) {
@@ -374,6 +395,8 @@ pub enum Error {
     PipeTimeout,
     #[error("mpv control writer stopped")]
     WriterClosed,
+    #[error("mpv startup was cancelled")]
+    Cancelled,
 }
 
 #[cfg(test)]
@@ -496,5 +519,31 @@ mod tests {
         let options = MpvOptions::new("definitely-not-mpv-here.exe");
         let err = super::Mpv::spawn(options).err().expect("spawn should fail");
         assert!(matches!(err, super::Error::Spawn(_)));
+    }
+
+    #[test]
+    fn a_pre_cancelled_spawn_does_not_start_a_process() {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let options = MpvOptions::new("definitely-not-mpv-here.exe");
+        let err = super::Mpv::spawn_cancellable(options, cancel)
+            .err()
+            .expect("spawn should be cancelled");
+        assert!(matches!(err, super::Error::Cancelled));
+    }
+
+    #[test]
+    fn a_cancelled_connect_returns_promptly() {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let path = format!(r"\\.\pipe\spectate-cancel-test-{}", std::process::id());
+        let handle = std::thread::spawn(move || {
+            super::connect(&path, std::time::Duration::from_secs(5), &worker_cancel)
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let result = handle.join().expect("connect thread should finish");
+        assert!(matches!(result, Err(super::Error::Cancelled)));
     }
 }

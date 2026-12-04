@@ -1,4 +1,6 @@
 use std::io::Read;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rand::Rng;
@@ -9,21 +11,33 @@ use crate::{Error, USER_AGENT};
 
 const API_BASE: &str = "https://7tv.io/v3";
 const ZERO_WIDTH_FLAG: i64 = 256;
+/// Emote downloads are bounded; a broken body must not grow without limit.
+pub const MAX_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct SevenTv {
     agent: ureq::Agent,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl SevenTv {
     pub fn new() -> Self {
         let config = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(15)))
+            .timeout_global(Some(Duration::from_secs(8)))
             .timeout_connect(Some(Duration::from_secs(5)))
             .build();
 
         Self {
             agent: config.into(),
+            cancel: None,
         }
+    }
+
+    /// Attach a cancellation flag. Once it is set, a retry stops and the
+    /// request returns `Error::Cancelled`; an in-flight blocking call still
+    /// runs to its own timeout.
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
     }
 
     pub fn channel_set(&self, channel_id: &str) -> Result<EmoteSet, Error> {
@@ -67,22 +81,36 @@ impl SevenTv {
     }
 
     pub fn download(&self, url: &str) -> Result<Vec<u8>, Error> {
+        self.download_limited(url, MAX_DOWNLOAD_BYTES)
+    }
+
+    /// Download at most `limit` bytes. A declared `Content-Length` above the
+    /// limit is rejected before reading, and an underestimated body is cut off
+    /// by a bounded reader.
+    pub fn download_limited(&self, url: &str, limit: usize) -> Result<Vec<u8>, Error> {
         let mut retried = false;
+        self.check_cancel()?;
 
         loop {
+            self.check_cancel()?;
             match self.agent.get(url).header("User-Agent", USER_AGENT).call() {
                 Ok(mut response) => {
-                    let mut bytes = Vec::new();
-                    response
-                        .body_mut()
-                        .as_reader()
-                        .read_to_end(&mut bytes)
-                        .map_err(|err| Error::Http(err.to_string()))?;
+                    if let Some(length) = response
+                        .headers()
+                        .get("content-length")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<usize>().ok())
+                        && length > limit
+                    {
+                        return Err(Error::DownloadTooLarge(limit));
+                    }
+                    let bytes = read_limited(response.body_mut().as_reader(), limit)?;
+                    self.check_cancel()?;
                     return Ok(bytes);
                 }
                 Err(err) if !retried && retryable(&err) => {
                     retried = true;
-                    backoff();
+                    self.backoff()?;
                 }
                 Err(err) => return Err(err.into()),
             }
@@ -91,8 +119,10 @@ impl SevenTv {
 
     fn get_text(&self, url: &str) -> Result<String, Error> {
         let mut retried = false;
+        self.check_cancel()?;
 
         loop {
+            self.check_cancel()?;
             match self.agent.get(url).header("User-Agent", USER_AGENT).call() {
                 Ok(mut response) => {
                     return response
@@ -102,11 +132,32 @@ impl SevenTv {
                 }
                 Err(err) if !retried && retryable(&err) => {
                     retried = true;
-                    backoff();
+                    self.backoff()?;
                 }
                 Err(err) => return Err(err.into()),
             }
         }
+    }
+
+    fn check_cancel(&self) -> Result<(), Error> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+        {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn backoff(&self) -> Result<(), Error> {
+        let millis = 250 + rand::rng().random_range(0..250u64);
+        let deadline = std::time::Instant::now() + Duration::from_millis(millis);
+        while std::time::Instant::now() < deadline {
+            self.check_cancel()?;
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        self.check_cancel()
     }
 }
 
@@ -118,6 +169,22 @@ impl Default for SevenTv {
 
 pub fn download(url: &str) -> Result<Vec<u8>, Error> {
     SevenTv::new().download(url)
+}
+
+pub fn download_limited(url: &str, limit: usize) -> Result<Vec<u8>, Error> {
+    SevenTv::new().download_limited(url, limit)
+}
+
+fn read_limited(mut reader: impl Read, limit: usize) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(Error::DownloadTooLarge(limit));
+    }
+    Ok(bytes)
 }
 
 pub struct EmoteLookup {
@@ -227,11 +294,6 @@ fn retryable(err: &ureq::Error) -> bool {
     }
 }
 
-fn backoff() {
-    let millis = 250 + rand::rng().random_range(0..250u64);
-    std::thread::sleep(Duration::from_millis(millis));
-}
-
 #[derive(Deserialize)]
 struct UserResponse {
     #[serde(default)]
@@ -304,7 +366,14 @@ struct RawFile {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_emote_owner, parse_global, parse_set, parse_user_response};
+    use std::io::Cursor;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use super::{
+        Error, SevenTv, parse_emote_owner, parse_global, parse_set, parse_user_response,
+        read_limited,
+    };
 
     const SET: &str = r#"{
         "emotes": [
@@ -352,6 +421,22 @@ mod tests {
         let pepe = set.get("Pepe").unwrap();
         assert!(!pepe.zero_width);
         assert_eq!(pepe.url, "https://cdn.7tv.app/emote/02DEF/2x.webp");
+    }
+
+    #[test]
+    fn a_cancelled_7tv_client_does_not_start_a_download() {
+        let client = SevenTv::new().with_cancel(Arc::new(AtomicBool::new(true)));
+        let result = client.download_limited("http://127.0.0.1:1/emote", 64);
+        assert!(matches!(result, Err(Error::Cancelled)));
+    }
+
+    #[test]
+    fn the_download_reader_stops_at_the_limit() {
+        let exact = read_limited(Cursor::new(vec![7u8; 16]), 16).unwrap();
+        assert_eq!(exact.len(), 16);
+
+        let oversized = read_limited(Cursor::new(vec![7u8; 17]), 16);
+        assert!(matches!(oversized, Err(Error::DownloadTooLarge(16))));
     }
 
     #[test]

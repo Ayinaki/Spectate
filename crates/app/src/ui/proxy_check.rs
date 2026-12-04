@@ -86,7 +86,7 @@ impl Check {
         match self.stage {
             Stage::Waiting => self.wait(app),
             Stage::Restoring if Instant::now() >= self.at => self.restore(app, cx),
-            Stage::Stopping if Instant::now() >= self.at => self.stop(app),
+            Stage::Stopping if Instant::now() >= self.at => self.stop(app, cx),
             Stage::Injecting if Instant::now() >= self.at => self.inject(app, cx),
             Stage::Falling if Instant::now() >= self.at => self.fallback(app),
             _ => Ok(()),
@@ -169,7 +169,7 @@ impl Check {
         Ok(())
     }
 
-    fn stop(&mut self, app: &mut SpectateApp) -> Result<(), String> {
+    fn stop(&mut self, app: &mut SpectateApp, cx: &mut Context<SpectateApp>) -> Result<(), String> {
         let Some(port) = self.port else {
             return Err("the check has no proxy port".to_string());
         };
@@ -206,7 +206,7 @@ impl Check {
             session.normal_url = normal_url;
         }
         app.persist_settings("quality");
-        app.stop_playback();
+        app.stop_playback(cx);
         if app.proxy.is_some() {
             return Err("stopping playback kept the proxy".to_string());
         }

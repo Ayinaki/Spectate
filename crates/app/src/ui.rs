@@ -1,9 +1,9 @@
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::io::Cursor;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -58,6 +58,8 @@ const SCRUB_PREVIEW_LABEL_HEIGHT: f32 = 18.0;
 const SCRUB_PREVIEW_HEIGHT: f32 = SCRUB_PREVIEW_IMAGE_HEIGHT + SCRUB_PREVIEW_LABEL_HEIGHT;
 const CHAT_LIMIT: usize = 200;
 const IMAGE_CACHE_LIMIT: usize = 400;
+const IMAGE_CACHE_BYTES: usize = 96 * 1024 * 1024;
+const IMAGE_LOADS: usize = 8;
 const IMAGE_RETRY_AFTER: Duration = Duration::from_secs(300);
 const SETTINGS_SAVE_DELAY: Duration = Duration::from_millis(500);
 const CONTROLS_IDLE: Duration = Duration::from_millis(2500);
@@ -293,6 +295,11 @@ struct SpectateApp {
     screen_focus: FocusHandle,
     bounds_subscription: Option<Subscription>,
     mpv: Option<Mpv>,
+    /// Increments whenever playback starts or stops, so a late MPV startup
+    /// cannot replace a newer request.
+    playback_generation: u64,
+    /// Set when a pending MPV startup is no longer wanted.
+    playback_cancel: Option<Arc<AtomicBool>>,
     mpv_path: PathBuf,
     hwnd: Option<isize>,
     video_hwnd: Option<isize>,
@@ -308,6 +315,12 @@ struct SpectateApp {
     stream_info: Option<StreamMetadata>,
     stream_info_error: Option<SharedString>,
     stream_info_generation: u64,
+    metadata_cancel: Option<Arc<AtomicBool>>,
+    resolve_cancel: Option<Arc<AtomicBool>>,
+    seven_tv_cancel: Option<Arc<AtomicBool>>,
+    ad_cancel: Option<Arc<AtomicBool>>,
+    vods_cancel: Option<Arc<AtomicBool>>,
+    vod_info_cancel: Option<Arc<AtomicBool>>,
     session: Option<PlaybackSession>,
     /// The running local HLS proxy, when the debug flag is on.
     proxy: Option<Proxy>,
@@ -420,6 +433,12 @@ struct SpectateApp {
     seven_tv_global: EmoteSet,
     seven_tv_generation: u64,
     images: ImageCache<Arc<RenderImage>>,
+    /// Decode tasks that have not reported back yet. Kept here rather than
+    /// derived from the cache because clearing a prefix drops cache entries
+    /// while their tasks are still running.
+    image_loads: usize,
+    /// Images that arrived while the decode slots were full.
+    deferred_images: VecDeque<(String, String)>,
     /// The shipped titlebar art, decoded once at startup.
     brand_mark: Option<Arc<RenderImage>>,
     brand_wordmark: Option<Arc<RenderImage>>,
@@ -839,6 +858,8 @@ impl SpectateApp {
             screen_focus: cx.focus_handle(),
             bounds_subscription: None,
             mpv: None,
+            playback_generation: 0,
+            playback_cancel: None,
             mpv_path,
             hwnd,
             video_hwnd: None,
@@ -852,6 +873,12 @@ impl SpectateApp {
             stream_info: None,
             stream_info_error: None,
             stream_info_generation: 0,
+            metadata_cancel: None,
+            resolve_cancel: None,
+            seven_tv_cancel: None,
+            ad_cancel: None,
+            vods_cancel: None,
+            vod_info_cancel: None,
             session: None,
             proxy: None,
             proxy_shown: None,
@@ -921,7 +948,13 @@ impl SpectateApp {
             seven_tv_channel: EmoteSet::default(),
             seven_tv_global: EmoteSet::default(),
             seven_tv_generation: 0,
-            images: ImageCache::new(IMAGE_CACHE_LIMIT, IMAGE_RETRY_AFTER),
+            images: ImageCache::new_with_budget(
+                IMAGE_CACHE_LIMIT,
+                IMAGE_CACHE_BYTES,
+                IMAGE_RETRY_AFTER,
+            ),
+            image_loads: 0,
+            deferred_images: VecDeque::new(),
             brand_mark,
             brand_wordmark,
             auth: None,
@@ -1139,7 +1172,7 @@ impl SpectateApp {
             this.update(cx, |this, cx| match result {
                 Ok(path) => {
                     // The installer replaces mpv too, so stop the child first.
-                    this.stop_playback();
+                    this.stop_playback(cx);
                     this.stop_chat(cx);
                     this.fit_video();
                     match update::launch(&path) {
@@ -2853,7 +2886,7 @@ impl SpectateApp {
         tracing::info!(channel = %channel, "watching channel");
         self.status = SharedString::from(format!("Resolving {channel}..."));
         self.status_is_error = false;
-        self.stop_playback();
+        self.stop_playback(cx);
         self.session = None;
         self.stop_chat(cx);
         self.set_vods_open(false);
@@ -2889,6 +2922,11 @@ impl SpectateApp {
 
         self.resolve_generation += 1;
         let generation = self.resolve_generation;
+        if let Some(cancel) = self.resolve_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.resolve_cancel = Some(cancel.clone());
         let quality = self.quality_for(&channel);
         let auth = self.auth.as_ref().map(|auth| auth.token.clone());
         let web_login = self
@@ -2900,7 +2938,7 @@ impl SpectateApp {
         self.set_channel_input(channel.clone());
         self.settings.channel = channel.clone();
         self.persist_settings("channel");
-        self.stop_playback();
+        self.stop_playback(cx);
         self.session = None;
         self.stop_chat(cx);
         self.chat_status = SharedString::from("Loading VOD...");
@@ -2920,11 +2958,9 @@ impl SpectateApp {
             let resolved = cx
                 .background_executor()
                 .spawn(async move {
-                    playback_client(auth, web_login).resolve_vod(
-                        &video_id,
-                        &channel,
-                        quality.as_deref(),
-                    )
+                    playback_client(auth, web_login)
+                        .with_cancel(cancel)
+                        .resolve_vod(&video_id, &channel, quality.as_deref())
                 })
                 .await;
 
@@ -2977,11 +3013,16 @@ impl SpectateApp {
         self.vod_sequence_channel = channel.to_string();
         self.vod_sequence_generation += 1;
         let generation = self.vod_sequence_generation;
+        if let Some(cancel) = self.vods_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.vods_cancel = Some(cancel.clone());
         let channel = channel.to_string();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { Client::new().channel_vods(&channel) })
+                .spawn(async move { Client::new().with_cancel(cancel).channel_vods(&channel) })
                 .await;
             this.update(cx, |this, cx| {
                 if this.vod_sequence_generation != generation {
@@ -3065,13 +3106,18 @@ impl SpectateApp {
         self.vods_loading = true;
         self.vods_generation += 1;
         let generation = self.vods_generation;
+        if let Some(cancel) = self.vods_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.vods_cancel = Some(cancel.clone());
         self.fit_video();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { Client::new().channel_vods(&channel) })
+                .spawn(async move { Client::new().with_cancel(cancel).channel_vods(&channel) })
                 .await;
 
             this.update(cx, |this, cx| {
@@ -3134,6 +3180,9 @@ impl SpectateApp {
             self.vod_menu = None;
             self.vods_loading = false;
             self.vods_generation += 1;
+            if let Some(cancel) = self.vods_cancel.take() {
+                cancel.store(true, Ordering::Release);
+            }
             self.fit_video();
             cx.notify();
             return;
@@ -3163,6 +3212,9 @@ impl SpectateApp {
         self.vods_error = None;
         self.vod_menu = None;
         self.vods_generation += 1;
+        if let Some(cancel) = self.vods_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
         self.fit_video();
         cx.notify();
 
@@ -3472,18 +3524,26 @@ impl SpectateApp {
     fn start_metadata(&mut self, channel: String, cx: &mut Context<Self>) {
         self.stream_info_generation += 1;
         let generation = self.stream_info_generation;
+        if let Some(cancel) = self.metadata_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.metadata_cancel = Some(cancel.clone());
         self.stream_info = None;
         self.stream_info_error = None;
         self.channel_profile = None;
 
+        // Metadata and the profile are independent requests. Run them
+        // concurrently and let the slower one finish without blocking the other.
+        let metadata_channel = channel.clone();
+        let metadata_cancel = cancel.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let client = Client::new();
-                    let metadata = client.stream_metadata(&channel);
-                    let profile = client.channel_profile(&channel);
-                    (metadata, profile)
+                    Client::for_metadata()
+                        .with_cancel(metadata_cancel)
+                        .stream_metadata(&metadata_channel)
                 })
                 .await;
 
@@ -3492,7 +3552,7 @@ impl SpectateApp {
                     return;
                 }
 
-                match result.0 {
+                match result {
                     Ok(info) => {
                         tracing::debug!(
                             channel = %info.channel,
@@ -3505,6 +3565,7 @@ impl SpectateApp {
                         this.stream_info = Some(info);
                         this.stream_info_error = None;
                     }
+                    Err(spectate_twitch::Error::Cancelled) => {}
                     Err(err) => {
                         tracing::debug!(error = %err, "could not load stream metadata");
                         this.stream_info = None;
@@ -3513,7 +3574,28 @@ impl SpectateApp {
                     }
                 }
 
-                match result.1 {
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    Client::for_metadata()
+                        .with_cancel(cancel)
+                        .channel_profile(&channel)
+                })
+                .await;
+
+            this.update(cx, |this, cx| {
+                if this.stream_info_generation != generation {
+                    return;
+                }
+
+                match result {
                     Ok(profile) => {
                         tracing::debug!(
                             channel = %profile.login,
@@ -3532,6 +3614,7 @@ impl SpectateApp {
                         }
                         this.channel_profile = Some(profile);
                     }
+                    Err(spectate_twitch::Error::Cancelled) => {}
                     Err(err) => {
                         tracing::debug!(error = %err, "could not load the channel profile");
                         this.channel_profile = None;
@@ -3548,6 +3631,11 @@ impl SpectateApp {
     fn start_resolve(&mut self, channel: String, cx: &mut Context<Self>) {
         self.resolve_generation += 1;
         let generation = self.resolve_generation;
+        if let Some(cancel) = self.resolve_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.resolve_cancel = Some(cancel.clone());
         let quality = self.quality_for(&channel);
         let auth = self.auth.as_ref().map(|auth| auth.token.clone());
         let web_login = self
@@ -3561,7 +3649,9 @@ impl SpectateApp {
             let resolved = cx
                 .background_executor()
                 .spawn(async move {
-                    playback_client(auth, web_login).resolve_quality(&channel, quality.as_deref())
+                    playback_client(auth, web_login)
+                        .with_cancel(cancel)
+                        .resolve_quality(&channel, quality.as_deref())
                 })
                 .await;
 
@@ -4331,10 +4421,15 @@ impl SpectateApp {
     }
 
     fn begin_session(&mut self, resolved: Resolved, vod: Option<Vod>, cx: &mut Context<Self>) {
-        // A session change owns its proxy; the old one stops with the old
-        // stream.
-        self.proxy = None;
-        self.proxy_shown = None;
+        // A session change owns its proxy and ad poll; the old ones stop with
+        // the old stream.
+        if let Some(cancel) = self.ad_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(cancel) = self.vod_info_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.drop_proxy(cx);
         let channel = resolved.channel.clone();
         let selected = resolved.selected.clone();
         let is_vod = vod.is_some();
@@ -4366,6 +4461,8 @@ impl SpectateApp {
         }
         self.close_scrub_preview(cx);
         self.images.remove_prefix("storyboard:");
+        self.deferred_images
+            .retain(|(key, _)| !key.starts_with("storyboard:"));
         self.storyboard = None;
         self.current_vod = vod;
         self.pending_seek = resume_at;
@@ -4425,16 +4522,23 @@ impl SpectateApp {
             if let Some(video_id) = self.current_vod.as_ref().map(|vod| vod.id.clone()) {
                 let generation = self.resolve_generation;
                 let selected_id = video_id.clone();
+                if let Some(cancel) = self.vod_info_cancel.take() {
+                    cancel.store(true, Ordering::Release);
+                }
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.vod_info_cancel = Some(cancel.clone());
                 cx.spawn(async move |this, cx| {
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let client = Client::new();
-                            let muted = client.vod_muted_segments(&video_id);
-                            let storyboard = client.vod_storyboard(&video_id);
-                            (muted, storyboard)
-                        })
-                        .await;
+                    let muted_client = Client::for_metadata().with_cancel(cancel.clone());
+                    let storyboard_client = Client::for_metadata().with_cancel(cancel);
+                    let muted_id = video_id.clone();
+                    let storyboard_id = video_id;
+                    let muted = cx.background_executor().spawn(async move {
+                        muted_client.vod_muted_segments(&muted_id)
+                    });
+                    let storyboard = cx.background_executor().spawn(async move {
+                        storyboard_client.vod_storyboard(&storyboard_id)
+                    });
+                    let result = (muted.await, storyboard.await);
 
                     this.update(cx, |this, cx| {
                         if this.resolve_generation != generation {
@@ -4569,8 +4673,7 @@ impl SpectateApp {
 
         if let Some(fatal) = status.fatal.clone() {
             tracing::warn!(error = %fatal, "local HLS proxy stopped; streaming directly");
-            self.proxy = None;
-            self.proxy_shown = None;
+            self.drop_proxy(cx);
             let Some((url, channel)) = self
                 .session
                 .as_ref()
@@ -4635,46 +4738,80 @@ impl SpectateApp {
         self.fit_video();
         self.show_video(true);
 
-        // Always start a fresh mpv. Reusing a stopped process can leave its
-        // control pipe unread, which blocks the UI thread on the next write.
-        self.mpv = None;
+        // MPV startup connects to named pipes and can wait seconds. Keep the
+        // native host setup here, but start the process on a worker and carry
+        // a generation so a late start cannot replace a newer request.
+        self.playback_generation += 1;
+        let generation = self.playback_generation;
+        if let Some(cancel) = self.playback_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.playback_cancel = Some(cancel.clone());
+
+        if let Some(mpv) = self.mpv.take() {
+            self.retire_mpv(mpv, cx);
+        }
         self.muted_badge = false;
 
         let mut options = MpvOptions::new(self.mpv_path.clone());
         options.wid = Some(video as u64);
         options.hardware_decode = self.settings.hardware_decode;
+        let url = url.clone();
+        let volume = if self.muted {
+            0.0
+        } else {
+            self.last_volume.max(1.0)
+        };
 
-        match Mpv::spawn(options) {
-            Ok(mut mpv) => {
-                if let Err(err) = mpv.load(url, false) {
-                    tracing::error!(error = %err, "could not load stream after starting mpv");
-                    self.status = SharedString::from(format!("Could not load stream: {err}"));
-                    self.status_is_error = true;
-                    self.mpv = None;
-                    self.video_fitted = false;
-                    self.video_fit = None;
-                    self.loading = false;
-                    self.show_video(false);
-                    cx.notify();
-                    return;
-                }
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut mpv = Mpv::spawn_cancellable(options, cancel)?;
+                    mpv.load(&url, false)?;
+                    if let Err(err) = mpv.set_volume(volume) {
+                        tracing::warn!(error = %err, "could not restore volume");
+                    }
+                    Ok::<Mpv, spectate_player::Error>(mpv)
+                })
+                .await;
 
-                let volume = if self.muted {
-                    0.0
-                } else {
-                    self.last_volume.max(1.0)
-                };
-                if let Err(err) = mpv.set_volume(volume) {
-                    tracing::warn!(error = %err, "could not restore volume");
-                }
+            this.update(cx, |this, cx| {
+                this.finish_playback_start(generation, result, cx)
+            })
+            .ok();
+        })
+        .detach();
 
+        cx.notify();
+    }
+
+    fn finish_playback_start(
+        &mut self,
+        generation: u64,
+        result: Result<Mpv, spectate_player::Error>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.playback_generation != generation {
+            if let Ok(mpv) = result {
+                self.retire_mpv(mpv, cx);
+            }
+            return;
+        }
+
+        match result {
+            Ok(mpv) => {
                 self.mpv = Some(mpv);
+                self.playback_cancel = None;
                 self.video_fitted = false;
                 self.video_fit = None;
                 self.fit_video();
             }
+            Err(spectate_player::Error::Cancelled) => {}
             Err(err) => {
                 tracing::error!(error = %err, "could not start mpv");
+                self.playback_cancel = None;
                 self.status = SharedString::from(format!("Could not start mpv: {err}"));
                 self.status_is_error = true;
                 self.loading = false;
@@ -4685,11 +4822,25 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// Child kill and wait are bounded but can still block; retire a replaced
+    /// player on the background pool rather than on the UI thread.
+    fn retire_mpv(&self, mpv: Mpv, cx: &mut Context<Self>) {
+        cx.background_executor()
+            .spawn(async move { drop(mpv) })
+            .detach();
+    }
+
     fn stop_stream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.resolve_generation += 1;
         self.stream_info_generation += 1;
+        if let Some(cancel) = self.resolve_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(cancel) = self.metadata_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
         self.session = None;
-        self.stop_playback();
+        self.stop_playback(cx);
         self.stop_chat(cx);
         self.set_vods_open(false);
         self.vods_loading = false;
@@ -4706,11 +4857,24 @@ impl SpectateApp {
         cx.notify();
     }
 
-    fn stop_playback(&mut self) {
+    fn stop_playback(&mut self, cx: &mut Context<Self>) {
         self.save_vod_position();
-        self.proxy = None;
-        self.proxy_shown = None;
-        if self.mpv.take().is_some() {
+        self.playback_generation += 1;
+        if let Some(cancel) = self.playback_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(cancel) = self.ad_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(cancel) = self.vods_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(cancel) = self.vod_info_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.drop_proxy(cx);
+        if let Some(mpv) = self.mpv.take() {
+            self.retire_mpv(mpv, cx);
             tracing::info!("playback stopped");
         }
         if self.vod_replay.take().is_some() {
@@ -4731,6 +4895,8 @@ impl SpectateApp {
         self.scrub_hover = None;
         self.scrub_hwnd = None;
         self.images.remove_prefix("storyboard:");
+        self.deferred_images
+            .retain(|(key, _)| !key.starts_with("storyboard:"));
         self.video_fitted = false;
         self.video_fit = None;
         self.video_ready = false;
@@ -5015,7 +5181,7 @@ impl SpectateApp {
                                 self.persist_settings("VOD finished");
                             }
                             self.session = None;
-                            self.stop_playback();
+                            self.stop_playback(cx);
                             self.stop_chat(cx);
                             self.status = SharedString::from("VOD ended.");
                             self.status_is_error = false;
@@ -5162,6 +5328,9 @@ impl SpectateApp {
     }
 
     fn stop_chat(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.seven_tv_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
         self.chat = None;
         self.chat_channel = None;
         self.chat_status = SharedString::from("Chat offline");
@@ -5173,6 +5342,8 @@ impl SpectateApp {
         self.seven_tv_channel = EmoteSet::default();
         self.seven_tv_global = EmoteSet::default();
         self.images.remove_prefix("emote:");
+        self.deferred_images
+            .retain(|(key, _)| !key.starts_with("emote:"));
         self.emote_hover = None;
         self.close_emote_card(cx);
         self.vod_replay = None;
@@ -5436,6 +5607,11 @@ impl SpectateApp {
         self.seven_tv_channel_id = Some(channel_id.clone());
         self.seven_tv_generation += 1;
         let generation = self.seven_tv_generation;
+        if let Some(cancel) = self.seven_tv_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.seven_tv_cancel = Some(cancel.clone());
         self.seven_tv_channel = EmoteSet::default();
         self.seven_tv_global = EmoteSet::default();
 
@@ -5443,7 +5619,7 @@ impl SpectateApp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let client = SevenTv::new();
+                    let client = SevenTv::new().with_cancel(cancel);
                     (client.channel_set(&channel_id), client.global_set())
                 })
                 .await;
@@ -5506,34 +5682,80 @@ impl SpectateApp {
     }
 
     fn ensure_image(&mut self, key: String, url: String, cx: &mut Context<Self>) {
-        if url.is_empty() || !self.images.begin_load(key.clone()) {
+        if url.is_empty() {
             return;
         }
+        if self.image_loads >= IMAGE_LOADS {
+            if !self
+                .deferred_images
+                .iter()
+                .any(|(deferred, _)| deferred == &key)
+            {
+                self.deferred_images.push_back((key, url));
+            }
+            return;
+        }
+        if !self.images.begin_load(key.clone()) {
+            return;
+        }
+        self.image_loads += 1;
+        let max_dimension = if key.starts_with("storyboard:") {
+            crate::image_decode::MAX_STORYBOARD_DIMENSION
+        } else {
+            crate::image_decode::MAX_DIMENSION
+        };
 
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    spectate_chat::download(&url)
+                    spectate_chat::download_limited(&url, crate::image_decode::MAX_INPUT_BYTES)
                         .map_err(|err| err.to_string())
-                        .and_then(|bytes| decode_image(&bytes))
+                        .and_then(|bytes| {
+                            crate::image_decode::decode_image_with_dimension(&bytes, max_dimension)
+                        })
                 })
                 .await;
 
             this.update(cx, |this, cx| {
+                this.image_loads = this.image_loads.saturating_sub(1);
                 match result {
-                    Ok(image) => this.images.finish_load(key, image),
+                    Ok(decoded) => {
+                        this.images
+                            .finish_load_weighted(key, decoded.image, decoded.bytes)
+                    }
                     Err(err) => {
                         tracing::debug!(error = %err, "could not decode an image");
                         this.images.fail_load(key);
                     }
                 }
+                this.start_deferred_image(cx);
                 this.mark_boot_ready_when_avatars_settle(cx);
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    fn start_deferred_image(&mut self, cx: &mut Context<Self>) {
+        while self.image_loads < IMAGE_LOADS {
+            let Some((key, url)) = self.deferred_images.pop_front() else {
+                break;
+            };
+            self.ensure_image(key, url, cx);
+        }
+    }
+
+    /// The proxy joins its accept thread when dropped; retire it off the UI
+    /// thread like the player process.
+    fn drop_proxy(&mut self, cx: &mut Context<Self>) {
+        if let Some(proxy) = self.proxy.take() {
+            cx.background_executor()
+                .spawn(async move { drop(proxy) })
+                .detach();
+        }
+        self.proxy_shown = None;
     }
 
     fn watch_ads(&mut self, cx: &mut Context<Self>) {
@@ -5544,6 +5766,11 @@ impl SpectateApp {
             return;
         }
         let generation = session.ad_generation;
+        if let Some(cancel) = self.ad_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ad_cancel = Some(cancel.clone());
 
         cx.spawn(async move |this, cx| {
             loop {
@@ -5557,9 +5784,14 @@ impl SpectateApp {
                     break;
                 }
 
+                let request_cancel = cancel.clone();
                 let result = cx
                     .background_executor()
-                    .spawn(async move { Client::new().media_playlist(&url) })
+                    .spawn(async move {
+                        Client::for_metadata()
+                            .with_cancel(request_cancel)
+                            .media_playlist(&url)
+                    })
                     .await;
 
                 let keep = this
@@ -5951,8 +6183,7 @@ impl SpectateApp {
 
         // A proxy serves one rendition, so a quality change starts a new one.
         let proxy_url = if had_proxy {
-            self.proxy = None;
-            self.proxy_shown = None;
+            self.drop_proxy(cx);
             self.start_hls_proxy_with(&channel, &master_text, &master, &variant)
         } else {
             None
@@ -8896,6 +9127,23 @@ impl Render for SpectateApp {
 
 impl Drop for SpectateApp {
     fn drop(&mut self) {
+        for cancel in [
+            self.playback_cancel.take(),
+            self.resolve_cancel.take(),
+            self.metadata_cancel.take(),
+            self.seven_tv_cancel.take(),
+            self.ad_cancel.take(),
+            self.vods_cancel.take(),
+            self.vod_info_cancel.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            cancel.store(true, Ordering::Release);
+        }
+        // The active player is killed synchronously on purpose: the process is
+        // exiting, and a background kill could leave mpv running after return.
+        // Replaced players are retired off the UI thread during playback.
         if !self.settings_dirty && !self.settings_saving {
             return;
         }
@@ -9114,7 +9362,9 @@ fn brand_image(bytes: &[u8], height: f32) -> Result<Arc<RenderImage>, String> {
     // compute at startup than a windowed filter.
     let scaled = image::imageops::thumbnail(&source, scaled_width, scaled_height);
 
-    Ok(bgra_image(smallvec::smallvec![image::Frame::new(scaled)]))
+    Ok(crate::image_decode::bgra_image(smallvec::smallvec![
+        image::Frame::new(scaled),
+    ]))
 }
 
 /// Draw a decoded brand asset at a fixed height with its own aspect ratio.
@@ -9882,9 +10132,11 @@ fn variant_short_label(variant: &Variant) -> String {
 /// Playback is anonymous unless a viewer session is stored; the session is
 /// what makes Twitch list its 2K renditions.
 fn playback_client(auth: Option<AccessToken>, web_login: bool) -> Client {
+    // Resolve and VOD sequence replies are small. A stale one should not hold a
+    // worker for the full 20 second playback budget.
     match auth {
-        Some(token) => Client::new().with_auth(token, web_login),
-        None => Client::new(),
+        Some(token) => Client::for_metadata().with_auth(token, web_login),
+        None => Client::for_metadata(),
     }
 }
 
@@ -9989,42 +10241,6 @@ fn linear_channel(channel: u8) -> f32 {
     }
 }
 
-fn decode_image(bytes: &[u8]) -> Result<Arc<RenderImage>, String> {
-    use image::AnimationDecoder;
-
-    let format = image::guess_format(bytes).map_err(|err| err.to_string())?;
-    let frames: smallvec::SmallVec<[image::Frame; 1]> = match format {
-        image::ImageFormat::Gif => image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
-            .map_err(|err| err.to_string())?
-            .into_frames()
-            .collect_frames()
-            .map_err(|err| err.to_string())?
-            .into_iter()
-            .collect(),
-        _ => {
-            let image = image::load_from_memory(bytes).map_err(|err| err.to_string())?;
-            let mut frames = smallvec::SmallVec::new();
-            frames.push(image::Frame::new(image.to_rgba8()));
-            frames
-        }
-    };
-    if frames.is_empty() {
-        return Err("image had no frames".to_string());
-    }
-
-    Ok(bgra_image(frames))
-}
-
-/// GPUI's RenderImage is BGRA; the image crate decodes RGBA.
-fn bgra_image(mut frames: smallvec::SmallVec<[image::Frame; 1]>) -> Arc<RenderImage> {
-    for frame in &mut frames {
-        for pixel in frame.buffer_mut().as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
-    }
-    Arc::new(RenderImage::new(frames))
-}
-
 /// The local HLS proxy is a debug-build experiment: default off, on only
 /// with `SPECTATE_HLS_PROXY=1`. The direct stream is always the fallback.
 fn hls_proxy_enabled() -> bool {
@@ -10055,7 +10271,6 @@ fn mpv_path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
 
     fn quality_variant(
         id: &str,
@@ -10104,23 +10319,6 @@ mod tests {
         assert_eq!(super::variant_short_label(&plain), "720p");
         assert_eq!(super::variant_short_label(&audio), "Audio");
         assert_eq!(super::variant_short_label(&unnamed), "Source");
-    }
-
-    #[test]
-    fn decoded_images_are_bgra() {
-        let mut source = image::RgbaImage::new(2, 1);
-        source.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
-        source.put_pixel(1, 0, image::Rgba([0, 0, 255, 128]));
-        let mut png = Vec::new();
-        image::DynamicImage::ImageRgba8(source)
-            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
-
-        let decoded = super::decode_image(&png).unwrap();
-        assert_eq!(
-            decoded.as_bytes(0).unwrap(),
-            &[0, 0, 255, 255, 255, 0, 0, 128]
-        );
     }
 
     #[test]

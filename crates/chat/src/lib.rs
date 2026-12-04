@@ -13,7 +13,8 @@ pub use emotes::{Emote, EmoteSet, Fragment, resolve};
 pub use irc::{Author, Badge, ChatMessage, NativeEmote, ParsedLine, parse_line};
 pub use replay::{ChatReplay, ReplayMessage, next_page_offset, probe_page_offset};
 pub use seven_tv::{
-    EmoteLookup, SevenTv, download, parse_emote_owner, parse_global, parse_set, parse_user_response,
+    EmoteLookup, MAX_DOWNLOAD_BYTES, SevenTv, download, download_limited, parse_emote_owner,
+    parse_global, parse_set, parse_user_response,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -32,6 +33,10 @@ pub enum Error {
     MissingEmoteSet,
     #[error("{0}")]
     Twitch(String),
+    #[error("request cancelled")]
+    Cancelled,
+    #[error("download exceeds the {0} byte limit")]
+    DownloadTooLarge(usize),
 }
 
 impl From<ureq::Error> for Error {

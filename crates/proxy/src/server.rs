@@ -34,6 +34,10 @@ const SESSION_RETRY: Duration = Duration::from_secs(5);
 /// Segment ids this far behind the window start stay fetchable, so mpv never
 /// loses a segment it just asked for.
 const SEGMENT_GRACE: u64 = 300;
+/// Init sections are small; a handful is enough for repeated playlist renders.
+const INIT_CACHE_ENTRIES: usize = 8;
+/// Keep init bodies well under a segment's size, even for a long VOD.
+const INIT_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct ProxyConfig {
     pub channel: String,
@@ -112,6 +116,7 @@ struct Shared {
     #[cfg(debug_assertions)]
     fault_after: Option<Duration>,
     stop: AtomicBool,
+    init_cache: InitCache,
     inner: Mutex<Inner>,
     /// Wakes the media endpoint once the first playlist has segments.
     ready: Condvar,
@@ -123,6 +128,98 @@ struct Inner {
     /// Init section id, its upstream URI, and the byte range mpv needs.
     inits: HashMap<u64, (Url, Option<ByteRange>)>,
     status: ProxyStatus,
+}
+
+/// Upstream URL plus the exact slice requested from it. The URL is the key
+/// because two init ids can point at the same section.
+type InitKey = (String, Option<(u64, u64)>);
+
+struct CachedInit {
+    bytes: Arc<Vec<u8>>,
+    used: u64,
+}
+
+/// A bounded LRU for served init sections. The lock covers bookkeeping only;
+/// the upstream fetch happens before insertion, so a slow request does not
+/// block another handler's lookup.
+struct InitCache {
+    max_entries: usize,
+    max_bytes: usize,
+    state: Mutex<InitCacheState>,
+}
+
+#[derive(Default)]
+struct InitCacheState {
+    clock: u64,
+    bytes: usize,
+    entries: HashMap<InitKey, CachedInit>,
+}
+
+impl InitCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            max_bytes,
+            state: Mutex::new(InitCacheState::default()),
+        }
+    }
+
+    fn get(&self, key: &InitKey) -> Option<Arc<Vec<u8>>> {
+        let mut state = self.state.lock().ok()?;
+        state.clock = state.clock.wrapping_add(1);
+        let used = state.clock;
+        let entry = state.entries.get_mut(key)?;
+        entry.used = used;
+        Some(Arc::clone(&entry.bytes))
+    }
+
+    fn insert(&self, key: InitKey, bytes: Vec<u8>) {
+        let bytes = Arc::new(bytes);
+        let len = bytes.len();
+        if len > self.max_bytes {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+
+        if let Some(old) = state.entries.remove(&key) {
+            state.bytes = state.bytes.saturating_sub(old.bytes.len());
+        }
+        while !state.entries.is_empty()
+            && (state.entries.len() >= self.max_entries || state.bytes + len > self.max_bytes)
+        {
+            let Some(oldest) = state
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some(old) = state.entries.remove(&oldest) {
+                state.bytes = state.bytes.saturating_sub(old.bytes.len());
+            }
+        }
+
+        state.clock = state.clock.wrapping_add(1);
+        let used = state.clock;
+        state.bytes += len;
+        state.entries.insert(key, CachedInit { bytes, used });
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.state
+            .lock()
+            .map(|state| state.entries.len())
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.state.lock().map(|state| state.bytes).unwrap_or(0)
+    }
 }
 
 /// One running proxy. Dropping it stops the server: the listener closes at
@@ -162,6 +259,7 @@ impl Proxy {
             #[cfg(debug_assertions)]
             fault_after: config.fault_after,
             stop: AtomicBool::new(false),
+            init_cache: InitCache::new(INIT_CACHE_ENTRIES, INIT_CACHE_BYTES),
             ready: Condvar::new(),
             inner: Mutex::new(Inner {
                 splicer: Splicer::new(base, window),
@@ -492,6 +590,14 @@ fn init(shared: &Shared, id: &str) -> Response {
         return Response::not_found();
     };
 
+    let key: InitKey = (
+        url.as_str().to_string(),
+        range.map(|range| (range.offset, range.length)),
+    );
+    if let Some(bytes) = shared.init_cache.get(&key) {
+        return Response::media((*bytes).clone());
+    }
+
     // `#EXT-X-MAP` can name a slice of one upstream file. Fetch the whole
     // section and slice it here, so an upstream that ignores a `Range` request
     // cannot hand mpv the wrong bytes.
@@ -503,12 +609,16 @@ fn init(shared: &Shared, id: &str) -> Response {
         }
     };
     let Some(range) = range else {
+        shared.init_cache.insert(key, bytes.clone());
         return Response::media(bytes);
     };
 
-    // Validate the range against the body before serving a slice.
+    // Validate the range against the body before serving or caching a slice.
     match range.bytes(&bytes) {
-        Some(bytes) => Response::media(bytes.to_vec()),
+        Some(slice) => {
+            shared.init_cache.insert(key, slice.to_vec());
+            Response::media(slice.to_vec())
+        }
         None => {
             tracing::warn!("the upstream init body is shorter than its byte range");
             Response::text(502, "upstream init range out of bounds")
@@ -842,5 +952,78 @@ fn sleep(duration: Duration, shared: &Shared) {
             break;
         }
         thread::sleep(left.min(Duration::from_millis(25)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InitCache, InitKey};
+
+    fn key(name: &str) -> InitKey {
+        (name.to_string(), None)
+    }
+
+    #[test]
+    fn a_cached_init_is_returned_and_marked_recent() {
+        let cache = InitCache::new(2, 100);
+        cache.insert(key("a"), vec![1, 2]);
+        cache.insert(key("b"), vec![3]);
+        assert_eq!(
+            cache.get(&key("a")).as_deref().map(Vec::as_slice),
+            Some(&[1, 2][..])
+        );
+
+        cache.insert(key("c"), vec![4]);
+
+        assert!(cache.get(&key("a")).is_some());
+        assert!(cache.get(&key("b")).is_none());
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn the_byte_budget_evicts_the_oldest_entry() {
+        let cache = InitCache::new(4, 6);
+        cache.insert(key("a"), vec![0; 4]);
+        cache.insert(key("b"), vec![0; 4]);
+
+        assert!(cache.get(&key("a")).is_none());
+        assert!(cache.get(&key("b")).is_some());
+        assert_eq!(cache.bytes(), 4);
+    }
+
+    #[test]
+    fn an_init_larger_than_the_budget_is_not_cached() {
+        let cache = InitCache::new(4, 3);
+        cache.insert(key("large"), vec![0; 4]);
+
+        assert!(cache.get(&key("large")).is_none());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.bytes(), 0);
+    }
+
+    #[test]
+    fn replacing_a_key_does_not_double_count_its_bytes() {
+        let cache = InitCache::new(2, 10);
+        cache.insert(key("a"), vec![0; 3]);
+        cache.insert(key("a"), vec![0; 2]);
+
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.bytes(), 2);
+        assert_eq!(cache.get(&key("a")).map(|bytes| bytes.len()), Some(2));
+    }
+
+    #[test]
+    fn range_and_whole_section_keys_are_distinct() {
+        let cache = InitCache::new(3, 100);
+        cache.insert(("url".to_string(), None), vec![1]);
+        cache.insert(("url".to_string(), Some((0, 2))), vec![2, 3]);
+
+        assert_eq!(cache.len(), 2);
+        assert_eq!(
+            cache
+                .get(&("url".to_string(), Some((0, 2))))
+                .map(|bytes| bytes.len()),
+            Some(2)
+        );
     }
 }
