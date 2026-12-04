@@ -1,7 +1,7 @@
 //! Settings persistence for Spectate.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::fmt;
 use std::fs;
@@ -47,6 +47,10 @@ pub struct Settings {
     /// Per-channel choices, keyed by the normalized channel login.
     #[serde(default)]
     pub channel_prefs: HashMap<String, ChannelPrefs>,
+    /// Channels the viewer pinned, as normalized logins. They lead the followed
+    /// list: live favourites first, then offline favourites.
+    #[serde(default)]
+    pub favorite_channels: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -89,6 +93,7 @@ impl Default for Settings {
             vod_history: Vec::new(),
             vod_skip_muted: false,
             channel_prefs: HashMap::new(),
+            favorite_channels: BTreeSet::new(),
         }
     }
 }
@@ -233,6 +238,7 @@ mod tests {
                     volume: Some(55.0),
                 },
             )]),
+            favorite_channels: BTreeSet::from(["Tarik".to_string()]),
         };
 
         save(&path, &settings).unwrap();
@@ -282,6 +288,7 @@ mod tests {
         assert!(settings.vod_history.is_empty());
         assert!(!settings.vod_skip_muted);
         assert!(settings.channel_prefs.is_empty());
+        assert!(settings.favorite_channels.is_empty());
 
         fs::remove_dir_all(&dir).unwrap();
     }
