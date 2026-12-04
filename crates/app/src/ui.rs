@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -471,8 +471,11 @@ impl Render for FollowMenuView {
                     .truncate()
                     .child(SharedString::from(self.name.clone())),
             )
-            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
                 close_app.update(cx, |app, cx| app.close_follow_menu(cx));
+                // The app cannot remove this window while this window is the
+                // one updating, so the menu closes itself instead.
+                window.remove_window();
             })
             .child(
                 div()
@@ -483,8 +486,9 @@ impl Render for FollowMenuView {
                     .text_size(px(11.0))
                     .text_color(rgb(TEXT))
                     .hover(|style| style.bg(rgb(HOVER)))
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         favorite_app.update(cx, |app, cx| app.toggle_favorite(&favorite_login, cx));
+                        window.remove_window();
                     })
                     .child(if self.favorite {
                         "Remove from favourites"
@@ -501,8 +505,9 @@ impl Render for FollowMenuView {
                     .text_size(px(11.0))
                     .text_color(rgb(TEXT))
                     .hover(|style| style.bg(rgb(HOVER)))
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         vods_app.update(cx, |app, cx| app.open_vods_from_menu(&vods_login, cx));
+                        window.remove_window();
                     })
                     .child("Open VODs"),
             )
@@ -3431,11 +3436,8 @@ impl SpectateApp {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             display_id,
-            focus: false,
-            show: true,
             kind: WindowKind::PopUp,
             window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
             titlebar: None,
             is_movable: false,
             is_resizable: false,
@@ -3455,7 +3457,6 @@ impl SpectateApp {
             if let Some(hwnd) = win32::window_handle(window) {
                 win32::make_preview_window(hwnd);
             }
-            window.set_window_title("Spectate menu");
             cx.new(|_| FollowMenuView {
                 login: menu_login,
                 name: menu_name,
@@ -3515,7 +3516,7 @@ impl SpectateApp {
     }
 
     fn sort_followed(&mut self) {
-        sort_followed_channels(&self.settings.favorite_channels, &mut self.followed);
+        sort_followed_channels(&mut self.followed);
     }
 
     fn open_follow_card(&mut self, channel: &FollowedChannel, y: f32, cx: &mut Context<Self>) {
@@ -8123,13 +8124,8 @@ impl Render for SpectateApp {
                     .top(px(0.0))
                     .left(px(0.0))
                     .size_full()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_follow_menu(cx)))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.close_follow_menu(cx);
-                            cx.stop_propagation();
-                        }),
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.close_follow_menu(cx)),
                     ),
             );
         }
@@ -8629,13 +8625,10 @@ fn muted_range_at(segments: &[MutedSegment], time: f64) -> Option<(f64, f64)> {
 
 /// Live channels lead the list, and a favourite leads its own half: live
 /// favourites by viewers, offline favourites in the name order underneath.
-fn sort_followed_channels(favorites: &BTreeSet<String>, followed: &mut [FollowedChannel]) {
+fn sort_followed_channels(followed: &mut [FollowedChannel]) {
     followed.sort_by(|a, b| {
-        let a_favorite = favorites.contains(&spectate_store::channel_key(&a.login));
-        let b_favorite = favorites.contains(&spectate_store::channel_key(&b.login));
         b.live
             .cmp(&a.live)
-            .then_with(|| b_favorite.cmp(&a_favorite))
             .then_with(|| {
                 if a.live {
                     b.viewers.cmp(&a.viewers)
@@ -9602,9 +9595,7 @@ mod tests {
     }
 
     #[test]
-    fn favourites_lead_their_own_half_of_the_followed_list() {
-        let favorites =
-            std::collections::BTreeSet::from(["live-fav".to_string(), "offline-fav".to_string()]);
+    fn live_channels_lead_the_followed_list() {
         let mut followed = vec![
             followed_channel("busy", true, 9000),
             followed_channel("live-fav", true, 20),
@@ -9613,13 +9604,13 @@ mod tests {
             followed_channel("alpha", false, 0),
         ];
 
-        super::sort_followed_channels(&favorites, &mut followed);
+        super::sort_followed_channels(&mut followed);
 
         let logins: Vec<&str> = followed
             .iter()
             .map(|channel| channel.login.as_str())
             .collect();
-        assert_eq!(logins, ["live-fav", "busy", "offline-fav", "alpha", "zulu"]);
+        assert_eq!(logins, ["busy", "live-fav", "alpha", "offline-fav", "zulu"]);
     }
 
     #[test]
