@@ -8,6 +8,7 @@ mod irc;
 mod limit;
 mod replay;
 mod seven_tv;
+mod seven_tv_events;
 
 pub const USER_AGENT: &str = concat!("Spectate/", env!("CARGO_PKG_VERSION"));
 
@@ -21,9 +22,10 @@ pub use irc::{
 pub use limit::SendBudget;
 pub use replay::{ChatReplay, ReplayMessage, ReplayPage, next_page_offset, probe_page_offset};
 pub use seven_tv::{
-    EmoteLookup, MAX_DOWNLOAD_BYTES, SevenTv, download, download_limited, parse_emote_owner,
-    parse_global, parse_set, parse_user_response,
+    ChannelSet, EmoteLookup, MAX_DOWNLOAD_BYTES, SevenTv, download, download_limited,
+    parse_emote_owner, parse_global, parse_set, parse_user_response,
 };
+pub use seven_tv_events::SevenTvEvents;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

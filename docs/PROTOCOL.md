@@ -474,7 +474,7 @@ Zero-width emotes have a flag set in `flags`; clients test bit 256. They draw on
 
 Badges and paints are on the 7TV user object, not the emote set, so they need a lookup per chatter and a cache keyed by Twitch user ID. The plan puts them in v3.
 
-For live emote-set changes, the EventAPI at `wss://events.7tv.io/v3` takes subscriptions such as `emote_set.update<object_id={set_id}>`. Refetching on channel join is enough for v1 and v2; a long session can miss a mid-stream change.
+For live emote-set changes Spectate opens one EventAPI websocket at `wss://events.7tv.io/v3` per viewed channel. On the server's `[1] HELLO` it sends `{"op":35,"d":{"type":"emote_set.update","condition":{"object_id":"{set_id}"}}}`, using the set id from the join fetch. A dispatch (op 0) for that set id only marks the set stale; once the burst of changes stops, the app refetches the set through the same retry and backoff as the join fetch and swaps it in, so a change made mid-stream renders without a rejoin. The socket reconnects after three seconds on a close, a `Reconnect` op, an end of stream, or a transport error, and a refetch that fails is retried after five. A channel switch drops the socket with the set.
 
 Third-party clients report a rate limit of roughly 10 requests per second. That is generous for set fetches and tight for per-user lookups, so cache sets per channel and images by emote ID.
 

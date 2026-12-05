@@ -18,8 +18,8 @@ use gpui::{
 };
 use spectate_chat::{
     ChatConnection, ChatCredentials, ChatEvent, ChatMessage, ChatReplay, Composer, Emote, EmoteSet,
-    Fragment, LocalHighlight, ReplayMessage, RoomModes, SendBudget, SevenTv, emotes_only,
-    next_page_offset, probe_page_offset, resolve,
+    Fragment, LocalHighlight, ReplayMessage, RoomModes, SendBudget, SevenTv, SevenTvEvents,
+    emotes_only, next_page_offset, probe_page_offset, resolve,
 };
 use spectate_player::{
     BackendStats, Event, Mpv, MpvOptions, Url, VideoBackend, compact_label, next_speed,
@@ -34,7 +34,7 @@ use spectate_twitch::{
 
 use crate::auth::StoredAuth;
 use crate::channel_audio::resolve_audio;
-use crate::chat_style::ChatDensity;
+use crate::chat_style::{ChatDensity, author_color};
 use crate::icons;
 use crate::image_cache::ImageCache;
 use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shell_layout};
@@ -510,6 +510,9 @@ struct SpectateApp {
     seven_tv_channel: EmoteSet,
     seven_tv_global: EmoteSet,
     seven_tv_generation: u64,
+    /// The live 7TV subscription for the current set, so a change mid-stream
+    /// lands without a channel switch.
+    seven_tv_events: Option<SevenTvEvents>,
     images: ImageCache<Arc<RenderImage>>,
     /// Decode tasks that have not reported back yet. Kept here rather than
     /// derived from the cache because clearing a prefix drops cache entries
@@ -1146,6 +1149,7 @@ impl SpectateApp {
             seven_tv_channel: EmoteSet::default(),
             seven_tv_global: EmoteSet::default(),
             seven_tv_generation: 0,
+            seven_tv_events: None,
             images: ImageCache::new_with_budget(
                 IMAGE_CACHE_LIMIT,
                 IMAGE_CACHE_BYTES,
@@ -5663,6 +5667,10 @@ impl SpectateApp {
             notify = true;
         }
 
+        if self.take_seven_tv_update(cx) {
+            notify = true;
+        }
+
         if self.poll_vod_replay(cx) {
             notify = true;
         }
@@ -5769,6 +5777,7 @@ impl SpectateApp {
         self.chat_wait_seconds = 0;
         self.seven_tv_channel_id = None;
         self.seven_tv_generation += 1;
+        self.seven_tv_events = None;
         self.seven_tv_channel = EmoteSet::default();
         self.seven_tv_global = EmoteSet::default();
         self.close_emote_card(cx);
@@ -6301,6 +6310,7 @@ impl SpectateApp {
         self.seven_tv_channel_id = Some(channel_id.clone());
         self.seven_tv_generation += 1;
         let generation = self.seven_tv_generation;
+        self.seven_tv_events = None;
         if let Some(cancel) = self.seven_tv_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -6324,9 +6334,14 @@ impl SpectateApp {
                 }
 
                 match result.0 {
-                    Ok(set) => {
-                        tracing::info!(emotes = set.len(), "7TV channel emotes loaded");
-                        this.seven_tv_channel = set;
+                    Ok(loaded) => {
+                        tracing::info!(emotes = loaded.set.len(), "7TV channel emotes loaded");
+                        this.seven_tv_channel = loaded.set;
+                        // The set id is what the EventAPI subscribes to, so an
+                        // emote change made mid-stream arrives without a rejoin.
+                        if let Some(set_id) = loaded.id {
+                            this.seven_tv_events = SevenTvEvents::watch(&set_id);
+                        }
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "could not load 7TV channel emotes");
@@ -6348,6 +6363,23 @@ impl SpectateApp {
             .ok();
         })
         .detach();
+    }
+
+    /// A live set change swaps the resolved set and re-resolves the retained
+    /// rows, the same way a channel switch does.
+    fn take_seven_tv_update(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(set) = self
+            .seven_tv_events
+            .as_ref()
+            .and_then(SevenTvEvents::take_update)
+        else {
+            return false;
+        };
+
+        tracing::info!(emotes = set.len(), "7TV emote set changed");
+        self.seven_tv_channel = set;
+        self.queue_all_emote_images(cx);
+        true
     }
 
     /// A set change invalidates every resolved row. Drop the old images and
@@ -6400,10 +6432,17 @@ impl SpectateApp {
             .pb(px(CHAT_ROW_GAP))
             .text_size(px(density.font_size()))
             .line_height(px(density.line_height()));
-        if self.chat_highlight.matches(message) {
-            row = row.bg(rgb(SELECTED));
+        // The surface this row is painted on, so the author name can be kept
+        // readable against it. An even row paints nothing and shows the panel.
+        let row_background = if self.chat_highlight.matches(message) {
+            SELECTED
         } else if sequence % 2 == 1 {
-            row = row.bg(rgb(CHAT_ALT));
+            CHAT_ALT
+        } else {
+            PANEL
+        };
+        if row_background != PANEL {
+            row = row.bg(rgb(row_background));
         }
 
         for badge in &message.author.badges {
@@ -6426,7 +6465,7 @@ impl SpectateApp {
             .author
             .color
             .as_deref()
-            .map(readable_name_color)
+            .and_then(|color| author_color(color, row_background))
             .unwrap_or(TEXT);
         let author = message.author.name.clone();
         row = row.child(
@@ -11742,73 +11781,6 @@ fn badge_label(name: &str) -> Option<&'static str> {
     }
 }
 
-fn color_value(color: &str) -> u32 {
-    color
-        .strip_prefix('#')
-        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-        .unwrap_or(TEXT)
-}
-
-/// Twitch sends author colors for its own background. Lift dark ones toward
-/// white until they clear 4.5:1 against the chat stripe, keeping the hue.
-fn readable_name_color(color: &str) -> u32 {
-    let packed = color_value(color);
-    let background = luminance(CHAT_ALT);
-    let mut channels = unpack(packed);
-
-    if contrast(channels, background) >= 4.5 {
-        return packed;
-    }
-
-    for _ in 0..12 {
-        channels = (
-            blend_toward_white(channels.0),
-            blend_toward_white(channels.1),
-            blend_toward_white(channels.2),
-        );
-        if contrast(channels, background) >= 4.5 {
-            break;
-        }
-    }
-
-    pack(channels)
-}
-
-fn unpack(color: u32) -> (u8, u8, u8) {
-    (
-        ((color >> 16) & 0xff) as u8,
-        ((color >> 8) & 0xff) as u8,
-        (color & 0xff) as u8,
-    )
-}
-
-fn pack((r, g, b): (u8, u8, u8)) -> u32 {
-    (r as u32) << 16 | (g as u32) << 8 | b as u32
-}
-
-fn blend_toward_white(channel: u8) -> u8 {
-    (channel as f32 + (255.0 - channel as f32) * 0.12).round() as u8
-}
-
-fn contrast(color: (u8, u8, u8), background: f32) -> f32 {
-    let color = luminance(pack(color));
-    (color.max(background) + 0.05) / (color.min(background) + 0.05)
-}
-
-fn luminance(color: u32) -> f32 {
-    let (r, g, b) = unpack(color);
-    0.2126 * linear_channel(r) + 0.7152 * linear_channel(g) + 0.0722 * linear_channel(b)
-}
-
-fn linear_channel(channel: u8) -> f32 {
-    let channel = channel as f32 / 255.0;
-    if channel <= 0.04045 {
-        channel / 12.92
-    } else {
-        ((channel + 0.055) / 1.055).powf(2.4)
-    }
-}
-
 /// The local HLS proxy is a debug-build experiment: default off, on only
 /// with `SPECTATE_HLS_PROXY=1`. The direct stream is always the fallback.
 fn hls_proxy_enabled() -> bool {
@@ -12084,23 +12056,6 @@ mod tests {
         assert!((near - 0.05).abs() < 1e-6);
         assert_eq!(super::seek_fraction(50.0, 100.0, 200.0), 0.0);
         assert_eq!(super::seek_fraction(400.0, 100.0, 200.0), 1.0);
-    }
-
-    #[test]
-    fn dark_author_colors_are_lifted_for_contrast() {
-        let background = super::luminance(super::CHAT_ALT);
-        for color in ["#000000", "#00008b", "#191970", "#2b2b2b", "#8b0000"] {
-            let lifted = super::readable_name_color(color);
-            let ratio = super::contrast(super::unpack(lifted), background);
-            assert!(ratio >= 4.5, "{color} became {lifted:06x} at {ratio:.2}:1");
-        }
-    }
-
-    #[test]
-    fn readable_author_colors_are_left_alone() {
-        assert_eq!(super::readable_name_color("#ffffff"), 0xffffff);
-        assert_eq!(super::readable_name_color("#ffff00"), 0xffff00);
-        assert_eq!(super::readable_name_color("not-a-color"), super::TEXT);
     }
 
     #[test]

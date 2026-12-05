@@ -327,7 +327,7 @@ fn validate_message(message: &str) -> Option<&str> {
     .then_some(message)
 }
 
-fn set_read_timeout(stream: &mut MaybeTlsStream<TcpStream>) -> io::Result<()> {
+pub(crate) fn set_read_timeout(stream: &mut MaybeTlsStream<TcpStream>) -> io::Result<()> {
     match stream {
         MaybeTlsStream::Plain(stream) => stream.set_read_timeout(Some(READ_TIMEOUT)),
         MaybeTlsStream::Rustls(stream) => stream.sock.set_read_timeout(Some(READ_TIMEOUT)),
@@ -335,7 +335,7 @@ fn set_read_timeout(stream: &mut MaybeTlsStream<TcpStream>) -> io::Result<()> {
     }
 }
 
-fn is_timeout(err: &tungstenite::Error) -> bool {
+pub(crate) fn is_timeout(err: &tungstenite::Error) -> bool {
     matches!(
         err,
         tungstenite::Error::Io(err)
@@ -346,7 +346,7 @@ fn is_timeout(err: &tungstenite::Error) -> bool {
     )
 }
 
-fn sleep_unless_stopped(duration: Duration, stop: &AtomicBool) -> bool {
+pub(crate) fn sleep_unless_stopped(duration: Duration, stop: &AtomicBool) -> bool {
     let mut remaining = duration;
     let step = Duration::from_millis(100);
 
