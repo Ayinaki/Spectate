@@ -216,10 +216,11 @@ const FOLLOW_MENU_HEIGHT: f32 = 84.0;
 /// The reset action adds one row when the channel has its own preferences.
 const FOLLOW_MENU_RESET_ROW: f32 = 22.0;
 
-// Warm graphite surfaces, a bone text ramp, and the brand purple. Primary
-// actions are bone with dark ink, so the shell stays neutral and live is the
-// only thing that reads as loud. The purple marks the brand: the favourite
-// star, the boot splash bar, and muted VOD ranges.
+// Warm graphite surfaces, a bone text ramp, and one accent. Every accent in the
+// shell reads ACCENT or a variant mixed from it, so the chrome moves as one
+// piece when the accent changes. Primary actions stay bone with dark ink: the
+// accent marks selection, focus, and the brand rather than every control, and
+// red keeps its two separate jobs, live state and destruction.
 const BG: u32 = 0x0b0b0c;
 const PANEL: u32 = 0x121213;
 const RAISED: u32 = 0x1a1a1c;
@@ -232,14 +233,69 @@ const TEXT: u32 = 0xf4f1ea;
 const MUTED: u32 = 0xb5aea4;
 const DIM: u32 = 0x8a837a;
 const INK: u32 = 0x121110;
-const SIGNAL: u32 = 0xcf4a33;
-const SIGNAL_DIM: u32 = 0x5c2c24;
-/// The brand purple, used for the favourite star, the boot bar, and muted
-/// VOD ranges.
-const BRAND: u32 = 0x9146ff;
 const ERROR: u32 = 0xf2877a;
 const FOCUS: u32 = 0x7f786d;
 const SELECTION: u32 = 0x3d3a35;
+
+/// The accent: Twitch purple, the one source for every accent in the shell.
+const ACCENT: u32 = 0x9146ff;
+/// The accent's washes are three steps of one ramp: the share of ACCENT laid
+/// over the panel, rest then hover then pressed, so a brighter step is a larger
+/// share and the family stays coherent.
+const ACCENT_WASH: u32 = 30;
+const ACCENT_HOVER_WASH: u32 = 42;
+const ACCENT_PRESSED_WASH: u32 = 20;
+const ACCENT_MUTED: u32 = over(ACCENT, PANEL, ACCENT_WASH);
+const ACCENT_HOVER: u32 = over(ACCENT, PANEL, ACCENT_HOVER_WASH);
+const ACCENT_ACTIVE: u32 = over(ACCENT, PANEL, ACCENT_PRESSED_WASH);
+/// A translucent accent wash for a selection, so the surface under it shows
+/// through. Painted with `rgba`.
+const ACCENT_SELECTION: u32 = (ACCENT << 8) | 0x55;
+/// The keyboard focus ring: the accent lifted until a 1px border reads on the
+/// panel it is drawn on.
+const ACCENT_RING: u32 = accent_on(PANEL);
+/// The accent as text or an icon on the graphite chrome.
+const ACCENT_ON_DARK: u32 = accent_on(BG);
+/// Destructive chrome. A deeper red than anything the accent could mix to, so a
+/// control that deletes never wears the accent. Failure text keeps ERROR.
+const DANGER: u32 = 0xb3261e;
+/// A live stream's mark. Live stays red on purpose: viewers read red as on air,
+/// and the accent now means chosen, so a live dot and the favourite star stay
+/// apart side by side in the collapsed rail.
+const LIVE: u32 = 0xcf1a13;
+/// `LIVE` as text on the graphite chrome, lifted until it clears 4.5:1.
+const LIVE_TEXT: u32 = mix(LIVE, 0xffffff, 30);
+
+/// One channel of a packed `0xRRGGBB` colour.
+const fn channel(color: u32, shift: u32) -> u32 {
+    (color >> shift) & 0xff
+}
+
+/// `color` moved `percent` of the way toward `toward`, per channel.
+const fn mix(color: u32, toward: u32, percent: u32) -> u32 {
+    let keep = 100 - percent;
+    let r = (channel(color, 16) * keep + channel(toward, 16) * percent) / 100;
+    let g = (channel(color, 8) * keep + channel(toward, 8) * percent) / 100;
+    let b = (channel(color, 0) * keep + channel(toward, 0) * percent) / 100;
+    (r << 16) | (g << 8) | b
+}
+
+/// `color` laid over `base` at `part`, which keeps the base's darkness.
+const fn over(color: u32, base: u32, part: u32) -> u32 {
+    mix(base, color, part)
+}
+
+/// The accent as text or an icon on `surface`: lifted toward white on the
+/// graphite chrome and dropped toward black on the bone surface, so either
+/// clears the 4.5:1 floor. The palette test holds both to it.
+const fn accent_on(surface: u32) -> u32 {
+    let mean = (channel(surface, 16) + channel(surface, 8) + channel(surface, 0)) / 3;
+    if mean < 128 {
+        mix(ACCENT, 0xffffff, 18)
+    } else {
+        mix(ACCENT, 0x000000, 18)
+    }
+}
 
 pub fn run(settings: Settings, settings_path: PathBuf) {
     Application::new()
@@ -1249,7 +1305,7 @@ impl Render for ChannelSearchView {
                         .flex_none()
                         .size(px(6.0))
                         .rounded_full()
-                        .bg(if hit.live { rgb(SIGNAL) } else { rgb(DIM) }),
+                        .bg(if hit.live { rgb(LIVE) } else { rgb(DIM) }),
                 )
                 .child(identity);
             if !detail.is_empty() {
@@ -1351,14 +1407,13 @@ impl Render for ScrubPreviewView {
                                 self.time.max(0.0) as u64
                             )))
                             .child(if let Some((start, end)) = self.muted {
-                                div()
-                                    .flex_none()
-                                    .text_color(rgb(BRAND))
-                                    .child(SharedString::from(format!(
+                                div().flex_none().text_color(rgb(ACCENT_ON_DARK)).child(
+                                    SharedString::from(format!(
                                         "Muted {} to {}",
                                         format_duration(start.max(0.0) as u64),
                                         format_duration(end.max(0.0) as u64)
-                                    )))
+                                    )),
+                                )
                             } else {
                                 div()
                             }),
@@ -8661,13 +8716,32 @@ impl SpectateApp {
                 .px(px(9.0))
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(rgb(if is_selected { SIGNAL_DIM } else { BORDER }))
-                .bg(rgb(if is_selected { SELECTED } else { RAISED }))
+                .border_color(rgb(if is_selected { ACCENT_MUTED } else { BORDER }))
+                .bg(if is_selected {
+                    rgba(ACCENT_SELECTION)
+                } else {
+                    rgb(RAISED)
+                })
                 .text_size(px(10.5))
                 .text_color(rgb(if is_selected { TEXT } else { MUTED }))
-                .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)));
+                .hover(move |style| {
+                    style
+                        .bg(if is_selected {
+                            rgb(ACCENT_HOVER)
+                        } else {
+                            rgb(HOVER)
+                        })
+                        .text_color(rgb(TEXT))
+                })
+                .active(move |style| {
+                    style.bg(if is_selected {
+                        rgb(ACCENT_ACTIVE)
+                    } else {
+                        rgb(RAISED)
+                    })
+                });
             if is_selected {
-                chip = chip.child(div().w(px(4.0)).h(px(4.0)).rounded(px(2.0)).bg(rgb(SIGNAL)));
+                chip = chip.child(div().w(px(4.0)).h(px(4.0)).rounded(px(2.0)).bg(rgb(ACCENT)));
             }
             chips = chips.child(chip.child(label));
         }
@@ -9149,7 +9223,7 @@ impl SpectateApp {
                             .top(px(0.0))
                             .h_full()
                             .w(px(width.max(1.0)))
-                            .bg(rgb(BRAND)),
+                            .bg(rgb(ACCENT)),
                     );
                 }
             }
@@ -9161,7 +9235,7 @@ impl SpectateApp {
                     .top(px(0.0))
                     .h_full()
                     .w_full()
-                    .bg(rgb(SIGNAL_DIM)),
+                    .bg(rgb(ACCENT_MUTED)),
             );
         }
 
@@ -9383,7 +9457,7 @@ impl SpectateApp {
             .id("time-display")
             .flex_none()
             .text_size(px(10.0))
-            .text_color(if is_vod { rgb(MUTED) } else { rgb(SIGNAL) })
+            .text_color(if is_vod { rgb(MUTED) } else { rgb(LIVE_TEXT) })
             .child(SharedString::from(if is_vod {
                 format_time_label(position, duration, self.time_display)
             } else if let Some(behind) = self.live_behind {
@@ -10629,15 +10703,15 @@ impl Render for SpectateApp {
                 .px(px(if compact { 8.0 } else { 12.0 }))
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(rgb(SIGNAL_DIM))
+                .border_color(rgb(ACCENT_MUTED))
                 .bg(rgb(PANEL))
                 .text_size(px(11.0))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(if busy { DIM } else { SIGNAL }))
+                .text_color(rgb(if busy { DIM } else { ACCENT_ON_DARK }))
                 .child(SharedString::from(label));
             if !busy {
                 button = button
-                    .hover(|style| style.bg(rgb(SIGNAL_DIM)).text_color(rgb(TEXT)))
+                    .hover(|style| style.bg(rgb(ACCENT_HOVER)).text_color(rgb(TEXT)))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.install_update(cx)));
             }
             Some(button)
@@ -11416,7 +11490,7 @@ impl Render for SpectateApp {
                 } else {
                     div()
                 })
-                .child(if live { pill("LIVE", SIGNAL) } else { div() })
+                .child(if live { pill("LIVE", LIVE) } else { div() })
                 .child(if in_break {
                     outline_pill("AD BREAK")
                 } else {
@@ -13276,7 +13350,7 @@ fn settings_note(note: &'static str) -> Div {
 fn settings_focusable<E: InteractiveElement>(element: E, handle: &FocusHandle) -> E {
     element
         .track_focus(handle)
-        .focus(|style| style.border_color(rgb(SIGNAL)))
+        .focus(|style| style.border_color(rgb(ACCENT_RING)))
 }
 
 fn settings_slider_frame(
@@ -13298,7 +13372,7 @@ fn settings_slider_frame(
 }
 
 /// A small secondary action inside a row's label line: text only, so it does
-/// not compete with the control on the right. Focus turns it signal-coloured
+/// not compete with the control on the right. Focus turns it the accent
 /// instead of adding a border, which would move the label.
 fn settings_reset_link(
     label: &'static str,
@@ -13312,7 +13386,7 @@ fn settings_reset_link(
         .text_color(rgb(MUTED))
         .cursor_pointer()
         .track_focus(handle)
-        .focus(|style| style.text_color(rgb(SIGNAL)))
+        .focus(|style| style.text_color(rgb(ACCENT_ON_DARK)))
         .hover(|style| style.text_color(rgb(TEXT)))
         .child(label)
 }
@@ -13326,7 +13400,7 @@ fn settings_switch(on: bool) -> Div {
         .w(px(30.0))
         .h(px(16.0))
         .rounded(px(8.0))
-        .bg(rgb(if on { SIGNAL_DIM } else { TRACK }))
+        .bg(rgb(if on { ACCENT_MUTED } else { TRACK }))
         .child(
             div()
                 .absolute()
@@ -13335,7 +13409,7 @@ fn settings_switch(on: bool) -> Div {
                 .w(px(12.0))
                 .h(px(12.0))
                 .rounded(px(6.0))
-                .bg(rgb(if on { SIGNAL } else { DIM })),
+                .bg(rgb(if on { ACCENT_ON_DARK } else { DIM })),
         )
 }
 
@@ -13592,7 +13666,7 @@ fn window_control(icon: CaptionIcon, danger: bool) -> Div {
         .items_center()
         .justify_center()
         .rounded(px(4.0))
-        .hover(move |style| style.bg(rgb(if danger { SIGNAL } else { RAISED })))
+        .hover(move |style| style.bg(rgb(if danger { DANGER } else { RAISED })))
         .child(icon_svg(icon.path(), TEXT, icons::CAPTION_SIZE))
 }
 
@@ -14202,7 +14276,7 @@ fn follow_row(
                     .p(px(1.0))
                     .rounded_full()
                     .bg(rgb(PANEL))
-                    .child(icon_svg(icons::STAR, BRAND, 12.0)),
+                    .child(icon_svg(icons::STAR, ACCENT_ON_DARK, 12.0)),
             );
         }
         if channel.live {
@@ -14214,7 +14288,7 @@ fn follow_row(
                     .w(px(9.0))
                     .h(px(9.0))
                     .rounded(px(4.5))
-                    .bg(rgb(SIGNAL))
+                    .bg(rgb(LIVE))
                     .border_2()
                     .border_color(rgb(PANEL)),
             );
@@ -14267,7 +14341,7 @@ fn follow_row(
             .hover(|style| style.bg(rgb(HOVER)))
             .child(avatar);
         if focused {
-            button = button.border_1().border_color(rgb(BRAND));
+            button = button.border_1().border_color(rgb(ACCENT_RING));
         }
         return button;
     }
@@ -14333,11 +14407,11 @@ fn follow_row(
                         .flex()
                         .items_center()
                         .gap(px(3.0))
-                        .children(
-                            favorite.then(|| {
-                                div().flex_none().child(icon_svg(icons::STAR, BRAND, 12.0))
-                            }),
-                        )
+                        .children(favorite.then(|| {
+                            div()
+                                .flex_none()
+                                .child(icon_svg(icons::STAR, ACCENT_ON_DARK, 12.0))
+                        }))
                         .child(
                             div()
                                 .flex_1()
@@ -14373,7 +14447,7 @@ fn follow_row(
                         .text_color(rgb(MUTED))
                         .child(SharedString::from(format_viewers(channel.viewers))),
                 )
-                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(rgb(SIGNAL)))
+                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(rgb(LIVE)))
         } else {
             div()
                 .text_size(px(9.0))
@@ -14382,7 +14456,7 @@ fn follow_row(
                 .child("VODs")
         });
     if focused {
-        row = row.border_1().border_color(rgb(BRAND));
+        row = row.border_1().border_color(rgb(ACCENT_RING));
     }
     row
 }
@@ -14411,7 +14485,7 @@ fn follow_card(channel: &FollowedChannel, preview: Option<Arc<RenderImage>>) -> 
                     .absolute()
                     .top(px(6.0))
                     .left(px(6.0))
-                    .child(pill("LIVE", SIGNAL)),
+                    .child(pill("LIVE", LIVE)),
             );
     } else {
         image_area = image_area.child(
@@ -14477,7 +14551,7 @@ fn follow_card(channel: &FollowedChannel, preview: Option<Arc<RenderImage>>) -> 
                                 .flex()
                                 .items_center()
                                 .gap(px(3.0))
-                                .child(div().w(px(4.0)).h(px(4.0)).rounded(px(2.0)).bg(rgb(SIGNAL)))
+                                .child(div().w(px(4.0)).h(px(4.0)).rounded(px(2.0)).bg(rgb(LIVE)))
                                 .child(
                                     div()
                                         .text_size(px(10.0))
@@ -14577,7 +14651,7 @@ fn splash_bar(elapsed: Duration) -> impl IntoElement {
                 .h_full()
                 .w(px(SPLASH_BAR_FILL))
                 .rounded(px(SPLASH_BAR_HEIGHT / 2.0))
-                .bg(rgb(BRAND)),
+                .bg(rgb(ACCENT)),
         )
 }
 
@@ -14807,6 +14881,109 @@ fn mpv_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
+
+    use crate::chat_style::{MIN_CONTRAST, contrast, unpack};
+
+    /// Every accent variant is a mix of ACCENT, so none of them can drift when
+    /// the accent changes. A hand-picked hex for any of them fails here.
+    #[test]
+    fn accent_variants_are_computed_from_the_accent() {
+        assert_eq!(
+            super::ACCENT_MUTED,
+            super::over(super::ACCENT, super::PANEL, super::ACCENT_WASH)
+        );
+        assert_eq!(
+            super::ACCENT_HOVER,
+            super::over(super::ACCENT, super::PANEL, super::ACCENT_HOVER_WASH)
+        );
+        assert_eq!(
+            super::ACCENT_ACTIVE,
+            super::over(super::ACCENT, super::PANEL, super::ACCENT_PRESSED_WASH)
+        );
+        assert_eq!(super::ACCENT_RING, super::accent_on(super::PANEL));
+        assert_eq!(super::ACCENT_ON_DARK, super::accent_on(super::BG));
+        assert_eq!(super::ACCENT_SELECTION >> 8, super::ACCENT);
+        assert_eq!(super::LIVE_TEXT, super::mix(super::LIVE, 0xffffff, 30));
+    }
+
+    /// Accent text and icons clear the normal-text floor on the graphite chrome
+    /// and on the bone surface, and bone text clears it on every accent wash.
+    #[test]
+    fn accent_and_bone_stay_readable_against_each_other() {
+        for (label, ink, surface) in [
+            (
+                "accent on the app background",
+                super::ACCENT_ON_DARK,
+                super::BG,
+            ),
+            ("accent on a panel", super::ACCENT_ON_DARK, super::PANEL),
+            (
+                "accent on a raised panel",
+                super::ACCENT_ON_DARK,
+                super::RAISED,
+            ),
+            (
+                "the focus ring on a panel",
+                super::ACCENT_RING,
+                super::PANEL,
+            ),
+            (
+                "the accent on bone",
+                super::accent_on(super::TEXT),
+                super::TEXT,
+            ),
+            ("bone on the muted accent", super::TEXT, super::ACCENT_MUTED),
+            ("bone on the hover accent", super::TEXT, super::ACCENT_HOVER),
+            (
+                "bone on the pressed accent",
+                super::TEXT,
+                super::ACCENT_ACTIVE,
+            ),
+        ] {
+            let ratio = contrast(unpack(ink), unpack(surface));
+            assert!(ratio >= MIN_CONTRAST, "{label} is {ratio:.2}:1");
+        }
+    }
+
+    /// Live and destructive stay red and stay readable, so neither can be swept
+    /// onto the accent.
+    #[test]
+    fn live_and_danger_stay_red() {
+        for (label, ink, surface) in [
+            ("live text", super::LIVE_TEXT, super::PANEL),
+            (
+                "live text on the app background",
+                super::LIVE_TEXT,
+                super::BG,
+            ),
+            ("the live pill's label", super::TEXT, super::LIVE),
+            ("the danger fill's glyph", super::TEXT, super::DANGER),
+            ("error text", super::ERROR, super::PANEL),
+        ] {
+            let ratio = contrast(unpack(ink), unpack(surface));
+            assert!(ratio >= MIN_CONTRAST, "{label} is {ratio:.2}:1");
+        }
+    }
+
+    /// The retired vermilion is gone and stays gone: a literal copy in any
+    /// source the accent touched fails here rather than reaching a build. The
+    /// plan's theme sentence is scanned too, so the docs cannot keep claiming a
+    /// colour the chrome no longer has.
+    #[test]
+    fn the_retired_vermilion_does_not_come_back() {
+        let retired = ["cf4a", "33"].concat();
+
+        for (path, source) in [
+            ("ui.rs", include_str!("ui.rs")),
+            ("chat_style.rs", include_str!("chat_style.rs")),
+            ("docs/PLAN.md", include_str!("../../../docs/PLAN.md")),
+        ] {
+            assert!(
+                !source.to_ascii_lowercase().contains(&retired),
+                "the old vermilion {retired} is back in {path}; the accent is ACCENT"
+            );
+        }
+    }
 
     #[test]
     fn the_send_gate_waits_for_the_longer_of_slow_mode_and_the_budget() {

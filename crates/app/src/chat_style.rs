@@ -63,7 +63,7 @@ impl ChatDensity {
 
 /// WCAG AA for normal text. An author name is small, so the stricter
 /// normal-text floor is the one it has to meet.
-const MIN_CONTRAST: f32 = 4.5;
+pub(crate) const MIN_CONTRAST: f32 = 4.5;
 
 /// Twitch sends any hex as an author colour, so a name can land on a value
 /// that disappears into the surface it is painted on. Keep the hue and the
@@ -111,7 +111,7 @@ fn parse_hex(color: &str) -> Option<(u8, u8, u8)> {
     u32::from_str_radix(hex, 16).ok().map(unpack)
 }
 
-fn unpack(color: u32) -> (u8, u8, u8) {
+pub(crate) fn unpack(color: u32) -> (u8, u8, u8) {
     (
         ((color >> 16) & 0xff) as u8,
         ((color >> 8) & 0xff) as u8,
@@ -123,7 +123,7 @@ fn pack((r, g, b): (u8, u8, u8)) -> u32 {
     (r as u32) << 16 | (g as u32) << 8 | b as u32
 }
 
-fn contrast(color: (u8, u8, u8), background: (u8, u8, u8)) -> f32 {
+pub(crate) fn contrast(color: (u8, u8, u8), background: (u8, u8, u8)) -> f32 {
     let color = luminance(color);
     let background = luminance(background);
     (color.max(background) + 0.05) / (color.min(background) + 0.05)
