@@ -9,7 +9,7 @@ use rand::Rng;
 use tungstenite::Message;
 use tungstenite::stream::MaybeTlsStream;
 
-use crate::{ChatMessage, Error, ParsedLine, parse_line};
+use crate::{ChatMessage, Error, ParsedLine, RoomModes, parse_line};
 
 const IRC_URL: &str = "wss://irc-ws.chat.twitch.tv:443";
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
@@ -40,6 +40,8 @@ pub enum ChatEvent {
     Connected,
     Disconnected(String),
     RoomId(String),
+    /// The room modes after a `ROOMSTATE`, sent on join and on every change.
+    RoomModes(RoomModes),
     Message(ChatMessage),
     Notice {
         message_id: Option<String>,
@@ -215,6 +217,7 @@ fn connect_once(
     }
 
     let mut sent_room = false;
+    let mut modes = RoomModes::default();
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -239,12 +242,18 @@ fn connect_once(
                             socket.send(Message::text(format!("PONG :{token}")))?;
                         }
                         ParsedLine::Reconnect => return Ok(()),
-                        ParsedLine::RoomId(id) => {
-                            if !sent_room {
+                        ParsedLine::RoomState(update) => {
+                            if let Some(id) = update.room_id.clone()
+                                && !sent_room
+                            {
                                 sent_room = true;
                                 if !send_event(tx, ChatEvent::RoomId(id)) {
                                     return Ok(());
                                 }
+                            }
+                            modes.apply(&update);
+                            if !send_event(tx, ChatEvent::RoomModes(modes.clone())) {
+                                return Ok(());
                             }
                         }
                         ParsedLine::Notice {

@@ -446,7 +446,7 @@ JOIN #<channel>
 
 Read access works with a `justinfan` nick and no PASS. A live run connected anonymously, joined a channel, and received a tagged `PRIVMSG`.
 
-The reader in `spectate-chat` requests both tags and commands, answers `PING` with `PONG`, parses `ROOMSTATE` for the room id and emote-only mode, and reconnects after a three second delay on a close or a transport error. A missing `@` tag block on `PRIVMSG` causes that line to be skipped rather than rendered with guessed fields.
+The reader in `spectate-chat` requests both tags and commands, answers `PING` with `PONG`, parses `ROOMSTATE` for the room id and the emote-only, slow, followers-only, and subs-only modes, and reconnects after a three second delay on a close or a transport error. A missing `@` tag block on `PRIVMSG` causes that line to be skipped rather than rendered with guessed fields.
 
 Tags on `PRIVMSG` carry what the UI needs: `display-name`, `color`, `badges`, `emotes`, `id`, `mod`, `room-id`, `user-id`. A `NOTICE` with `msg-id` reports a rejected send or login; a chat notice targets `#channel` and a login notice targets `*`. `CLEARCHAT`, `USERNOTICE`, and `ROOMSTATE` cover timeouts, subs and raids, and room modes.
 

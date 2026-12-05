@@ -18,8 +18,8 @@ use gpui::{
 };
 use spectate_chat::{
     ChatConnection, ChatCredentials, ChatEvent, ChatMessage, ChatReplay, Composer, Emote, EmoteSet,
-    Fragment, LocalHighlight, ReplayMessage, SendBudget, SevenTv, next_page_offset,
-    probe_page_offset, resolve,
+    Fragment, LocalHighlight, ReplayMessage, RoomModes, SendBudget, SevenTv, emotes_only,
+    next_page_offset, probe_page_offset, resolve,
 };
 use spectate_player::{
     BackendStats, Event, Mpv, MpvOptions, Url, VideoBackend, compact_label, next_speed,
@@ -412,6 +412,14 @@ struct SpectateApp {
     chat: Option<ChatConnection>,
     chat_channel: Option<String>,
     chat_status: SharedString,
+    /// The room's modes from the last `ROOMSTATE`. Twitch reports only changed
+    /// tags after the join, so this is the merged state. Reset with the room.
+    chat_modes: RoomModes,
+    /// When the last accepted send left, for the room's slow-mode window.
+    chat_slow_at: Option<Instant>,
+    /// Whole seconds the composer last showed as a cooldown, so the polling
+    /// loop repaints on the tick instead of on every poll.
+    chat_wait_seconds: u64,
     chat_composer: Composer,
     chat_focus: FocusHandle,
     chat_highlight: LocalHighlight,
@@ -1079,6 +1087,9 @@ impl SpectateApp {
             chat: None,
             chat_channel: None,
             chat_status: SharedString::from("Chat offline"),
+            chat_modes: RoomModes::default(),
+            chat_slow_at: None,
+            chat_wait_seconds: 0,
             chat_composer: Composer::default(),
             chat_focus: cx.focus_handle(),
             chat_highlight: LocalHighlight::default(),
@@ -5547,6 +5558,12 @@ impl SpectateApp {
                         notify = true;
                     }
                 }
+                ChatEvent::RoomModes(modes) => {
+                    if self.chat_modes != modes {
+                        self.chat_modes = modes;
+                        notify = true;
+                    }
+                }
                 ChatEvent::Message(message) => {
                     self.push_chat_message(message, cx);
                     notify = true;
@@ -5603,6 +5620,14 @@ impl SpectateApp {
         }
 
         if self.poll_vod_replay(cx) {
+            notify = true;
+        }
+
+        // The composer's cooldown label ticks once a second. Slow mode has no
+        // other timer, so repaint when the whole second on screen changes.
+        let seconds = self.chat_send_wait(Instant::now()).map_or(0, wait_seconds);
+        if seconds != self.chat_wait_seconds {
+            self.chat_wait_seconds = seconds;
             notify = true;
         }
 
@@ -5695,6 +5720,9 @@ impl SpectateApp {
         self.chat_status = SharedString::from("Chat offline");
         self.clear_chat_rows(cx);
         self.chat_room_id = None;
+        self.chat_modes = RoomModes::default();
+        self.chat_slow_at = None;
+        self.chat_wait_seconds = 0;
         self.seven_tv_channel_id = None;
         self.seven_tv_generation += 1;
         self.seven_tv_channel = EmoteSet::default();
@@ -5761,20 +5789,38 @@ impl SpectateApp {
         cx.stop_propagation();
     }
 
+    /// How long the composer has to wait before a send can leave. Slow mode
+    /// and the local 20-in-30s budget both hold it.
+    fn chat_send_wait(&mut self, now: Instant) -> Option<Duration> {
+        let budget = self.chat_budget.remaining(now);
+        send_wait(self.chat_slow_at, self.chat_modes.slow_seconds, budget, now)
+    }
+
     fn send_chat(&mut self, cx: &mut Context<Self>) {
         let text = self.chat_composer.text().trim().to_owned();
         if text.is_empty() {
             return;
         }
+        if self.chat_modes.emote_only
+            && !emotes_only(&text, &self.seven_tv_channel, &self.seven_tv_global)
+        {
+            self.chat_status = SharedString::from("Emote-only room. Send emotes only.");
+            cx.notify();
+            return;
+        }
         let now = Instant::now();
-        if !self.chat_budget.ready(now) {
-            self.chat_status = SharedString::from("Wait before sending again.");
+        if let Some(wait) = self.chat_send_wait(now) {
+            self.chat_status = SharedString::from(format!(
+                "Wait {}s before sending again.",
+                wait_seconds(wait)
+            ));
             cx.notify();
             return;
         }
         let sent = self.chat.as_ref().is_some_and(|chat| chat.send(&text));
         if sent {
             self.chat_budget.mark(now);
+            self.chat_slow_at = Some(now);
             self.chat_composer.clear();
             self.chat_status = SharedString::from("Connected");
             let Some(auth) = self.auth.as_ref() else {
@@ -9292,12 +9338,13 @@ impl Render for SpectateApp {
                     cx.notify();
                 }));
             if self.chat_composer.is_empty() {
-                input = input.child(
-                    div()
-                        .truncate()
-                        .text_color(rgb(DIM))
-                        .child("Send a message"),
-                );
+                input = input.child(div().truncate().text_color(rgb(DIM)).child(
+                    if self.chat_modes.emote_only {
+                        "Emote-only room. Send an emote"
+                    } else {
+                        "Send a message"
+                    },
+                ));
             } else {
                 input = input.child(
                     div()
@@ -9309,36 +9356,52 @@ impl Render for SpectateApp {
                 input = input.child(div().w(px(1.0)).h(px(13.0)).flex_none().bg(rgb(TEXT)));
             }
 
-            div().px(px(12.0)).pb(px(12.0)).pt(px(6.0)).child(
-                div()
-                    .h(px(30.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(10.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(BG))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .text_size(px(11.0))
-                    .child(input)
-                    .child(
-                        div()
-                            .id("send-chat")
-                            .flex_none()
-                            .cursor_pointer()
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(3.0))
-                            .bg(rgb(SELECTED))
-                            .text_color(rgb(TEXT))
-                            .hover(|style| style.bg(rgb(HOVER)))
-                            .child("Send")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.send_chat(cx);
-                            })),
-                    ),
-            )
+            let wait = self.chat_send_wait(Instant::now());
+            let send = div()
+                .id("send-chat")
+                .flex_none()
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(3.0))
+                .child("Send");
+            let send = if wait.is_some() {
+                send.bg(rgb(BG)).text_color(rgb(DIM))
+            } else {
+                send.cursor_pointer()
+                    .bg(rgb(SELECTED))
+                    .text_color(rgb(TEXT))
+                    .hover(|style| style.bg(rgb(HOVER)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.send_chat(cx);
+                    }))
+            };
+
+            let mut bar = div()
+                .h(px(30.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .rounded(px(4.0))
+                .bg(rgb(BG))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .text_size(px(11.0))
+                .child(input);
+            if let Some(wait) = wait {
+                bar = bar.child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(MUTED))
+                        .child(format!("{}s", wait_seconds(wait))),
+                );
+            }
+
+            div()
+                .px(px(12.0))
+                .pb(px(12.0))
+                .pt(px(6.0))
+                .child(bar.child(send))
         } else if self.auth.is_some() {
             chat_composer_note("Log out and back in to enable sending.")
         } else {
@@ -10351,6 +10414,32 @@ impl Drop for SpectateApp {
         if let Err(err) = spectate_store::save(&self.settings_path, &self.settings) {
             tracing::warn!(error = %err, "could not save settings while closing");
         }
+    }
+}
+
+/// The whole seconds a wait label shows, rounded up so a wait never reads 0s.
+fn wait_seconds(wait: Duration) -> u64 {
+    wait.as_secs() + u64::from(wait.subsec_nanos() > 0)
+}
+
+/// The longer of the room's slow-mode window and the local send budget. `None`
+/// means a send can leave now.
+fn send_wait(
+    slow_at: Option<Instant>,
+    slow_seconds: u32,
+    budget: Option<Duration>,
+    now: Instant,
+) -> Option<Duration> {
+    let slow = slow_at
+        .filter(|_| slow_seconds > 0)
+        .and_then(|at| {
+            Duration::from_secs(u64::from(slow_seconds))
+                .checked_sub(now.saturating_duration_since(at))
+        })
+        .filter(|wait| !wait.is_zero());
+    match (slow, budget) {
+        (Some(slow), Some(budget)) => Some(slow.max(budget)),
+        (wait, None) | (None, wait) => wait,
     }
 }
 
@@ -11677,6 +11766,37 @@ fn mpv_path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_send_gate_waits_for_the_longer_of_slow_mode_and_the_budget() {
+        let start = Instant::now();
+
+        assert_eq!(super::send_wait(None, 0, None, start), None);
+        assert_eq!(
+            super::send_wait(Some(start), 30, None, start + Duration::from_secs(10)),
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(
+            super::send_wait(Some(start), 30, None, start + Duration::from_secs(30)),
+            None
+        );
+        assert_eq!(
+            super::send_wait(Some(start), 0, None, start + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            super::send_wait(Some(start), 5, Some(Duration::from_secs(12)), start),
+            Some(Duration::from_secs(12))
+        );
+    }
+
+    #[test]
+    fn the_wait_label_never_reads_zero() {
+        assert_eq!(super::wait_seconds(Duration::from_secs(12)), 12);
+        assert_eq!(super::wait_seconds(Duration::from_millis(1)), 1);
+        assert_eq!(super::wait_seconds(Duration::from_millis(11_600)), 12);
+    }
 
     #[test]
     fn emote_card_keys_are_distinct_from_chat_keys() {

@@ -29,13 +29,54 @@ pub struct NativeEmote {
     pub end: usize,
 }
 
+/// The room modes carried by `ROOMSTATE`. Twitch sends every mode on join and
+/// only the changed keys afterwards, so an update keeps the absent tags
+/// instead of guessing their values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoomModes {
+    pub emote_only: bool,
+    pub slow_seconds: u32,
+    pub followers_only: bool,
+    pub subs_only: bool,
+}
+
+impl RoomModes {
+    /// Apply the modes one `ROOMSTATE` carried and leave the rest alone.
+    pub fn apply(&mut self, update: &RoomStateUpdate) {
+        if let Some(value) = update.emote_only {
+            self.emote_only = value;
+        }
+        if let Some(value) = update.slow_seconds {
+            self.slow_seconds = value;
+        }
+        if let Some(value) = update.followers_only {
+            self.followers_only = value;
+        }
+        if let Some(value) = update.subs_only {
+            self.subs_only = value;
+        }
+    }
+}
+
+/// The subset of room modes one `ROOMSTATE` line reported.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoomStateUpdate {
+    pub room_id: Option<String>,
+    pub emote_only: Option<bool>,
+    pub slow_seconds: Option<u32>,
+    /// `-1` is off, `0` is any follower, and a positive value is a minimum
+    /// follow age in minutes.
+    pub followers_only: Option<bool>,
+    pub subs_only: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedLine {
     Message {
         room_id: Option<String>,
         message: ChatMessage,
     },
-    RoomId(String),
+    RoomState(RoomStateUpdate),
     Notice {
         message_id: Option<String>,
         channel: Option<String>,
@@ -73,11 +114,7 @@ pub fn parse_line(line: &str) -> ParsedLine {
     match command.as_str() {
         "PING" => ParsedLine::Ping(tail.trim_start_matches(':').to_string()),
         "RECONNECT" => ParsedLine::Reconnect,
-        "ROOMSTATE" => tags
-            .get("room-id")
-            .filter(|id| !id.is_empty())
-            .map(|id| ParsedLine::RoomId(id.clone()))
-            .unwrap_or(ParsedLine::Ignore),
+        "ROOMSTATE" => ParsedLine::RoomState(room_state_from_tags(&tags)),
         "NOTICE" => {
             let (middle, trailing) = split_trailing(tail);
             let Some(text) = trailing else {
@@ -115,6 +152,19 @@ pub fn parse_line(line: &str) -> ParsedLine {
             }
         }
         _ => ParsedLine::Ignore,
+    }
+}
+
+fn room_state_from_tags(tags: &HashMap<String, String>) -> RoomStateUpdate {
+    RoomStateUpdate {
+        room_id: tags.get("room-id").filter(|id| !id.is_empty()).cloned(),
+        emote_only: tags.get("emote-only").map(|value| value != "0"),
+        slow_seconds: tags.get("slow").and_then(|value| value.parse().ok()),
+        followers_only: tags
+            .get("followers-only")
+            .and_then(|value| value.parse::<i32>().ok())
+            .map(|minutes| minutes >= 0),
+        subs_only: tags.get("subs-only").map(|value| value != "0"),
     }
 }
 
@@ -245,7 +295,7 @@ fn unescape_tag(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ParsedLine, parse_line};
+    use super::{ParsedLine, RoomModes, parse_line};
 
     const PRIVMSG: &str = "@badge-info=subscriber/12;badges=moderator/1,subscriber/12;color=#FF0000;\
 display-name=TheUser;emotes=25:0-4,12-16/1902:6-10;id=abc;mod=1;room-id=12345;\
@@ -286,10 +336,18 @@ tmi-sent-ts=1760000000000 :theuser!theuser@theuser.tmi.twitch.tv PRIVMSG #monste
 
     #[test]
     fn parses_roomstate_and_ping() {
-        assert_eq!(
-            parse_line("@room-id=999 :tmi.twitch.tv ROOMSTATE #monstercat"),
-            ParsedLine::RoomId("999".to_string())
-        );
+        let ParsedLine::RoomState(state) = parse_line(
+            "@emote-only=1;followers-only=10;room-id=999;slow=30;subs-only=0 \
+:tmi.twitch.tv ROOMSTATE #monstercat",
+        ) else {
+            panic!("expected a room state");
+        };
+        assert_eq!(state.room_id.as_deref(), Some("999"));
+        assert_eq!(state.emote_only, Some(true));
+        assert_eq!(state.slow_seconds, Some(30));
+        assert_eq!(state.followers_only, Some(true));
+        assert_eq!(state.subs_only, Some(false));
+
         assert_eq!(
             parse_line("PING :tmi.twitch.tv"),
             ParsedLine::Ping("tmi.twitch.tv".to_string())
@@ -298,6 +356,52 @@ tmi-sent-ts=1760000000000 :theuser!theuser@theuser.tmi.twitch.tv PRIVMSG #monste
             parse_line(":tmi.twitch.tv RECONNECT"),
             ParsedLine::Reconnect
         );
+    }
+
+    #[test]
+    fn roomstate_followers_off_and_missing_tags() {
+        let ParsedLine::RoomState(state) =
+            parse_line("@followers-only=-1;slow=0 :tmi.twitch.tv ROOMSTATE #monstercat")
+        else {
+            panic!("expected a room state");
+        };
+        assert_eq!(state.room_id, None);
+        assert_eq!(state.followers_only, Some(false));
+        assert_eq!(state.slow_seconds, Some(0));
+        assert_eq!(state.emote_only, None);
+        assert_eq!(state.subs_only, None);
+    }
+
+    #[test]
+    fn a_later_roomstate_only_changes_the_tags_it_carries() {
+        let mut modes = RoomModes {
+            emote_only: true,
+            slow_seconds: 30,
+            followers_only: true,
+            subs_only: true,
+        };
+        let ParsedLine::RoomState(update) = parse_line("@slow=0 :tmi.twitch.tv ROOMSTATE #c")
+        else {
+            panic!("expected a room state");
+        };
+        modes.apply(&update);
+
+        assert!(modes.emote_only);
+        assert_eq!(modes.slow_seconds, 0);
+        assert!(modes.followers_only);
+        assert!(modes.subs_only);
+
+        let ParsedLine::RoomState(update) =
+            parse_line("@emote-only=0;subs-only=0 :tmi.twitch.tv ROOMSTATE #c")
+        else {
+            panic!("expected a room state");
+        };
+        modes.apply(&update);
+
+        assert!(!modes.emote_only);
+        assert_eq!(modes.slow_seconds, 0);
+        assert!(modes.followers_only);
+        assert!(!modes.subs_only);
     }
 
     #[test]
