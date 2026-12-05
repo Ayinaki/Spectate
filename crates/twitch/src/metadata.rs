@@ -10,7 +10,7 @@ query($login: String!) {
     stream {
       title
       viewersCount
-      startedAt
+      createdAt
       game {
         displayName
         name
@@ -73,7 +73,7 @@ struct MetadataStream {
     title: Option<String>,
     #[serde(default, rename = "viewersCount")]
     viewers_count: Option<u64>,
-    #[serde(default, rename = "startedAt")]
+    #[serde(default, rename = "createdAt")]
     started_at: Option<String>,
     #[serde(default)]
     game: Option<MetadataGame>,
@@ -115,7 +115,7 @@ pub fn parse_metadata(text: &str, channel: &str) -> Result<StreamMetadata, Error
             channel: channel.to_string(),
             display_name: non_empty(user.display_name),
             exists: true,
-            live: stream.is_some(),
+            live: stream_is_live(stream.as_ref()),
             title: stream
                 .as_ref()
                 .and_then(|stream| non_empty(stream.title.clone())),
@@ -144,6 +144,13 @@ pub fn parse_metadata(text: &str, channel: &str) -> Result<StreamMetadata, Error
 
 fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.trim().is_empty())
+}
+
+/// Twitch returns the `stream` object only while the channel is live, so a
+/// null stream is the offline decision. One predicate keeps the parser and the
+/// recorded-response tests on the same rule.
+fn stream_is_live(stream: Option<&MetadataStream>) -> bool {
+    stream.is_some()
 }
 
 /// A Twitch start time, `YYYY-MM-DDTHH:MM:SSZ`, as seconds since the Unix
@@ -205,14 +212,49 @@ mod tests {
 
     use super::{metadata_request, parse_metadata};
 
+    /// The live response recorded from `gql.twitch.tv` for xqc on 2026-12-05.
+    /// `Stream` has no `startedAt` field; asking for one makes Twitch reject
+    /// the whole query, which showed every live channel as offline.
+    const LIVE_PAGE: &str = include_str!("../tests/fixtures/metadata_live_xqc.json");
+    /// The real offline response for pge4, recorded the same day.
+    const OFFLINE_PAGE: &str = include_str!("../tests/fixtures/metadata_offline_pge4.json");
+
     #[test]
     fn request_normalizes_the_channel() {
         let body = metadata_request("  #TwitchPresents ").unwrap();
         let value: Value = serde_json::from_str(&body).unwrap();
+        let query = value["query"].as_str().unwrap();
 
         assert_eq!(value["variables"]["login"], "twitchpresents");
-        assert!(value["query"].as_str().unwrap().contains("viewersCount"));
-        assert!(value["query"].as_str().unwrap().contains("startedAt"));
+        assert!(query.contains("viewersCount"));
+        assert!(
+            query.contains("createdAt"),
+            "the stream start time is Stream.createdAt"
+        );
+        assert!(
+            !query.contains("startedAt"),
+            "Twitch rejects the whole query for an unknown stream field"
+        );
+    }
+
+    #[test]
+    fn a_recorded_live_response_is_live_with_its_start_time() {
+        let info = parse_metadata(LIVE_PAGE, "xqc").unwrap();
+
+        assert!(info.live);
+        assert_eq!(info.display_name.as_deref(), Some("xQc"));
+        assert_eq!(info.game.as_deref(), Some("Just Chatting"));
+        assert_eq!(info.viewers, Some(8_600));
+        assert_eq!(info.started_at, Some(1_796_500_347));
+    }
+
+    #[test]
+    fn a_recorded_offline_response_is_not_live() {
+        let info = parse_metadata(OFFLINE_PAGE, "pge4").unwrap();
+
+        assert!(info.exists);
+        assert!(!info.live);
+        assert_eq!(info.started_at, None);
     }
 
     #[test]
@@ -224,7 +266,7 @@ mod tests {
                     "stream": {
                         "title": "Building the thing",
                         "viewersCount": 12345,
-                        "startedAt": "2024-03-04T19:20:30Z",
+                        "createdAt": "2024-03-04T19:20:30Z",
                         "game": {"displayName": "Software and Game Development", "name": "Software"}
                     }
                 }
@@ -260,7 +302,7 @@ mod tests {
             "data": {
                 "user": {
                     "displayName": "pge4",
-                    "stream": {"title": "Live", "viewersCount": 2, "startedAt": "yesterday"}
+                    "stream": {"title": "Live", "viewersCount": 2, "createdAt": "yesterday"}
                 }
             }
         }"#;
