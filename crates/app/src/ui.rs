@@ -9451,9 +9451,24 @@ impl SpectateApp {
             .items_center()
             .justify_center()
             .bg(rgb(BG))
-            .on_click(
-                cx.listener(|this, _: &ClickEvent, window, cx| this.close_settings(window, cx)),
-            )
+            // GPUI runs this listener for clicks on the card as well, so the
+            // press position against the card's bounds decides the close. An
+            // empty listener on the card would not stop the bubble. The press
+            // is the anchor: a slider dragged past the card releases outside.
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                let ClickEvent::Mouse(mouse) = event else {
+                    return;
+                };
+                let bounds = window.bounds();
+                if settings_click_hits_card(
+                    mouse.down.position,
+                    f32::from(bounds.size.width),
+                    f32::from(bounds.size.height),
+                ) {
+                    return;
+                }
+                this.close_settings(window, cx);
+            }))
             .child(
                 div()
                     .id("settings-sheet")
@@ -9466,13 +9481,6 @@ impl SpectateApp {
                     .bg(rgb(PANEL))
                     .border_1()
                     .border_color(rgb(BORDER))
-                    // The sheet swallows its own presses, so only the backdrop
-                    // behind it dismisses.
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _: &MouseDownEvent, _, _| {}),
-                    )
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, _| {}))
                     .child(header)
                     .child(
                         div().flex_1().min_h(px(0.0)).flex().child(nav).child(
@@ -12679,6 +12687,26 @@ fn settings_sheet_size(width: f32, height: f32) -> (f32, f32) {
     )
 }
 
+/// Where the settings card sits inside the client area. It is centred in the
+/// backdrop at the size the clamp gives it, and both follow the current window
+/// size, so the hit test stays on the card after a resize.
+fn settings_card_bounds(width: f32, height: f32) -> Bounds<Pixels> {
+    let (sheet_width, sheet_height) = settings_sheet_size(width, height);
+    Bounds {
+        origin: point(
+            px((width - sheet_width) * 0.5),
+            px((height - sheet_height) * 0.5),
+        ),
+        size: size(px(sheet_width), px(sheet_height)),
+    }
+}
+
+/// Whether a click landed on the settings card. The backdrop behind it closes
+/// the sheet, so a click inside the card has to leave it open.
+fn settings_click_hits_card(position: Point<Pixels>, width: f32, height: f32) -> bool {
+    settings_card_bounds(width, height).contains(&position)
+}
+
 /// One settings line: the label and its explanation on the left, the control on
 /// the right.
 fn setting_row(label: &'static str, hint: Option<&'static str>, control: impl IntoElement) -> Div {
@@ -14547,6 +14575,44 @@ mod tests {
         let (width, height) = super::settings_sheet_size(640.0, 480.0);
         assert!(width < 640.0 && height < 480.0);
         assert_eq!(super::settings_sheet_size(2560.0, 1440.0), (760.0, 560.0));
+    }
+
+    #[test]
+    fn the_settings_backdrop_only_closes_outside_the_card() {
+        for (width, height) in [(640.0, 480.0), (2560.0, 1440.0)] {
+            let card = super::settings_card_bounds(width, height);
+            let left = f32::from(card.origin.x);
+            let top = f32::from(card.origin.y);
+            let right = left + f32::from(card.size.width);
+            let bottom = top + f32::from(card.size.height);
+            let mid_x = (left + right) * 0.5;
+            let mid_y = (top + bottom) * 0.5;
+
+            for position in [
+                super::point(super::px(mid_x), super::px(mid_y)),
+                super::point(super::px(left + 1.0), super::px(top + 1.0)),
+                super::point(super::px(right - 1.0), super::px(top + 1.0)),
+                super::point(super::px(left + 1.0), super::px(bottom - 1.0)),
+                super::point(super::px(right - 1.0), super::px(bottom - 1.0)),
+            ] {
+                assert!(
+                    super::settings_click_hits_card(position, width, height),
+                    "{width}x{height}: a click at {position:?} is on the card and must not close the sheet"
+                );
+            }
+
+            for position in [
+                super::point(super::px(left - 1.0), super::px(mid_y)),
+                super::point(super::px(right + 1.0), super::px(mid_y)),
+                super::point(super::px(mid_x), super::px(top - 1.0)),
+                super::point(super::px(mid_x), super::px(bottom + 1.0)),
+            ] {
+                assert!(
+                    !super::settings_click_hits_card(position, width, height),
+                    "{width}x{height}: a click at {position:?} is on the backdrop and must close the sheet"
+                );
+            }
+        }
     }
 
     #[test]
