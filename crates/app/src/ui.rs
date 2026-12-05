@@ -32,6 +32,7 @@ use spectate_twitch::{
     StreamMetadata, TokenValidation, Variant, Vod, merge_muted,
 };
 
+use crate::adaptive;
 use crate::auth::StoredAuth;
 use crate::channel_audio::resolve_audio;
 use crate::chat_style::{ChatDensity, author_color};
@@ -130,6 +131,9 @@ const CHAT_DENSITY_TRACK_WIDTH: f32 = 52.0;
 const QUALITY_DRAWER_HEIGHT: f32 = 74.0;
 /// The note shown when the viewer session cannot unlock 2K.
 const QUALITY_HINT_HEIGHT: f32 = 20.0;
+/// The furthest back the live bar steps. Staying inside the proxy's window
+/// keeps a rewind from walking off its oldest segment.
+const MAX_REWIND_SECONDS: f64 = 60.0;
 const SCRUB_PREVIEW_WIDTH: f32 = 220.0;
 const SCRUB_PREVIEW_IMAGE_HEIGHT: f32 = 124.0;
 const SCRUB_PREVIEW_LABEL_HEIGHT: f32 = 32.0;
@@ -455,6 +459,17 @@ struct SpectateApp {
     proxy_window_seconds: f64,
     /// The estimated distance behind live after a relative DVR step.
     live_behind: Option<f64>,
+    /// Adaptive quality decisions for the current live playback.
+    adaptive: adaptive::AdaptiveQuality,
+    /// The clock the adaptive sampler reads. It never resets, so a cooldown
+    /// outlives a quality change.
+    adaptive_clock: Instant,
+    /// The last automatic rendition step, shown in Stats.
+    adaptive_note: Option<SharedString>,
+    /// The viewer picked a rendition by hand; automatic stepping stays out.
+    quality_pinned: bool,
+    /// The rendition this playback started on. A step up never passes it.
+    quality_ceiling: Option<String>,
     /// A debug-build fault for the next proxy, used by the self check.
     #[cfg(debug_assertions)]
     proxy_fault: Option<Duration>,
@@ -1324,6 +1339,11 @@ impl SpectateApp {
             proxy_seekable: false,
             proxy_window_seconds: 0.0,
             live_behind: None,
+            adaptive: adaptive::AdaptiveQuality::default(),
+            adaptive_clock: Instant::now(),
+            adaptive_note: None,
+            quality_pinned: false,
+            quality_ceiling: None,
             #[cfg(debug_assertions)]
             proxy_fault: None,
             last_volume,
@@ -5456,10 +5476,18 @@ impl SpectateApp {
             cx.notify();
             return;
         }
+        let behind = self.live_behind.unwrap_or(0.0);
+        if behind >= MAX_REWIND_SECONDS {
+            self.status = SharedString::from("At the start of the DVR window.");
+            self.status_is_error = false;
+            cx.notify();
+            return;
+        }
         let result = self.mpv.as_mut().map(|mpv| mpv.seek_relative(-10.0));
         match result {
             Some(Ok(())) => {
-                let behind = (self.live_behind.unwrap_or(0.0) + 10.0)
+                let behind = (behind + 10.0)
+                    .min(MAX_REWIND_SECONDS)
                     .min(self.proxy_window_seconds.max(0.0));
                 self.live_behind = Some(behind);
                 self.status = SharedString::from("Playing behind live in the proxy window.");
@@ -6072,6 +6100,10 @@ impl SpectateApp {
         self.loading = true;
         self.muted_skip_at = None;
         self.live_behind = None;
+        self.adaptive.reset();
+        self.adaptive_note = None;
+        self.quality_pinned = false;
+        self.quality_ceiling = None;
         self.show_video(false);
 
         if self.hwnd.is_none() {
@@ -6381,6 +6413,7 @@ impl SpectateApp {
         // A dead proxy restarts mpv on the direct stream, so settle that before
         // reading events from the player it replaced.
         let mut notify = self.update_proxy(cx);
+        notify |= self.adaptive_quality(cx);
         notify |= self.close_pointer_previews(cx);
         notify |= std::mem::take(&mut self.chat_images_dirty);
         self.load_requested_images(cx);
@@ -8332,7 +8365,18 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// A rendition picked by hand replaces the automatic one and stays picked:
+    /// the adaptive step never argues with it.
     fn select_quality(&mut self, id: String, cx: &mut Context<Self>) {
+        self.quality_pinned = true;
+        self.adaptive_note = None;
+        self.adaptive.reset();
+        self.apply_quality(id, true, cx);
+    }
+
+    /// Switch renditions. `remember` saves the choice; an automatic step
+    /// leaves the viewer's saved quality and channel preference alone.
+    fn apply_quality(&mut self, id: String, remember: bool, cx: &mut Context<Self>) {
         let had_proxy = self.proxy.is_some();
         let vod_playing = self.session.as_ref().is_some_and(|session| session.vod);
         // A VOD starts a fresh media playlist at zero, so keep the playhead
@@ -8389,9 +8433,11 @@ impl SpectateApp {
             // longer describes this playback.
             self.live_behind = None;
         }
-        self.settings.quality = Some(variant.id.clone());
-        self.remember_channel_quality(&channel, &variant.id);
-        self.persist_settings("quality");
+        if remember {
+            self.settings.quality = Some(variant.id.clone());
+            self.remember_channel_quality(&channel, &variant.id);
+            self.persist_settings("quality");
+        }
         self.set_quality_open(false, cx);
 
         // A proxy serves one rendition, so a quality change starts a new one.
@@ -8417,6 +8463,121 @@ impl SpectateApp {
             self.watch_ads(cx);
         }
         cx.notify();
+    }
+
+    /// Live playback with no break session swapping underneath is the only
+    /// case adaptive stepping touches. A switch during a break would restart
+    /// the proxy mid-splice, and a VOD has its own picker.
+    fn adaptive_applies(&self) -> bool {
+        // A viewer who rewound is not watching the live edge, and a step would
+        // restart the proxy at it.
+        self.live_behind.is_none()
+            && self.session.as_ref().is_some_and(|session| {
+                !session.vod && !session.in_break && !session.clean_backup && !session.low_quality
+            })
+    }
+
+    /// The rendition one step below or above the current one, bounded by the
+    /// rendition this playback started on.
+    fn quality_step_target(&self, step: adaptive::Step) -> Option<String> {
+        let session = self.session.as_ref()?;
+        let current = session
+            .master
+            .variants
+            .iter()
+            .find(|variant| variant.id == session.selected)?;
+        let current_rank = quality_rank(current);
+        let ceiling = self
+            .quality_ceiling
+            .as_ref()
+            .and_then(|id| {
+                session
+                    .master
+                    .variants
+                    .iter()
+                    .find(|variant| &variant.id == id)
+            })
+            .map(quality_rank);
+
+        let target = match step {
+            adaptive::Step::Down => session
+                .master
+                .variants
+                .iter()
+                .filter(|variant| variant.id != "audio_only")
+                .filter(|variant| quality_rank(variant) < current_rank)
+                .max_by_key(|variant| quality_rank(variant)),
+            adaptive::Step::Up => session
+                .master
+                .variants
+                .iter()
+                .filter(|variant| variant.id != "audio_only")
+                .filter(|variant| quality_rank(variant) > current_rank)
+                .filter(|variant| ceiling.is_none_or(|ceiling| quality_rank(variant) <= ceiling))
+                .min_by_key(|variant| quality_rank(variant)),
+        }?;
+
+        Some(target.id.clone())
+    }
+
+    /// Step one rendition while mpv reports sustained frame drops, and step
+    /// back once playback has been clean long enough. The viewer's own pick
+    /// wins over both. Returns true when a step changed the stream.
+    fn adaptive_quality(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.adaptive_applies() {
+            return false;
+        }
+        let Some(stats) = self.mpv.as_ref().map(|mpv| mpv.stats()) else {
+            return false;
+        };
+        // A paused player decodes nothing, so its clean counters say nothing
+        // about a stream nobody is watching.
+        if stats.paused.unwrap_or(false) {
+            return false;
+        }
+        // The rendition this playback started on is the highest a step up may
+        // reach, so an automatic step never outbids the viewer's preference.
+        if self.quality_ceiling.is_none() {
+            self.quality_ceiling = self
+                .session
+                .as_ref()
+                .map(|session| session.selected.clone());
+        }
+
+        let dropped = stats.dropped_frames.unwrap_or(0) + stats.decoder_dropped_frames.unwrap_or(0);
+        let limits = adaptive::Limits {
+            pinned: self.quality_pinned,
+            at_floor: self.quality_step_target(adaptive::Step::Down).is_none(),
+            at_ceiling: self.quality_step_target(adaptive::Step::Up).is_none(),
+        };
+        let Some(step) = self
+            .adaptive
+            .sample(self.adaptive_clock.elapsed(), dropped, limits)
+        else {
+            return false;
+        };
+        let Some(target) = self.quality_step_target(step) else {
+            return false;
+        };
+        let label = self
+            .session
+            .as_ref()
+            .and_then(|session| {
+                session
+                    .master
+                    .variants
+                    .iter()
+                    .find(|variant| variant.id == target)
+            })
+            .map(variant_short_label)
+            .unwrap_or_else(|| target.clone());
+        self.adaptive_note = Some(SharedString::from(match step {
+            adaptive::Step::Down => format!("stepped down to {label}: dropped frames"),
+            adaptive::Step::Up => format!("stepped up to {label}: stream recovered"),
+        }));
+        tracing::info!(step = ?step, variant = %target, "adaptive quality step");
+        self.apply_quality(target, false, cx);
+        true
     }
 
     fn set_volume(&mut self, target: f32, cx: &mut Context<Self>) {
@@ -10578,7 +10739,7 @@ impl Render for SpectateApp {
                 .unwrap_or_else(|| "1.00x".to_string());
             let quality = selected_quality_label.unwrap_or_else(|| "-".to_string());
 
-            div()
+            let mut stats_panel = div()
                 .flex_none()
                 .flex()
                 .flex_col()
@@ -10595,7 +10756,11 @@ impl Render for SpectateApp {
                 .child(stat_row("Audio", audio))
                 .child(stat_row("Bitrate", bitrate))
                 .child(stat_row("Buffer", buffer))
-                .child(stat_row("Dropped", dropped.to_string()))
+                .child(stat_row("Dropped", dropped.to_string()));
+            if let Some(note) = self.adaptive_note.clone() {
+                stats_panel = stats_panel.child(stat_row("Adaptive", note.to_string()));
+            }
+            stats_panel
                 .child(stat_row("Decode", hwdec))
                 .child(stat_row("Speed", speed))
                 .child(
