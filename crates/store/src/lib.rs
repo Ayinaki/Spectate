@@ -23,6 +23,11 @@ pub const MAX_VOLUME: f32 = 100.0;
 pub const MIN_CHAT_SCALE: f32 = 10.0;
 pub const MAX_CHAT_SCALE: f32 = 16.0;
 pub const DEFAULT_CHAT_SCALE: f32 = 12.0;
+/// The chat column's width in logical pixels. The layout's own breakpoint
+/// falls back to the default when a window is too narrow to show chat.
+pub const MIN_CHAT_WIDTH: f32 = 240.0;
+pub const MAX_CHAT_WIDTH: f32 = 420.0;
+pub const DEFAULT_CHAT_WIDTH: f32 = 300.0;
 
 fn default_volume() -> f32 {
     100.0
@@ -37,6 +42,18 @@ fn sane_chat_density(scale: f32) -> f32 {
         scale.clamp(MIN_CHAT_SCALE, MAX_CHAT_SCALE)
     } else {
         DEFAULT_CHAT_SCALE
+    }
+}
+
+fn default_chat_width() -> f32 {
+    DEFAULT_CHAT_WIDTH
+}
+
+fn sane_chat_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.clamp(MIN_CHAT_WIDTH, MAX_CHAT_WIDTH)
+    } else {
+        DEFAULT_CHAT_WIDTH
     }
 }
 
@@ -93,6 +110,12 @@ pub struct Settings {
         deserialize_with = "deserialize_chat_density"
     )]
     pub chat_density: f32,
+    /// The chat column's width in logical pixels while the window is wide
+    /// enough to show chat.
+    #[serde(default = "default_chat_width")]
+    pub chat_width: f32,
+    /// Show the send time in front of each live chat message.
+    pub chat_timestamps: bool,
     /// Show the VOD time as time remaining instead of elapsed.
     pub time_remaining: bool,
     /// Per-channel choices, keyed by the normalized channel login.
@@ -149,6 +172,8 @@ impl Default for Settings {
             vod_skip_muted: false,
             vod_chat: false,
             chat_density: DEFAULT_CHAT_SCALE,
+            chat_width: DEFAULT_CHAT_WIDTH,
+            chat_timestamps: false,
             time_remaining: false,
             channel_prefs: HashMap::new(),
             favorite_channels: BTreeSet::new(),
@@ -173,6 +198,7 @@ impl Settings {
             self.volume = default_volume();
         }
         self.chat_density = sane_chat_density(self.chat_density);
+        self.chat_width = sane_chat_width(self.chat_width);
 
         for prefs in self.channel_prefs.values_mut() {
             if prefs
@@ -337,6 +363,8 @@ mod tests {
             vod_skip_muted: true,
             vod_chat: true,
             chat_density: 13.5,
+            chat_width: 360.0,
+            chat_timestamps: true,
             time_remaining: true,
             channel_prefs: HashMap::from([(
                 "tarik".to_string(),
@@ -397,6 +425,8 @@ mod tests {
         assert!(!settings.vod_skip_muted);
         assert!(!settings.vod_chat);
         assert_eq!(settings.chat_density, 12.0);
+        assert_eq!(settings.chat_width, 300.0);
+        assert!(!settings.chat_timestamps);
         assert!(!settings.time_remaining);
         assert!(settings.channel_prefs.is_empty());
         assert!(settings.favorite_channels.is_empty());
@@ -431,6 +461,20 @@ mod tests {
 
         let settings = load(&path).unwrap();
         assert_eq!(settings.chat_density, MAX_CHAT_SCALE);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_chat_width_is_sanitized_on_load() {
+        let dir = temp_dir("chat-width");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+
+        for (written, expected) in [("900", MAX_CHAT_WIDTH), ("10", MIN_CHAT_WIDTH)] {
+            fs::write(&path, format!(r#"{{"chat_width": {written}}}"#)).unwrap();
+            assert_eq!(load(&path).unwrap().chat_width, expected);
+        }
 
         fs::remove_dir_all(&dir).unwrap();
     }

@@ -13,6 +13,57 @@
 use gpui::Window;
 use std::path::PathBuf;
 
+/// `GetLocalTime` writes one of these. The app declares the call here rather
+/// than enabling another `windows` crate feature for a single lookup.
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct SystemTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn GetLocalTime(time: *mut SystemTime);
+}
+
+/// Local time minus UTC, in seconds, for a chat send time. Read once at
+/// launch: a daylight-saving change mid-session leaves labels an hour out
+/// until the next start instead of shifting them all at once.
+#[cfg(windows)]
+pub fn local_utc_offset_seconds() -> i64 {
+    let mut local = SystemTime::default();
+    // SAFETY: GetLocalTime fills one SYSTEMTIME through a live, correctly
+    // sized pointer and has no other precondition.
+    unsafe { GetLocalTime(&mut local) };
+
+    let utc = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0);
+    let local_seconds =
+        i64::from(local.hour) * 3_600 + i64::from(local.minute) * 60 + i64::from(local.second);
+    let mut offset = local_seconds - utc.rem_euclid(86_400);
+    if offset >= 43_200 {
+        offset -= 86_400;
+    } else if offset < -43_200 {
+        offset += 86_400;
+    }
+    offset
+}
+
+#[cfg(not(windows))]
+pub fn local_utc_offset_seconds() -> i64 {
+    0
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct VideoRect {
     pub x: i32,

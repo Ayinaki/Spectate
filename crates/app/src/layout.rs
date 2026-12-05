@@ -4,7 +4,8 @@
 pub const TOP_BAR_HEIGHT: f32 = 56.0;
 pub const SIDEBAR_WIDTH: f32 = 220.0;
 pub const SIDEBAR_COLLAPSED_WIDTH: f32 = 60.0;
-pub const CHAT_WIDTH: f32 = 300.0;
+/// The default chat column width. The viewer's saved width overrides it.
+pub const CHAT_WIDTH: f32 = spectate_store::DEFAULT_CHAT_WIDTH;
 pub const CHAT_COMPACT_WIDTH: f32 = 260.0;
 pub const CHANNEL_BAR_HEIGHT: f32 = 100.0;
 pub const CHANNEL_BAR_COMPACT_HEIGHT: f32 = 88.0;

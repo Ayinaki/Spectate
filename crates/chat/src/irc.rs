@@ -6,6 +6,9 @@ pub struct ChatMessage {
     pub author: Author,
     pub text: String,
     pub emotes: Vec<NativeEmote>,
+    /// Twitch's `tmi-sent-ts`, in Unix epoch milliseconds. Replay comments and
+    /// local echoes carry no server time, so they leave it empty.
+    pub sent_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +221,7 @@ fn message_from_tags(tags: &HashMap<String, String>, raw_text: &str) -> ChatMess
         },
         emotes: parse_emotes(tags.get("emotes").map(String::as_str).unwrap_or(""), &text),
         text,
+        sent_at: tags.get("tmi-sent-ts").and_then(|value| value.parse().ok()),
     }
 }
 
@@ -314,6 +318,7 @@ tmi-sent-ts=1760000000000 :theuser!theuser@theuser.tmi.twitch.tv PRIVMSG #monste
         assert_eq!(message.author.badges.len(), 2);
         assert_eq!(message.author.badges[0].name, "moderator");
         assert_eq!(message.text, "Kappa Hello Keepo");
+        assert_eq!(message.sent_at, Some(1_760_000_000_000));
         assert_eq!(message.emotes.len(), 3);
         assert_eq!(message.emotes[0].id, "25");
         assert_eq!(message.emotes[0].name, "Kappa");
@@ -331,6 +336,7 @@ tmi-sent-ts=1760000000000 :theuser!theuser@theuser.tmi.twitch.tv PRIVMSG #monste
 
         assert_eq!(message.author.name, "two things");
         assert_eq!(message.author.color, None);
+        assert_eq!(message.sent_at, Some(1));
         assert!(message.emotes.is_empty());
     }
 

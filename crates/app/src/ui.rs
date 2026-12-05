@@ -11,10 +11,11 @@ use gpui::{
     AnyElement, App, Application, Bounds, ClickEvent, ClipboardItem, Context, Corners, Div, Entity,
     FocusHandle, FontWeight, ImageSource, KeyDownEvent, ListAlignment, ListOffset, ListState,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Render,
-    RenderImage, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement, Subscription,
-    Svg, TitlebarOptions, UniformListScrollHandle, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowDecorations, WindowHandle, WindowKind, WindowOptions,
-    canvas, div, img, list, point, px, rgb, size, svg, uniform_list,
+    RenderImage, Rgba, ScrollHandle, ScrollStrategy, SharedString, Stateful,
+    StatefulInteractiveElement, Subscription, Svg, TitlebarOptions, UniformListScrollHandle,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations,
+    WindowHandle, WindowKind, WindowOptions, canvas, div, img, list, point, px, rgb, rgba, size,
+    svg, uniform_list,
 };
 use spectate_chat::{
     Bttv, ChatConnection, ChatCredentials, ChatEvent, ChatMessage, ChatReplay, Composer, Emote,
@@ -25,7 +26,9 @@ use spectate_player::{
     BackendStats, Event, Mpv, MpvOptions, Url, VideoBackend, compact_label, next_speed,
 };
 use spectate_proxy::{Proxy, ProxyConfig};
-use spectate_store::{MAX_VOLUME, Settings, VodHistoryEntry, WindowSize};
+use spectate_store::{
+    MAX_CHAT_WIDTH, MAX_VOLUME, MIN_CHAT_WIDTH, Settings, VodHistoryEntry, WindowSize,
+};
 use spectate_twitch::{
     AccessToken, ChannelHit, ChannelProfile, Client, Credentials, DevicePoll, FollowedChannel,
     MasterPlaylist, MediaPlaylist, MutedSegment, Resolved, Storyboard, StoryboardTile,
@@ -126,6 +129,13 @@ const CHANNEL_BAR_IDENTITY_MIN_WIDTH: f32 = 160.0;
 const VOLUME_MAX: f32 = MAX_VOLUME;
 const VOLUME_TRACK_WIDTH: f32 = 68.0;
 const CHAT_DENSITY_TRACK_WIDTH: f32 = 52.0;
+const CHAT_WIDTH_TRACK_WIDTH: f32 = 72.0;
+/// The settings sheet's left column and the widest the body text runs, so the
+/// rows do not stretch across a large window.
+const SETTINGS_NAV_WIDTH: f32 = 150.0;
+const SETTINGS_HEADER_HEIGHT: f32 = 52.0;
+const SETTINGS_CONTENT_MAX: f32 = 540.0;
+const SETTINGS_CONTROL_WIDTH: f32 = 150.0;
 /// Two 26px chip rows plus padding. Twitch lists at most a source plus eight
 /// transcodes, which fit two rows even at the narrowest window.
 const QUALITY_DRAWER_HEIGHT: f32 = 74.0;
@@ -157,6 +167,10 @@ const CONTROLS_ANIMATION: Duration = Duration::from_millis(240);
 const FILL_ANIMATION: Duration = Duration::from_millis(280);
 const QUALITY_ANIMATION: Duration = Duration::from_millis(180);
 const CHAT_ANIMATION: Duration = Duration::from_millis(200);
+/// The sheet arrives in 180ms and leaves in 140ms: a quick layer over the
+/// shell rather than a full panel transition.
+const SETTINGS_OPEN_ANIMATION: Duration = Duration::from_millis(180);
+const SETTINGS_CLOSE_ANIMATION: Duration = Duration::from_millis(140);
 /// The seek preview opens only after the pointer rests on the bar, so a pass
 /// across it on the way to the controls does not flash a popup.
 const SCRUB_PREVIEW_DELAY: Duration = Duration::from_millis(160);
@@ -407,32 +421,34 @@ enum Confirmation {
     ClearHistory,
 }
 
-/// The left column of the settings sheet.
+/// The left column of the settings sheet. Every entry here holds at least one
+/// control that changes something; read-only facts live in Diagnostics.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsSection {
     Account,
     Playback,
     Chat,
-    Appearance,
     Diagnostics,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 5] = [
-        Self::Account,
-        Self::Playback,
-        Self::Chat,
-        Self::Appearance,
-        Self::Diagnostics,
-    ];
+    const ALL: [Self; 4] = [Self::Account, Self::Playback, Self::Chat, Self::Diagnostics];
 
     fn label(self) -> &'static str {
         match self {
             Self::Account => "Account",
             Self::Playback => "Playback",
             Self::Chat => "Chat",
-            Self::Appearance => "Appearance",
             Self::Diagnostics => "Diagnostics",
+        }
+    }
+
+    fn blurb(self) -> &'static str {
+        match self {
+            Self::Account => "Your Twitch login and the settings file.",
+            Self::Playback => "Rendition, decoding, and the local proxy.",
+            Self::Chat => "Text size, column width, and send times.",
+            Self::Diagnostics => "Build, updates, and log files.",
         }
     }
 
@@ -441,9 +457,40 @@ impl SettingsSection {
             Self::Account => "settings-nav-account",
             Self::Playback => "settings-nav-playback",
             Self::Chat => "settings-nav-chat",
-            Self::Appearance => "settings-nav-appearance",
             Self::Diagnostics => "settings-nav-diagnostics",
         }
+    }
+
+    /// Position in the nav column, which is also where the sheet's keyboard
+    /// focus order starts for this section.
+    fn nav_index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|section| *section == self)
+            .unwrap_or(0)
+    }
+}
+
+/// The body controls each section offers to the keyboard, by slot in
+/// `SpectateApp::settings_body_focus`. A hidden control (Log in again without
+/// a signed-in-but-limited token) is simply absent from the list.
+const ACCOUNT_CONTROLS: [usize; 3] = [0, 2, 3];
+const ACCOUNT_CONTROLS_FOLLOW: [usize; 4] = [0, 1, 2, 3];
+const PLAYBACK_CONTROLS: [usize; 2] = [0, 1];
+const CHAT_CONTROLS: [usize; 3] = [0, 1, 2];
+const DIAGNOSTICS_CONTROLS: [usize; 2] = [0, 1];
+
+fn settings_control_slots(
+    section: SettingsSection,
+    signed_in: bool,
+    can_follow: bool,
+) -> &'static [usize] {
+    match section {
+        SettingsSection::Account if signed_in && !can_follow => &ACCOUNT_CONTROLS_FOLLOW,
+        SettingsSection::Account => &ACCOUNT_CONTROLS,
+        SettingsSection::Playback => &PLAYBACK_CONTROLS,
+        SettingsSection::Chat => &CHAT_CONTROLS,
+        SettingsSection::Diagnostics => &DIAGNOSTICS_CONTROLS,
     }
 }
 
@@ -553,6 +600,21 @@ struct SpectateApp {
     /// The in-app settings sheet, opened from the sidebar's account button.
     settings_open: bool,
     settings_section: SettingsSection,
+    /// 0 is fully closed and 1 is open. The card's opacity, scale, rise, and
+    /// the backdrop all read this one eased value.
+    settings_amount: f32,
+    settings_anim: Option<(Instant, f32)>,
+    /// Position in the sheet's keyboard order: the nav entries, the close
+    /// button, then the chosen section's controls.
+    settings_focus: usize,
+    settings_nav_focus: Vec<FocusHandle>,
+    settings_body_focus: Vec<FocusHandle>,
+    settings_close_focus: FocusHandle,
+    /// Local time minus UTC, sampled once for chat send times.
+    local_utc_offset: i64,
+    /// The settings body's scroll position, so the sheet can draw its own
+    /// scrollbar and keep it between section switches.
+    settings_scroll: ScrollHandle,
     chat: Option<ChatConnection>,
     chat_channel: Option<String>,
     chat_status: SharedString,
@@ -1417,6 +1479,17 @@ impl SpectateApp {
             stats_open: false,
             settings_open: false,
             settings_section: SettingsSection::Account,
+            settings_amount: 0.0,
+            settings_anim: None,
+            settings_focus: 0,
+            settings_nav_focus: SettingsSection::ALL
+                .iter()
+                .map(|_| cx.focus_handle())
+                .collect(),
+            settings_body_focus: (0..4).map(|_| cx.focus_handle()).collect(),
+            settings_close_focus: cx.focus_handle(),
+            local_utc_offset: win32::local_utc_offset_seconds(),
+            settings_scroll: ScrollHandle::new(),
             chat: None,
             chat_channel: None,
             chat_status: SharedString::from("Chat offline"),
@@ -1834,8 +1907,14 @@ impl SpectateApp {
     }
 
     fn chat_width_for(&self, width: f32) -> f32 {
-        self.shell_layout(width, f32::from(self.window_bounds.size.height))
-            .chat_width
+        if self.settings.chat_width.is_finite() {
+            self.settings
+                .chat_width
+                .clamp(MIN_CHAT_WIDTH, MAX_CHAT_WIDTH)
+        } else {
+            self.shell_layout(width, f32::from(self.window_bounds.size.height))
+                .chat_width
+        }
     }
 
     /// Live always has chat; a VOD only when replay is on, and never while the
@@ -2646,15 +2725,26 @@ impl SpectateApp {
         self.stats_open = false;
         self.settings_section = section;
         self.settings_open = true;
+        // Reopening during the close animation carries on from where the card
+        // is instead of snapping back to the start.
+        self.settings_anim = Some((Instant::now(), self.settings_amount));
+        self.settings_focus = section.nav_index();
         self.show_video(false);
-        self.screen_focus.focus(window);
+        self.focus_settings_target(window);
         cx.notify();
     }
 
+    /// Dismiss the sheet. The card animates out, and the video comes back when
+    /// that animation settles, so a close during the open animation still
+    /// restores it. A second close while it is already animating out does
+    /// nothing, so a double Esc cannot fire twice.
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings_open {
+            return;
+        }
         self.settings_open = false;
+        self.settings_anim = Some((Instant::now(), self.settings_amount));
         self.focus_handle.focus(window);
-        self.restore_video();
         cx.notify();
     }
 
@@ -3449,8 +3539,10 @@ impl SpectateApp {
         // The sheet traps the keyboard while it is up: nothing behind it takes
         // a transport or panel key, and Esc is the way out.
         if self.settings_open {
-            if event.keystroke.key == "escape" {
-                self.close_settings(window, cx);
+            match event.keystroke.key.as_str() {
+                "escape" => self.close_settings(window, cx),
+                "tab" => self.advance_settings_focus(event.keystroke.modifiers.shift, window, cx),
+                _ => {}
             }
             cx.stop_propagation();
             return;
@@ -7068,6 +7160,7 @@ impl SpectateApp {
                 },
                 text,
                 emotes: Vec::new(),
+                sent_at: unix_now().map(|seconds| seconds * 1_000),
             };
             self.chat_pending.push_back(message.id.clone());
             self.push_chat_message(message, cx);
@@ -7672,6 +7765,23 @@ impl SpectateApp {
                         .child(label),
                 );
             }
+        }
+
+        // The send time is the server's, not the arrival time: a slow paint
+        // or a reconnect cannot relabel a message.
+        if self.settings.chat_timestamps
+            && let Some(sent_at) = message.sent_at
+        {
+            row = row.child(
+                div()
+                    .flex_none()
+                    .text_size(px((density.font_size() - 1.5).max(8.0)))
+                    .text_color(rgb(DIM))
+                    .child(SharedString::from(chat_clock(
+                        sent_at,
+                        self.local_utc_offset,
+                    ))),
+            );
         }
 
         let color = message
@@ -8486,14 +8596,20 @@ impl SpectateApp {
 
     /// The rendition chips, shared by the channel bar drawer and the Playback
     /// section of the settings sheet. A pick pins the rendition and is saved.
-    fn quality_chip_list(&mut self, id_prefix: &'static str, cx: &mut Context<Self>) -> Div {
+    fn quality_chip_list(
+        &mut self,
+        id_prefix: &'static str,
+        show_label: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut chips = div()
             .w_full()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0))
-            .child(
+            .gap(px(6.0));
+        if show_label {
+            chips = chips.child(
                 div()
                     .flex_none()
                     .text_size(px(9.0))
@@ -8501,6 +8617,7 @@ impl SpectateApp {
                     .text_color(rgb(DIM))
                     .child("QUALITY"),
             );
+        }
         let mut ordered = self
             .session
             .as_ref()
@@ -8823,6 +8940,19 @@ impl SpectateApp {
         self.chat_density = density;
         self.settings.chat_density = density.scale();
         self.persist_settings("chat density");
+        cx.notify();
+    }
+
+    fn set_chat_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        if !width.is_finite() {
+            return;
+        }
+        let width = width.clamp(MIN_CHAT_WIDTH, MAX_CHAT_WIDTH);
+        if (self.settings.chat_width - width).abs() < 0.5 {
+            return;
+        }
+        self.settings.chat_width = width;
+        self.persist_settings("chat width");
         cx.notify();
     }
 
@@ -9351,53 +9481,62 @@ impl SpectateApp {
             .child(hover_block)
     }
 
-    /// The in-app settings sheet: sections down the left, the chosen one on the
-    /// right. It covers the shell like the login panel, which is why the video
-    /// window hides while it is up.
+    /// The in-app settings sheet: sections down the left, the chosen one on
+    /// the right. The card fades, scales, and rises into place over a backdrop
+    /// that dims the shell. The video window is separate and sits above the
+    /// shell, so it stays hidden until the close animation settles.
     fn settings_modal(&mut self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let bounds = window.bounds();
-        let (sheet_width, sheet_height) =
-            settings_sheet_size(f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let client_width = f32::from(bounds.size.width);
+        let client_height = f32::from(bounds.size.height);
+        let amount = self.settings_amount.clamp(0.0, 1.0);
+        let card = settings_card_bounds(client_width, client_height, amount);
+        let close_focus = self.settings_close_focus.clone();
 
         let mut nav = div()
-            .w(px(150.0))
+            .w(px(SETTINGS_NAV_WIDTH))
             .flex_none()
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .py(px(6.0))
-            .pr(px(10.0))
+            .p(px(8.0))
             .border_r_1()
             .border_color(rgb(BORDER));
         for section in SettingsSection::ALL {
             let active = self.settings_section == section;
-            nav = nav.child(
-                div()
-                    .id(section.id())
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.settings_section = section;
-                        cx.notify();
-                    }))
-                    .h(px(30.0))
-                    .px(px(10.0))
-                    .rounded(px(4.0))
-                    .flex()
-                    .items_center()
-                    .text_size(px(11.5))
-                    .bg(rgb(if active { SELECTED } else { PANEL }))
-                    .text_color(rgb(if active { TEXT } else { MUTED }))
-                    .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-                    .child(section.label()),
-            );
+            let handle = self.settings_nav_focus[section.nav_index()].clone();
+            let entry = div()
+                .id(section.id())
+                .cursor_pointer()
+                .h(px(32.0))
+                .px(px(10.0))
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .border_1()
+                .border_color(rgba(0x00000000))
+                .text_size(px(11.5))
+                .text_color(rgb(if active { TEXT } else { MUTED }))
+                .bg(rgb(if active { SELECTED } else { PANEL }))
+                .hover(|style| {
+                    style
+                        .bg(rgb(if active { SELECTED } else { HOVER }))
+                        .text_color(rgb(TEXT))
+                })
+                .active(|style| style.bg(rgb(if active { SELECTED } else { RAISED })))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.settings_section = section;
+                    this.settings_focus = section.nav_index();
+                    cx.notify();
+                }))
+                .child(section.label());
+            nav = nav.child(settings_focusable(entry, &handle));
         }
-
-        let body = self.settings_body(cx);
 
         let header = div()
             .flex_none()
-            .h(px(46.0))
-            .px(px(16.0))
+            .h(px(SETTINGS_HEADER_HEIGHT))
+            .px(px(18.0))
             .flex()
             .items_center()
             .justify_between()
@@ -9405,7 +9544,7 @@ impl SpectateApp {
             .border_color(rgb(BORDER))
             .child(
                 div()
-                    .text_size(px(14.0))
+                    .text_size(px(15.0))
                     .font_weight(FontWeight::BOLD)
                     .child("Settings"),
             )
@@ -9413,32 +9552,38 @@ impl SpectateApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .text_color(rgb(DIM))
-                            .child("Esc or a click outside closes"),
-                    )
-                    .child(
+                    .gap(px(8.0))
+                    .child(div().text_size(px(9.5)).text_color(rgb(DIM)).child("Esc"))
+                    .child(settings_focusable(
                         div()
                             .id("settings-close")
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.close_settings(window, cx)
-                            }))
-                            .w(px(24.0))
-                            .h(px(24.0))
+                            .w(px(26.0))
+                            .h(px(26.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(4.0))
-                            .text_size(px(13.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(rgba(0x00000000))
                             .text_color(rgb(MUTED))
                             .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                            .active(|style| style.bg(rgb(HOVER)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.close_settings(window, cx)
+                            }))
                             .child(icon_svg(icons::CLOSE, MUTED, 12.0)),
-                    ),
+                        &close_focus,
+                    )),
             );
+
+        let body = self.settings_body(cx);
+        let scroll = self.settings_scroll.clone();
+        let (thumb_top, thumb_height) = settings_scroll_thumb(
+            f32::from(scroll.bounds().size.height),
+            f32::from(scroll.max_offset().height),
+            f32::from(scroll.offset().y),
+        );
 
         div()
             .id("settings-backdrop")
@@ -9447,15 +9592,17 @@ impl SpectateApp {
             .top(px(0.0))
             .left(px(0.0))
             .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgb(BG))
+            .bg(settings_backdrop(amount))
             // GPUI runs this listener for clicks on the card as well, so the
-            // press position against the card's bounds decides the close. An
-            // empty listener on the card would not stop the bubble. The press
-            // is the anchor: a slider dragged past the card releases outside.
+            // press position against the card's bounds decides the close. The
+            // card is painted at those same animated bounds, so a click on it
+            // never dismisses and a click outside never falls through. The
+            // press is the anchor: a slider dragged past the card releases
+            // outside. A press during the close animation does nothing.
             .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                if !this.settings_open {
+                    return;
+                }
                 let ClickEvent::Mouse(mouse) = event else {
                     return;
                 };
@@ -9464,6 +9611,7 @@ impl SpectateApp {
                     mouse.down.position,
                     f32::from(bounds.size.width),
                     f32::from(bounds.size.height),
+                    this.settings_amount,
                 ) {
                     return;
                 }
@@ -9472,8 +9620,11 @@ impl SpectateApp {
             .child(
                 div()
                     .id("settings-sheet")
-                    .w(px(sheet_width))
-                    .h(px(sheet_height))
+                    .absolute()
+                    .left(px(f32::from(card.origin.x)))
+                    .top(px(f32::from(card.origin.y)))
+                    .w(px(f32::from(card.size.width)))
+                    .h(px(f32::from(card.size.height)))
                     .flex()
                     .flex_col()
                     .overflow_hidden()
@@ -9481,34 +9632,61 @@ impl SpectateApp {
                     .bg(rgb(PANEL))
                     .border_1()
                     .border_color(rgb(BORDER))
+                    .opacity(settings_card_opacity(amount))
                     .child(header)
                     .child(
                         div().flex_1().min_h(px(0.0)).flex().child(nav).child(
-                            div()
-                                .id("settings-body")
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .overflow_y_scroll()
-                                .p(px(16.0))
-                                .child(body),
+                            div().relative().flex_1().min_w(px(0.0)).child(
+                                div()
+                                    .id("settings-body")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&scroll)
+                                    .p(px(20.0))
+                                    .pr(px(12.0))
+                                    .child(body),
+                            ),
                         ),
-                    ),
+                    )
+                    .when(thumb_height > 0.0, |card| {
+                        card.child(
+                            div()
+                                .absolute()
+                                .right(px(4.0))
+                                .top(px(SETTINGS_HEADER_HEIGHT + thumb_top))
+                                .w(px(3.0))
+                                .h(px(thumb_height))
+                                .rounded(px(1.5))
+                                .bg(rgb(TRACK)),
+                        )
+                    }),
             )
     }
 
     fn settings_body(&mut self, cx: &mut Context<Self>) -> Div {
-        match self.settings_section {
+        let section = self.settings_section;
+        let content = match section {
             SettingsSection::Account => self.settings_account(cx),
             SettingsSection::Playback => self.settings_playback(cx),
             SettingsSection::Chat => self.settings_chat(cx),
-            SettingsSection::Appearance => self.settings_appearance(),
             SettingsSection::Diagnostics => self.settings_diagnostics(cx),
-        }
+        };
+        div()
+            .w_full()
+            .max_w(px(SETTINGS_CONTENT_MAX))
+            .flex()
+            .flex_col()
+            .child(settings_section_header(section))
+            .child(content)
     }
 
     fn settings_account(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut body = div().flex().flex_col().gap(px(10.0));
-        body = body.child(settings_heading("TWITCH ACCOUNT"));
+        let primary_focus = self.settings_body_focus[0].clone();
+        let relogin_focus = self.settings_body_focus[1].clone();
+        let export_focus = self.settings_body_focus[2].clone();
+        let import_focus = self.settings_body_focus[3].clone();
+
+        let mut rows: Vec<AnyElement> = Vec::new();
         if let Some(auth) = self.auth.clone() {
             let image = self.images.get(&avatar_key(&auth.avatar_url)).cloned();
             let caption = if auth.can_follow {
@@ -9516,12 +9694,15 @@ impl SpectateApp {
             } else {
                 "Signed in without follow access"
             };
-            body = body.child(
+            rows.push(
                 div()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(10.0))
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(round_avatar(image, initial(&auth.display_name), 40.0))
+                    .child(round_avatar(image, initial(&auth.display_name), 36.0))
                     .child(
                         div()
                             .flex_1()
@@ -9531,7 +9712,7 @@ impl SpectateApp {
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(12.5))
                                     .font_weight(FontWeight::BOLD)
                                     .truncate()
                                     .child(SharedString::from(auth.display_name.clone())),
@@ -9542,18 +9723,25 @@ impl SpectateApp {
                                     .text_color(rgb(DIM))
                                     .child(caption),
                             ),
-                    ),
+                    )
+                    .into_any_element(),
             );
-            let mut actions = div().flex().items_center().gap(px(8.0)).child(
-                bar_button("Log out", false)
-                    .id("settings-logout")
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.logout(cx);
-                        this.close_settings(window, cx);
-                    })),
-            );
+
+            let mut actions = div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(settings_focusable(
+                    bar_button("Log out", false)
+                        .id("settings-logout")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.logout(cx);
+                            this.close_settings(window, cx);
+                        })),
+                    &primary_focus,
+                ));
             if !auth.can_follow {
-                actions = actions.child(
+                actions = actions.child(settings_focusable(
                     bar_button("Log in again", false)
                         .id("settings-relogin")
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -9561,233 +9749,270 @@ impl SpectateApp {
                             this.close_settings(window, cx);
                             this.open_login(window, cx);
                         })),
-                );
+                    &relogin_focus,
+                ));
             }
-            body = body.child(actions);
+            rows.push(
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .pb(px(10.0))
+                    .child(actions)
+                    .into_any_element(),
+            );
         } else {
-            body = body
-                .child(settings_note(
-                    "Signed out. Playback stays anonymous; followed channels and chat sending need a Twitch login.",
-                ))
-                .child(
-                    bar_button("Log in with Twitch", false)
-                        .id("settings-login")
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.close_settings(window, cx);
-                            this.open_login(window, cx);
-                        })),
-                );
+            rows.push(
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(10.0))
+                    .child(settings_note(
+                        "Playback stays anonymous. Followed channels and chat sending need a Twitch login.",
+                    ))
+                    .child(settings_focusable(
+                        bar_button("Log in with Twitch", false)
+                            .id("settings-login")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.close_settings(window, cx);
+                                this.open_login(window, cx);
+                            })),
+                        &primary_focus,
+                    ))
+                    .into_any_element(),
+            );
         }
-        body.child(settings_heading("SETTINGS FILE")).child(setting_row(
-            "Move settings to another PC",
-            Some(
-                "Export writes a settings.json to copy across. Import reads one through the same validation as launch, and copies the current file to settings.json.bak first.",
-            ),
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    bar_button("Export settings", false)
-                        .id("settings-export")
-                        .on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.export_settings(cx)),
-                        ),
-                )
-                .child(
-                    bar_button("Import settings", false)
-                        .id("settings-import")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.begin_import(cx))),
+
+        let export_row = div()
+            .w_full()
+            .px(px(8.0))
+            .py(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(9.0))
+            .child(setting_label(
+                "Move settings to another PC",
+                Some(
+                    "Export writes a settings.json to copy across. Import reads one through the same validation as launch, and copies the current file to settings.json.bak first.",
                 ),
-        ))
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(settings_focusable(
+                        bar_button("Export settings", false)
+                            .id("settings-export")
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.export_settings(cx)
+                                }),
+                            ),
+                        &export_focus,
+                    ))
+                    .child(settings_focusable(
+                        bar_button("Import settings", false)
+                            .id("settings-import")
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.begin_import(cx)),
+                            ),
+                        &import_focus,
+                    )),
+            )
+            .into_any_element();
+
+        div()
+            .flex()
+            .flex_col()
+            .child(settings_group("TWITCH", rows))
+            .child(settings_group("SETTINGS FILE", vec![export_row]))
     }
 
     fn settings_playback(&mut self, cx: &mut Context<Self>) -> Div {
-        let (current, saved) = match self.session.as_ref() {
-            Some(session) => (
-                session
-                    .master
-                    .variants
-                    .iter()
-                    .find(|variant| variant.id == session.selected)
-                    .map(variant_label),
-                self.quality_for(&session.channel),
-            ),
-            None => (None, None),
-        };
-        let saved = saved.or_else(|| self.settings.quality.clone());
-        let dvr_label = if self.current_vod.is_some() {
-            "Not on a VOD".to_string()
-        } else if self.proxy.is_some() {
-            if self.proxy_seekable {
-                format!("{:.0} s", self.proxy_window_seconds)
-            } else {
-                "starting".to_string()
-            }
-        } else if self.settings.hls_proxy {
-            "waiting".to_string()
-        } else {
-            "off".to_string()
-        };
         let hardware = self.settings.hardware_decode;
         let hls_proxy = self.settings.hls_proxy;
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(settings_heading("QUALITY"))
-            .child(setting_row(
-                "Now playing",
-                None,
-                settings_value(current.unwrap_or_else(|| "Nothing playing".to_string())),
-            ))
-            .child(setting_row(
-                "Saved for this channel",
-                Some(
-                    "A pick is saved per channel and pins it; automatic quality steps never change it. Audio is the audio-only choice.",
-                ),
-                settings_value(saved.unwrap_or_else(|| "Auto (best available)".to_string())),
-            ));
-        if self.session.is_some() {
-            body = body.child(self.quality_chip_list("settings-quality", cx));
+        let hardware_focus = self.settings_body_focus[0].clone();
+        let proxy_focus = self.settings_body_focus[1].clone();
+
+        let quality: AnyElement = if self.session.is_some() {
+            let mut block = div()
+                .w_full()
+                .px(px(8.0))
+                .py(px(10.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(self.quality_chip_list("settings-quality", false, cx));
             if !self
                 .session
                 .as_ref()
                 .is_some_and(|session| session.web_session)
             {
-                body = body.child(settings_note("2K (1440p) needs the Session token login."));
+                block = block.child(settings_note("2K (1440p) needs the Session token login."));
             }
+            block.into_any_element()
         } else {
-            body = body.child(settings_note(
-                "Start a stream to pick a rendition here. The channel bar's quality button is the quick way in.",
-            ));
-        }
-        body.child(settings_heading("DECODE AND DELIVERY"))
-            .child(
-                setting_row(
-                    "Hardware decode",
-                    Some("Ask mpv for hardware decoding. Off forces software decode."),
-                    settings_switch(hardware),
-                )
-                .id("settings-hardware-decode")
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.settings.hardware_decode = !this.settings.hardware_decode;
-                    this.persist_settings("hardware decode");
-                    if let Some(mpv) = this.mpv.as_mut()
-                        && let Err(err) = mpv.set_hardware_decode(this.settings.hardware_decode)
-                    {
-                        tracing::warn!(error = %err, "could not change hardware decoding");
-                    }
-                    cx.notify();
-                })),
-            )
-            .child(
-                setting_row(
-                    "HLS proxy",
-                    Some(
-                        "Runs live playback through the local proxy for the DVR window and clean ad splices. Changing this restarts live playback.",
-                    ),
-                    settings_switch(hls_proxy),
-                )
-                .id("settings-hls-proxy")
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.settings.hls_proxy = !this.settings.hls_proxy;
-                    this.persist_settings("local proxy");
-                    if this.session.is_some() && this.current_vod.is_none() {
-                        this.go_live(cx);
-                    }
-                    cx.notify();
-                })),
-            )
-            .child(settings_heading("REWIND"))
-            .child(setting_row(
-                "DVR window",
-                Some("Live rewind works inside this window, up to 60 s behind the edge."),
-                settings_value(dvr_label),
+            div()
+                .w_full()
+                .px(px(8.0))
+                .py(px(10.0))
+                .child(settings_note(
+                    "Start a stream to pick a rendition here. The channel bar's quality control is the quick way in.",
+                ))
+                .into_any_element()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .child(settings_group("QUALITY", vec![quality]))
+            .child(settings_group(
+                "DECODE AND DELIVERY",
+                vec![
+                    settings_focusable(
+                        setting_row(
+                            "Hardware decode",
+                            Some("Ask mpv for hardware decoding. Off forces software decode."),
+                            settings_control(settings_switch(hardware)),
+                        )
+                        .id("settings-hardware-decode")
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(RAISED)))
+                        .active(|style| style.bg(rgb(HOVER)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.settings.hardware_decode = !this.settings.hardware_decode;
+                            this.persist_settings("hardware decode");
+                            if let Some(mpv) = this.mpv.as_mut()
+                                && let Err(err) =
+                                    mpv.set_hardware_decode(this.settings.hardware_decode)
+                            {
+                                tracing::warn!(error = %err, "could not change hardware decoding");
+                            }
+                            cx.notify();
+                        })),
+                        &hardware_focus,
+                    )
+                    .into_any_element(),
+                    settings_focusable(
+                        setting_row(
+                            "HLS proxy",
+                            Some(
+                                "Runs live playback through the local proxy for the DVR window and clean ad splices. Changing this restarts live playback.",
+                            ),
+                            settings_control(settings_switch(hls_proxy)),
+                        )
+                        .id("settings-hls-proxy")
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(RAISED)))
+                        .active(|style| style.bg(rgb(HOVER)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.settings.hls_proxy = !this.settings.hls_proxy;
+                            this.persist_settings("local proxy");
+                            if this.session.is_some() && this.current_vod.is_none() {
+                                this.go_live(cx);
+                            }
+                            cx.notify();
+                        })),
+                        &proxy_focus,
+                    )
+                    .into_any_element(),
+                ],
             ))
     }
 
     fn settings_chat(&mut self, cx: &mut Context<Self>) -> Div {
-        let scale = self.settings.chat_density;
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(settings_heading("TEXT"))
-            .child(setting_row(
-                "Chat text size",
-                Some("Sets the message size in the chat panel and its emote hover card."),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(chat_density_slider(self.chat_density, cx))
-                    .child(
-                        div()
-                            .w(px(34.0))
-                            .text_size(px(10.0))
-                            .text_color(rgb(MUTED))
-                            .child(SharedString::from(format!("{scale:.0} px"))),
-                    ),
-            ))
-            .child(settings_heading("LAYOUT"))
-            .child(setting_row(
-                "Panel width",
-                Some("The chat column follows the window: 300 px when there is room, hidden below 900 px."),
-                settings_value("Automatic".to_string()),
-            ))
-            .child(setting_row(
-                "Timestamps",
-                Some("Messages carry no timestamps in this build."),
-                settings_value("Off".to_string()),
-            ))
-            .child(settings_heading("EMOTES"))
-            .child(setting_row(
-                "Sets",
-                Some("The channel's 7TV set and the global set load on join, and a mid-stream set change is picked up live."),
-                settings_value("Twitch + 7TV".to_string()),
-            ))
-            .child(settings_note(
-                "Chat replay stays a player-bar toggle, because it only applies while an archive plays.",
-            ))
-    }
+        let density = ChatDensity::new(self.settings.chat_density);
+        let width = self.settings.chat_width;
+        let timestamps = self.settings.chat_timestamps;
+        let text_focus = self.settings_body_focus[0].clone();
+        let width_focus = self.settings_body_focus[1].clone();
+        let timestamps_focus = self.settings_body_focus[2].clone();
 
-    fn settings_appearance(&self) -> Div {
-        let scale = self.settings.chat_density;
         div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .child(settings_heading("THEME"))
-            .child(setting_row(
-                "Theme",
-                Some("One dark theme. There is no light mode or accent picker in this build."),
-                settings_value("Dark".to_string()),
+            .child(settings_group(
+                "TEXT",
+                vec![
+                    setting_row(
+                        "Chat text size",
+                        Some("Sets message and emote size in the chat column."),
+                        settings_control(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(settings_slider_frame(
+                                    "settings-chat-text-slider",
+                                    settings_slider(
+                                        SettingsSlider::ChatText,
+                                        density.fraction(),
+                                        CHAT_DENSITY_TRACK_WIDTH,
+                                        cx,
+                                    ),
+                                    &text_focus,
+                                ))
+                                .child(settings_readout(format!("{:.0} px", density.scale()))),
+                        ),
+                    )
+                    .into_any_element(),
+                ],
             ))
-            .child(setting_row(
-                "Signal colours",
-                Some("Warm red marks live state and ad breaks; purple is the brand mark and favourite stars."),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(settings_swatch(SIGNAL))
-                    .child(settings_swatch(BRAND))
-                    .child(settings_swatch(MUTED))
-                    .child(settings_swatch(TEXT)),
+            .child(settings_group(
+                "LAYOUT",
+                vec![
+                    setting_row(
+                        "Panel width",
+                        Some("The chat column's width while the window has room for it."),
+                        settings_control(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(settings_slider_frame(
+                                    "settings-chat-width-slider",
+                                    settings_slider(
+                                        SettingsSlider::ChatWidth,
+                                        chat_width_fraction(width),
+                                        CHAT_WIDTH_TRACK_WIDTH,
+                                        cx,
+                                    ),
+                                    &width_focus,
+                                ))
+                                .child(settings_readout(format!("{width:.0} px"))),
+                        ),
+                    )
+                    .into_any_element(),
+                ],
             ))
-            .child(settings_heading("TYPE"))
-            .child(setting_row(
-                "Shell font",
-                Some("The shell uses the system UI font at fixed sizes."),
-                settings_value("System".to_string()),
-            ))
-            .child(setting_row(
-                "Chat text size",
-                Some("Chat is the only adjustable type; its slider lives in Chat."),
-                settings_value(format!("{scale:.0} px")),
+            .child(settings_group(
+                "MESSAGES",
+                vec![
+                    settings_focusable(
+                        setting_row(
+                            "Timestamps",
+                            Some("Shows the send time in front of each live message."),
+                            settings_control(settings_switch(timestamps)),
+                        )
+                        .id("settings-timestamps")
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(RAISED)))
+                        .active(|style| style.bg(rgb(HOVER)))
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.settings.chat_timestamps = !this.settings.chat_timestamps;
+                                this.persist_settings("chat timestamps");
+                                cx.notify();
+                            },
+                        )),
+                        &timestamps_focus,
+                    )
+                    .into_any_element(),
+                ],
             ))
     }
 
@@ -9799,50 +10024,67 @@ impl SpectateApp {
         } else {
             self.update_notice.clone()
         };
-        div()
+        let notice_color = if self.update_notice_error {
+            ERROR
+        } else {
+            MUTED
+        };
+        let checking = self.update_checking;
+        let update_focus = self.settings_body_focus[0].clone();
+        let folder_focus = self.settings_body_focus[1].clone();
+
+        let update_row = div()
+            .w_full()
+            .px(px(8.0))
+            .py(px(10.0))
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .child(settings_heading("BUILD"))
-            .child(setting_row(
-                "Version",
-                None,
-                settings_value(format!("v{}", env!("CARGO_PKG_VERSION"))),
-            ))
-            .child(setting_row(
-                "Update",
-                Some("Asks GitHub for the newest release. Release builds also check once on launch."),
+            .gap(px(9.0))
+            .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(rgb(if self.update_notice_error { ERROR } else { MUTED }))
-                            .child(notice),
-                    )
-                    .child(
-                        bar_button(if self.update_checking {
-                            "Checking..."
-                        } else {
-                            "Check for updates"
-                        }, false)
+                    .gap(px(12.0))
+                    .child(setting_label(
+                        "Update",
+                        Some("Asks GitHub for the newest release. Release builds also check once on launch."),
+                    ))
+                    .child(settings_focusable(
+                        bar_button(
+                            if checking {
+                                "Checking..."
+                            } else {
+                                "Check for updates"
+                            },
+                            false,
+                        )
                         .id("settings-check-updates")
-                        .on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.check_for_updates(cx)),
-                        ),
-                    ),
-            ))
-            .child(settings_heading("FILES"))
-            .child(setting_row(
-                "Log file",
-                Some("Warnings and playback events for support."),
-                settings_value(log_path.display().to_string()),
-            ))
-            .child(setting_row(
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.check_for_updates(cx)
+                        })),
+                        &update_focus,
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(rgb(notice_color))
+                    .child(notice),
+            )
+            .into_any_element();
+
+        let folder_row = div()
+            .w_full()
+            .px(px(8.0))
+            .py(px(10.0))
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .child(setting_label(
                 "Open the folder",
                 Some("Holds the log, the settings file, and the sealed login."),
+            ))
+            .child(settings_focusable(
                 bar_button("Open log folder", false)
                     .id("settings-open-log")
                     .on_click(cx.listener(|_, _: &ClickEvent, _, _| {
@@ -9851,20 +10093,75 @@ impl SpectateApp {
                             tracing::warn!(path = %dir.display(), "could not open the config folder");
                         }
                     })),
+                &folder_focus,
             ))
-            .child(setting_row(
-                "Rotation",
-                Some("The log rotates at 4 MiB; the previous run is kept beside it."),
-                settings_value("spectate.log.1".to_string()),
+            .into_any_element();
+
+        div()
+            .flex()
+            .flex_col()
+            .child(settings_group(
+                "BUILD",
+                vec![
+                    setting_info_row("Version", format!("v{}", env!("CARGO_PKG_VERSION")))
+                        .into_any_element(),
+                    update_row,
+                ],
             ))
-            .child(setting_row(
-                "Settings file",
-                Some("Export and Import in Account move this file between PCs."),
-                settings_value(settings_path.display().to_string()),
+            .child(settings_group(
+                "FILES",
+                vec![
+                    setting_info_row("Log file", log_path.display().to_string()).into_any_element(),
+                    folder_row,
+                    setting_info_row(
+                        "Log rotation",
+                        "4 MiB, with the previous run kept as spectate.log.1".to_string(),
+                    )
+                    .into_any_element(),
+                    setting_info_row("Settings file", settings_path.display().to_string())
+                        .into_any_element(),
+                ],
             ))
-            .child(settings_note(
-                "Playback telemetry (resolution, codec, bitrate, buffer, drops) stays in the chat panel's Stats toggle.",
-            ))
+    }
+
+    /// The sheet's tab stops, in order: the section list, the close button,
+    /// then the chosen section's controls. Tab and Shift+Tab walk this list.
+    fn settings_focus_targets(&self) -> Vec<FocusHandle> {
+        let mut targets: Vec<FocusHandle> = self.settings_nav_focus.to_vec();
+        targets.push(self.settings_close_focus.clone());
+        let signed_in = self.auth.is_some();
+        let can_follow = self.auth.as_ref().is_some_and(|auth| auth.can_follow);
+        for slot in settings_control_slots(self.settings_section, signed_in, can_follow) {
+            if let Some(handle) = self.settings_body_focus.get(*slot) {
+                targets.push(handle.clone());
+            }
+        }
+        targets
+    }
+
+    fn focus_settings_target(&self, window: &mut Window) {
+        let targets = self.settings_focus_targets();
+        if targets.is_empty() {
+            return;
+        }
+        if let Some(handle) = targets.get(self.settings_focus.min(targets.len() - 1)) {
+            handle.focus(window);
+        }
+    }
+
+    fn advance_settings_focus(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let targets = self.settings_focus_targets();
+        if targets.is_empty() {
+            return;
+        }
+        let current = self.settings_focus.min(targets.len() - 1);
+        self.settings_focus = if back {
+            (current + targets.len() - 1) % targets.len()
+        } else {
+            (current + 1) % targets.len()
+        };
+        targets[self.settings_focus].focus(window);
+        cx.notify();
     }
 }
 
@@ -9907,6 +10204,29 @@ impl Render for SpectateApp {
             if done {
                 self.controls_amount = to;
                 self.controls_anim = None;
+            } else {
+                animating = true;
+            }
+        }
+        // The sheet's presence: the card, its backdrop, and the native video
+        // restore all follow this one value on the painted frame clock.
+        if let Some((started, from)) = self.settings_anim {
+            let to = if self.settings_open { 1.0 } else { 0.0 };
+            let duration = if self.settings_open {
+                SETTINGS_OPEN_ANIMATION
+            } else {
+                SETTINGS_CLOSE_ANIMATION
+            };
+            let (value, done) = slide_amount(started, from, to, duration);
+            self.settings_amount = value;
+            if done {
+                self.settings_amount = to;
+                self.settings_anim = None;
+                // The video hides while the sheet is up. Restoring on the
+                // settled close covers a close during the open animation.
+                if to == 0.0 {
+                    self.restore_video();
+                }
             } else {
                 animating = true;
             }
@@ -11129,7 +11449,7 @@ impl Render for SpectateApp {
                 .px(px(18.0))
                 .py(px(8.0))
                 .overflow_hidden()
-                .child(self.quality_chip_list("quality", cx));
+                .child(self.quality_chip_list("quality", true, cx));
             let mut drawer = div()
                 .w_full()
                 .h(px(drawer_height))
@@ -12389,7 +12709,11 @@ impl Render for SpectateApp {
                 .child(card)
         });
 
-        let settings_modal = self.settings_open.then(|| self.settings_modal(window, cx));
+        // The sheet stays in the tree while it animates out, so the closing
+        // frame is drawn instead of the sheet snapping away.
+        let settings_modal =
+            (self.settings_open || self.settings_anim.is_some() || self.settings_amount > 0.0)
+                .then(|| self.settings_modal(window, cx));
 
         let confirm_modal = self.confirm.as_ref().map(|confirmation| {
             let (title, body, accept_label) = match confirmation {
@@ -12687,29 +13011,54 @@ fn settings_sheet_size(width: f32, height: f32) -> (f32, f32) {
     )
 }
 
-/// Where the settings card sits inside the client area. It is centred in the
-/// backdrop at the size the clamp gives it, and both follow the current window
-/// size, so the hit test stays on the card after a resize.
-fn settings_card_bounds(width: f32, height: f32) -> Bounds<Pixels> {
+/// The card's progress curves. The open animation eases the amount with the
+/// app's shared cubic, so these stay linear and land exactly on their ends:
+/// no half-faded or half-grown sheet is left behind at rest.
+fn settings_card_opacity(amount: f32) -> f32 {
+    amount.clamp(0.0, 1.0)
+}
+
+fn settings_card_scale(amount: f32) -> f32 {
+    1.0 - 0.04 * (1.0 - amount.clamp(0.0, 1.0))
+}
+
+fn settings_card_lift(amount: f32) -> f32 {
+    8.0 * (1.0 - amount.clamp(0.0, 1.0))
+}
+
+/// The backdrop dims the shell rather than hiding it, so the card reads as a
+/// layer over the app.
+fn settings_backdrop(amount: f32) -> Rgba {
+    let alpha = (0.82 * amount.clamp(0.0, 1.0) * 255.0).round() as u32;
+    rgba((BG << 8) | alpha)
+}
+
+/// Where the card sits inside the client area at `amount`. The render and the
+/// click-outside hit test both call this, so they cannot disagree about where
+/// the card is.
+fn settings_card_bounds(width: f32, height: f32, amount: f32) -> Bounds<Pixels> {
     let (sheet_width, sheet_height) = settings_sheet_size(width, height);
+    let scale = settings_card_scale(amount);
+    let card_width = sheet_width * scale;
+    let card_height = sheet_height * scale;
     Bounds {
         origin: point(
-            px((width - sheet_width) * 0.5),
-            px((height - sheet_height) * 0.5),
+            px((width - card_width) * 0.5),
+            px((height - card_height) * 0.5 + settings_card_lift(amount)),
         ),
-        size: size(px(sheet_width), px(sheet_height)),
+        size: size(px(card_width), px(card_height)),
     }
 }
 
-/// Whether a click landed on the settings card. The backdrop behind it closes
-/// the sheet, so a click inside the card has to leave it open.
-fn settings_click_hits_card(position: Point<Pixels>, width: f32, height: f32) -> bool {
-    settings_card_bounds(width, height).contains(&position)
+/// Whether a press landed on the settings card at its current animated size.
+/// The backdrop behind it closes the sheet, so a press inside the card has to
+/// leave it open.
+fn settings_click_hits_card(position: Point<Pixels>, width: f32, height: f32, amount: f32) -> bool {
+    settings_card_bounds(width, height, amount).contains(&position)
 }
 
-/// One settings line: the label and its explanation on the left, the control on
-/// the right.
-fn setting_row(label: &'static str, hint: Option<&'static str>, control: impl IntoElement) -> Div {
+/// The label and explanation on the left of a control row.
+fn setting_label(label: &'static str, hint: Option<&'static str>) -> Div {
     let mut text = div()
         .flex_1()
         .min_w(px(0.0))
@@ -12720,38 +13069,163 @@ fn setting_row(label: &'static str, hint: Option<&'static str>, control: impl In
     if let Some(hint) = hint {
         text = text.child(div().text_size(px(9.5)).text_color(rgb(MUTED)).child(hint));
     }
+    text
+}
+
+/// The right column of every control row, so switches, sliders, and buttons
+/// line up down the page.
+fn settings_control(control: impl IntoElement) -> Div {
     div()
-        .w_full()
-        .py(px(5.0))
+        .w(px(SETTINGS_CONTROL_WIDTH))
+        .flex_none()
         .flex()
         .items_center()
-        .gap(px(12.0))
-        .child(text)
+        .justify_end()
         .child(control)
 }
 
-fn settings_heading(label: &'static str) -> Div {
+/// One settings line: the label and its explanation on the left, the control
+/// on the right. The clear border is the focus ring's footprint, so taking
+/// focus never moves the row.
+fn setting_row(label: &'static str, hint: Option<&'static str>, control: impl IntoElement) -> Div {
     div()
         .w_full()
-        .pt(px(4.0))
-        .text_size(px(9.0))
-        .font_weight(FontWeight::BOLD)
-        .text_color(rgb(DIM))
-        .child(label)
+        .px(px(8.0))
+        .py(px(8.0))
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .border_1()
+        .border_color(rgba(0x00000000))
+        .child(setting_label(label, hint))
+        .child(control)
+}
+
+/// A read-only fact, with its value on its own line so a path or a version is
+/// not squeezed into the control column.
+fn setting_info_row(label: &'static str, value: String) -> Div {
+    div()
+        .w_full()
+        .px(px(8.0))
+        .py(px(8.0))
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .child(
+            div()
+                .w_full()
+                .text_size(px(11.5))
+                .text_color(rgb(TEXT))
+                .child(label),
+        )
+        .child(
+            div()
+                .w_full()
+                .text_size(px(9.5))
+                .text_color(rgb(MUTED))
+                .child(SharedString::from(value)),
+        )
+}
+
+/// A titled group of rows, with a hairline between rows and a closing divider.
+fn settings_group(label: &'static str, rows: Vec<AnyElement>) -> Div {
+    let count = rows.len();
+    let mut list = div().w_full().flex().flex_col();
+    for (index, row) in rows.into_iter().enumerate() {
+        list = list.child(row);
+        if index + 1 < count {
+            list = list.child(div().w_full().h(px(1.0)).bg(rgb(BORDER)));
+        }
+    }
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .pb(px(14.0))
+        .child(
+            div()
+                .px(px(8.0))
+                .pb(px(5.0))
+                .text_size(px(9.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(DIM))
+                .child(label),
+        )
+        .child(list.border_b_1().border_color(rgb(BORDER)))
+}
+
+/// The body's heading: the section's name and what it holds.
+fn settings_section_header(section: SettingsSection) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .pb(px(14.0))
+        .child(
+            div()
+                .text_size(px(15.0))
+                .font_weight(FontWeight::BOLD)
+                .child(section.label()),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(rgb(MUTED))
+                .child(section.blurb()),
+        )
+}
+
+/// Where the sheet's scrollbar thumb starts and how tall it is inside a
+/// viewport of `viewport` with `max` pixels of travel at `offset`. A zero
+/// height means the content fits and there is no thumb.
+fn settings_scroll_thumb(viewport: f32, max: f32, offset: f32) -> (f32, f32) {
+    if viewport <= 0.0 || max <= 0.5 {
+        return (0.0, 0.0);
+    }
+    let content = viewport + max;
+    let height = (viewport * viewport / content).clamp(24.0, viewport);
+    let offset = offset.clamp(0.0, max);
+    ((viewport - height) * offset / max, height)
+}
+
+fn settings_readout(value: String) -> Div {
+    div()
+        .w(px(44.0))
+        .flex_none()
+        .text_size(px(10.0))
+        .text_color(rgb(MUTED))
+        .child(SharedString::from(value))
 }
 
 fn settings_note(note: &'static str) -> Div {
     div().text_size(px(9.5)).text_color(rgb(DIM)).child(note)
 }
 
-fn settings_value(value: String) -> Div {
-    div()
-        .flex_none()
-        .max_w(px(300.0))
-        .truncate()
-        .text_size(px(11.0))
-        .text_color(rgb(TEXT))
-        .child(SharedString::from(value))
+/// Give an element the sheet's focus ring: a 1px signal border that is only
+/// painted while the element holds keyboard focus.
+fn settings_focusable<E: InteractiveElement>(element: E, handle: &FocusHandle) -> E {
+    element
+        .track_focus(handle)
+        .focus(|style| style.border_color(rgb(SIGNAL)))
+}
+
+fn settings_slider_frame(
+    id: &'static str,
+    slider: impl IntoElement,
+    handle: &FocusHandle,
+) -> Stateful<Div> {
+    settings_focusable(
+        div()
+            .id(id)
+            .px(px(4.0))
+            .py(px(2.0))
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(rgba(0x00000000))
+            .child(slider),
+        handle,
+    )
 }
 
 /// The on/off control the sheet's toggles use, sized like the player bar's
@@ -12776,14 +13250,12 @@ fn settings_switch(on: bool) -> Div {
         )
 }
 
-fn settings_swatch(color: u32) -> Div {
-    div()
-        .w(px(16.0))
-        .h(px(16.0))
-        .rounded(px(3.0))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(color))
+/// A live message's send time as a wall clock, using the local offset sampled
+/// at launch.
+fn chat_clock(epoch_millis: u64, offset_seconds: i64) -> String {
+    let seconds = (epoch_millis / 1000) as i64 + offset_seconds;
+    let day = seconds.rem_euclid(86_400);
+    format!("{:02}:{:02}", day / 3_600, (day % 3_600) / 60)
 }
 
 fn stat_row(label: &'static str, value: String) -> impl IntoElement {
@@ -13219,30 +13691,71 @@ fn volume_slider(shown_volume: f32, cx: &mut Context<SpectateApp>) -> Stateful<D
         )
 }
 
-fn chat_density_slider(density: ChatDensity, cx: &mut Context<SpectateApp>) -> Stateful<Div> {
-    let fraction = density.fraction();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsSlider {
+    ChatText,
+    ChatWidth,
+}
+
+/// The panel width as a slider position across the supported range.
+fn chat_width_fraction(width: f32) -> f32 {
+    ((width - MIN_CHAT_WIDTH) / (MAX_CHAT_WIDTH - MIN_CHAT_WIDTH)).clamp(0.0, 1.0)
+}
+
+fn chat_width_from_fraction(fraction: f32) -> f32 {
+    if !fraction.is_finite() {
+        return spectate_store::DEFAULT_CHAT_WIDTH;
+    }
+    let width = MIN_CHAT_WIDTH + fraction.clamp(0.0, 1.0) * (MAX_CHAT_WIDTH - MIN_CHAT_WIDTH);
+    width.round()
+}
+
+fn apply_settings_slider(
+    this: &mut SpectateApp,
+    kind: SettingsSlider,
+    fraction: f32,
+    cx: &mut Context<SpectateApp>,
+) {
+    match kind {
+        SettingsSlider::ChatText => this.set_chat_density(ChatDensity::from_fraction(fraction), cx),
+        SettingsSlider::ChatWidth => this.set_chat_width(chat_width_from_fraction(fraction), cx),
+    }
+}
+
+fn settings_slider(
+    kind: SettingsSlider,
+    fraction: f32,
+    track_width: f32,
+    cx: &mut Context<SpectateApp>,
+) -> Stateful<Div> {
+    let fraction = fraction.clamp(0.0, 1.0);
     let bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
     let down = bounds.clone();
     let moved = bounds.clone();
     let measure = bounds;
 
     div()
-        .id("chat-density-slider")
+        .id(match kind {
+            SettingsSlider::ChatText => "settings-text-slider",
+            SettingsSlider::ChatWidth => "settings-width-slider",
+        })
         .relative()
         .flex_none()
-        .w(px(CHAT_DENSITY_TRACK_WIDTH))
+        .w(px(track_width))
         .h(px(18.0))
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 if let Some(bounds) = down.get() {
-                    this.set_chat_density(
-                        ChatDensity::from_fraction(seek_fraction(
+                    apply_settings_slider(
+                        this,
+                        kind,
+                        seek_fraction(
                             f32::from(event.position.x),
                             f32::from(bounds.origin.x),
                             f32::from(bounds.size.width),
-                        )),
+                        ),
                         cx,
                     );
                 }
@@ -13278,14 +13791,14 @@ fn chat_density_slider(density: ChatDensity, cx: &mut Context<SpectateApp>) -> S
                 .left(px(0.0))
                 .top(px(7.0))
                 .h(px(4.0))
-                .w(px(CHAT_DENSITY_TRACK_WIDTH * fraction))
+                .w(px(track_width * fraction))
                 .rounded(px(2.0))
                 .bg(rgb(TEXT)),
         )
         .child(
             div()
                 .absolute()
-                .left(px((CHAT_DENSITY_TRACK_WIDTH * fraction - 5.0).max(0.0)))
+                .left(px((track_width * fraction - 5.0).max(0.0)))
                 .top(px(4.0))
                 .w(px(10.0))
                 .h(px(10.0))
@@ -14578,39 +15091,83 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_card_reaches_its_rest_state() {
+        assert_eq!(super::settings_card_opacity(0.0), 0.0);
+        assert_eq!(super::settings_card_opacity(1.0), 1.0);
+        assert!((super::settings_card_scale(0.0) - 0.96).abs() < 0.000_001);
+        assert_eq!(super::settings_card_scale(1.0), 1.0);
+        assert_eq!(super::settings_card_lift(0.0), 8.0);
+        assert_eq!(super::settings_card_lift(1.0), 0.0);
+
+        // The frame clock hands over exactly 1.0 when the slide finishes, so a
+        // finished sheet cannot be left half faded or half grown.
+        let duration = super::SETTINGS_OPEN_ANIMATION;
+        let started = std::time::Instant::now()
+            .checked_sub(duration)
+            .expect("a clock that can step back");
+        for (from, to) in [(0.0, 1.0), (1.0, 0.0)] {
+            let (value, done) = super::slide_amount(started, from, to, duration);
+            assert_eq!(value, to);
+            assert!(done);
+            assert_eq!(super::settings_card_opacity(value), to);
+            assert_eq!(
+                super::settings_card_lift(value),
+                if to == 1.0 { 0.0 } else { 8.0 }
+            );
+        }
+    }
+
+    #[test]
     fn the_settings_backdrop_only_closes_outside_the_card() {
         for (width, height) in [(640.0, 480.0), (2560.0, 1440.0)] {
-            let card = super::settings_card_bounds(width, height);
-            let left = f32::from(card.origin.x);
-            let top = f32::from(card.origin.y);
-            let right = left + f32::from(card.size.width);
-            let bottom = top + f32::from(card.size.height);
-            let mid_x = (left + right) * 0.5;
-            let mid_y = (top + bottom) * 0.5;
+            for amount in [0.5, 1.0] {
+                let card = super::settings_card_bounds(width, height, amount);
+                let left = f32::from(card.origin.x);
+                let top = f32::from(card.origin.y);
+                let right = left + f32::from(card.size.width);
+                let bottom = top + f32::from(card.size.height);
+                let mid_x = (left + right) * 0.5;
+                let mid_y = (top + bottom) * 0.5;
 
-            for position in [
-                super::point(super::px(mid_x), super::px(mid_y)),
-                super::point(super::px(left + 1.0), super::px(top + 1.0)),
-                super::point(super::px(right - 1.0), super::px(top + 1.0)),
-                super::point(super::px(left + 1.0), super::px(bottom - 1.0)),
-                super::point(super::px(right - 1.0), super::px(bottom - 1.0)),
-            ] {
-                assert!(
-                    super::settings_click_hits_card(position, width, height),
-                    "{width}x{height}: a click at {position:?} is on the card and must not close the sheet"
-                );
-            }
+                for position in [
+                    super::point(super::px(mid_x), super::px(mid_y)),
+                    super::point(super::px(left + 1.0), super::px(top + 1.0)),
+                    super::point(super::px(right - 1.0), super::px(top + 1.0)),
+                    super::point(super::px(left + 1.0), super::px(bottom - 1.0)),
+                    super::point(super::px(right - 1.0), super::px(bottom - 1.0)),
+                ] {
+                    assert!(
+                        super::settings_click_hits_card(position, width, height, amount),
+                        "{width}x{height} at {amount}: a press on the painted card must not close the sheet"
+                    );
+                }
 
-            for position in [
-                super::point(super::px(left - 1.0), super::px(mid_y)),
-                super::point(super::px(right + 1.0), super::px(mid_y)),
-                super::point(super::px(mid_x), super::px(top - 1.0)),
-                super::point(super::px(mid_x), super::px(bottom + 1.0)),
-            ] {
-                assert!(
-                    !super::settings_click_hits_card(position, width, height),
-                    "{width}x{height}: a click at {position:?} is on the backdrop and must close the sheet"
-                );
+                for position in [
+                    super::point(super::px(left - 1.0), super::px(mid_y)),
+                    super::point(super::px(right + 1.0), super::px(mid_y)),
+                    super::point(super::px(mid_x), super::px(top - 1.0)),
+                    super::point(super::px(mid_x), super::px(bottom + 1.0)),
+                ] {
+                    assert!(
+                        !super::settings_click_hits_card(position, width, height, amount),
+                        "{width}x{height} at {amount}: a press on the backdrop must close the sheet"
+                    );
+                }
+
+                // The render and the hit test both use the animated bounds, so
+                // the strip a half-grown card has not reached is backdrop.
+                if amount < 1.0 {
+                    let settled = super::settings_card_bounds(width, height, 1.0);
+                    let position = super::point(
+                        super::px(
+                            f32::from(settled.origin.x) + f32::from(settled.size.width) - 1.0,
+                        ),
+                        super::px(mid_y),
+                    );
+                    assert!(!super::settings_click_hits_card(
+                        position, width, height, amount
+                    ));
+                }
             }
         }
     }
@@ -14622,15 +15179,76 @@ mod tests {
             .iter()
             .map(|section| section.label())
             .collect();
-        assert_eq!(
-            labels,
-            ["Account", "Playback", "Chat", "Appearance", "Diagnostics"]
-        );
+        assert_eq!(labels, ["Account", "Playback", "Chat", "Diagnostics"]);
         let ids: std::collections::BTreeSet<&str> = SettingsSection::ALL
             .iter()
             .map(|section| section.id())
             .collect();
         assert_eq!(ids.len(), SettingsSection::ALL.len());
+    }
+
+    #[test]
+    fn every_settings_section_has_a_real_control() {
+        use super::{SettingsSection, settings_control_slots};
+        for section in SettingsSection::ALL {
+            for (signed_in, can_follow) in [(false, false), (true, true), (true, false)] {
+                assert!(
+                    !settings_control_slots(section, signed_in, can_follow).is_empty(),
+                    "{} has no control when signed_in={signed_in} can_follow={can_follow}",
+                    section.label()
+                );
+            }
+        }
+        assert_eq!(
+            settings_control_slots(SettingsSection::Account, true, false),
+            &[0, 1, 2, 3]
+        );
+        assert_eq!(
+            settings_control_slots(SettingsSection::Account, false, false),
+            &[0, 2, 3]
+        );
+        assert_eq!(
+            settings_control_slots(SettingsSection::Chat, true, true),
+            &[0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn the_settings_scrollbar_thumb_tracks_the_body() {
+        assert_eq!(super::settings_scroll_thumb(400.0, 0.0, 0.0), (0.0, 0.0));
+
+        let (top, height) = super::settings_scroll_thumb(400.0, 200.0, 0.0);
+        assert_eq!(top, 0.0);
+        assert!(height > 0.0 && height < 400.0);
+
+        let (end_top, end_height) = super::settings_scroll_thumb(400.0, 200.0, 200.0);
+        assert_eq!(end_height, height);
+        assert_eq!(end_top, 400.0 - height);
+
+        // A very long body still leaves a thumb that can be grabbed.
+        let (_, short) = super::settings_scroll_thumb(400.0, 100_000.0, 0.0);
+        assert_eq!(short, 24.0);
+    }
+
+    #[test]
+    fn the_chat_width_setting_stays_in_range() {
+        for width in [240.0, 300.0, 420.0] {
+            assert_eq!(
+                super::chat_width_from_fraction(super::chat_width_fraction(width)),
+                width
+            );
+        }
+        assert_eq!(super::chat_width_from_fraction(2.0), 420.0);
+        assert_eq!(super::chat_width_from_fraction(-1.0), 240.0);
+    }
+
+    #[test]
+    fn chat_send_times_read_as_a_local_clock() {
+        assert_eq!(super::chat_clock(0, 0), "00:00");
+        assert_eq!(super::chat_clock(12 * 3_600_000, 0), "12:00");
+        assert_eq!(super::chat_clock(0, 3_600), "01:00");
+        assert_eq!(super::chat_clock(0, -3_600), "23:00");
+        assert_eq!(super::chat_clock(1_760_000_000_000, 0), "08:53");
     }
 
     #[test]
