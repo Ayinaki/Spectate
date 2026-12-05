@@ -11,10 +11,10 @@ use gpui::{
     AnyElement, App, Application, Bounds, ClickEvent, ClipboardItem, Context, Corners, Div, Entity,
     FocusHandle, FontWeight, ImageSource, KeyDownEvent, ListAlignment, ListOffset, ListState,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Render,
-    RenderImage, SharedString, Stateful, StatefulInteractiveElement, Subscription, Svg,
-    TitlebarOptions, UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowDecorations, WindowHandle, WindowKind, WindowOptions, canvas, div,
-    img, list, point, px, rgb, size, svg, uniform_list,
+    RenderImage, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement, Subscription,
+    Svg, TitlebarOptions, UniformListScrollHandle, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowControlArea, WindowDecorations, WindowHandle, WindowKind, WindowOptions,
+    canvas, div, img, list, point, px, rgb, size, svg, uniform_list,
 };
 use spectate_chat::{
     ChatConnection, ChatCredentials, ChatEvent, ChatMessage, ChatReplay, Composer, Emote, EmoteSet,
@@ -39,7 +39,7 @@ use crate::icons;
 use crate::image_cache::ImageCache;
 use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shell_layout};
 use crate::placement::{self, PlacementMode};
-use crate::shortcuts::{TransportAction, transport_action};
+use crate::shortcuts::{PanelAction, TransportAction, panel_action, transport_action};
 use crate::time_display::{TimeDisplay, format_time_label};
 use crate::update::{self, UpdateInfo};
 use crate::win32;
@@ -546,6 +546,12 @@ struct SpectateApp {
     follow_scroll: UniformListScrollHandle,
     /// The last followed-list offset, so a scroll closes the hover card.
     follow_scroll_at: Option<Point<Pixels>>,
+    /// The followed row the keyboard is on, by login. A login survives the
+    /// re-sort a favourite toggle runs, which an index would not.
+    follow_cursor: Option<String>,
+    /// Keyboard focus for the followed list. Once it has focus its own keys
+    /// move the cursor instead of the volume.
+    follow_focus: FocusHandle,
     sidebar_collapsed: bool,
     sidebar_forced_open: bool,
     /// The running width transition: start time, starting width, and target.
@@ -1177,6 +1183,8 @@ impl SpectateApp {
             followed_generation: 0,
             follow_scroll: UniformListScrollHandle::new(),
             follow_scroll_at: None,
+            follow_cursor: None,
+            follow_focus: cx.focus_handle(),
             sidebar_collapsed,
             sidebar_forced_open: false,
             sidebar_anim: None,
@@ -1247,6 +1255,29 @@ impl SpectateApp {
                     .update(cx, |this, cx| this.poll_background(cx))
                     .is_err()
                 {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // The uptime label changes once a minute, so a wall-clock tick paints
+        // only when it changes instead of rebuilding the shell every frame.
+        cx.spawn(async move |this, cx| {
+            let mut shown: Option<String> = None;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let label = this
+                    .update(cx, |this, _| this.stream_uptime_label())
+                    .ok()
+                    .flatten();
+                if label == shown {
+                    continue;
+                }
+                shown = label;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
                     break;
                 }
             }
@@ -2834,6 +2865,47 @@ impl SpectateApp {
         } else if keystroke.key == "escape" && self.fullscreen {
             self.toggle_fullscreen(window, cx);
             cx.stop_propagation();
+        } else if keystroke.key.eq_ignore_ascii_case("tab")
+            && self.auth.is_some()
+            && !self.followed.is_empty()
+            && !self.follow_menu
+            && self.vod_menu.is_none()
+            && !self.quality_open
+        {
+            // Tab hands the keyboard to the followed list, whose own handler
+            // then owns the arrows.
+            self.focus_followed(window, cx);
+            cx.stop_propagation();
+        } else if !self.follow_menu
+            && self.vod_menu.is_none()
+            && !self.quality_open
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.platform
+            && !self.focus_handle.is_focused(window)
+            && !self.chat_focus.is_focused(window)
+            && let Some(action) = panel_action(&keystroke.key)
+        {
+            match action {
+                PanelAction::Chat => {
+                    if !self.vods_open && (self.current_vod.is_none() || self.settings.vod_chat) {
+                        if self.fullscreen {
+                            self.toggle_fullscreen_chat(cx);
+                        } else {
+                            self.toggle_chat(cx);
+                        }
+                    }
+                }
+                PanelAction::Fill => self.toggle_fill_window(window, cx),
+                PanelAction::Stats => {
+                    self.stats_open = !self.stats_open;
+                    if self.stats_open {
+                        self.set_quality_open(false, cx);
+                    }
+                    cx.notify();
+                }
+            }
+            cx.stop_propagation();
         } else if self.mpv.is_some()
             && !self.follow_menu
             && self.vod_menu.is_none()
@@ -2865,6 +2937,99 @@ impl SpectateApp {
                 }
                 TransportAction::ToggleMute => self.toggle_mute(cx),
             }
+            cx.stop_propagation();
+        }
+    }
+
+    /// The live uptime label, read from the wall clock at paint time so the
+    /// tick only has to announce that it changed.
+    fn stream_uptime_label(&self) -> Option<String> {
+        let info = self.stream_info.as_ref()?;
+        let now = unix_now()?;
+        stream_uptime_seconds(info, now).map(format_uptime)
+    }
+
+    /// The cursor's row in the followed list. A favourite toggle re-sorts the
+    /// list under the cursor, so the row is found again from its login.
+    fn follow_cursor_index(&self) -> Option<usize> {
+        let cursor = self.follow_cursor.as_deref()?;
+        self.followed
+            .iter()
+            .position(|channel| channel.login == cursor)
+    }
+
+    /// Hand the keyboard to the followed list. The cursor starts on the
+    /// channel the shell is playing, so the arrows move from there.
+    fn focus_followed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.follow_cursor_index().is_none() {
+            let playing = self.playing_channel.clone();
+            let start = self
+                .followed
+                .iter()
+                .position(|channel| Some(&channel.login) == playing.as_ref())
+                .unwrap_or(0);
+            self.follow_cursor = self
+                .followed
+                .get(start)
+                .map(|channel| channel.login.clone());
+        }
+        self.follow_focus.focus(window);
+        if let Some(index) = self.follow_cursor_index() {
+            self.follow_scroll
+                .scroll_to_item(index, ScrollStrategy::Center);
+        }
+        cx.notify();
+    }
+
+    fn move_follow_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(index) = next_follow_index(self.follow_cursor_index(), delta, self.followed.len())
+        else {
+            return;
+        };
+        self.follow_cursor = Some(self.followed[index].login.clone());
+        self.follow_scroll
+            .scroll_to_item(index, ScrollStrategy::Center);
+        cx.notify();
+    }
+
+    /// The keys the followed list owns once it has the keyboard. The arrows
+    /// move its cursor instead of the volume, Enter opens the row the way a
+    /// click does, and Shift+F10 or the menu key runs the favourite action
+    /// the row menu offers.
+    fn on_follow_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let context_menu = (keystroke.key.eq_ignore_ascii_case("f10") && keystroke.modifiers.shift)
+            || matches!(
+                keystroke.key.to_ascii_lowercase().as_str(),
+                "menu" | "apps" | "contextmenu"
+            );
+        if keystroke.key.eq_ignore_ascii_case("up") {
+            self.move_follow_cursor(-1, cx);
+            cx.stop_propagation();
+        } else if keystroke.key.eq_ignore_ascii_case("down") {
+            self.move_follow_cursor(1, cx);
+            cx.stop_propagation();
+        } else if keystroke.key.eq_ignore_ascii_case("enter") {
+            if let Some(index) = self.follow_cursor_index() {
+                let login = self.followed[index].login.clone();
+                let live = self.followed[index].live;
+                if live {
+                    self.play_followed(login, cx);
+                } else {
+                    self.open_vods_for(login, cx);
+                }
+                cx.stop_propagation();
+            }
+        } else if context_menu {
+            if let Some(index) = self.follow_cursor_index() {
+                let login = self.followed[index].login.clone();
+                self.toggle_favorite(&login, cx);
+                cx.stop_propagation();
+            }
+        } else if keystroke.key.eq_ignore_ascii_case("escape") {
+            self.follow_cursor = None;
+            self.focus_handle.focus(window);
+            cx.notify();
             cx.stop_propagation();
         }
     }
@@ -8400,19 +8565,23 @@ impl Render for SpectateApp {
                 let rows = uniform_list(
                     "followed-list",
                     self.followed.len(),
-                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
+                        let cursor = this.follow_cursor.clone();
+                        let keyboard = this.follow_focus.is_focused(window);
                         range
                             .map(|index| {
                                 let channel = &this.followed[index];
                                 let active =
                                     this.playing_channel.as_deref() == Some(channel.login.as_str());
+                                let focused =
+                                    keyboard && cursor.as_deref() == Some(channel.login.as_str());
                                 let image =
                                     this.images.get(&avatar_key(&channel.avatar_url)).cloned();
                                 let favorite = this
                                     .settings
                                     .favorite_channels
                                     .contains(&spectate_store::channel_key(&channel.login));
-                                follow_row(channel, active, favorite, image, collapsed, cx)
+                                follow_row(channel, active, favorite, focused, image, collapsed, cx)
                             })
                             .collect::<Vec<_>>()
                     }),
@@ -8421,7 +8590,18 @@ impl Render for SpectateApp {
                 .flex_1()
                 .min_h(px(0.0))
                 .px(px(if collapsed { 4.0 } else { 6.0 }));
-                followed_rows = Some(rows);
+                // The list is the keyboard surface: Tab hands it focus, and
+                // its own handler owns the arrows from then on.
+                let keys = div()
+                    .id("followed-keys")
+                    .track_focus(&self.follow_focus)
+                    .on_key_down(cx.listener(Self::on_follow_key))
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(rows);
+                followed_rows = Some(keys);
             }
             if !collapsed && let Some(error) = self.followed_error.as_ref() {
                 sidebar_list = sidebar_list.child(
@@ -8960,6 +9140,30 @@ impl Render for SpectateApp {
                         .child(viewer_caption),
                 )
         });
+        // The uptime sits beside the count, so a viewer can tell a channel
+        // ten minutes in from one six hours in.
+        let uptime_block = if current_vod.is_none() {
+            self.stream_uptime_label().map(|uptime| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child(SharedString::from(uptime)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(rgb(MUTED))
+                            .child("uptime"),
+                    )
+            })
+        } else {
+            None
+        };
 
         let mut identity = div()
             .flex_1()
@@ -9132,9 +9336,14 @@ impl Render for SpectateApp {
             div()
         };
 
+        let live_stats = [viewer_block, uptime_block]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<Div>>();
         let mut channel_side = div().flex_none().flex().flex_col().items_end().gap(px(8.0));
-        if let Some(viewer_block) = viewer_block {
-            channel_side = channel_side.child(viewer_block);
+        if !live_stats.is_empty() {
+            channel_side =
+                channel_side.child(div().flex().items_end().gap(px(14.0)).children(live_stats));
         }
         channel_side = channel_side.child(channel_actions);
 
@@ -11261,6 +11470,7 @@ fn follow_row(
     channel: &FollowedChannel,
     active: bool,
     favorite: bool,
+    focused: bool,
     image: Option<Arc<RenderImage>>,
     collapsed: bool,
     cx: &mut Context<SpectateApp>,
@@ -11307,11 +11517,12 @@ fn follow_row(
         let move_login = hover_login.clone();
         let menu_login = channel.login.clone();
         let menu_name = channel.name.clone();
-        let button = div()
+        let mut button = div()
             .id(SharedString::from(format!("followed-{}", channel.id)))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.follow_cursor = Some(menu_login.clone());
                     this.open_follow_menu(
                         &menu_login,
                         &menu_name,
@@ -11322,7 +11533,9 @@ fn follow_row(
                     cx.stop_propagation();
                 }),
             )
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.follow_focus.focus(window);
+                this.follow_cursor = Some(login.clone());
                 if live {
                     this.play_followed(login.clone(), cx);
                 } else {
@@ -11346,6 +11559,9 @@ fn follow_row(
             .bg(if active { rgb(RAISED) } else { rgb(PANEL) })
             .hover(|style| style.bg(rgb(HOVER)))
             .child(avatar);
+        if focused {
+            button = button.border_1().border_color(rgb(BRAND));
+        }
         return button;
     }
 
@@ -11353,11 +11569,12 @@ fn follow_row(
     let move_login = hover_login.clone();
     let menu_login = channel.login.clone();
     let menu_name = channel.name.clone();
-    div()
+    let mut row = div()
         .id(SharedString::from(format!("followed-{}", channel.id)))
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                this.follow_cursor = Some(menu_login.clone());
                 this.open_follow_menu(
                     &menu_login,
                     &menu_name,
@@ -11368,7 +11585,9 @@ fn follow_row(
                 cx.stop_propagation();
             }),
         )
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.follow_focus.focus(window);
+            this.follow_cursor = Some(login.clone());
             if live {
                 this.play_followed(login.clone(), cx);
             } else {
@@ -11454,7 +11673,11 @@ fn follow_row(
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(DIM))
                 .child("VODs")
-        })
+        });
+    if focused {
+        row = row.border_1().border_color(rgb(BRAND));
+    }
+    row
 }
 
 fn follow_card(channel: &FollowedChannel, preview: Option<Arc<RenderImage>>) -> Div {
@@ -11690,6 +11913,48 @@ fn decoded_resolution(stats: &BackendStats) -> Option<String> {
         (Some(width), Some(height)) => Some(format!("{width}x{height}")),
         _ => None,
     }
+}
+
+/// Seconds since the Unix epoch, or nothing if the clock is before it.
+fn unix_now() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs())
+}
+
+/// How long a live stream has run, in whole seconds. A start time ahead of
+/// the clock, from a skew, clips to zero instead of wrapping.
+fn stream_uptime_seconds(info: &StreamMetadata, now: u64) -> Option<u64> {
+    if !info.live {
+        return None;
+    }
+    info.started_at.map(|started| now.saturating_sub(started))
+}
+
+/// The uptime label. Minutes separate a viewer who joined a short stream
+/// from one who joined hour six, and the minutes keep two digits so the line
+/// does not change width at nine.
+fn format_uptime(seconds: u64) -> String {
+    let minutes = seconds / 60;
+    let hours = minutes / 60;
+    if hours > 0 {
+        format!("{hours}h {:02}m", minutes % 60)
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+/// The cursor row after a key press, clamped at both ends so a held arrow
+/// stops at the last row instead of wrapping around to the first.
+fn next_follow_index(current: Option<usize>, delta: isize, len: usize) -> Option<usize> {
+    let last = len.checked_sub(1)?;
+    let index = match current {
+        Some(index) => index.min(last) as isize + delta,
+        None if delta < 0 => last as isize,
+        None => 0,
+    };
+    Some(index.clamp(0, last as isize) as usize)
 }
 
 fn format_viewers(viewers: u64) -> String {
@@ -12157,6 +12422,62 @@ mod tests {
             std::time::Duration::from_millis(500),
             delay
         ));
+    }
+
+    fn stream_info(live: bool, started_at: Option<u64>) -> super::StreamMetadata {
+        super::StreamMetadata {
+            channel: "pge4".to_string(),
+            display_name: None,
+            exists: true,
+            live,
+            title: None,
+            game: None,
+            viewers: None,
+            started_at,
+        }
+    }
+
+    #[test]
+    fn uptime_reads_minutes_and_hours() {
+        assert_eq!(super::format_uptime(0), "0m");
+        assert_eq!(super::format_uptime(59), "0m");
+        assert_eq!(super::format_uptime(14 * 60 + 30), "14m");
+        assert_eq!(super::format_uptime(3_600), "1h 00m");
+        assert_eq!(super::format_uptime(3_600 + 5 * 60), "1h 05m");
+        assert_eq!(super::format_uptime(6 * 3_600 + 43 * 60), "6h 43m");
+    }
+
+    #[test]
+    fn the_uptime_follows_the_stream_start() {
+        assert_eq!(
+            super::stream_uptime_seconds(&stream_info(true, Some(1_000)), 1_600),
+            Some(600)
+        );
+        assert_eq!(
+            super::stream_uptime_seconds(&stream_info(true, Some(1_000)), 900),
+            Some(0)
+        );
+        assert_eq!(
+            super::stream_uptime_seconds(&stream_info(false, Some(1_000)), 1_600),
+            None
+        );
+        assert_eq!(
+            super::stream_uptime_seconds(&stream_info(true, None), 1_600),
+            None
+        );
+    }
+
+    #[test]
+    fn the_followed_cursor_clamps_at_both_ends() {
+        assert_eq!(super::next_follow_index(None, 1, 0), None);
+        assert_eq!(super::next_follow_index(None, -1, 0), None);
+        assert_eq!(super::next_follow_index(None, 1, 4), Some(0));
+        assert_eq!(super::next_follow_index(None, -1, 4), Some(3));
+        assert_eq!(super::next_follow_index(Some(1), 1, 4), Some(2));
+        assert_eq!(super::next_follow_index(Some(1), -1, 4), Some(0));
+        assert_eq!(super::next_follow_index(Some(0), -1, 4), Some(0));
+        assert_eq!(super::next_follow_index(Some(3), 1, 4), Some(3));
+        assert_eq!(super::next_follow_index(Some(9), 1, 4), Some(3));
     }
 
     fn followed_channel(login: &str, live: bool, viewers: u64) -> super::FollowedChannel {

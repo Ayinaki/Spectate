@@ -27,6 +27,28 @@ pub fn transport_action(key: &str, shift: bool) -> Option<TransportAction> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PanelAction {
+    Chat,
+    Fill,
+    Stats,
+}
+
+/// Map a bare key press to the panel its button toggles. The shell checks
+/// that no text field has focus before it runs one, and no letter is shared
+/// with the transport keys.
+pub fn panel_action(key: &str) -> Option<PanelAction> {
+    if key.eq_ignore_ascii_case("c") {
+        Some(PanelAction::Chat)
+    } else if key.eq_ignore_ascii_case("f") {
+        Some(PanelAction::Fill)
+    } else if key.eq_ignore_ascii_case("s") {
+        Some(PanelAction::Stats)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,5 +91,25 @@ mod tests {
         assert_eq!(transport_action("j", false), None);
         assert_eq!(transport_action("a", false), None);
         assert_eq!(transport_action("enter", false), None);
+    }
+
+    #[test]
+    fn panel_keys_toggle_their_panel() {
+        assert_eq!(panel_action("c"), Some(PanelAction::Chat));
+        assert_eq!(panel_action("C"), Some(PanelAction::Chat));
+        assert_eq!(panel_action("f"), Some(PanelAction::Fill));
+        assert_eq!(panel_action("s"), Some(PanelAction::Stats));
+    }
+
+    #[test]
+    fn panel_and_transport_keys_never_share_a_letter() {
+        for key in ["c", "f", "s"] {
+            assert_eq!(transport_action(key, false), None);
+        }
+        for key in [
+            "space", "k", "up", "down", "left", "right", "m", "f11", "f12",
+        ] {
+            assert_eq!(panel_action(key), None);
+        }
     }
 }
