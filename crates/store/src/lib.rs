@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const APP_DIR: &str = "Spectate";
+/// A file in the executable's folder that makes the build portable.
+const PORTABLE_MARKER: &str = "portable.txt";
+/// The folder a portable build keeps its config, log, and history in.
+const PORTABLE_DIR: &str = "config";
 const MIN_WINDOW_WIDTH: f32 = 640.0;
 const MIN_WINDOW_HEIGHT: f32 = 480.0;
 const MAX_WINDOW_SIZE: f32 = 16_384.0;
@@ -190,12 +194,23 @@ impl WindowSize {
     }
 }
 
-/// `%APPDATA%\Spectate`, or the current directory when APPDATA is unset.
+/// `%APPDATA%\Spectate`, or `config` beside the executable when a
+/// `portable.txt` marker sits there, or the current directory when APPDATA is
+/// unset.
 pub fn config_dir() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(APP_DIR)
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    resolve_config_dir(exe_dir, std::env::var_os("APPDATA").map(PathBuf::from))
+}
+
+/// The portable choice depends only on the executable's folder and APPDATA, so
+/// it can be tested without touching either.
+fn resolve_config_dir(exe_dir: Option<PathBuf>, appdata: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = exe_dir.filter(|dir| dir.join(PORTABLE_MARKER).is_file()) {
+        return dir.join(PORTABLE_DIR);
+    }
+    appdata.unwrap_or_else(|| PathBuf::from(".")).join(APP_DIR)
 }
 
 pub fn settings_path() -> PathBuf {
@@ -238,6 +253,19 @@ pub fn load(path: &Path) -> Result<Settings, LoadError> {
     let mut settings: Settings = serde_json::from_str(&text).map_err(LoadError::Parse)?;
     settings.sanitize();
     Ok(settings)
+}
+
+/// Copies the settings at `path` to `settings.json.bak` beside it, before a
+/// replacement writes over the only copy. Returns the copy's path, or None
+/// when there was nothing to copy. A failed copy is an error, so the caller
+/// keeps the current file instead of overwriting it.
+pub fn backup(path: &Path) -> io::Result<Option<PathBuf>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let copy = path.with_extension("json.bak");
+    fs::copy(path, &copy)?;
+    Ok(Some(copy))
 }
 
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
@@ -431,6 +459,118 @@ mod tests {
             fs::write(&path, format!(r#"{{"chat_density": {tier}}}"#)).unwrap();
             assert_eq!(load(&path).unwrap().chat_density, scale);
         }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn portable_marker_beside_the_executable_keeps_config_there() {
+        let portable = temp_dir("portable");
+        let appdata = temp_dir("portable-appdata");
+        fs::create_dir_all(&portable).unwrap();
+        fs::write(portable.join(PORTABLE_MARKER), "").unwrap();
+
+        assert_eq!(
+            resolve_config_dir(Some(portable.clone()), Some(appdata.clone())),
+            portable.join(PORTABLE_DIR)
+        );
+
+        fs::remove_dir_all(&portable).unwrap();
+    }
+
+    #[test]
+    fn without_the_marker_config_lives_under_appdata() {
+        let exe = temp_dir("installed");
+        let appdata = temp_dir("installed-appdata");
+        fs::create_dir_all(&exe).unwrap();
+
+        assert_eq!(
+            resolve_config_dir(Some(exe.clone()), Some(appdata.clone())),
+            appdata.join(APP_DIR)
+        );
+        assert_eq!(
+            resolve_config_dir(None, None),
+            PathBuf::from(".").join(APP_DIR)
+        );
+
+        fs::remove_dir_all(&exe).unwrap();
+    }
+
+    #[test]
+    fn exported_settings_import_back_whole() {
+        let dir = temp_dir("export-import");
+        let exported = dir.join("spectate-settings.json");
+        let mut original = Settings {
+            channel: "tarik".to_string(),
+            quality: Some("720p60".to_string()),
+            volume: 40.0,
+            ..Settings::default()
+        };
+        original.channel_prefs.insert(
+            "shroud".to_string(),
+            ChannelPrefs {
+                quality: Some("1080p60".to_string()),
+                volume: Some(70.0),
+                muted: Some(true),
+            },
+        );
+        original.favorite_channels.insert("tarik".to_string());
+
+        save(&exported, &original).unwrap();
+        let imported = load(&exported).unwrap();
+        assert_eq!(imported, original);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn importing_a_corrupt_file_is_rejected() {
+        let dir = temp_dir("import-corrupt");
+        let path = dir.join("hand-edited.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"volume": 40, "channel": "tarik""#).unwrap();
+
+        assert!(matches!(load(&path), Err(LoadError::Parse(_))));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn importing_ignores_unknown_fields_and_sanitizes_values() {
+        let dir = temp_dir("import-unknown");
+        let path = dir.join("newer.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &path,
+            r#"{
+                "channel": "tarik",
+                "volume": 130,
+                "chat_density": 99,
+                "channel_prefs": {"shroud": {"volume": 900.0}},
+                "future_setting": true
+            }"#,
+        )
+        .unwrap();
+
+        let settings = load(&path).unwrap();
+        assert_eq!(settings.channel, "tarik");
+        assert_eq!(settings.volume, MAX_VOLUME);
+        assert_eq!(settings.chat_density, MAX_CHAT_SCALE);
+        assert_eq!(settings.channel_prefs["shroud"].volume, None);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn backup_copies_the_old_settings_beside_them() {
+        let dir = temp_dir("backup");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, "old").unwrap();
+
+        let copy = backup(&path).unwrap().unwrap();
+        assert_eq!(copy, dir.join("settings.json.bak"));
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "old");
 
         fs::remove_dir_all(&dir).unwrap();
     }

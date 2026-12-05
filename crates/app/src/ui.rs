@@ -135,6 +135,8 @@ const FOLLOW_MENU_WIDTH: f32 = 210.0;
 /// The channel line and the two actions. The menu is kept inside the window
 /// with this height, so a click near the bottom edge still shows it whole.
 const FOLLOW_MENU_HEIGHT: f32 = 84.0;
+/// The reset action adds one row when the channel has its own preferences.
+const FOLLOW_MENU_RESET_ROW: f32 = 22.0;
 
 // Warm graphite surfaces, a bone text ramp, and the brand purple. Primary
 // actions are bone with dark ink, so the shell stays neutral and live is the
@@ -320,6 +322,19 @@ struct PlaybackSession {
     /// Whether the current master came from a web viewer session. A saved web
     /// token that Twitch rejects falls back to anonymous and clears this.
     web_session: bool,
+}
+
+/// An action that rewrites saved data, held until the viewer accepts it.
+enum Confirmation {
+    /// An imported file, loaded and sanitized, waiting to replace the store.
+    /// `replaced` names what the import changes, shown before it is applied.
+    Import {
+        path: PathBuf,
+        settings: Box<Settings>,
+        replaced: String,
+    },
+    /// Remove every watch history entry. Saved playback positions stay.
+    ClearHistory,
 }
 
 struct SpectateApp {
@@ -538,6 +553,8 @@ struct SpectateApp {
     login_busy: bool,
     login_error: bool,
     login_status: SharedString,
+    /// An import or a history clear waiting for the viewer to accept it.
+    confirm: Option<Confirmation>,
     followed: Vec<FollowedChannel>,
     followed_loading: bool,
     followed_error: Option<SharedString>,
@@ -812,6 +829,8 @@ struct FollowMenuView {
     login: String,
     name: String,
     favorite: bool,
+    /// The channel has its own quality, volume, or mute to drop.
+    overrides: bool,
     app: Entity<SpectateApp>,
 }
 
@@ -882,6 +901,23 @@ impl Render for FollowMenuView {
                     })
                     .child("Open VODs"),
             )
+            .children(self.overrides.then(|| {
+                let reset_app = self.app.clone();
+                let reset_login = self.login.clone();
+                div()
+                    .id("follow-menu-reset")
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(3.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(TEXT))
+                    .hover(|style| style.bg(rgb(HOVER)))
+                    .on_click(move |_, window, cx| {
+                        reset_app.update(cx, |app, cx| app.reset_channel_prefs(&reset_login, cx));
+                        window.remove_window();
+                    })
+                    .child("Reset to global settings")
+            }))
     }
 }
 
@@ -1177,6 +1213,7 @@ impl SpectateApp {
             login_busy: false,
             login_error: false,
             login_status: SharedString::from("Get a pairing code, then approve it on Twitch."),
+            confirm: None,
             followed: Vec::new(),
             followed_loading: false,
             followed_error: None,
@@ -2809,6 +2846,16 @@ impl SpectateApp {
     }
 
     fn on_global_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm.is_some() {
+            match event.keystroke.key.as_str() {
+                "escape" => self.cancel_confirmation(cx),
+                "enter" => self.confirm_pending(cx),
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         if self.login_open {
             let keystroke = &event.keystroke;
             match keystroke.key.as_str() {
@@ -3695,6 +3742,195 @@ impl SpectateApp {
         cx.notify();
     }
 
+    fn request_clear_history(&mut self, cx: &mut Context<Self>) {
+        if self.settings.vod_history.is_empty() {
+            self.status = SharedString::from("Watch history is already empty.");
+            self.status_is_error = false;
+            cx.notify();
+            return;
+        }
+        self.vod_menu = None;
+        self.confirm = Some(Confirmation::ClearHistory);
+        cx.notify();
+    }
+
+    fn apply_clear_history(&mut self, cx: &mut Context<Self>) {
+        let count = self.settings.vod_history.len();
+        self.settings.vod_history.clear();
+        self.vod_menu = None;
+        self.persist_settings("watch history");
+        self.status = SharedString::from(format!(
+            "Cleared {} from the watch history. Saved playback positions are kept.",
+            counted(count, "entry")
+        ));
+        self.status_is_error = false;
+        cx.notify();
+    }
+
+    fn export_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = win32::save_file_dialog(
+            self.hwnd,
+            "Export Spectate settings",
+            "spectate-settings.json",
+        ) else {
+            return;
+        };
+
+        // An existing file at the chosen path is copied beside itself first, so
+        // a mistaken overwrite leaves the old settings recoverable.
+        let written =
+            spectate_store::backup(&path).and_then(|_| spectate_store::save(&path, &self.settings));
+        match written {
+            Ok(()) => {
+                self.status =
+                    SharedString::from(format!("Settings exported to {}.", path.display()));
+                self.status_is_error = false;
+            }
+            Err(err) => {
+                self.status = SharedString::from(format!("Could not export settings: {err}"));
+                self.status_is_error = true;
+            }
+        }
+        cx.notify();
+    }
+
+    fn begin_import(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = win32::open_file_dialog(self.hwnd, "Import Spectate settings") else {
+            return;
+        };
+
+        // The import runs through the same load as launch, so a hand-edited or
+        // older file is sanitized before it can reach the store.
+        let imported = match spectate_store::load(&path) {
+            Ok(settings) => settings,
+            Err(err) => {
+                self.status =
+                    SharedString::from(format!("Could not import {}: {err}", path.display()));
+                self.status_is_error = true;
+                cx.notify();
+                return;
+            }
+        };
+
+        let replaced = replaced_settings(&self.settings, &imported);
+        if replaced.is_empty() {
+            self.status =
+                SharedString::from(format!("{} matches the current settings.", path.display()));
+            self.status_is_error = false;
+            cx.notify();
+            return;
+        }
+
+        self.confirm = Some(Confirmation::Import {
+            path,
+            settings: Box::new(imported),
+            replaced,
+        });
+        cx.notify();
+    }
+
+    fn apply_import(&mut self, path: PathBuf, imported: Settings, cx: &mut Context<Self>) {
+        let written = spectate_store::backup(&self.settings_path).and_then(|copy| {
+            spectate_store::save(&self.settings_path, &imported)?;
+            Ok(copy)
+        });
+        let copy = match written {
+            Ok(copy) => copy,
+            Err(err) => {
+                self.status = SharedString::from(format!("Could not import settings: {err}"));
+                self.status_is_error = true;
+                cx.notify();
+                return;
+            }
+        };
+
+        self.settings = imported;
+        self.adopt_imported_settings();
+        // Queue the writer again so a save that was already in flight cannot
+        // leave the old file behind the imported one.
+        self.persist_settings("import");
+        self.status = SharedString::from(match copy {
+            Some(copy) => format!(
+                "Imported {}. The previous settings are at {}.",
+                path.display(),
+                copy.display()
+            ),
+            None => format!("Imported {}.", path.display()),
+        });
+        self.status_is_error = false;
+        cx.notify();
+    }
+
+    /// Bring the running app in line with settings that were just imported.
+    /// The playing session is left running; the file's choices apply to what
+    /// can change without restarting playback.
+    fn adopt_imported_settings(&mut self) {
+        self.time_display = TimeDisplay::from_remaining(self.settings.time_remaining);
+        self.chat_density = ChatDensity::new(self.settings.chat_density);
+        self.sidebar_collapsed = self.settings.sidebar_collapsed;
+        self.sort_followed();
+        // A file imported on a fresh machine fills the channel field, so Watch
+        // works without retyping. A running session keeps its own channel.
+        if self.playing_channel.is_none() {
+            self.set_channel_input(self.settings.channel.clone());
+        }
+        if let Some(channel) = self.playing_channel.clone() {
+            self.apply_channel_volume(&channel);
+            self.sync_player_volume();
+            if let Some(mpv) = self.mpv.as_mut()
+                && let Err(err) = mpv.set_hardware_decode(self.settings.hardware_decode)
+            {
+                tracing::warn!(error = %err, "could not change hardware decoding");
+            }
+        }
+    }
+
+    fn cancel_confirmation(&mut self, cx: &mut Context<Self>) {
+        if self.confirm.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn confirm_pending(&mut self, cx: &mut Context<Self>) {
+        match self.confirm.take() {
+            Some(Confirmation::ClearHistory) => self.apply_clear_history(cx),
+            Some(Confirmation::Import { path, settings, .. }) => {
+                self.apply_import(path, *settings, cx)
+            }
+            None => {}
+        }
+    }
+
+    /// Drop one channel's saved quality, volume, and mute. Its next session
+    /// follows the global settings, and a channel that is playing switches its
+    /// audio now.
+    fn reset_channel_prefs(&mut self, login: &str, cx: &mut Context<Self>) {
+        let key = spectate_store::channel_key(login);
+        if self.settings.channel_prefs.remove(&key).is_none() {
+            return;
+        }
+        self.close_follow_menu(cx);
+        if self.playing_channel.as_deref() == Some(login) {
+            self.apply_channel_volume(login);
+            self.sync_player_volume();
+        }
+        self.persist_settings("channel prefs");
+        self.status = SharedString::from(format!("{login} now uses the global settings."));
+        self.status_is_error = false;
+        cx.notify();
+    }
+
+    /// Send the current channel audio state to a running player.
+    fn sync_player_volume(&mut self) {
+        let Some(mpv) = self.mpv.as_mut() else {
+            return;
+        };
+        let volume = if self.muted { 0.0 } else { self.last_volume };
+        if let Err(err) = mpv.set_volume(volume) {
+            tracing::warn!(error = %err, "could not set volume");
+        }
+    }
+
     fn render_vods(&mut self, cx: &mut Context<Self>) -> Div {
         let history = self.vods_history;
         let panel_width = self.chat_width_for(f32::from(self.window_bounds.size.width));
@@ -3896,21 +4132,43 @@ impl SpectateApp {
                     )
                     .child(
                         div()
-                            .id("close-vods")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                if this.vods_history {
-                                    this.toggle_vod_history(cx);
-                                } else {
-                                    this.toggle_vods(cx);
-                                }
-                            }))
                             .flex()
                             .items_center()
-                            .px(px(6.0))
-                            .py(px(4.0))
-                            .rounded(px(3.0))
-                            .hover(|style| style.bg(rgb(RAISED)))
-                            .child(icon_svg(icons::CLOSE, MUTED, 12.0)),
+                            .gap(px(4.0))
+                            .children((history && !self.settings.vod_history.is_empty()).then(
+                                || {
+                                    div()
+                                        .id("clear-vod-history")
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.request_clear_history(cx)
+                                        }))
+                                        .px(px(6.0))
+                                        .py(px(4.0))
+                                        .rounded(px(3.0))
+                                        .text_size(px(9.0))
+                                        .text_color(rgb(MUTED))
+                                        .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(ERROR)))
+                                        .child("Clear all")
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .id("close-vods")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        if this.vods_history {
+                                            this.toggle_vod_history(cx);
+                                        } else {
+                                            this.toggle_vods(cx);
+                                        }
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .px(px(6.0))
+                                    .py(px(4.0))
+                                    .rounded(px(3.0))
+                                    .hover(|style| style.bg(rgb(RAISED)))
+                                    .child(icon_svg(icons::CLOSE, MUTED, 12.0)),
+                            ),
                     ),
             )
             .child(list);
@@ -4235,21 +4493,30 @@ impl SpectateApp {
                 && origin.y < bounds.origin.y + bounds.size.height
         });
         let display_id = display.as_ref().map(|display| display.id());
+        let overrides = self
+            .settings
+            .channel_prefs
+            .contains_key(&spectate_store::channel_key(login));
+        let menu_height = FOLLOW_MENU_HEIGHT
+            + if overrides {
+                FOLLOW_MENU_RESET_ROW
+            } else {
+                0.0
+            };
         if let Some(bounds) = display.map(|display| display.bounds()) {
             let min_left = f32::from(bounds.origin.x) + 4.0;
             let max_left =
                 f32::from(bounds.origin.x) + f32::from(bounds.size.width) - FOLLOW_MENU_WIDTH - 4.0;
             left = left.clamp(min_left, max_left.max(min_left));
             let min_top = f32::from(bounds.origin.y) + 4.0;
-            let max_top = f32::from(bounds.origin.y) + f32::from(bounds.size.height)
-                - FOLLOW_MENU_HEIGHT
-                - 4.0;
+            let max_top =
+                f32::from(bounds.origin.y) + f32::from(bounds.size.height) - menu_height - 4.0;
             top = top.clamp(min_top, max_top.max(min_top));
         }
 
         let bounds = Bounds {
             origin: point(px(left), px(top)),
-            size: size(px(FOLLOW_MENU_WIDTH), px(FOLLOW_MENU_HEIGHT)),
+            size: size(px(FOLLOW_MENU_WIDTH), px(menu_height)),
         };
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -4279,6 +4546,7 @@ impl SpectateApp {
                 login: menu_login,
                 name: menu_name,
                 favorite,
+                overrides,
                 app,
             })
         });
@@ -8853,6 +9121,39 @@ impl Render for SpectateApp {
             .child(update_hint)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_for_updates(cx)));
 
+        // Settings move between machines through these two. They sit under the
+        // account row so they are one click away and visible without a login.
+        let settings_links = if collapsed {
+            div()
+        } else {
+            div()
+                .px(px(10.0))
+                .pb(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .id("export-settings")
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.export_settings(cx)),
+                        )
+                        .text_size(px(9.0))
+                        .text_color(rgb(MUTED))
+                        .hover(|style| style.text_color(rgb(TEXT)))
+                        .child("Export settings"),
+                )
+                .child(
+                    div()
+                        .id("import-settings")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.begin_import(cx)))
+                        .text_size(px(9.0))
+                        .text_color(rgb(MUTED))
+                        .hover(|style| style.text_color(rgb(TEXT)))
+                        .child("Import settings"),
+                )
+        };
+
         let sidebar_toggle = div()
             .id("sidebar-toggle")
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_sidebar(cx)))
@@ -8922,7 +9223,8 @@ impl Render for SpectateApp {
             .border_color(rgb(BORDER))
             .child(sidebar_header)
             .child(sidebar_body)
-            .child(sidebar_footer);
+            .child(sidebar_footer)
+            .child(settings_links);
         if !collapsed {
             sidebar_content = sidebar_content.child(check_updates);
         }
@@ -10627,6 +10929,106 @@ impl Render for SpectateApp {
                 .child(card)
         });
 
+        let confirm_modal = self.confirm.as_ref().map(|confirmation| {
+            let (title, body, accept_label) = match confirmation {
+                Confirmation::ClearHistory => (
+                    "Clear watch history",
+                    format!(
+                        "Remove {} from the watch history? Saved playback positions stay.",
+                        counted(self.settings.vod_history.len(), "entry")
+                    ),
+                    "Clear history",
+                ),
+                Confirmation::Import { path, replaced, .. } => (
+                    "Import settings",
+                    format!(
+                        "{} replaces: {replaced}. The current settings.json is copied beside it first, as settings.json.bak.",
+                        path.display()
+                    ),
+                    "Import",
+                ),
+            };
+
+            div()
+                .id("confirm-backdrop")
+                .occlude()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(BG))
+                .child(
+                    div()
+                        .w(px(440.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .p(px(20.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(PANEL))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .child(
+                            div()
+                                .text_size(px(16.0))
+                                .font_weight(FontWeight::BOLD)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(MUTED))
+                                .child(SharedString::from(body)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("confirm-cancel")
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.cancel_confirmation(cx)
+                                        }))
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .rounded(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .bg(rgb(RAISED))
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(MUTED))
+                                        .hover(|style| {
+                                            style.bg(rgb(HOVER)).text_color(rgb(TEXT))
+                                        })
+                                        .child("Cancel"),
+                                )
+                                .child(
+                                    div()
+                                        .id("confirm-accept")
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.confirm_pending(cx)
+                                        }))
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .rounded(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .bg(rgb(SELECTED))
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(TEXT))
+                                        .hover(|style| style.bg(rgb(HOVER)))
+                                        .child(accept_label),
+                                ),
+                        ),
+                )
+        });
+
         let boot_amount = splash_amount(
             self.boot_at.elapsed(),
             self.boot_ready_at
@@ -10695,6 +11097,9 @@ impl Render for SpectateApp {
             );
         }
         if let Some(modal) = login_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = confirm_modal {
             root = root.child(modal);
         }
         if let Some(splash) = boot_splash {
@@ -10793,6 +11198,66 @@ fn stat_row(label: &'static str, value: String) -> impl IntoElement {
                 .truncate()
                 .child(SharedString::from(value)),
         )
+}
+
+/// The settings an import changes, named for the confirm step. Empty when the
+/// file matches the store.
+fn replaced_settings(current: &Settings, imported: &Settings) -> String {
+    let mut changed: Vec<String> = Vec::new();
+    if current.channel != imported.channel {
+        changed.push("channel".to_string());
+    }
+    if current.quality != imported.quality {
+        changed.push("quality".to_string());
+    }
+    if current.volume != imported.volume || current.muted != imported.muted {
+        changed.push("volume".to_string());
+    }
+    if current.window != imported.window {
+        changed.push("window size".to_string());
+    }
+    if current.hardware_decode != imported.hardware_decode {
+        changed.push("hardware decode".to_string());
+    }
+    if current.twitch_client_id != imported.twitch_client_id {
+        changed.push("app client id".to_string());
+    }
+    if current.sidebar_collapsed != imported.sidebar_collapsed {
+        changed.push("sidebar".to_string());
+    }
+    if current.vod_positions != imported.vod_positions {
+        changed.push(counted(imported.vod_positions.len(), "saved position"));
+    }
+    if current.vod_history != imported.vod_history {
+        changed.push(counted(imported.vod_history.len(), "history entry"));
+    }
+    if current.vod_skip_muted != imported.vod_skip_muted {
+        changed.push("skip muted".to_string());
+    }
+    if current.vod_chat != imported.vod_chat {
+        changed.push("VOD chat".to_string());
+    }
+    if current.chat_density != imported.chat_density {
+        changed.push("chat text size".to_string());
+    }
+    if current.time_remaining != imported.time_remaining {
+        changed.push("time display".to_string());
+    }
+    if current.channel_prefs != imported.channel_prefs {
+        changed.push(counted(imported.channel_prefs.len(), "channel override"));
+    }
+    if current.favorite_channels != imported.favorite_channels {
+        changed.push(counted(imported.favorite_channels.len(), "favourite"));
+    }
+    changed.join(", ")
+}
+
+fn counted(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
 }
 
 fn initial(name: &str) -> SharedString {
@@ -12106,6 +12571,29 @@ mod tests {
         assert_eq!(super::wait_seconds(Duration::from_secs(12)), 12);
         assert_eq!(super::wait_seconds(Duration::from_millis(1)), 1);
         assert_eq!(super::wait_seconds(Duration::from_millis(11_600)), 12);
+    }
+
+    #[test]
+    fn an_import_names_what_it_replaces() {
+        let current = spectate_store::Settings::default();
+        let mut imported = current.clone();
+        assert_eq!(super::replaced_settings(&current, &imported), "");
+
+        imported.quality = Some("720p60".to_string());
+        imported
+            .channel_prefs
+            .insert("tarik".to_string(), spectate_store::ChannelPrefs::default());
+        assert_eq!(
+            super::replaced_settings(&current, &imported),
+            "quality, 1 channel override"
+        );
+
+        imported.muted = true;
+        imported.favorite_channels.insert("tarik".to_string());
+        assert_eq!(
+            super::replaced_settings(&current, &imported),
+            "quality, volume, 1 channel override, 1 favourite"
+        );
     }
 
     #[test]

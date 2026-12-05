@@ -11,6 +11,7 @@
 //! owned top-level window, positioned over GPUI's client area.
 
 use gpui::Window;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy)]
 pub struct VideoRect {
@@ -1317,6 +1318,87 @@ pub fn open_url(url: &str) -> bool {
 #[cfg(not(windows))]
 pub fn open_url(_: &str) -> bool {
     false
+}
+
+/// A save dialog for choosing where an exported settings file goes. None when
+/// the viewer cancels. The dialog pumps its own message loop, so it blocks the
+/// caller until it closes.
+#[cfg(windows)]
+pub fn save_file_dialog(owner: Option<isize>, title: &str, default_name: &str) -> Option<PathBuf> {
+    file_dialog(owner, title, default_name, true)
+}
+
+/// An open dialog for choosing a settings file to import. None on cancel.
+#[cfg(windows)]
+pub fn open_file_dialog(owner: Option<isize>, title: &str) -> Option<PathBuf> {
+    file_dialog(owner, title, "settings.json", false)
+}
+
+#[cfg(windows)]
+fn file_dialog(
+    owner: Option<isize>,
+    title: &str,
+    default_name: &str,
+    save: bool,
+) -> Option<PathBuf> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    // The dialog writes the chosen path back into this buffer.
+    let mut file: Vec<u16> = default_name.encode_utf16().collect();
+    file.resize(1024, 0);
+    let filter: Vec<u16> = "Spectate settings (*.json)\0*.json\0All files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner.map(HWND).unwrap_or_default(),
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: if save {
+            OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST
+        } else {
+            OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST
+        },
+        ..Default::default()
+    };
+
+    let picked = unsafe {
+        if save {
+            GetSaveFileNameW(&mut dialog)
+        } else {
+            GetOpenFileNameW(&mut dialog)
+        }
+    };
+    if !picked.as_bool() {
+        return None;
+    }
+
+    let len = file.iter().position(|ch| *ch == 0).unwrap_or(file.len());
+    Some(PathBuf::from(String::from_utf16_lossy(&file[..len])))
+}
+
+#[cfg(not(windows))]
+pub fn save_file_dialog(
+    _owner: Option<isize>,
+    _title: &str,
+    _default_name: &str,
+) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn open_file_dialog(_owner: Option<isize>, _title: &str) -> Option<PathBuf> {
+    None
 }
 
 #[cfg(all(test, windows))]

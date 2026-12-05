@@ -48,11 +48,16 @@ jobs:
           mkdir -p "dist/$NAME/tools"
           cp dist/stage/spectate.exe "dist/$NAME/spectate.exe"
           cp -r dist/stage/tools/mpv "dist/$NAME/tools/"
+          : > "dist/$NAME/portable.txt"
 
           cat > "dist/$NAME/README.txt" <<EOF
           Spectate ${RELEASE_TAG}
 
           Run spectate.exe. mpv is included in tools/mpv.
+
+          This copy is portable: portable.txt beside the exe keeps settings, logs,
+          and history in the config folder here instead of %APPDATA%. Delete it to
+          use the machine profile.
 
           Playback is anonymous. Login for followed channels needs a Twitch Client ID
           from https://dev.twitch.tv/console/apps.
