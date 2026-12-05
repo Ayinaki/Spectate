@@ -41,7 +41,7 @@ The playback token query does not send `Client-Integrity` (`src/player/twitch.js
 
 ## Spectate's viewer identity
 
-Playback never uses a token. Login only feeds the account row and the followed-channel sidebar.
+Playback never uses a token. Login feeds the account row, the followed-channel sidebar, and chat sending, which needs both chat scopes.
 
 ### Device code login
 
@@ -277,7 +277,7 @@ The POST body is a one-element JSON array holding that operation. The useful res
   { offset, duration }
 ```
 
-`muteInfo` is null when the VOD has no muted ranges. Offsets and durations are seconds from the start. Treat this as optional metadata: if the query fails, play the VOD and paint no red ranges. The hash belongs to Twitch's web player and can change without notice.
+`muteInfo` is null when the VOD has no muted ranges. Offsets and durations are seconds from the start. Treat this as optional metadata: if the query fails, play the VOD and paint no muted ranges. The hash belongs to Twitch's web player and can change without notice.
 
 ### Chat replay
 
@@ -444,13 +444,13 @@ NICK <nick>
 JOIN #<channel>
 ```
 
-Read-only access works with a `justinfan` nick and no PASS. A live run connected anonymously, joined a channel, and received a tagged `PRIVMSG`, so v1 relies on it.
+Read access works with a `justinfan` nick and no PASS. A live run connected anonymously, joined a channel, and received a tagged `PRIVMSG`.
 
 The reader in `spectate-chat` requests both tags and commands, answers `PING` with `PONG`, parses `ROOMSTATE` for the room id and emote-only mode, and reconnects after a three second delay on a close or a transport error. A missing `@` tag block on `PRIVMSG` causes that line to be skipped rather than rendered with guessed fields.
 
-Tags on `PRIVMSG` carry what the UI needs: `display-name`, `color`, `badges`, `emotes`, `id`, `mod`, `room-id`, `tmi-sent-ts`, `user-id`. `CLEARCHAT`, `USERNOTICE`, and `ROOMSTATE` cover timeouts, subs and raids, and room modes.
+Tags on `PRIVMSG` carry what the UI needs: `display-name`, `color`, `badges`, `emotes`, `id`, `mod`, `room-id`, `tmi-sent-ts`, `user-id`. A `NOTICE` with `msg-id` reports a rejected send or login; a chat notice targets `#channel` and a login notice targets `*`. `CLEARCHAT`, `USERNOTICE`, and `ROOMSTATE` cover timeouts, subs and raids, and room modes.
 
-Sending needs a chat-scoped OAuth token. The web `authToken` may or may not be accepted by TMI; do not assume it is. v1 is read-only.
+Sending needs an OAuth token with `chat:edit` and `chat:read`. Pairing requests both, and the client marks a login without both as read-only. The web `authToken` may or may not be accepted by TMI; do not assume it is. After a successful join, an authenticated client sends `PRIVMSG #channel :message` from a bounded command queue. Messages are trimmed, single-line, and at most 500 characters, and the socket thread drops queued sends when a connection ends. Twitch does not echo a sender's own `PRIVMSG` back on the same connection, so the client adds a local echo. The local budget allows 20 sends in 30 seconds.
 
 EventSub is the fallback if IRC is retired. It needs an app token, a WebSocket connection, and explicit subscriptions per channel, which is more moving parts for the same messages.
 
@@ -468,7 +468,7 @@ The response carries `emote_set` with an `emotes` array. Version 3 can return `e
 
 The global set is `GET https://7tv.io/v3/emote-sets/global`, with the same `emotes` shape. Resolve channel names first, then global. A channel emote and a global emote with the same name are different images; the channel one wins.
 
-An emote carries `id`, `name`, `flags`, and `data.host`. `data.host.url` is a protocol-relative base such as `//cdn.7tv.app/emote/{id}`. `data.host.files` lists formats (`avif`, `webp`, `png`, `gif`) and sizes (1x to 4x). Pick static WebP for still emotes and an animated GIF for animated ones, preferring 2x for the chat rows. The hover card uses the 4x file when the set has one, WebP for still emotes and GIF for animated ones, and otherwise falls back to the largest decodable file; the app's decoder does not handle AVIF.
+An emote carries `id`, `name`, `flags`, and `data.host`. `data.host.url` is a protocol-relative base such as `//cdn.7tv.app/emote/{id}`. `data.host.files` lists formats (`avif`, `webp`, `png`, `gif`) and sizes (1x to 4x). Pick static WebP for still emotes and an animated GIF for animated ones, preferring 2x for the chat rows. The hover card uses the 2x GIF when the set has one, then the 1x GIF, and otherwise a static 4x WebP. If the chosen GIF exceeds the app's download or decoded-byte cap, the card retries with the 1x GIF and then the static 4x WebP. An animated file keeps its normal name because `static_name` points at a still; the app's decoder does not handle AVIF.
 
 Zero-width emotes have a flag set in `flags`; clients test bit 256. They draw on top of the previous emote instead of taking a space, which is the one case where a word-to-image map is not enough.
 

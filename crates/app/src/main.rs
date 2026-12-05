@@ -1,12 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod auth;
+mod channel_audio;
+mod chat_style;
 mod icons;
 mod image_cache;
 mod image_decode;
 mod layout;
 mod logging;
 mod placement;
+mod shortcuts;
+mod time_display;
 mod ui;
 mod update;
 mod win32;

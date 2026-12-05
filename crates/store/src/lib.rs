@@ -15,9 +15,39 @@ const MIN_WINDOW_HEIGHT: f32 = 480.0;
 const MAX_WINDOW_SIZE: f32 = 16_384.0;
 /// The player exposes the normal 0..=100 range; mpv's 130 boost is not offered.
 pub const MAX_VOLUME: f32 = 100.0;
+/// The chat header slider spans this text size in logical pixels.
+pub const MIN_CHAT_SCALE: f32 = 10.0;
+pub const MAX_CHAT_SCALE: f32 = 16.0;
+pub const DEFAULT_CHAT_SCALE: f32 = 12.0;
 
 fn default_volume() -> f32 {
     100.0
+}
+
+fn default_chat_density() -> f32 {
+    DEFAULT_CHAT_SCALE
+}
+
+fn sane_chat_density(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(MIN_CHAT_SCALE, MAX_CHAT_SCALE)
+    } else {
+        DEFAULT_CHAT_SCALE
+    }
+}
+
+/// Older settings kept 0, 1, or 2 for compact, cozy, or comfortable text.
+fn deserialize_chat_density<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let scale = f32::deserialize(deserializer)?;
+    Ok(match scale {
+        0.0 => 11.0,
+        1.0 => 12.0,
+        2.0 => 13.0,
+        scale => sane_chat_density(scale),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -47,6 +77,15 @@ pub struct Settings {
     /// Show a VOD's chat replay beside the video, following the playback
     /// position. Off by default, so live chat keeps its own column.
     pub vod_chat: bool,
+    /// Chat text size in logical pixels. Old files without it, and old 0/1/2
+    /// tiers, load a usable scale.
+    #[serde(
+        default = "default_chat_density",
+        deserialize_with = "deserialize_chat_density"
+    )]
+    pub chat_density: f32,
+    /// Show the VOD time as time remaining instead of elapsed.
+    pub time_remaining: bool,
     /// Per-channel choices, keyed by the normalized channel login.
     #[serde(default)]
     pub channel_prefs: HashMap<String, ChannelPrefs>,
@@ -63,6 +102,8 @@ pub struct ChannelPrefs {
     pub quality: Option<String>,
     /// Last volume above zero, in the player's 0..=100 range.
     pub volume: Option<f32>,
+    /// This channel's own mute. It overrides the global mute when set.
+    pub muted: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -96,6 +137,8 @@ impl Default for Settings {
             vod_history: Vec::new(),
             vod_skip_muted: false,
             vod_chat: false,
+            chat_density: DEFAULT_CHAT_SCALE,
+            time_remaining: false,
             channel_prefs: HashMap::new(),
             favorite_channels: BTreeSet::new(),
         }
@@ -109,6 +152,24 @@ impl Settings {
             self.volume
         } else {
             default_volume()
+        }
+    }
+
+    /// Make every loaded setting safe to render. A hand-edited or corrupt
+    /// settings file must not produce invalid layout.
+    fn sanitize(&mut self) {
+        if !self.volume.is_finite() || !(0.0..=MAX_VOLUME).contains(&self.volume) {
+            self.volume = default_volume();
+        }
+        self.chat_density = sane_chat_density(self.chat_density);
+
+        for prefs in self.channel_prefs.values_mut() {
+            if prefs
+                .volume
+                .is_some_and(|volume| !volume.is_finite() || !(0.0..=MAX_VOLUME).contains(&volume))
+            {
+                prefs.volume = None;
+            }
         }
     }
 }
@@ -174,7 +235,9 @@ pub fn load(path: &Path) -> Result<Settings, LoadError> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(LoadError::Missing),
         Err(err) => return Err(LoadError::Read(err)),
     };
-    serde_json::from_str(&text).map_err(LoadError::Parse)
+    let mut settings: Settings = serde_json::from_str(&text).map_err(LoadError::Parse)?;
+    settings.sanitize();
+    Ok(settings)
 }
 
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
@@ -236,11 +299,14 @@ mod tests {
             }],
             vod_skip_muted: true,
             vod_chat: true,
+            chat_density: 13.5,
+            time_remaining: true,
             channel_prefs: HashMap::from([(
                 "tarik".to_string(),
                 ChannelPrefs {
                     quality: Some("720p60".to_string()),
                     volume: Some(55.0),
+                    muted: Some(false),
                 },
             )]),
             favorite_channels: BTreeSet::from(["Tarik".to_string()]),
@@ -293,6 +359,8 @@ mod tests {
         assert!(settings.vod_history.is_empty());
         assert!(!settings.vod_skip_muted);
         assert!(!settings.vod_chat);
+        assert_eq!(settings.chat_density, 12.0);
+        assert!(!settings.time_remaining);
         assert!(settings.channel_prefs.is_empty());
         assert!(settings.favorite_channels.is_empty());
 
@@ -315,6 +383,56 @@ mod tests {
 
         settings.volume = 130.0;
         assert_eq!(settings.sane_volume(), 100.0);
+    }
+
+    #[test]
+    fn corrupt_chat_scale_is_sanitized_on_load() {
+        let dir = temp_dir("chat-scale");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"chat_density": 99}"#).unwrap();
+
+        let settings = load(&path).unwrap();
+        assert_eq!(settings.chat_density, MAX_CHAT_SCALE);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn old_moment_settings_still_load_and_rewrite_without_moments() {
+        let dir = temp_dir("old-moments");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &path,
+            r#"{
+                "chat_density": 2,
+                "vod_moments": {"2943617316": [120, 480]}
+            }"#,
+        )
+        .unwrap();
+
+        let settings = load(&path).unwrap();
+        assert_eq!(settings.chat_density, 13.0);
+        save(&path, &settings).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("vod_moments"));
+        assert_eq!(load(&path).unwrap().chat_density, 13.0);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn old_chat_tiers_load_as_scales() {
+        let dir = temp_dir("chat-tier");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+
+        for (tier, scale) in [(0, 11.0), (1, 12.0), (2, 13.0)] {
+            fs::write(&path, format!(r#"{{"chat_density": {tier}}}"#)).unwrap();
+            assert_eq!(load(&path).unwrap().chat_density, scale);
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -1,7 +1,9 @@
 mod mpv;
+mod playback_speed;
 mod protocol;
 
 pub use mpv::{Error, Mpv, MpvOptions, default_pipe_name};
+pub use playback_speed::{SPEEDS, compact_label, next_speed};
 pub use protocol::{Command, Event, parse_line};
 pub use url::Url;
 
@@ -23,12 +25,14 @@ pub struct BackendStats {
     pub volume: Option<f32>,
     pub time_pos: Option<f64>,
     pub duration: Option<f64>,
+    pub speed: Option<f64>,
 }
 
 pub trait VideoBackend {
     fn load(&mut self, url: &Url, start_paused: bool) -> Result<()>;
     fn set_paused(&mut self, paused: bool) -> Result<()>;
     fn set_volume(&mut self, volume: f32) -> Result<()>;
+    fn set_speed(&mut self, speed: f64) -> Result<()>;
     fn set_hardware_decode(&mut self, enabled: bool) -> Result<()>;
     fn seek(&mut self, seconds: f64) -> Result<()>;
     fn stop(&mut self) -> Result<()>;

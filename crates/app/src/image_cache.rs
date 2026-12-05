@@ -2,7 +2,8 @@
 //! window for failed downloads. Keeping this generic and clock-free makes the
 //! eviction rules testable without GPUI or a network.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 struct Entry<T> {
@@ -20,6 +21,9 @@ pub struct ImageCache<T> {
     entries: HashMap<String, Entry<T>>,
     loading: HashMap<String, Instant>,
     failed: HashMap<String, Instant>,
+    /// Chat images painted in this frame. Eviction takes these last, so a
+    /// visible GIF is not dropped and immediately requested again.
+    protected: RefCell<HashSet<String>>,
 }
 
 impl<T> ImageCache<T> {
@@ -38,12 +42,47 @@ impl<T> ImageCache<T> {
             entries: HashMap::new(),
             loading: HashMap::new(),
             failed: HashMap::new(),
+            protected: RefCell::new(HashSet::new()),
         }
+    }
+
+    pub fn clear_protected(&self) {
+        self.protected.borrow_mut().clear();
+    }
+
+    pub fn protect(&self, key: &str) {
+        let mut protected = self.protected.borrow_mut();
+        if !protected.contains(key) {
+            protected.insert(key.to_string());
+        }
+    }
+
+    /// Whether a visible image can load without evicting another visible one.
+    /// When the budget is full of on-screen frames, the row keeps its text
+    /// fallback instead of cycling the same images through the cache.
+    /// Whether this image was painted in the current frame. A completion for
+    /// one can repaint immediately instead of waiting for the poll.
+    pub fn is_protected(&self, key: &str) -> bool {
+        self.protected.borrow().contains(key)
+    }
+
+    pub fn can_accept_visible(&self) -> bool {
+        if self.entries.len() < self.limit && self.total_bytes < self.max_bytes {
+            return true;
+        }
+        let protected = self.protected.borrow();
+        self.entries.keys().any(|key| !protected.contains(key))
     }
 
     fn tick(&mut self) -> u64 {
         self.clock = self.clock.wrapping_add(1);
         self.clock
+    }
+
+    /// Read without touching the LRU order, for render paths that only have a
+    /// shared reference.
+    pub fn peek(&self, key: &str) -> Option<&T> {
+        self.entries.get(key).map(|entry| &entry.value)
     }
 
     /// Read and mark as most recently used.
@@ -94,14 +133,14 @@ impl<T> ImageCache<T> {
         while self.entries.len() >= self.limit
             || self.total_bytes.saturating_add(bytes) > self.max_bytes
         {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.used)
-                .map(|(key, _)| key.clone())
-            else {
-                break;
+            let Some(oldest) = self.evict_candidate() else {
+                // Every cached frame is on screen. Dropping this completion
+                // keeps the visible set stable instead of evicting one visible
+                // frame so the row can request it again in a cycle.
+                self.failed.insert(key, Instant::now());
+                return;
             };
+            self.protected.borrow_mut().remove(&oldest);
             if let Some(old) = self.entries.remove(&oldest) {
                 self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
             }
@@ -110,6 +149,43 @@ impl<T> ImageCache<T> {
         let used = self.tick();
         self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.entries.insert(key, Entry { value, used, bytes });
+    }
+
+    /// Prefer an offscreen entry. A protected entry is a last resort only when
+    /// an unprotected one exists; `finish_load_weighted` rejects the load when
+    /// the cache has no unprotected victim.
+    fn evict_candidate(&self) -> Option<String> {
+        let protected = self.protected.borrow();
+        let unprotected = self
+            .entries
+            .iter()
+            .filter(|(key, _)| !protected.contains(*key))
+            .min_by_key(|(_, entry)| entry.used)
+            .map(|(key, _)| key.clone());
+        if unprotected.is_some() {
+            return unprotected;
+        }
+        // Protected keys without a cached entry do not block evicting avatars
+        // or other non-chat images. Only a cached visible frame is a reason
+        // to reject the new load.
+        if self.entries.keys().any(|key| protected.contains(key)) {
+            return None;
+        }
+        self.entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.used)
+            .map(|(key, _)| key.clone())
+    }
+
+    /// Drop a cached image and any pending work for it. A decode that is
+    /// already running finishes without an entry and is discarded.
+    pub fn remove(&mut self, key: &str) {
+        self.loading.remove(key);
+        self.failed.remove(key);
+        self.protected.borrow_mut().remove(key);
+        if let Some(entry) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+        }
     }
 
     pub fn fail_load(&mut self, key: String) {
@@ -122,6 +198,14 @@ impl<T> ImageCache<T> {
     /// has never been asked for is not settled.
     pub fn settled(&self, key: &str) -> bool {
         self.entries.contains_key(key) || self.failed.contains_key(key)
+    }
+
+    /// Whether a failed key is past its retry window, so a visible row may ask
+    /// for it again.
+    pub fn retry_ready(&self, key: &str) -> bool {
+        self.failed
+            .get(key)
+            .is_some_and(|failed_at| failed_at.elapsed() >= self.retry_after)
     }
 
     /// Whether a download is in flight for this key.
@@ -143,6 +227,9 @@ impl<T> ImageCache<T> {
         }
         self.loading.retain(|key, _| !key.starts_with(prefix));
         self.failed.retain(|key, _| !key.starts_with(prefix));
+        self.protected
+            .borrow_mut()
+            .retain(|key| !key.starts_with(prefix));
     }
 
     #[cfg(test)]
@@ -178,6 +265,33 @@ mod tests {
     fn load_bytes(cache: &mut ImageCache<u32>, key: &str, value: u32, bytes: usize) {
         assert!(cache.begin_load(key.to_string()));
         cache.finish_load_weighted(key.to_string(), value, bytes);
+    }
+
+    #[test]
+    fn rejects_a_visible_set_that_would_evict_itself() {
+        let mut cache = ImageCache::new_with_budget(2, 10, Duration::ZERO);
+        load_bytes(&mut cache, "visible", 1, 6);
+        cache.protect("visible");
+        assert!(cache.begin_load("next".to_string()));
+        cache.finish_load_weighted("next".to_string(), 2, 6);
+
+        assert_eq!(cache.get("visible"), Some(&1));
+        assert_eq!(cache.get("next"), None);
+        assert_eq!(cache.total_bytes(), 6);
+    }
+
+    #[test]
+    fn visible_entries_are_evicted_after_offscreen_ones() {
+        let mut cache = cache();
+        load(&mut cache, "visible", 1);
+        load(&mut cache, "offscreen", 2);
+        cache.protect("visible");
+
+        load(&mut cache, "new", 3);
+
+        assert_eq!(cache.get("visible"), Some(&1));
+        assert_eq!(cache.get("offscreen"), None);
+        assert_eq!(cache.get("new"), Some(&3));
     }
 
     #[test]
@@ -254,6 +368,22 @@ mod tests {
 
         assert_eq!(cache.get("emote:1"), None);
         assert_eq!(cache.loading_count(), 0);
+    }
+
+    #[test]
+    fn removing_a_key_drops_its_bytes_and_pending_load() {
+        let mut cache = ImageCache::new_with_budget(10, 10, Duration::ZERO);
+        load_bytes(&mut cache, "a", 1, 6);
+        assert!(cache.begin_load("b".to_string()));
+
+        cache.remove("a");
+        cache.remove("b");
+
+        assert_eq!(cache.get("a"), None);
+        assert_eq!(cache.total_bytes(), 0);
+        assert_eq!(cache.loading_count(), 0);
+        cache.finish_load("b".to_string(), 2);
+        assert_eq!(cache.get("b"), None);
     }
 
     #[test]

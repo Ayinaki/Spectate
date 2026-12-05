@@ -19,10 +19,13 @@ pub const MAX_DIMENSION: u32 = 1024;
 /// Storyboard sheets are grids of tiles, so a full sheet is much wider and
 /// taller than one emote. Twitch's low-quality sheet is 800x3600.
 pub const MAX_STORYBOARD_DIMENSION: u32 = 4096;
-/// A GIF with more frames than this is rejected rather than cached.
-pub const MAX_FRAMES: usize = 256;
+/// A GIF with more frames than this is rejected rather than cached. 7TV accepts
+/// uploads up to 1000 frames, and a busy channel set reaches 471, so the cap
+/// stays above those while the decoded-byte cap blocks an oversized payload.
+pub const MAX_FRAMES: usize = 1024;
 /// The total decoded RGBA size of one image. A frame cap alone still allows
-/// 256 frames at 1024x1024 to allocate a gigabyte before the cache sees it.
+/// 1024 frames at 1024x1024 to allocate four gigabytes before the cache sees
+/// it.
 pub const MAX_DECODED_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct DecodedImage {
@@ -173,13 +176,17 @@ mod tests {
     }
 
     fn gif(frames: usize) -> Vec<u8> {
+        gif_at(2, 2, frames)
+    }
+
+    fn gif_at(width: u32, height: u32, frames: usize) -> Vec<u8> {
         let mut out = Vec::new();
         {
             let mut encoder = image::codecs::gif::GifEncoder::new(&mut out);
             for index in 0..frames {
                 let pixel = image::Rgba([(index % 255) as u8, 20, 30, 255]);
                 let frame = image::Frame::from_parts(
-                    image::RgbaImage::from_pixel(2, 2, pixel),
+                    image::RgbaImage::from_pixel(width, height, pixel),
                     0,
                     0,
                     image::Delay::from_saturating_duration(Duration::from_millis(20)),
@@ -221,6 +228,13 @@ mod tests {
         let decoded = decode_image(&gif(3)).unwrap();
         assert_eq!(decoded.image.frame_count(), 3);
         assert_eq!(decoded.bytes, 3 * 2 * 2 * 4);
+    }
+
+    #[test]
+    fn accepts_the_largest_7tv_animation() {
+        let decoded = decode_image(&gif_at(57, 32, 1000)).unwrap();
+        assert_eq!(decoded.image.frame_count(), 1000);
+        assert_eq!(decoded.bytes, 1000 * 57 * 32 * 4);
     }
 
     #[test]

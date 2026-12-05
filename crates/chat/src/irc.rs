@@ -37,6 +37,11 @@ pub enum ParsedLine {
         message: ChatMessage,
     },
     RoomId(String),
+    Notice {
+        message_id: Option<String>,
+        channel: Option<String>,
+        text: String,
+    },
     Ping(String),
     Reconnect,
     Ignore,
@@ -74,6 +79,21 @@ pub fn parse_line(line: &str) -> ParsedLine {
             .filter(|id| !id.is_empty())
             .map(|id| ParsedLine::RoomId(id.clone()))
             .unwrap_or(ParsedLine::Ignore),
+        "NOTICE" => {
+            let (middle, trailing) = split_trailing(tail);
+            let Some(text) = trailing else {
+                return ParsedLine::Ignore;
+            };
+            let target = middle.split_whitespace().last().unwrap_or("");
+            ParsedLine::Notice {
+                message_id: tags.get("msg-id").filter(|id| !id.is_empty()).cloned(),
+                channel: target
+                    .strip_prefix('#')
+                    .filter(|channel| !channel.is_empty())
+                    .map(str::to_string),
+                text,
+            }
+        }
         "PRIVMSG" => {
             if tags.is_empty() {
                 return ParsedLine::Ignore;
@@ -283,6 +303,32 @@ tmi-sent-ts=1760000000000 :theuser!theuser@theuser.tmi.twitch.tv PRIVMSG #monste
         assert_eq!(
             parse_line(":tmi.twitch.tv RECONNECT"),
             ParsedLine::Reconnect
+        );
+    }
+
+    #[test]
+    fn parses_a_chat_rejection_notice() {
+        assert_eq!(
+            parse_line(
+                "@msg-id=msg_slowmode :tmi.twitch.tv NOTICE #monstercat :This room is in slow mode."
+            ),
+            ParsedLine::Notice {
+                message_id: Some("msg_slowmode".to_string()),
+                channel: Some("monstercat".to_string()),
+                text: "This room is in slow mode.".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_a_login_rejection_notice() {
+        assert_eq!(
+            parse_line(":tmi.twitch.tv NOTICE * :Login authentication failed"),
+            ParsedLine::Notice {
+                message_id: None,
+                channel: None,
+                text: "Login authentication failed".to_string(),
+            }
         );
     }
 

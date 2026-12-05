@@ -17,6 +17,10 @@ pub struct StoredAuth {
     pub login: String,
     pub display_name: String,
     pub avatar_url: String,
+    /// Granted Twitch scopes. Older files without this field load with none,
+    /// which keeps chat sending disabled until the viewer logs in again.
+    #[serde(default)]
+    pub scopes: Vec<String>,
     /// Present only for pairing logins; Twitch rotates it on every refresh.
     #[serde(default)]
     pub refresh_token: Option<AccessToken>,
@@ -62,5 +66,27 @@ impl StoredAuth {
 
     pub fn clear() {
         let _ = fs::remove_file(auth_path());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StoredAuth;
+
+    #[test]
+    fn old_auth_files_without_scopes_still_load() {
+        let text = r#"{
+            "token":"access-secret",
+            "client_id":"abc123",
+            "user_id":"42",
+            "login":"viewer",
+            "display_name":"Viewer",
+            "avatar_url":"https://example.test/avatar.png"
+        }"#;
+
+        let stored: StoredAuth = serde_json::from_str(text).unwrap();
+        assert!(stored.scopes.is_empty());
+        assert_eq!(stored.login, "viewer");
+        assert!(!format!("{stored:?}").contains("access-secret"));
     }
 }

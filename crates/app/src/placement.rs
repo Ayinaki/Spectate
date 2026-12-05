@@ -1,11 +1,15 @@
 use gpui::{App, Bounds, DisplayId, Pixels, Size, point, px, size};
 use spectate_store::WindowSize;
 
+const DEFAULT_WIDTH: f32 = 1600.0;
+const DEFAULT_HEIGHT: f32 = 900.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlacementMode {
     /// Debug default: bottom half of the secondary display, full width.
     SecondaryBottom,
     /// Normal window behaviour: restore the saved size on the primary display.
+    /// A first run opens at 1600x900 and clamps to a smaller display.
     Saved,
 }
 
@@ -67,9 +71,13 @@ fn saved_bounds(cx: &App, saved: Option<WindowSize>) -> Option<(Bounds<Pixels>, 
     let wanted = saved
         .and_then(WindowSize::sane)
         .map(|saved| size(px(saved.width), px(saved.height)))
-        .unwrap_or_else(|| size(px(1280.0), px(720.0)));
+        .unwrap_or_else(default_size);
 
     Some((centered_in(area, wanted), display.id()))
+}
+
+fn default_size() -> Size<Pixels> {
+    size(px(DEFAULT_WIDTH), px(DEFAULT_HEIGHT))
 }
 
 fn centered_in(area: Bounds<Pixels>, wanted: Size<Pixels>) -> Bounds<Pixels> {
@@ -146,6 +154,20 @@ mod tests {
 
         assert_eq!(placed.origin, point(px(0.0), px(0.0)));
         assert_eq!(placed.size, size(px(1920.0), px(1080.0)));
+    }
+
+    #[test]
+    fn a_first_run_is_1600_by_900() {
+        assert_eq!(default_size(), size(px(1600.0), px(900.0)));
+    }
+
+    #[test]
+    fn a_first_run_fits_a_smaller_display() {
+        let area = Bounds::new(point(px(0.0), px(0.0)), size(px(1536.0), px(864.0)));
+        let placed = centered_in(area, default_size());
+
+        assert_eq!(placed.origin, point(px(0.0), px(0.0)));
+        assert_eq!(placed.size, size(px(1536.0), px(864.0)));
     }
 
     #[test]

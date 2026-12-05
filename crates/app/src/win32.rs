@@ -522,6 +522,47 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     None
 }
 
+fn point_inside_client(cursor: (i32, i32), origin: (i32, i32), width: i32, height: i32) -> bool {
+    cursor.0 >= origin.0
+        && cursor.1 >= origin.1
+        && cursor.0 < origin.0 + width
+        && cursor.1 < origin.1 + height
+}
+
+/// GPUI does not send a hover-off when the pointer crosses straight to another
+/// monitor. The background poll uses this client-area test to close previews.
+#[cfg(windows)]
+pub fn cursor_in_client(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
+
+    let mut client = RECT::default();
+    if unsafe { GetClientRect(HWND(hwnd), &mut client) }.is_err() {
+        return true;
+    }
+    let mut origin = POINT { x: 0, y: 0 };
+    if !unsafe { ClientToScreen(HWND(hwnd), &mut origin) }.as_bool() {
+        return true;
+    }
+    let mut cursor = POINT::default();
+    if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+        return true;
+    }
+
+    point_inside_client(
+        (cursor.x, cursor.y),
+        (origin.x, origin.y),
+        client.right - client.left,
+        client.bottom - client.top,
+    )
+}
+
+#[cfg(not(windows))]
+pub fn cursor_in_client(_: isize) -> bool {
+    true
+}
+
 #[cfg(windows)]
 pub fn left_button_down() -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
@@ -739,32 +780,25 @@ pub fn is_window_maximized(_: isize) -> bool {
     false
 }
 
-/// Put the bottom of the window's client area on the monitor work area. The
-/// development placement uses client bounds, but Windows adds a title bar and
-/// frame above them, so the frame otherwise ends below the display edge and
-/// clips the bottom of the playback strip.
+/// A first run asks for a 1600x900 client, but Windows adds an invisible frame,
+/// so the outer window is a little larger. On a display near that size the
+/// bottom of the playback strip can sit under the taskbar. Clamp the outer
+/// window to the monitor work area only when it does not fit, then center it
+/// there. Working in native window rectangles keeps this correct at any DPI.
 #[cfg(windows)]
-pub fn anchor_window_bottom(owner: isize) {
-    use windows::Win32::Foundation::{HWND, POINT, RECT};
+pub fn fit_window_to_work_area(owner: isize) {
+    use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Gdi::{
-        ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetWindowRect, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-        SetWindowPos,
+        GetWindowRect, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos,
     };
 
     let owner = HWND(owner);
-    let mut client = RECT::default();
-    let mut outer = RECT::default();
-    unsafe {
-        if GetClientRect(owner, &mut client).is_err() || GetWindowRect(owner, &mut outer).is_err() {
-            return;
-        }
-    }
-
-    let mut origin = POINT { x: 0, y: 0 };
-    if !unsafe { ClientToScreen(owner, &mut origin) }.as_bool() {
+    let mut rect = RECT::default();
+    if let Err(err) = unsafe { GetWindowRect(owner, &mut rect) } {
+        tracing::warn!(error = %err, "could not read the window bounds");
         return;
     }
 
@@ -777,28 +811,63 @@ pub fn anchor_window_bottom(owner: isize) {
         return;
     }
 
-    let frame_top = origin.y - outer.top;
-    let wanted_client_top = info.rcWork.bottom - client.bottom;
-    let wanted_outer_top = wanted_client_top - frame_top;
-    if (outer.top - wanted_outer_top).abs() <= 1 {
+    let Some(fitted) = fitted_rect(info.rcWork, rect) else {
         return;
-    }
-
-    unsafe {
-        let _ = SetWindowPos(
+    };
+    let width = fitted.right - fitted.left;
+    let height = fitted.bottom - fitted.top;
+    if let Err(err) = unsafe {
+        SetWindowPos(
             owner,
             HWND(0),
-            outer.left,
-            wanted_outer_top,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            fitted.left,
+            fitted.top,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        )
+    } {
+        tracing::warn!(error = %err, "could not fit the window to the work area");
+    } else {
+        tracing::info!(
+            x = fitted.left,
+            y = fitted.top,
+            width,
+            height,
+            "window fitted to the work area"
         );
     }
 }
 
+/// Return the centered frame only when the outer window is larger than the
+/// monitor work area. A window that already fits keeps GPUI's placement.
+#[cfg(windows)]
+fn fitted_rect(
+    work: windows::Win32::Foundation::RECT,
+    outer: windows::Win32::Foundation::RECT,
+) -> Option<windows::Win32::Foundation::RECT> {
+    let max_width = (work.right - work.left).max(1);
+    let max_height = (work.bottom - work.top).max(1);
+    let width = outer.right - outer.left;
+    let height = outer.bottom - outer.top;
+    if width <= max_width && height <= max_height {
+        return None;
+    }
+
+    let width = width.min(max_width);
+    let height = height.min(max_height);
+    let left = work.left + (max_width - width) / 2;
+    let top = work.top + (max_height - height) / 2;
+    Some(windows::Win32::Foundation::RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    })
+}
+
 #[cfg(not(windows))]
-pub fn anchor_window_bottom(_: isize) {}
+pub fn fit_window_to_work_area(_: isize) {}
 
 /// Debug builds attach a console, and Windows is free to open it on the primary
 /// display. Put it at the top of the display the app window is on, so the
@@ -1253,6 +1322,26 @@ pub fn open_url(_: &str) -> bool {
 #[cfg(all(test, windows))]
 mod tests {
     #[test]
+    fn a_cursor_on_the_client_edge_is_inside() {
+        use super::point_inside_client;
+
+        assert!(point_inside_client((10, 10), (10, 10), 100, 50));
+        assert!(point_inside_client((109, 59), (10, 10), 100, 50));
+        assert!(!point_inside_client((110, 10), (10, 10), 100, 50));
+        assert!(!point_inside_client((10, 60), (10, 10), 100, 50));
+        assert!(!point_inside_client((9, 10), (10, 10), 100, 50));
+    }
+
+    #[test]
+    fn a_client_on_a_negative_monitor_is_still_bounded() {
+        use super::point_inside_client;
+
+        assert!(point_inside_client((-1910, 100), (-1920, 0), 1920, 1080));
+        assert!(!point_inside_client((-1921, 100), (-1920, 0), 1920, 1080));
+        assert!(!point_inside_client((-1910, 1080), (-1920, 0), 1920, 1080));
+    }
+
+    #[test]
     fn dpapi_round_trips_bytes() {
         let plain = b"spectate login";
         let sealed = super::protect(plain).unwrap();
@@ -1488,5 +1577,51 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(window);
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod work_area_tests {
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn an_outer_frame_is_clamped_to_the_work_area() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1600,
+            bottom: 860,
+        };
+        // A 1600x900 client is 1616x909 once Windows adds its invisible frame.
+        let outer = RECT {
+            left: 8,
+            top: 4,
+            right: 1624,
+            bottom: 913,
+        };
+
+        let fitted = super::fitted_rect(work, outer).expect("the frame should be clamped");
+        assert_eq!(fitted.left, 0);
+        assert_eq!(fitted.top, 0);
+        assert_eq!(fitted.right - fitted.left, 1600);
+        assert_eq!(fitted.bottom - fitted.top, 860);
+    }
+
+    #[test]
+    fn a_window_that_fits_is_untouched() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let outer = RECT {
+            left: 152,
+            top: 65,
+            right: 1768,
+            bottom: 974,
+        };
+
+        assert!(super::fitted_rect(work, outer).is_none());
     }
 }

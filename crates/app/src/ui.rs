@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -8,19 +8,22 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    App, Application, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle,
-    FontWeight, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollHandle,
-    ScrollWheelEvent, SharedString, Stateful, StatefulInteractiveElement, Subscription, Svg,
+    AnyElement, App, Application, Bounds, ClickEvent, ClipboardItem, Context, Corners, Div, Entity,
+    FocusHandle, FontWeight, ImageSource, KeyDownEvent, ListAlignment, ListOffset, ListState,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Render,
+    RenderImage, SharedString, Stateful, StatefulInteractiveElement, Subscription, Svg,
     TitlebarOptions, UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds,
     WindowControlArea, WindowDecorations, WindowHandle, WindowKind, WindowOptions, canvas, div,
-    img, point, px, rgb, size, svg, uniform_list,
+    img, list, point, px, rgb, size, svg, uniform_list,
 };
 use spectate_chat::{
-    ChatConnection, ChatEvent, ChatMessage, ChatReplay, Emote, EmoteSet, Fragment, ReplayMessage,
-    SevenTv, next_page_offset, probe_page_offset, resolve,
+    ChatConnection, ChatCredentials, ChatEvent, ChatMessage, ChatReplay, Composer, Emote, EmoteSet,
+    Fragment, LocalHighlight, ReplayMessage, SendBudget, SevenTv, next_page_offset,
+    probe_page_offset, resolve,
 };
-use spectate_player::{BackendStats, Event, Mpv, MpvOptions, Url, VideoBackend};
+use spectate_player::{
+    BackendStats, Event, Mpv, MpvOptions, Url, VideoBackend, compact_label, next_speed,
+};
 use spectate_proxy::{Proxy, ProxyConfig};
 use spectate_store::{MAX_VOLUME, Settings, VodHistoryEntry, WindowSize};
 use spectate_twitch::{
@@ -30,10 +33,14 @@ use spectate_twitch::{
 };
 
 use crate::auth::StoredAuth;
+use crate::channel_audio::resolve_audio;
+use crate::chat_style::ChatDensity;
 use crate::icons;
 use crate::image_cache::ImageCache;
 use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shell_layout};
 use crate::placement::{self, PlacementMode};
+use crate::shortcuts::{TransportAction, transport_action};
+use crate::time_display::{TimeDisplay, format_time_label};
 use crate::update::{self, UpdateInfo};
 use crate::win32;
 
@@ -45,8 +52,20 @@ const TOKEN_MAX_LEN: usize = 200;
 const CLIENT_ID_MAX_LEN: usize = 64;
 const PLAYER_BAR_HEIGHT: f32 = 76.0;
 const PLAYER_BAR_PADDING: f32 = 12.0;
+/// The control row keeps every labelled action above this width.
+const PLAYER_BAR_FULL_WIDTH: f32 = 980.0;
+/// Below the full width, labels shorten before any action is hidden.
+const PLAYER_BAR_SHORT_WIDTH: f32 = 760.0;
+/// Below this width, the VOD options are dropped and labels shorten again.
+const PLAYER_BAR_COMPACT_WIDTH: f32 = 620.0;
+/// The channel bar drops the long VOD action labels once the video pane is
+/// narrow, even when the whole window still has room for the full top bar.
+const CHANNEL_BAR_COMPACT_WIDTH: f32 = 900.0;
+/// The title keeps a readable width when the compact VOD actions need room.
+const CHANNEL_BAR_IDENTITY_MIN_WIDTH: f32 = 160.0;
 const VOLUME_MAX: f32 = MAX_VOLUME;
 const VOLUME_TRACK_WIDTH: f32 = 68.0;
+const CHAT_DENSITY_TRACK_WIDTH: f32 = 52.0;
 /// Two 26px chip rows plus padding. Twitch lists at most a source plus eight
 /// transcodes, which fit two rows even at the narrowest window.
 const QUALITY_DRAWER_HEIGHT: f32 = 74.0;
@@ -54,7 +73,7 @@ const QUALITY_DRAWER_HEIGHT: f32 = 74.0;
 const QUALITY_HINT_HEIGHT: f32 = 20.0;
 const SCRUB_PREVIEW_WIDTH: f32 = 220.0;
 const SCRUB_PREVIEW_IMAGE_HEIGHT: f32 = 124.0;
-const SCRUB_PREVIEW_LABEL_HEIGHT: f32 = 18.0;
+const SCRUB_PREVIEW_LABEL_HEIGHT: f32 = 32.0;
 const SCRUB_PREVIEW_HEIGHT: f32 = SCRUB_PREVIEW_IMAGE_HEIGHT + SCRUB_PREVIEW_LABEL_HEIGHT;
 const CHAT_LIMIT: usize = 200;
 /// The chat list's row gap, also counted when a trimmed row shifts the offset.
@@ -63,12 +82,21 @@ const IMAGE_CACHE_LIMIT: usize = 400;
 const IMAGE_CACHE_BYTES: usize = 96 * 1024 * 1024;
 const IMAGE_LOADS: usize = 8;
 const IMAGE_RETRY_AFTER: Duration = Duration::from_secs(300);
+/// A busy 7TV channel can reference more emote ids than the decoded cache
+/// holds. Keep only the newest missing keys, and reload any that become visible.
+const DEFERRED_IMAGES_LIMIT: usize = 128;
+/// Extra pixels above and below the viewport that the list lays out, so a short
+/// scroll does not need a measurement pass before it paints.
+const CHAT_OVERDRAW: f32 = 320.0;
 const SETTINGS_SAVE_DELAY: Duration = Duration::from_millis(500);
 const CONTROLS_IDLE: Duration = Duration::from_millis(2500);
 const CONTROLS_ANIMATION: Duration = Duration::from_millis(240);
 const FILL_ANIMATION: Duration = Duration::from_millis(280);
 const QUALITY_ANIMATION: Duration = Duration::from_millis(180);
 const CHAT_ANIMATION: Duration = Duration::from_millis(200);
+/// The seek preview opens only after the pointer rests on the bar, so a pass
+/// across it on the way to the controls does not flash a popup.
+const SCRUB_PREVIEW_DELAY: Duration = Duration::from_millis(160);
 /// How long the pointer rests on a 7TV emote before its card opens.
 const EMOTE_CARD_DELAY: Duration = Duration::from_millis(220);
 /// The 7TV card keeps one size so its window shadow sits on the card.
@@ -108,10 +136,10 @@ const FOLLOW_MENU_WIDTH: f32 = 210.0;
 /// with this height, so a click near the bottom edge still shows it whole.
 const FOLLOW_MENU_HEIGHT: f32 = 84.0;
 
-// Warm graphite surfaces, a bone text ramp, and one saturated signal. Primary
-// actions are bone with dark ink, so the shell stays neutral and the live
-// state is the only thing that reads as loud. The one other accent is the
-// Twitch purple on the favourite star.
+// Warm graphite surfaces, a bone text ramp, and the brand purple. Primary
+// actions are bone with dark ink, so the shell stays neutral and live is the
+// only thing that reads as loud. The purple marks the brand: the favourite
+// star, the boot splash bar, and muted VOD ranges.
 const BG: u32 = 0x0b0b0c;
 const PANEL: u32 = 0x121213;
 const RAISED: u32 = 0x1a1a1c;
@@ -126,8 +154,9 @@ const DIM: u32 = 0x8a837a;
 const INK: u32 = 0x121110;
 const SIGNAL: u32 = 0xcf4a33;
 const SIGNAL_DIM: u32 = 0x5c2c24;
-/// Twitch purple, used only for the favourite star.
-const FAVORITE: u32 = 0x9146ff;
+/// The brand purple, used for the favourite star, the boot bar, and muted
+/// VOD ranges.
+const BRAND: u32 = 0x9146ff;
 const ERROR: u32 = 0xf2877a;
 const FOCUS: u32 = 0x7f786d;
 const SELECTION: u32 = 0x3d3a35;
@@ -165,9 +194,16 @@ pub fn run(settings: Settings, settings_path: PathBuf) {
             });
 
             match opened {
-                Ok(_) => {
+                Ok(handle) => {
                     tracing::info!(?mode, "window opened");
                     if mode == PlacementMode::Saved {
+                        if let Err(err) = handle.update(cx, |_, window, _| {
+                            if let Some(hwnd) = win32::window_handle(window) {
+                                win32::fit_window_to_work_area(hwnd);
+                            }
+                        }) {
+                            tracing::warn!(error = %err, "could not fit the window to the monitor");
+                        }
                         cx.activate(true);
                     }
                 }
@@ -188,7 +224,9 @@ struct AuthState {
     login: String,
     display_name: String,
     avatar_url: String,
+    scopes: Vec<String>,
     can_follow: bool,
+    can_chat: bool,
 }
 
 struct AuthRefresh {
@@ -242,6 +280,8 @@ impl AuthState {
             user_id: stored.user_id,
             login: stored.login,
             display_name: stored.display_name,
+            can_chat: spectate_twitch::has_chat_scope(&stored.scopes),
+            scopes: stored.scopes,
             avatar_url: stored.avatar_url,
             can_follow: false,
         }
@@ -256,6 +296,7 @@ impl AuthState {
             login: self.login.clone(),
             display_name: self.display_name.clone(),
             avatar_url: self.avatar_url.clone(),
+            scopes: self.scopes.clone(),
         }
     }
 }
@@ -334,7 +375,12 @@ struct SpectateApp {
     last_volume: f32,
     muted: bool,
     muted_badge: bool,
+    vod_speed: f64,
+    time_display: TimeDisplay,
+    chat_density: ChatDensity,
     fullscreen: bool,
+    /// Show the chat column in fullscreen, toggled from the player bar.
+    fullscreen_chat: bool,
     /// Windowed fill: the video takes the current window without changing it.
     fill_window: bool,
     /// 0 is the normal layout, 1 is fill. Every collapsing edge follows this.
@@ -344,8 +390,7 @@ struct SpectateApp {
     controls_visible: bool,
     /// 0 hides the fill-mode bottom chrome, 1 shows it.
     controls_amount: f32,
-    /// Bumped when a new slide starts so stale frame tasks stop.
-    controls_anim_generation: u64,
+    controls_anim: Option<(Instant, f32)>,
     seek_preview: Option<f64>,
     pending_seek: Option<f64>,
     last_vod_save: Instant,
@@ -367,30 +412,45 @@ struct SpectateApp {
     chat: Option<ChatConnection>,
     chat_channel: Option<String>,
     chat_status: SharedString,
+    chat_composer: Composer,
+    chat_focus: FocusHandle,
+    chat_highlight: LocalHighlight,
+    chat_budget: SendBudget,
+    chat_pending: VecDeque<String>,
     chat_messages: VecDeque<ChatMessage>,
+    /// Resolved fragments per message id. Rendering reads these instead of
+    /// resolving all 200 retained messages on every paint.
+    chat_fragments: HashMap<String, Vec<Fragment>>,
+    /// How many chat rows still show each emote image, so a trimmed row can
+    /// release its decoded frames and the cache stops churning visible emotes.
+    chat_image_refs: HashMap<String, usize>,
+    /// The total GIF duration per chat emote image, cached when it decodes so
+    /// a paint does not sum every frame delay for every visible copy.
+    chat_frame_totals: HashMap<String, Duration>,
     /// Messages received since the last clear, used for stable row stripes.
     chat_sequence: u64,
-    /// The chat list's scroll position, kept across renders.
-    chat_scroll: ScrollHandle,
+    /// Virtualizes chat rows so only the visible rows and their overdraw are
+    /// laid out, painted, and animated.
+    chat_list: ListState,
     /// Whether chat sticks to the newest message. A wheel scroll up pauses
     /// it, so the older messages stay put while the chat keeps arriving.
     chat_follow: bool,
     /// Messages received while chat is paused, for the return button.
     chat_unread: u64,
-    /// Whether the wheel turned since the last poll, so a scroll that
-    /// reached the bottom follows again and content growth does not.
-    chat_scrolled: bool,
-    /// Sequence of the first chat row in the last painted list, so a trim
-    /// between frames still indexes the rows it is removing.
-    chat_layout_first: u64,
-    /// The last chat offset seen by the poll, so a scroll closes the card.
-    chat_offset_at: Option<Point<Pixels>>,
+    /// One app-wide animation clock, so every copy of an emote paints the
+    /// same frame and a slow paint skips frames instead of slowing playback.
+    chat_epoch: Instant,
+    /// Offscreen and non-chat image completions set this instead of notifying
+    /// once per completion. Visible chat images notify directly.
+    chat_images_dirty: bool,
     /// The 7TV emote under the pointer, before its card opens.
     emote_hover: Option<EmoteHover>,
     /// The open 7TV card, in its own window above the video.
     emote_card: Option<WindowHandle<EmoteCardView>>,
     /// Uploaders fetched from the emote detail endpoint, cached per id.
     emote_owners: HashMap<String, Option<String>>,
+    /// Smaller card URLs to try in order if an animated card fails its limits.
+    emote_card_fallbacks: HashMap<String, VecDeque<String>>,
     /// The channel id of the VOD session, kept for a replay toggle.
     vod_channel_id: Option<String>,
     /// VOD chat replay while a VOD plays.
@@ -447,6 +507,10 @@ struct SpectateApp {
     /// derived from the cache because clearing a prefix drops cache entries
     /// while their tasks are still running.
     image_loads: usize,
+    /// Visible row requests drained at the end of paint and by the 250ms poll,
+    /// so offscreen history never queues downloads and an evicted visible
+    /// image reloads.
+    image_requests: RefCell<VecDeque<(String, String)>>,
     /// Images that arrived while the decode slots were full.
     deferred_images: VecDeque<(String, String)>,
     /// The shipped titlebar art, decoded once at startup.
@@ -473,9 +537,9 @@ struct SpectateApp {
     follow_scroll_at: Option<Point<Pixels>>,
     sidebar_collapsed: bool,
     sidebar_forced_open: bool,
-    /// The running width transition, from its starting width to the current
-    /// target. `None` means the sidebar is already at its target.
-    sidebar_anim: Option<(Instant, f32)>,
+    /// The running width transition: start time, starting width, and target.
+    /// `None` means the sidebar is already at its target.
+    sidebar_anim: Option<(Instant, f32, f32)>,
     chat_forced_open: bool,
     channel_profile: Option<ChannelProfile>,
     follow_hover: Option<FollowHover>,
@@ -484,6 +548,10 @@ struct SpectateApp {
     scrub_hover: Option<ScrubHover>,
     scrub_preview: Option<WindowHandle<ScrubPreviewView>>,
     scrub_hwnd: Option<isize>,
+    /// The pointer's last position on the seek bar while it rests there.
+    scrub_intent_at: Option<f32>,
+    /// Invalides an older rest timer when the pointer moves or leaves.
+    scrub_intent_generation: u64,
     window_bounds: Bounds<Pixels>,
     settings_dirty: bool,
     settings_dirty_at: Instant,
@@ -524,7 +592,25 @@ struct EmoteCardView {
     name: String,
     owner: Option<String>,
     image: Option<Arc<RenderImage>>,
+    total: Option<Duration>,
+    started: Instant,
     global: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlayerBarLayout {
+    Full,
+    Short,
+    Compact,
+    Tiny,
+}
+
+impl PlayerBarLayout {
+    /// Fill is the one action that never drops. Only its label goes away in
+    /// the Tiny tier, where the icon still occupies the button.
+    fn fill_label(self, filled: bool) -> Option<&'static str> {
+        (self != Self::Tiny).then_some(if filled { "Exit fill" } else { "Fill" })
+    }
 }
 
 /// One VOD's chat replay. Pages are fetched by offset from the playback
@@ -550,10 +636,25 @@ struct VodReplay {
 
 impl Render for EmoteCardView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let image = self.image.clone();
+        let frame_index = image.as_ref().and_then(|image| {
+            if image.frame_count() <= 1 {
+                return None;
+            }
+            let total = self.total.unwrap_or_else(|| frame_delays(image));
+            self.total = Some(total);
+            Some(animated_frame(
+                self.started.elapsed(),
+                image.frame_count(),
+                total,
+                |index| Duration::from(image.delay(index)),
+            ))
+        });
         emote_card(
             &self.name,
             self.owner.as_deref(),
-            self.image.clone(),
+            image,
+            frame_index,
             self.global,
         )
     }
@@ -563,6 +664,7 @@ fn emote_card(
     name: &str,
     owner: Option<&str>,
     image: Option<Arc<RenderImage>>,
+    frame_index: Option<usize>,
     global: bool,
 ) -> Div {
     let mut frame = div()
@@ -574,13 +676,45 @@ fn emote_card(
         .overflow_hidden()
         .bg(rgb(0x000000));
     if let Some(image) = image {
-        frame = frame.child(
-            img(ImageSource::Render(image))
-                .id("emote-card-image")
-                .w_full()
-                .h_full()
-                .object_fit(ObjectFit::ScaleDown),
-        );
+        if let Some(frame_index) = frame_index {
+            // The card has its own clock, but each frame is painted through
+            // the same multi-frame path as chat. GPUI's img would hold the
+            // first frame, which is why the card looked static.
+            let source_width = image.size(0).width.0 as f32;
+            let source_height = image.size(0).height.0 as f32;
+            let scale =
+                (EMOTE_CARD_WIDTH / source_width).min(EMOTE_CARD_IMAGE_HEIGHT / source_height);
+            let target_width = source_width * scale;
+            let target_height = source_height * scale;
+            let painted = image.clone();
+            frame = frame.child(
+                div().w(px(target_width)).h(px(target_height)).child(
+                    canvas(
+                        move |_, _, _| frame_index,
+                        move |bounds, frame, window, _| {
+                            let _ = window.paint_image(
+                                bounds,
+                                Corners::default(),
+                                painted.clone(),
+                                frame,
+                                false,
+                            );
+                            window.request_animation_frame();
+                        },
+                    )
+                    .w_full()
+                    .h_full(),
+                ),
+            );
+        } else {
+            frame = frame.child(
+                img(ImageSource::Render(image))
+                    .id("emote-card-image")
+                    .w_full()
+                    .h_full()
+                    .object_fit(ObjectFit::ScaleDown),
+            );
+        }
     } else {
         frame = frame.child(
             div()
@@ -795,26 +929,33 @@ impl Render for ScrubPreviewView {
                     .h(px(SCRUB_PREVIEW_LABEL_HEIGHT))
                     .px(px(8.0))
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(2.0))
                     .text_size(px(10.0))
                     .text_color(rgb(TEXT))
-                    .child(SharedString::from(format_duration(
-                        self.time.max(0.0) as u64
-                    )))
-                    .child(if let Some((start, end)) = self.muted {
+                    .child(
                         div()
-                            .flex_none()
-                            .text_color(rgb(SIGNAL))
-                            .child(SharedString::from(format!(
-                                "Muted {} to {}",
-                                format_duration(start.max(0.0) as u64),
-                                format_duration(end.max(0.0) as u64)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(SharedString::from(format_duration(
+                                self.time.max(0.0) as u64
                             )))
-                    } else {
-                        div()
-                    }),
+                            .child(if let Some((start, end)) = self.muted {
+                                div()
+                                    .flex_none()
+                                    .text_color(rgb(BRAND))
+                                    .child(SharedString::from(format!(
+                                        "Muted {} to {}",
+                                        format_duration(start.max(0.0) as u64),
+                                        format_duration(end.max(0.0) as u64)
+                                    )))
+                            } else {
+                                div()
+                            }),
+                    ),
             )
     }
 }
@@ -865,6 +1006,8 @@ impl SpectateApp {
         let muted = settings.muted || volume == 0.0;
         let last_volume = if volume > 0.0 { volume } else { 100.0 };
         let sidebar_collapsed = settings.sidebar_collapsed;
+        let chat_density = ChatDensity::new(settings.chat_density);
+        let time_display = TimeDisplay::from_remaining(settings.time_remaining);
 
         let mut app = Self {
             settings,
@@ -910,13 +1053,17 @@ impl SpectateApp {
             last_volume,
             muted,
             muted_badge: false,
+            vod_speed: 1.0,
+            time_display,
+            chat_density,
             fullscreen: false,
+            fullscreen_chat: false,
             fill_window: false,
             fill_amount: 0.0,
             fill_anim: None,
             controls_visible: true,
             controls_amount: 1.0,
-            controls_anim_generation: 0,
+            controls_anim: None,
             seek_preview: None,
             pending_seek: None,
             last_vod_save: Instant::now(),
@@ -932,17 +1079,25 @@ impl SpectateApp {
             chat: None,
             chat_channel: None,
             chat_status: SharedString::from("Chat offline"),
+            chat_composer: Composer::default(),
+            chat_focus: cx.focus_handle(),
+            chat_highlight: LocalHighlight::default(),
+            chat_budget: SendBudget::new(20, Duration::from_secs(30)),
+            chat_pending: VecDeque::new(),
             chat_messages: VecDeque::new(),
+            chat_fragments: HashMap::new(),
+            chat_image_refs: HashMap::new(),
+            chat_frame_totals: HashMap::new(),
             chat_sequence: 0,
-            chat_scroll: ScrollHandle::new(),
+            chat_list: ListState::new(0, ListAlignment::Bottom, px(CHAT_OVERDRAW)),
             chat_follow: true,
             chat_unread: 0,
-            chat_scrolled: false,
-            chat_layout_first: 0,
-            chat_offset_at: None,
+            chat_epoch: Instant::now(),
+            chat_images_dirty: false,
             emote_hover: None,
             emote_card: None,
             emote_owners: HashMap::new(),
+            emote_card_fallbacks: HashMap::new(),
             vod_channel_id: None,
             vod_replay: None,
             replay_client: Arc::new(ChatReplay::new()),
@@ -980,6 +1135,7 @@ impl SpectateApp {
                 IMAGE_RETRY_AFTER,
             ),
             image_loads: 0,
+            image_requests: RefCell::new(VecDeque::new()),
             deferred_images: VecDeque::new(),
             brand_mark,
             brand_wordmark,
@@ -1011,6 +1167,8 @@ impl SpectateApp {
             scrub_hover: None,
             scrub_preview: None,
             scrub_hwnd: None,
+            scrub_intent_at: None,
+            scrub_intent_generation: 0,
             window_bounds,
             settings_dirty: false,
             settings_dirty_at: Instant::now(),
@@ -1087,12 +1245,6 @@ impl SpectateApp {
             height = f32::from(bounds.size.height),
             "window bounds"
         );
-
-        if placement::mode() == PlacementMode::SecondaryBottom
-            && let Some(hwnd) = app.hwnd
-        {
-            win32::anchor_window_bottom(hwnd);
-        }
 
         #[cfg(debug_assertions)]
         if let Some(hwnd) = app.hwnd {
@@ -1251,12 +1403,10 @@ impl SpectateApp {
     /// The animated width, used by the shell, the video fit, and the card
     /// anchor so they move together during a toggle.
     fn sidebar_width_for(&self, width: f32) -> f32 {
-        let target = self.sidebar_target_width_for(width);
-        let Some((started, from)) = self.sidebar_anim else {
-            return target;
+        let Some((started, from, to)) = self.sidebar_anim else {
+            return self.sidebar_target_width_for(width);
         };
-        let t = (started.elapsed().as_secs_f32() / SIDEBAR_ANIMATION.as_secs_f32()).min(1.0);
-        from + (target - from) * ease_in_out(t)
+        slide_amount(started, from, to, SIDEBAR_ANIMATION).0
     }
 
     fn sidebar_width(&self) -> f32 {
@@ -1268,21 +1418,44 @@ impl SpectateApp {
             .chat_width
     }
 
+    /// Live always has chat; a VOD only when replay is on, and never while the
+    /// archive list owns the column.
+    fn chat_available(&self) -> bool {
+        chat_available_for(
+            self.vods_open,
+            self.current_vod.is_some(),
+            self.settings.vod_chat,
+        )
+    }
+
+    /// Fullscreen only reserves a right column for chat, never for the archive
+    /// list that was open before entering it.
+    fn fullscreen_chat_column(&self) -> bool {
+        fullscreen_chat_column(self.fullscreen, self.vods_open, self.vods_anim.is_some())
+    }
+
     fn chat_visible_for(&self, width: f32) -> bool {
-        if self.vods_open || (self.current_vod.is_some() && !self.settings.vod_chat) {
+        if !self.chat_available() {
             return false;
         }
-        if self.chat_forced_open {
+        let normal = if self.chat_forced_open {
             true
         } else {
             !self.chat_collapsed
                 && self
                     .shell_layout(width, f32::from(self.window_bounds.size.height))
                     .chat_visible
-        }
+        };
+        chat_visible_in(self.fullscreen, self.fullscreen_chat, normal)
     }
 
     fn right_panel_width_for(&self, width: f32) -> f32 {
+        if self.fullscreen {
+            if !self.fullscreen_chat_column() {
+                return 0.0;
+            }
+            return self.chat_width_for(width) * self.chat_amount.clamp(0.0, 1.0);
+        }
         if self.vods_open || self.vods_anim.is_some() {
             self.chat_width_for(width) * self.vods_amount.clamp(0.0, 1.0)
         } else if self.chat_visible_for(width) || self.chat_amount > 0.001 {
@@ -1379,7 +1552,7 @@ impl SpectateApp {
         }
         let target = self.sidebar_target_width_for(width);
         self.sidebar_anim = if (target - from).abs() > 0.5 {
-            Some((Instant::now(), from))
+            Some((Instant::now(), from, target))
         } else {
             None
         };
@@ -1401,8 +1574,22 @@ impl SpectateApp {
             self.chat_collapsed = false;
         }
         self.reset_chat_follow();
-        self.trim_chat();
+        self.trim_chat(cx);
         self.scroll_chat_to_bottom();
+        cx.notify();
+    }
+
+    fn toggle_fullscreen_chat(&mut self, cx: &mut Context<Self>) {
+        if !self.fullscreen {
+            return;
+        }
+        self.fullscreen_chat = !self.fullscreen_chat;
+        self.reset_chat_follow();
+        self.trim_chat(cx);
+        if self.fullscreen_chat {
+            self.scroll_chat_to_bottom();
+        }
+        self.fit_video();
         cx.notify();
     }
 
@@ -1577,6 +1764,7 @@ impl SpectateApp {
                     .scopes
                     .iter()
                     .any(|scope| scope == "user:read:follows");
+                let can_chat = spectate_twitch::has_chat_scope(&validation.scopes);
                 let (followed, follow_error) = match follows {
                     Ok(followed) => (followed, None),
                     Err(note) => (Vec::new(), Some(SharedString::from(note))),
@@ -1589,7 +1777,9 @@ impl SpectateApp {
                     login: viewer.login,
                     display_name: viewer.display_name,
                     avatar_url: viewer.avatar_url,
+                    scopes: validation.scopes,
                     can_follow,
+                    can_chat,
                 };
 
                 if let Err(err) = auth.stored().save() {
@@ -1615,6 +1805,8 @@ impl SpectateApp {
                 self.login_error = false;
                 self.login_status = SharedString::from("Logged in.");
                 self.queue_avatar_images(cx);
+                self.chat_budget.reset();
+                self.reconnect_chat(cx);
 
                 if from_modal {
                     self.login_open = false;
@@ -1631,6 +1823,8 @@ impl SpectateApp {
                     StoredAuth::clear();
                     self.followed_error =
                         Some(SharedString::from("Twitch session expired. Log in again."));
+                    self.chat_budget.reset();
+                    self.reconnect_chat(cx);
                 }
 
                 if from_modal {
@@ -2027,6 +2221,8 @@ impl SpectateApp {
         self.followed_error = None;
         self.followed_loading = false;
         self.login_status = SharedString::from("Logged out.");
+        self.chat_budget.reset();
+        self.reconnect_chat(cx);
         tracing::info!("Twitch login removed");
         cx.notify();
     }
@@ -2579,6 +2775,38 @@ impl SpectateApp {
         } else if keystroke.key == "escape" && self.fullscreen {
             self.toggle_fullscreen(window, cx);
             cx.stop_propagation();
+        } else if self.mpv.is_some()
+            && !self.follow_menu
+            && self.vod_menu.is_none()
+            && !self.quality_open
+            && !self.stats_open
+            && !self.vods_open
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.platform
+            && let Some(action) = transport_action(&keystroke.key, keystroke.modifiers.shift)
+        {
+            match action {
+                TransportAction::TogglePause => self.toggle_pause(cx),
+                TransportAction::Seek(delta) => {
+                    if self.current_vod.is_some() {
+                        self.nudge_seek(delta, cx);
+                    }
+                }
+                TransportAction::Volume(delta) => {
+                    let volume = if self.muted {
+                        self.last_volume
+                    } else {
+                        self.mpv
+                            .as_ref()
+                            .and_then(|mpv| mpv.stats().volume)
+                            .unwrap_or(self.last_volume)
+                    };
+                    self.set_volume((volume + delta).clamp(0.0, MAX_VOLUME), cx);
+                }
+                TransportAction::ToggleMute => self.toggle_mute(cx),
+            }
+            cx.stop_propagation();
         }
     }
 
@@ -2697,15 +2925,15 @@ impl SpectateApp {
         }
     }
 
-    /// Keep the GPUI rows and the mpv child on the same whole-pixel bottom
-    /// edge. The channel rows are part of the normal stack; the chrome is only
-    /// part of it while the controls are visible.
+    /// Keep the GPUI rows and the mpv child on the same bottom edge. The
+    /// values stay fractional here so the chrome follows the frame clock; the
+    /// native child rounds only when it applies its physical rectangle.
     fn bottom_margin(&self, fill: f32) -> f32 {
         let visible = 1.0 - fill;
-        let chrome = (self.fill_chrome_height() * self.controls_amount.clamp(0.0, 1.0)).round();
+        let chrome = self.fill_chrome_height() * self.controls_amount.clamp(0.0, 1.0);
         let height = f32::from(self.window_bounds.size.height);
-        let channel = (self.channel_bar_height_for(height) * visible).round();
-        let tags = (self.tags_height_for(height) * visible).round();
+        let channel = self.channel_bar_height_for(height) * visible;
+        let tags = self.tags_height_for(height) * visible;
         chrome + channel + tags
     }
 
@@ -2728,45 +2956,18 @@ impl SpectateApp {
         let to = if self.controls_visible { 1.0 } else { 0.0 };
         if (from - to).abs() < 0.001 {
             self.controls_amount = to;
+            self.controls_anim = None;
             self.fit_video();
             cx.notify();
             return;
         }
 
-        self.controls_anim_generation = self.controls_anim_generation.wrapping_add(1);
-        let generation = self.controls_anim_generation;
-        let started = Instant::now();
-        let duration = CONTROLS_ANIMATION;
+        // Advance on the painted frame clock with the rest of the shell. A
+        // separate 16 ms timer landed every other vsync and moved the bar and
+        // video in a different frame from the panels.
+        self.controls_anim = Some((Instant::now(), from));
         self.fit_video();
         cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-
-                let mut finished = false;
-                let updated = this.update(cx, |this, cx| {
-                    if this.controls_anim_generation != generation {
-                        finished = true;
-                        return;
-                    }
-                    let t = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0);
-                    // Symmetric ease. The old ease-out spent its first frame
-                    // jumping a third of the way and then crawled while the
-                    // bar was already clipped by the window edge.
-                    let eased = ease_in_out(t);
-                    this.controls_amount = from + (to - from) * eased;
-                    cx.notify();
-                    finished = t >= 1.0;
-                });
-                if updated.is_err() || finished {
-                    break;
-                }
-            }
-        })
-        .detach();
     }
 
     /// Start a fill transition from the current amount toward the new mode.
@@ -2806,7 +3007,7 @@ impl SpectateApp {
         self.close_follow_card(cx);
         self.close_scrub_preview(cx);
         if self.fill_window {
-            self.controls_anim_generation = self.controls_anim_generation.wrapping_add(1);
+            self.controls_anim = None;
             self.controls_amount = 1.0;
             self.controls_visible = true;
         } else {
@@ -2828,6 +3029,10 @@ impl SpectateApp {
     fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.fill_window = false;
         let entering = !self.fullscreen;
+        if entering {
+            let normal_chat = self.chat_visible_for(f32::from(self.window_bounds.size.width));
+            self.fullscreen_chat = normal_chat;
+        }
         self.fullscreen = entering;
         if entering {
             // GPUI applies the fullscreen style on a deferred task. Set the
@@ -2848,7 +3053,7 @@ impl SpectateApp {
         self.follow_hover = None;
         self.close_follow_card(cx);
         self.close_scrub_preview(cx);
-        self.controls_anim_generation = self.controls_anim_generation.wrapping_add(1);
+        self.controls_anim = None;
         self.controls_amount = 1.0;
         self.controls_visible = true;
         self.last_mouse_move = Instant::now();
@@ -3186,16 +3391,22 @@ impl SpectateApp {
         if self.vods_open == open {
             return;
         }
-        self.vods_open = open;
         if open {
             let from = self.chat_amount.clamp(0.0, 1.0);
+            self.vods_open = true;
             self.vods_amount = from;
             self.vods_anim = (from < 0.999).then_some((Instant::now(), from));
-        } else if self.chat_amount > 0.001 {
-            // The chat takes the column over at the width it already has, so
-            // the contents swap in place and there is nothing to slide.
+            return;
+        }
+        self.vods_open = false;
+        if self.chat_visible_for(f32::from(self.window_bounds.size.width)) {
+            // The chat already had the column, so take it back at full width
+            // instead of sliding the archive list out and the chat back in.
             self.vods_amount = 1.0;
             self.vods_anim = None;
+            self.chat_open = true;
+            self.chat_amount = 1.0;
+            self.chat_anim = None;
         } else {
             self.vods_anim = Some((Instant::now(), self.vods_amount));
         }
@@ -3658,6 +3869,15 @@ impl SpectateApp {
     }
 
     fn start_resolve(&mut self, channel: String, cx: &mut Context<Self>) {
+        self.start_resolve_with_fallback(channel, None, cx);
+    }
+
+    fn start_resolve_with_fallback(
+        &mut self,
+        channel: String,
+        fallback: Option<Url>,
+        cx: &mut Context<Self>,
+    ) {
         self.resolve_generation += 1;
         let generation = self.resolve_generation;
         if let Some(cancel) = self.resolve_cancel.take() {
@@ -3703,6 +3923,10 @@ impl SpectateApp {
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "could not resolve channel");
+                        if let Some(url) = fallback {
+                            this.load_url(&url, "Returning to live...", false, cx);
+                            return;
+                        }
                         this.status = SharedString::from(format!("Could not resolve: {err}"));
                         this.status_is_error = true;
                     }
@@ -3991,8 +4215,8 @@ impl SpectateApp {
                 .as_ref()
                 .is_some_and(|hover| hover.emote.id == emote.id)
             {
-                self.emote_hover = None;
                 self.close_emote_card(cx);
+                self.emote_hover = None;
                 cx.notify();
             }
             return;
@@ -4019,6 +4243,19 @@ impl SpectateApp {
     }
 
     fn close_emote_card(&mut self, cx: &mut Context<Self>) {
+        let card_id = self
+            .emote_hover
+            .as_ref()
+            .map(|hover| hover.emote.id.clone());
+        if let Some(card_id) = card_id {
+            // A pending card load still holds the fallback chain, so leaving
+            // and returning before it fails does not drop the 1x/static
+            // retries. The successful or exhausted chain clears the state.
+            let key = emote_card_key(&card_id);
+            if !self.image_is_pending(&key) {
+                self.emote_card_fallbacks.remove(&card_id);
+            }
+        }
         if let Some(handle) = self.emote_card.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
@@ -4125,6 +4362,8 @@ impl SpectateApp {
                 name,
                 owner,
                 image,
+                total: None,
+                started: Instant::now(),
                 global: emote.global,
             })
         });
@@ -4161,6 +4400,27 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// Re-resolve the channel instead of seeking a live HLS playlist by
+    /// percent. An open-ended live playlist has no reliable duration, and a
+    /// long pause can outlive the URL from the original resolve. The resolver
+    /// returns a fresh edge, and start_chat keeps the same channel connected.
+    fn go_live(&mut self, cx: &mut Context<Self>) {
+        if self.current_vod.is_some() {
+            return;
+        }
+        let Some((channel, fallback)) = self
+            .session
+            .as_ref()
+            .map(|session| (session.channel.clone(), session.normal_url.clone()))
+        else {
+            return;
+        };
+        self.status = SharedString::from("Returning to live...");
+        self.status_is_error = false;
+        self.start_resolve_with_fallback(channel, Some(fallback), cx);
+        cx.notify();
+    }
+
     /// The player bar sits on the bottom of the video pane, and the seek track
     /// is its first row. The preview window is placed just above that row.
     fn seek_track_top(&self, window: &Window) -> f32 {
@@ -4172,6 +4432,8 @@ impl SpectateApp {
     fn close_scrub_preview(&mut self, cx: &mut Context<Self>) {
         self.scrub_hover = None;
         self.scrub_hwnd = None;
+        self.scrub_intent_at = None;
+        self.scrub_intent_generation = self.scrub_intent_generation.wrapping_add(1);
         if let Some(handle) = self.scrub_preview.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
@@ -4391,25 +4653,22 @@ impl SpectateApp {
         prefs.quality = Some(quality.to_string());
     }
 
-    /// Restores the channel's saved volume without touching the global mute flag.
+    /// Restores this channel's own volume and mute when it has them; otherwise
+    /// the global audio state applies. The channel choice wins.
     fn apply_channel_volume(&mut self, channel: &str) {
-        let Some(volume) = self
+        let channel_prefs = self
             .settings
             .channel_prefs
             .get(&spectate_store::channel_key(channel))
-            .and_then(|prefs| prefs.volume)
-        else {
-            return;
-        };
-        if !volume.is_finite() {
-            return;
-        }
-        let volume = volume.clamp(0.0, MAX_VOLUME);
-        self.muted = volume <= 0.0;
-        if volume > 0.0 {
-            self.last_volume = volume;
-            self.settings.volume = volume;
-        }
+            .cloned();
+        let resolved = resolve_audio(
+            self.settings.sane_volume(),
+            self.settings.muted,
+            self.last_volume,
+            channel_prefs,
+        );
+        self.muted = resolved.muted;
+        self.last_volume = resolved.last_volume;
     }
 
     fn vod_resume_position(&self, vod: &Vod) -> Option<f64> {
@@ -4536,6 +4795,9 @@ impl SpectateApp {
             web_session,
         });
 
+        if !is_vod {
+            self.vod_speed = 1.0;
+        }
         let first_url = proxy_url.as_ref().unwrap_or(&selected.url);
         self.start_playback(first_url, &channel, cx);
         if is_vod {
@@ -4795,6 +5057,11 @@ impl SpectateApp {
         } else {
             self.last_volume.max(1.0)
         };
+        let speed = if self.current_vod.is_some() {
+            self.vod_speed
+        } else {
+            1.0
+        };
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -4804,6 +5071,9 @@ impl SpectateApp {
                     mpv.load(&url, false)?;
                     if let Err(err) = mpv.set_volume(volume) {
                         tracing::warn!(error = %err, "could not restore volume");
+                    }
+                    if let Err(err) = mpv.set_speed(speed) {
+                        tracing::warn!(error = %err, "could not restore speed");
                     }
                     Ok::<Mpv, spectate_player::Error>(mpv)
                 })
@@ -4862,33 +5132,6 @@ impl SpectateApp {
             .detach();
     }
 
-    fn stop_stream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.resolve_generation += 1;
-        self.stream_info_generation += 1;
-        if let Some(cancel) = self.resolve_cancel.take() {
-            cancel.store(true, Ordering::Release);
-        }
-        if let Some(cancel) = self.metadata_cancel.take() {
-            cancel.store(true, Ordering::Release);
-        }
-        self.session = None;
-        self.stop_playback(cx);
-        self.stop_chat(cx);
-        self.set_vods_open(false);
-        self.vods_loading = false;
-        self.vods_generation += 1;
-        self.fit_video();
-        self.stream_info = None;
-        self.stream_info_error = None;
-        self.channel_profile = None;
-        self.close_quality_now();
-        self.stats_open = false;
-        self.status = SharedString::from("Stopped.");
-        self.status_is_error = false;
-        self.focus_handle.focus(window);
-        cx.notify();
-    }
-
     fn stop_playback(&mut self, cx: &mut Context<Self>) {
         self.save_vod_position();
         self.playback_generation += 1;
@@ -4910,12 +5153,9 @@ impl SpectateApp {
             tracing::info!("playback stopped");
         }
         if self.vod_replay.take().is_some() {
-            self.chat_messages.clear();
-            self.chat_sequence = 0;
-            self.chat_layout_first = 0;
+            self.clear_chat_rows(cx);
             self.chat_status = SharedString::from("Chat offline");
             self.reset_chat_follow();
-            self.chat_offset_at = None;
         }
 
         self.playing_channel = None;
@@ -4994,7 +5234,11 @@ impl SpectateApp {
         let width = f32::from(self.window_bounds.size.width);
         let left = (self.sidebar_width_for(width) * visible).round();
         let top = (TOP_BAR_HEIGHT * visible).round();
-        let right = (self.right_panel_width_for(width) * visible).round();
+        let right = if self.fullscreen {
+            self.right_panel_width_for(width).round()
+        } else {
+            (self.right_panel_width_for(width) * visible).round()
+        };
         let bottom = self.bottom_margin(fill);
 
         let fit = VideoFit {
@@ -5029,10 +5273,42 @@ impl SpectateApp {
         }
     }
 
+    /// A pointer that crosses straight to another monitor never sends the
+    /// row's hover-off, so the poll closes every pointer preview once the
+    /// native cursor is outside the app client.
+    fn close_pointer_previews(&mut self, cx: &mut Context<Self>) -> bool {
+        let inside = match self.hwnd {
+            Some(hwnd) => win32::cursor_in_client(hwnd),
+            None => true,
+        };
+        if inside {
+            return false;
+        }
+
+        let mut changed = false;
+        if self.follow_hover.take().is_some() || self.follow_card.is_some() {
+            self.close_follow_card(cx);
+            changed = true;
+        }
+        if self.emote_hover.is_some() || self.emote_card.is_some() {
+            self.close_emote_card(cx);
+            self.emote_hover = None;
+            changed = true;
+        }
+        if self.scrub_hover.take().is_some() || self.scrub_preview.is_some() {
+            self.close_scrub_preview(cx);
+            changed = true;
+        }
+        changed
+    }
+
     fn poll_background(&mut self, cx: &mut Context<Self>) {
         // A dead proxy restarts mpv on the direct stream, so settle that before
         // reading events from the player it replaced.
         let mut notify = self.update_proxy(cx);
+        notify |= self.close_pointer_previews(cx);
+        notify |= std::mem::take(&mut self.chat_images_dirty);
+        self.load_requested_images(cx);
         #[cfg(debug_assertions)]
         proxy_check::tick(self, cx);
 
@@ -5068,31 +5344,22 @@ impl SpectateApp {
         // load is pinned again here. A wheel scroll back to the bottom resumes
         // the follow; new messages on their own do not.
         if self.chat_visible_for(f32::from(self.window_bounds.size.width)) {
-            let at_bottom = chat_follows(
-                self.chat_scroll.max_offset().height,
-                self.chat_scroll.offset().y,
-            );
-            let offset = self.chat_scroll.offset();
-            if self.chat_offset_at != Some(offset) {
-                self.chat_offset_at = Some(offset);
-                if !at_bottom && self.emote_hover.take().is_some() {
+            let at_bottom = self.chat_at_bottom();
+            if self.chat_follow && !at_bottom {
+                self.chat_follow = false;
+                self.chat_unread = 0;
+                if self.emote_hover.is_some() {
                     self.close_emote_card(cx);
-                    notify = true;
+                    self.emote_hover = None;
                 }
-            }
-            let scrolled = std::mem::take(&mut self.chat_scrolled);
-            if self.chat_follow {
-                if !at_bottom {
-                    self.scroll_chat_to_bottom();
-                }
-            } else if chat_resumes(self.chat_follow, scrolled, at_bottom) {
+                notify = true;
+            } else if !self.chat_follow && at_bottom {
                 self.reset_chat_follow();
-                self.trim_chat();
                 notify = true;
             }
-        } else if self.emote_hover.take().is_some() || self.emote_card.is_some() {
-            self.chat_scrolled = false;
+        } else if self.emote_hover.is_some() || self.emote_card.is_some() {
             self.close_emote_card(cx);
+            self.emote_hover = None;
             notify = true;
         }
         if self
@@ -5284,6 +5551,17 @@ impl SpectateApp {
                     self.push_chat_message(message, cx);
                     notify = true;
                 }
+                ChatEvent::Notice { message_id, text } => {
+                    if message_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("msg_"))
+                        && let Some(id) = self.chat_pending.pop_front()
+                    {
+                        self.remove_chat_message(&id, cx);
+                    }
+                    self.chat_status = SharedString::from(format!("Twitch: {text}"));
+                    notify = true;
+                }
             }
         }
 
@@ -5351,6 +5629,13 @@ impl SpectateApp {
         self.start_resolve(channel, cx);
     }
 
+    fn reconnect_chat(&mut self, cx: &mut Context<Self>) {
+        if let Some(channel) = self.chat_channel.clone() {
+            self.stop_chat(cx);
+            self.start_chat(&channel, cx);
+        }
+    }
+
     fn start_chat(&mut self, channel: &str, cx: &mut Context<Self>) {
         if self.chat_channel.as_deref() == Some(channel) && self.chat.is_some() {
             return;
@@ -5360,7 +5645,15 @@ impl SpectateApp {
         self.chat_channel = Some(channel.to_string());
         self.chat_status = SharedString::from("Connecting...");
 
-        match ChatConnection::connect(channel) {
+        let credentials =
+            self.auth
+                .as_ref()
+                .filter(|auth| auth.can_chat)
+                .map(|auth| ChatCredentials {
+                    login: auth.login.clone(),
+                    token: auth.token.as_str().to_string(),
+                });
+        match ChatConnection::connect(channel, credentials) {
             Ok(chat) => {
                 self.chat = Some(chat);
             }
@@ -5372,6 +5665,27 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// Clears the retained chat and everything the rows owned: resolved
+    /// fragments, image reference counts, queued downloads, and the list's
+    /// item count. Callers set the status and notify.
+    fn clear_chat_rows(&mut self, _cx: &mut Context<Self>) {
+        self.chat_messages.clear();
+        self.chat_fragments.clear();
+        self.chat_image_refs.clear();
+        self.chat_frame_totals
+            .retain(|key, _| !key.starts_with("emote:"));
+        self.chat_sequence = 0;
+        self.chat_pending.clear();
+        self.chat_list.reset(0);
+        self.chat_images_dirty = false;
+        self.image_requests
+            .borrow_mut()
+            .retain(|(key, _)| !key.starts_with("emote:"));
+        self.images.remove_prefix("emote:");
+        self.deferred_images
+            .retain(|(key, _)| !key.starts_with("emote:"));
+    }
+
     fn stop_chat(&mut self, cx: &mut Context<Self>) {
         if let Some(cancel) = self.seven_tv_cancel.take() {
             cancel.store(true, Ordering::Release);
@@ -5379,22 +5693,125 @@ impl SpectateApp {
         self.chat = None;
         self.chat_channel = None;
         self.chat_status = SharedString::from("Chat offline");
-        self.chat_messages.clear();
-        self.chat_sequence = 0;
-        self.chat_layout_first = 0;
+        self.clear_chat_rows(cx);
         self.chat_room_id = None;
         self.seven_tv_channel_id = None;
         self.seven_tv_generation += 1;
         self.seven_tv_channel = EmoteSet::default();
         self.seven_tv_global = EmoteSet::default();
-        self.images.remove_prefix("emote:");
-        self.deferred_images
-            .retain(|(key, _)| !key.starts_with("emote:"));
-        self.emote_hover = None;
         self.close_emote_card(cx);
+        self.emote_hover = None;
         self.vod_replay = None;
-        self.chat_scroll.set_offset(point(px(0.0), px(0.0)));
         self.reset_chat_follow();
+    }
+
+    fn on_chat_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        if keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.platform
+            && keystroke.key.eq_ignore_ascii_case("v")
+        {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                && self.chat_composer.input(&text)
+            {
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if keystroke.key.eq_ignore_ascii_case("f11") {
+            self.toggle_fullscreen(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if keystroke.key.eq_ignore_ascii_case("f12") {
+            self.toggle_fill_window(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if keystroke.key.eq_ignore_ascii_case("enter") {
+            self.send_chat(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if keystroke.key.eq_ignore_ascii_case("escape") {
+            self.chat_composer.clear();
+            self.focus_handle.focus(window);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if keystroke.key.eq_ignore_ascii_case("backspace") {
+            if self.chat_composer.backspace() {
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if keystroke.modifiers.control || keystroke.modifiers.alt || keystroke.modifiers.platform {
+            return;
+        }
+        if let Some(text) = keystroke.key_char.as_deref()
+            && self.chat_composer.input(text)
+        {
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
+    fn send_chat(&mut self, cx: &mut Context<Self>) {
+        let text = self.chat_composer.text().trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if !self.chat_budget.ready(now) {
+            self.chat_status = SharedString::from("Wait before sending again.");
+            cx.notify();
+            return;
+        }
+        let sent = self.chat.as_ref().is_some_and(|chat| chat.send(&text));
+        if sent {
+            self.chat_budget.mark(now);
+            self.chat_composer.clear();
+            self.chat_status = SharedString::from("Connected");
+            let Some(auth) = self.auth.as_ref() else {
+                return;
+            };
+            let name = if auth.display_name.is_empty() {
+                auth.login.clone()
+            } else {
+                auth.display_name.clone()
+            };
+            let message = ChatMessage {
+                id: format!("local:{}", self.chat_sequence),
+                author: spectate_chat::Author {
+                    name,
+                    color: None,
+                    badges: Vec::new(),
+                },
+                text,
+                emotes: Vec::new(),
+                sent_at: 0,
+            };
+            self.chat_pending.push_back(message.id.clone());
+            self.push_chat_message(message, cx);
+        } else {
+            self.chat_status = SharedString::from("Send failed. Reconnect chat and try again.");
+        }
+        cx.notify();
+    }
+
+    fn toggle_chat_highlight(&mut self, author: &str, cx: &mut Context<Self>) {
+        self.chat_highlight.toggle_user(author);
+        cx.notify();
+    }
+
+    fn clear_chat_highlight(&mut self, cx: &mut Context<Self>) {
+        self.chat_highlight.clear();
+        cx.notify();
     }
 
     /// Start replaying the open VOD's chat. The first page follows the real
@@ -5422,9 +5839,7 @@ impl SpectateApp {
             self.start_seven_tv(channel_id, cx);
         }
 
-        self.chat_messages.clear();
-        self.chat_sequence = 0;
-        self.chat_layout_first = 0;
+        self.clear_chat_rows(cx);
         self.reset_chat_follow();
         self.scroll_chat_to_bottom();
         self.chat_status = SharedString::from("Replay");
@@ -5639,19 +6054,43 @@ impl SpectateApp {
         }
     }
 
+    fn remove_chat_message(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .chat_messages
+            .iter()
+            .position(|message| message.id == id)
+        else {
+            return;
+        };
+        let message = self.chat_messages.remove(index);
+        if let Some(message) = message {
+            self.release_chat_message(&message);
+        }
+        let count = self.chat_list.item_count();
+        self.chat_list
+            .splice(index..index.saturating_add(1).min(count), 0);
+        cx.notify();
+    }
+
     fn push_chat_message(&mut self, message: ChatMessage, cx: &mut Context<Self>) {
+        if self.chat_fragments.contains_key(&message.id) {
+            return;
+        }
+        if !self.chat_at_bottom() {
+            self.chat_follow = false;
+        }
         self.chat_sequence = self.chat_sequence.wrapping_add(1);
-        self.chat_messages.push_back(message.clone());
-        self.trim_chat();
+        // Leave room before the append so the list splice removes the front
+        // rows it actually no longer has.
+        self.trim_chat_to(CHAT_LIMIT.saturating_sub(1), cx);
+        self.cache_chat_message(&message, cx);
+        self.chat_messages.push_back(message);
+        let count = self.chat_list.item_count();
+        self.chat_list.splice(count..count, 1);
         if self.chat_messages.len() == 1 {
             tracing::info!("chat message received");
         }
-        self.queue_message_images(&message, cx);
-        if self.chat_follow {
-            // New content needs the deferred scroll: prepaint sees the row that
-            // was just added, while the explicit offset would use the old max.
-            self.chat_scroll.scroll_to_bottom();
-        } else {
+        if !self.chat_follow {
             self.chat_unread = self.chat_unread.saturating_add(1);
         }
     }
@@ -5660,7 +6099,7 @@ impl SpectateApp {
     /// scroll that reached the bottom.
     fn follow_chat(&mut self, cx: &mut Context<Self>) {
         self.reset_chat_follow();
-        self.trim_chat();
+        self.trim_chat(cx);
         self.scroll_chat_to_bottom();
         cx.notify();
     }
@@ -5671,41 +6110,98 @@ impl SpectateApp {
     fn reset_chat_follow(&mut self) {
         self.chat_follow = true;
         self.chat_unread = 0;
-        self.chat_scrolled = false;
     }
 
-    /// Writes the bottom offset directly. `scroll_to_bottom` only sets a flag
-    /// consumed by the next prepaint, so a wheel up before that frame would be
-    /// undone by the pending pin.
     fn scroll_chat_to_bottom(&self) {
-        let max = self.chat_scroll.max_offset().height;
-        self.chat_scroll
-            .set_offset(point(self.chat_scroll.offset().x, -max));
+        let count = self.chat_list.item_count();
+        if count > 0 {
+            // Bottom alignment treats an item index at the end as pinned. The
+            // reveal helper stores a normal offset and would leave the list
+            // stuck there when the next message arrives.
+            self.chat_list.scroll_to(ListOffset {
+                item_ix: count,
+                offset_in_item: px(0.0),
+            });
+        }
     }
 
-    /// Drops the oldest chat rows beyond `CHAT_LIMIT`. A row that leaves shifts
-    /// the scroll offset by its height and the gap under it, so a paused
-    /// reader's place does not move. The sequence number of the front row maps
-    /// it to the last painted list, so several trims before that list is
-    /// replaced each read the row they actually remove.
-    fn trim_chat(&mut self) {
-        let mut removed = 0.0;
-        while self.chat_messages.len() > CHAT_LIMIT {
-            let front = self
-                .chat_sequence
-                .saturating_sub(self.chat_messages.len() as u64);
-            if let Some(index) = layout_index(front, self.chat_layout_first)
-                && let Some(bounds) = self.chat_scroll.bounds_for_item(index)
-            {
-                let next = self.chat_scroll.bounds_for_item(index + 1);
-                removed += removed_row_height(bounds, next);
-            }
-            self.chat_messages.pop_front();
+    /// Whether the list is pinned to the bottom. Bottom alignment keeps the
+    /// logical top at the item count while pinned and below it once scrolled.
+    fn chat_at_bottom(&self) -> bool {
+        chat_is_at_bottom(
+            self.chat_list.logical_scroll_top().item_ix,
+            self.chat_list.item_count(),
+        )
+    }
+
+    /// Drops the oldest chat rows beyond `CHAT_LIMIT` and moves the list
+    /// state's front with them, so the scroll offset stays on the same rows.
+    fn trim_chat(&mut self, cx: &mut Context<Self>) {
+        self.trim_chat_to(CHAT_LIMIT, cx);
+    }
+
+    fn trim_chat_to(&mut self, limit: usize, _cx: &mut Context<Self>) {
+        let mut removed = 0;
+        while self.chat_messages.len() > limit {
+            let Some(message) = self.chat_messages.pop_front() else {
+                break;
+            };
+            self.release_chat_message(&message);
+            removed += 1;
         }
-        if removed > 0.0 && !self.chat_follow {
-            let offset = self.chat_scroll.offset();
-            self.chat_scroll
-                .set_offset(point(offset.x, offset.y + px(removed)));
+        if removed > 0 {
+            let count = self.chat_list.item_count();
+            self.chat_list.splice(0..removed.min(count), 0);
+        }
+    }
+
+    /// Resolve a message once and own its emote images for as long as the
+    /// row is retained. Rendering reads the fragments from this cache.
+    fn cache_chat_message(&mut self, message: &ChatMessage, _cx: &mut Context<Self>) {
+        let fragments = resolve(
+            &message.text,
+            &message.emotes,
+            &self.seven_tv_channel,
+            &self.seven_tv_global,
+        );
+        let keys: Vec<String> = fragments
+            .iter()
+            .filter_map(|fragment| match fragment {
+                Fragment::Emote(emote) => Some(format!("emote:{}", emote.id)),
+                Fragment::Text(_) => None,
+            })
+            .collect();
+        for key in keys {
+            *self.chat_image_refs.entry(key).or_default() += 1;
+        }
+        self.chat_fragments.insert(message.id.clone(), fragments);
+    }
+
+    fn release_chat_message(&mut self, message: &ChatMessage) {
+        let fragments = self.chat_fragments.remove(&message.id);
+        let keys: Vec<String> = fragments
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|fragment| match fragment {
+                Fragment::Emote(emote) => Some(format!("emote:{}", emote.id)),
+                Fragment::Text(_) => None,
+            })
+            .collect();
+        for key in keys {
+            let Some(count) = self.chat_image_refs.get_mut(&key) else {
+                continue;
+            };
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.chat_image_refs.remove(&key);
+                self.chat_frame_totals.remove(&key);
+                self.image_requests
+                    .borrow_mut()
+                    .retain(|(requested, _)| requested != &key);
+                self.deferred_images
+                    .retain(|(deferred, _)| deferred != &key);
+                self.images.remove(&key);
+            }
         }
     }
 
@@ -5765,29 +6261,251 @@ impl SpectateApp {
         .detach();
     }
 
+    /// A set change invalidates every resolved row. Drop the old images and
+    /// resolve the retained rows once, not on every following paint.
     fn queue_all_emote_images(&mut self, cx: &mut Context<Self>) {
+        self.images.remove_prefix("emote:");
+        self.image_requests
+            .borrow_mut()
+            .retain(|(key, _)| !key.starts_with("emote:"));
+        self.deferred_images
+            .retain(|(key, _)| !key.starts_with("emote:"));
+        self.chat_fragments.clear();
+        self.chat_image_refs.clear();
+        self.chat_frame_totals
+            .retain(|key, _| !key.starts_with("emote:"));
         let messages: Vec<ChatMessage> = self.chat_messages.iter().cloned().collect();
         for message in messages {
-            self.queue_message_images(&message, cx);
+            self.cache_chat_message(&message, cx);
         }
     }
 
-    fn queue_message_images(&mut self, message: &ChatMessage, cx: &mut Context<Self>) {
-        let fragments = resolve(
-            &message.text,
-            &message.emotes,
-            &self.seven_tv_channel,
-            &self.seven_tv_global,
-        );
-        for fragment in fragments {
-            if let Fragment::Emote(emote) = fragment {
-                self.ensure_emote_image(emote, cx);
+    /// One retained chat row. The list calls this only for visible rows and
+    /// the overdraw, so offscreen messages have no layout, paint, or animation
+    /// work.
+    fn render_chat_row(
+        &self,
+        index: usize,
+        chat_width: f32,
+        phase: Duration,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(message) = self.chat_messages.get(index) else {
+            return div().into_any_element();
+        };
+        let sequence = self
+            .chat_sequence
+            .saturating_sub(self.chat_messages.len() as u64)
+            .saturating_add(index as u64);
+        let mut emote_ordinal = 0usize;
+        let density = self.chat_density;
+        let mut row = div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .gap(px(2.0))
+            .px(px(8.0))
+            .py(px(density.row_padding()))
+            .w(px((chat_width - 18.0).max(1.0)))
+            .pb(px(CHAT_ROW_GAP))
+            .text_size(px(density.font_size()))
+            .line_height(px(density.line_height()));
+        if self.chat_highlight.matches(message) {
+            row = row.bg(rgb(SELECTED));
+        } else if sequence % 2 == 1 {
+            row = row.bg(rgb(CHAT_ALT));
+        }
+
+        if self.settings.vod_chat && self.current_vod.is_some() {
+            let offset = message.sent_at.max(0) as f64 / 1000.0;
+            row = row.child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(DIM))
+                    .child(SharedString::from(format_duration(offset as u64))),
+            );
+        }
+
+        for badge in &message.author.badges {
+            if let Some(label) = badge_label(&badge.name) {
+                row = row.child(
+                    div()
+                        .px(px(3.0))
+                        .py(px(1.0))
+                        .rounded(px(2.0))
+                        .bg(rgb(RAISED))
+                        .text_size(px(8.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(MUTED))
+                        .child(label),
+                );
             }
         }
-    }
 
-    fn ensure_emote_image(&mut self, emote: spectate_chat::Emote, cx: &mut Context<Self>) {
-        self.ensure_image(format!("emote:{}", emote.id), emote.url, cx);
+        let color = message
+            .author
+            .color
+            .as_deref()
+            .map(readable_name_color)
+            .unwrap_or(TEXT);
+        let author = message.author.name.clone();
+        row = row.child(
+            div()
+                .id(SharedString::from(format!("chat-author:{sequence}")))
+                .cursor_pointer()
+                .text_color(rgb(color))
+                .font_weight(FontWeight::BOLD)
+                .hover(|style| style.text_color(rgb(TEXT)))
+                .child(SharedString::from(format!("{}:", message.author.name)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.toggle_chat_highlight(&author, cx);
+                })),
+        );
+
+        let fallback;
+        let fragments = match self.chat_fragments.get(&message.id) {
+            Some(fragments) => fragments.as_slice(),
+            None => {
+                fallback = resolve(
+                    &message.text,
+                    &message.emotes,
+                    &self.seven_tv_channel,
+                    &self.seven_tv_global,
+                );
+                fallback.as_slice()
+            }
+        };
+        let mut previous_emote = false;
+        for fragment in fragments {
+            match fragment {
+                Fragment::Text(text) => {
+                    previous_emote = false;
+                    row = row.child(
+                        div()
+                            .flex_shrink()
+                            .min_w(px(0.0))
+                            .text_color(rgb(TEXT))
+                            .child(SharedString::from(text.clone())),
+                    );
+                }
+                Fragment::Emote(emote) => {
+                    let emote_size = density.emote_size();
+                    let zero_width_offset = if emote.zero_width && previous_emote {
+                        -(emote_size - 4.0)
+                    } else {
+                        0.0
+                    };
+                    previous_emote = true;
+
+                    let width = (emote_size * emote.width as f32 / emote.height.max(1) as f32)
+                        .clamp(10.0, 96.0);
+                    let hovered_emote = emote.clone();
+                    let ordinal = emote_ordinal;
+                    emote_ordinal += 1;
+                    let image_key = format!("emote:{}", emote.id);
+                    self.images.protect(&image_key);
+                    let image = self.images.peek(&image_key).cloned();
+                    if image.is_none()
+                        && (!self.images.settled(&image_key) || self.images.retry_ready(&image_key))
+                    {
+                        self.request_chat_image(image_key.clone(), emote.url.clone());
+                    }
+                    let pending = image.is_none()
+                        && !self.images.settled(&image_key)
+                        && self.image_is_pending(&image_key);
+                    let mut slot = div()
+                        .ml(px(zero_width_offset))
+                        .w(px(width))
+                        .h(px(emote_size))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .id(SharedString::from(format!(
+                            "emote-hover:{sequence}:{ordinal}:{}",
+                            emote.id
+                        )))
+                        .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                            this.hover_chat_emote(hovered_emote.clone(), *hovered, window, cx)
+                        }));
+
+                    if let Some(image) = image {
+                        if image.frame_count() <= 1 {
+                            // A still emote is a normal image element. The
+                            // animation canvas is only for multi-frame images.
+                            slot = slot.child(
+                                img(ImageSource::Render(image.clone()))
+                                    .object_fit(ObjectFit::Contain)
+                                    .w_full()
+                                    .h_full(),
+                            );
+                        } else {
+                            // Paint every copy from the chat's one clock.
+                            // GPUI's img owns a private clock per element, so
+                            // duplicates would start at different frames.
+                            let total = self
+                                .chat_frame_totals
+                                .get(&image_key)
+                                .copied()
+                                .unwrap_or_else(|| frame_delays(&image));
+                            let frame =
+                                animated_frame(phase, image.frame_count(), total, |index| {
+                                    Duration::from(image.delay(index))
+                                });
+                            let painted = image.clone();
+                            slot = slot.child(
+                                canvas(
+                                    move |_, _, _| frame,
+                                    move |bounds, frame, window, _| {
+                                        let _ = window.paint_image(
+                                            bounds,
+                                            Corners::default(),
+                                            painted.clone(),
+                                            frame,
+                                            false,
+                                        );
+                                        window.request_animation_frame();
+                                    },
+                                )
+                                .w_full()
+                                .h_full(),
+                            );
+                        }
+                    } else if pending {
+                        // Keep the reserved width so rows do not jump, but
+                        // show the emote name instead of an anonymous gray
+                        // block while the image downloads.
+                        slot = slot.child(
+                            div()
+                                .w_full()
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .overflow_hidden()
+                                .text_size(px(9.0))
+                                .text_color(rgb(DIM))
+                                .child(SharedString::from(emote.name.clone())),
+                        );
+                    } else {
+                        slot = slot.child(
+                            div()
+                                .w_full()
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .overflow_hidden()
+                                .text_size(px(9.0))
+                                .text_color(rgb(DIM))
+                                .child(SharedString::from(emote.name.clone())),
+                        );
+                    }
+                    row = row.child(slot);
+                }
+            }
+        }
+
+        row.into_any_element()
     }
 
     /// Load the larger card image when a 7TV emote is hovered. The card opens
@@ -5796,7 +6514,34 @@ impl SpectateApp {
         let Some(url) = emote.preview_url.clone() else {
             return;
         };
-        self.ensure_image(emote_card_key(&emote.id), url, cx);
+        let key = emote_card_key(&emote.id);
+        if !emote.preview_fallbacks.is_empty()
+            && self.images.peek(&key).is_none()
+            && !self.emote_card_fallbacks.contains_key(&emote.id)
+        {
+            self.emote_card_fallbacks.insert(
+                emote.id.clone(),
+                VecDeque::from(emote.preview_fallbacks.clone()),
+            );
+        }
+        self.ensure_image(key, url, cx);
+    }
+
+    /// Try the next smaller card image after a failed or rejected load. The
+    /// chain is 2x GIF, 1x GIF, then the static 4x WebP. It stops once the
+    /// chain is empty, so a genuinely broken card does not retry in a loop.
+    fn retry_emote_card_fallback(&mut self, key: String, card_id: &str, cx: &mut Context<Self>) {
+        let fallback = self
+            .emote_card_fallbacks
+            .get_mut(card_id)
+            .and_then(VecDeque::pop_front);
+        let Some(fallback) = fallback else {
+            self.emote_card_fallbacks.remove(card_id);
+            return;
+        };
+        tracing::debug!(card = card_id, url = %fallback, "retrying the emote card with a smaller image");
+        self.images.remove(&key);
+        self.ensure_image(key, fallback, cx);
     }
 
     /// Whether an image is downloading or waiting for a decode slot.
@@ -5806,23 +6551,76 @@ impl SpectateApp {
                 .deferred_images
                 .iter()
                 .any(|(deferred, _)| deferred == key)
+            || self
+                .image_requests
+                .borrow()
+                .iter()
+                .any(|(requested, _)| requested == key)
+    }
+
+    /// A visible row asks for its image on the next load pass. The row is only
+    /// laid out when it is visible or in the list overdraw, so offscreen
+    /// history never queues a download and an LRU-evicted row reloads.
+    fn request_chat_image(&self, key: String, url: String) {
+        if url.is_empty()
+            || !self.images.can_accept_visible()
+            || self.images.peek(&key).is_some()
+            || self.images.is_loading(&key)
+            || self
+                .deferred_images
+                .iter()
+                .any(|(deferred, _)| deferred == &key)
+            || (self.images.settled(&key) && !self.images.retry_ready(&key))
+        {
+            return;
+        }
+        let mut requests = self.image_requests.borrow_mut();
+        if requests.iter().any(|(requested, _)| requested == &key)
+            || requests.len() >= DEFERRED_IMAGES_LIMIT
+        {
+            return;
+        }
+        // Paint walks the visible rows from the top, so the newest row at the
+        // bottom requests last. Push it to the front to load what the user is
+        // watching before older visible rows above it.
+        requests.push_front((key, url));
+    }
+
+    fn load_requested_images(&mut self, cx: &mut Context<Self>) {
+        loop {
+            if self.image_loads >= IMAGE_LOADS {
+                break;
+            }
+            let Some((key, url)) = self.image_requests.borrow_mut().pop_front() else {
+                break;
+            };
+            self.ensure_image(key, url, cx);
+        }
     }
 
     fn ensure_image(&mut self, key: String, url: String, cx: &mut Context<Self>) {
         if url.is_empty() {
             return;
         }
-        if self.image_loads >= IMAGE_LOADS {
+        // Check the cache and in-flight set before the slot limit. A cached
+        // image must not reserve a deferred slot, and a repeat render of a
+        // queued key must not add a second entry.
+        if self.images.get(&key).is_some() || self.images.is_loading(&key) {
+            return;
+        }
+        if self.image_loads >= IMAGE_LOADS || self.deferred_images.len() >= DEFERRED_IMAGES_LIMIT {
             if !self
                 .deferred_images
                 .iter()
                 .any(|(deferred, _)| deferred == &key)
             {
                 // A hover card is already waiting on this image, so it goes
-                // ahead of the chat backlog.
+                // ahead of the chat backlog. A full queue drops the oldest
+                // chat key; that emote loads again when it is visible.
                 if emote_card_id(&key).is_some() {
                     self.deferred_images.push_front((key, url));
-                } else {
+                    self.deferred_images.truncate(DEFERRED_IMAGES_LIMIT);
+                } else if self.deferred_images.len() < DEFERRED_IMAGES_LIMIT {
                     self.deferred_images.push_back((key, url));
                 }
             }
@@ -5853,14 +6651,36 @@ impl SpectateApp {
 
             this.update(cx, |this, cx| {
                 this.image_loads = this.image_loads.saturating_sub(1);
+                let card = card_id.is_some();
+                let visible_chat =
+                    !card && key.starts_with("emote:") && this.images.is_protected(&key);
                 match result {
                     Ok(decoded) => {
+                        if key.starts_with("emote:") && !card {
+                            this.chat_frame_totals
+                                .insert(key.clone(), frame_delays(&decoded.image));
+                        }
+                        let card_key = key.clone();
                         this.images
-                            .finish_load_weighted(key, decoded.image, decoded.bytes)
+                            .finish_load_weighted(key, decoded.image, decoded.bytes);
+                        if let Some(card_id) = card_id.as_ref() {
+                            // The cache can still reject the decoded image
+                            // when every cached frame is visible. In that
+                            // case, continue down the fallback chain instead
+                            // of leaving a gray card.
+                            if this.images.peek(&card_key).is_some() {
+                                this.emote_card_fallbacks.remove(card_id);
+                            } else {
+                                this.retry_emote_card_fallback(card_key, card_id, cx);
+                            }
+                        }
                     }
                     Err(err) => {
                         tracing::debug!(error = %err, "could not decode an image");
-                        this.images.fail_load(key);
+                        this.images.fail_load(key.clone());
+                        if let Some(card_id) = card_id.as_ref() {
+                            this.retry_emote_card_fallback(key, card_id, cx);
+                        }
                     }
                 }
                 if let Some(card_id) = card_id {
@@ -5870,7 +6690,9 @@ impl SpectateApp {
                     {
                         let _ = handle.update(cx, |view, _, cx| {
                             if view.id == card_id {
+                                view.total = Some(frame_delays(&image));
                                 view.image = Some(image);
+                                view.started = Instant::now();
                                 cx.notify();
                             }
                         });
@@ -5878,7 +6700,14 @@ impl SpectateApp {
                 }
                 this.start_deferred_image(cx);
                 this.mark_boot_ready_when_avatars_settle(cx);
-                cx.notify();
+                if visible_chat {
+                    // Replace the placeholder on the next frame, not after
+                    // the poll. Set-load bursts are not visible requests.
+                    cx.notify();
+                } else if !card {
+                    // Offscreen and avatar completions stay batched.
+                    this.chat_images_dirty = true;
+                }
             })
             .ok();
         })
@@ -6357,17 +7186,27 @@ impl SpectateApp {
         let target = target.clamp(0.0, MAX_VOLUME);
         if target > 0.0 {
             self.last_volume = target;
-            self.settings.volume = target;
-            if let Some(channel) = self.playing_channel.clone() {
-                self.settings
-                    .channel_prefs
-                    .entry(spectate_store::channel_key(&channel))
-                    .or_default()
-                    .volume = Some(target);
-            }
         }
         self.muted = target <= 0.0;
-        self.settings.muted = self.muted;
+
+        // A saved channel choice must not leak into the global fallback. When
+        // no channel is active, the global setting is the only place to write.
+        if let Some(channel) = self.playing_channel.clone() {
+            let prefs = self
+                .settings
+                .channel_prefs
+                .entry(spectate_store::channel_key(&channel))
+                .or_default();
+            prefs.muted = Some(self.muted);
+            if target > 0.0 {
+                prefs.volume = Some(target);
+            }
+        } else {
+            if target > 0.0 {
+                self.settings.volume = target;
+            }
+            self.settings.muted = self.muted;
+        }
 
         if let Some(mpv) = self.mpv.as_mut()
             && let Err(err) = mpv.set_volume(target)
@@ -6376,6 +7215,41 @@ impl SpectateApp {
         }
 
         self.persist_settings("volume");
+        cx.notify();
+    }
+
+    fn toggle_time_display(&mut self, cx: &mut Context<Self>) {
+        if self.current_vod.is_none() {
+            return;
+        }
+        self.time_display = self.time_display.toggle();
+        self.settings.time_remaining = self.time_display.is_remaining();
+        self.persist_settings("time display");
+        cx.notify();
+    }
+
+    fn set_chat_density(&mut self, density: ChatDensity, cx: &mut Context<Self>) {
+        if self.chat_density == density {
+            return;
+        }
+        self.chat_density = density;
+        self.settings.chat_density = density.scale();
+        self.persist_settings("chat density");
+        cx.notify();
+    }
+
+    fn cycle_vod_speed(&mut self, cx: &mut Context<Self>) {
+        if self.current_vod.is_none() {
+            return;
+        }
+        self.vod_speed = next_speed(self.vod_speed);
+        self.status = SharedString::from(format!("VOD speed {}", compact_label(self.vod_speed)));
+        self.status_is_error = false;
+        if let Some(mpv) = self.mpv.as_mut()
+            && let Err(err) = mpv.set_speed(self.vod_speed)
+        {
+            tracing::warn!(error = %err, "could not change VOD speed");
+        }
         cx.notify();
     }
 
@@ -6388,8 +7262,8 @@ impl SpectateApp {
         self.set_volume(target, cx);
     }
 
-    /// Show a red MUTED label over the video while the playhead is in a
-    /// Twitch-muted VOD range and automatic skipping is off.
+    /// Show the brand-purple muted speaker over the video while the playhead
+    /// is in a Twitch-muted VOD range and automatic skipping is off.
     fn sync_muted_badge(&mut self) {
         let active = !self.settings.vod_skip_muted
             && self.current_vod.is_some()
@@ -6414,7 +7288,11 @@ impl SpectateApp {
     fn video_pane_width(&self, window: &Window) -> f32 {
         let total = f32::from(window.bounds().size.width);
         if self.video_fills_window() {
-            total
+            if self.fullscreen {
+                (total - self.right_panel_width_for(total)).max(1.0)
+            } else {
+                total
+            }
         } else {
             (total - self.sidebar_width_for(total) - self.right_panel_width_for(total)).max(1.0)
         }
@@ -6483,23 +7361,27 @@ impl SpectateApp {
             stats.volume.unwrap_or(self.last_volume)
         };
         let is_vod = self.current_vod.is_some();
-        let compact = self.video_pane_width(window) < 640.0;
+        let pane_width = self.video_pane_width(window);
+        let layout = player_bar_layout(pane_width);
+        let full = layout == PlayerBarLayout::Full;
+        let short = layout == PlayerBarLayout::Short;
+        let tiny = layout == PlayerBarLayout::Tiny;
         let duration = self.duration_seconds();
         let position = self
             .seek_preview
             .or(stats.time_pos)
             .unwrap_or(0.0)
             .clamp(0.0, duration.max(0.0));
-        let track_width = (self.video_pane_width(window) - PLAYER_BAR_PADDING * 2.0).max(1.0);
+        let track_width = (pane_width - PLAYER_BAR_PADDING * 2.0).max(1.0);
         let progress = if duration > 0.0 {
             (position / duration) as f32
         } else {
             0.0
         };
-        let resolution = if compact {
-            None
-        } else {
+        let resolution = if full {
             decoded_resolution(&stats).map(SharedString::from)
+        } else {
+            None
         };
 
         let mut rail = div()
@@ -6535,7 +7417,7 @@ impl SpectateApp {
                             .top(px(0.0))
                             .h_full()
                             .w(px(width.max(1.0)))
-                            .bg(rgb(SIGNAL)),
+                            .bg(rgb(BRAND)),
                     );
                 }
             }
@@ -6579,11 +7461,41 @@ impl SpectateApp {
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 let x = f32::from(event.position.x);
-                if event.dragging() && this.seek_preview.is_some() {
-                    this.seek_preview = this.seek_preview_at(x, window);
+                let seeking = this.seek_preview.is_some();
+                if !scrub_preview_on_move(event.dragging(), seeking) {
+                    this.close_scrub_preview(cx);
+                    cx.notify();
+                    return;
                 }
-                this.update_scrub_preview(x, window, cx);
-                cx.notify();
+                if seeking {
+                    this.seek_preview = this.seek_preview_at(x, window);
+                    this.update_scrub_preview(x, window, cx);
+                    cx.notify();
+                    return;
+                }
+                if this.scrub_preview.is_some() {
+                    this.update_scrub_preview(x, window, cx);
+                    cx.notify();
+                    return;
+                }
+                this.scrub_intent_at = Some(x);
+                this.scrub_intent_generation = this.scrub_intent_generation.wrapping_add(1);
+                let generation = this.scrub_intent_generation;
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(SCRUB_PREVIEW_DELAY).await;
+                    this.update_in(cx, |this, window, cx| {
+                        if this.scrub_intent_generation != generation {
+                            return;
+                        }
+                        let Some(x) = this.scrub_intent_at.take() else {
+                            return;
+                        };
+                        this.update_scrub_preview(x, window, cx);
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
             }))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if !*hovered {
@@ -6619,62 +7531,79 @@ impl SpectateApp {
                     .id("toggle-pause")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pause(cx))),
             );
+        if !is_vod {
+            buttons = buttons.child(
+                player_button("Go live")
+                    .id("go-live")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go_live(cx))),
+            );
+        }
 
         if is_vod {
+            let seek_back = if tiny {
+                player_icon_button(icons::REWIND)
+            } else {
+                player_icon_label_button(icons::REWIND, "-10")
+            };
+            let seek_forward = if tiny {
+                player_icon_button(icons::FORWARD)
+            } else {
+                player_icon_label_button(icons::FORWARD, "+10")
+            };
             buttons = buttons
-                .child(
-                    player_icon_label_button(icons::REWIND, "-10")
-                        .id("seek-back")
-                        .on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(-10.0, cx)),
-                        ),
-                )
-                .child(
-                    player_icon_label_button(icons::FORWARD, "+10")
-                        .id("seek-forward")
-                        .on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(10.0, cx)),
-                        ),
-                );
-            if !compact {
+                .child(seek_back.id("seek-back").on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(-10.0, cx)),
+                ))
+                .child(seek_forward.id("seek-forward").on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(10.0, cx)),
+                ));
+            if !tiny {
                 buttons = buttons.child(
-                    player_button("Skip muted")
-                        .id("toggle-skip-muted")
-                        .bg(if self.settings.vod_skip_muted {
-                            rgb(SELECTED)
-                        } else {
-                            rgb(RAISED)
-                        })
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.settings.vod_skip_muted = !this.settings.vod_skip_muted;
-                            this.persist_settings("skip muted");
-                            this.sync_muted_badge();
-                            cx.notify();
-                        })),
-                );
-                buttons = buttons.child(
-                    player_button("Chat replay")
-                        .id("toggle-vod-chat")
-                        .bg(if self.settings.vod_chat {
-                            rgb(SELECTED)
-                        } else {
-                            rgb(RAISED)
-                        })
+                    player_button(compact_label(self.vod_speed))
+                        .id("vod-speed")
                         .on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_vod_chat(cx)),
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.cycle_vod_speed(cx)),
                         ),
                 );
             }
+
+            buttons = buttons.child(
+                player_button(if short { "Skip" } else { "Skip muted" })
+                    .id("toggle-skip-muted")
+                    .bg(if self.settings.vod_skip_muted {
+                        rgb(SELECTED)
+                    } else {
+                        rgb(RAISED)
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.settings.vod_skip_muted = !this.settings.vod_skip_muted;
+                        this.persist_settings("skip muted");
+                        this.sync_muted_badge();
+                        cx.notify();
+                    })),
+            );
+            buttons = buttons.child(
+                player_button(if short { "Replay" } else { "Chat replay" })
+                    .id("toggle-vod-chat")
+                    .bg(if self.settings.vod_chat {
+                        rgb(SELECTED)
+                    } else {
+                        rgb(RAISED)
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_vod_chat(cx))),
+            );
         }
 
-        buttons = buttons
-            .child(
-                player_icon_button(volume_icon(shown_volume, muted))
-                    .id("toggle-mute")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_mute(cx))),
-            )
-            .child(volume_slider(shown_volume, cx))
-            .child(
+        buttons = buttons.child(
+            player_icon_button(volume_icon(shown_volume, muted))
+                .id("toggle-mute")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_mute(cx))),
+        );
+        if !tiny {
+            // The mute button still works at the narrowest width. Dropping
+            // the slider and percentage keeps the fullscreen Chat button and
+            // the transport controls inside the pane.
+            buttons = buttons.child(volume_slider(shown_volume, cx)).child(
                 div()
                     .w(px(34.0))
                     .flex_none()
@@ -6682,8 +7611,9 @@ impl SpectateApp {
                     .text_color(rgb(MUTED))
                     .text_center()
                     .child(SharedString::from(format!("{shown_volume:.0}%"))),
-            )
-            .child(div().flex_1());
+            );
+        }
+        buttons = buttons.child(div().flex_1());
         if let Some(resolution) = resolution {
             buttons = buttons.child(
                 div()
@@ -6693,72 +7623,78 @@ impl SpectateApp {
                     .child(resolution),
             );
         }
-        buttons =
-            buttons
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(10.0))
-                        .text_color(if is_vod { rgb(MUTED) } else { rgb(SIGNAL) })
-                        .child(SharedString::from(if is_vod && compact {
-                            format_duration(position as u64)
-                        } else if is_vod {
-                            format!(
-                                "{} / {}",
-                                format_duration(position as u64),
-                                format_duration(duration.round() as u64)
-                            )
-                        } else {
-                            "LIVE".to_string()
-                        })),
-                )
-                .child(
-                    player_icon_label_button(
-                        if self.fullscreen {
-                            icons::COLLAPSE
-                        } else {
-                            icons::EXPAND
-                        },
-                        if self.fullscreen {
-                            "Exit"
-                        } else if compact {
-                            "Full"
-                        } else {
-                            "Fullscreen"
-                        },
-                    )
-                    .id("fullscreen")
-                    .on_click(cx.listener(
-                        |this, _: &ClickEvent, window, cx| this.toggle_fullscreen(window, cx),
-                    )),
-                )
-                .child(
-                    player_icon_label_button(icons::STOP, "Stop")
-                        .id("stop")
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.stop_stream(window, cx)
-                        })),
-                );
-        if !compact {
-            buttons = buttons.child(
+        let mut time_label = div()
+            .id("time-display")
+            .flex_none()
+            .text_size(px(10.0))
+            .text_color(if is_vod { rgb(MUTED) } else { rgb(SIGNAL) })
+            .child(SharedString::from(if is_vod {
+                format_time_label(position, duration, self.time_display)
+            } else {
+                "LIVE".to_string()
+            }));
+        if is_vod {
+            time_label = time_label
+                .cursor_pointer()
+                .hover(|style| style.text_color(rgb(TEXT)))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.toggle_time_display(cx);
+                }));
+        }
+        buttons = buttons.child(time_label).child(
+            (if tiny {
+                player_icon_button(if self.fullscreen {
+                    icons::COLLAPSE
+                } else {
+                    icons::EXPAND
+                })
+            } else {
                 player_icon_label_button(
-                    if self.fill_window {
+                    if self.fullscreen {
                         icons::COLLAPSE
                     } else {
-                        icons::FILL
+                        icons::EXPAND
                     },
-                    if self.fill_window {
-                        "Exit fill"
+                    if self.fullscreen {
+                        "Exit"
+                    } else if full {
+                        "Fullscreen"
                     } else {
-                        "Fill"
+                        "Full"
                     },
                 )
-                .id("fill-window")
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.toggle_fill_window(window, cx)
-                })),
+            })
+            .id("fullscreen")
+            .on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_fullscreen(window, cx)),
+            ),
+        );
+        if self.fullscreen && self.chat_available() {
+            buttons = buttons.child(
+                player_button("Chat")
+                    .id("toggle-fullscreen-chat")
+                    .bg(if self.fullscreen_chat {
+                        rgb(SELECTED)
+                    } else {
+                        rgb(RAISED)
+                    })
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_fullscreen_chat(cx)),
+                    ),
             );
         }
+        let fill_icon = if self.fill_window {
+            icons::COLLAPSE
+        } else {
+            icons::FILL
+        };
+        let fill_button = match layout.fill_label(self.fill_window) {
+            Some(label) => player_icon_label_button(fill_icon, label),
+            None => player_icon_button(fill_icon),
+        };
+        buttons = buttons.child(fill_button.id("fill-window").on_click(
+            cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_fill_window(window, cx)),
+        ));
 
         // The bar slides under the pointer during the fill transition. Its hover
         // handling together with the mpv window resize stalls the compositor,
@@ -6792,30 +7728,45 @@ impl SpectateApp {
 
 impl Render for SpectateApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Advance fill once per painted frame and ask for the next one. This is
-        // the same frame clock GPUI's own animation elements use.
+        // Every panel transition advances on the painted frame clock. This is
+        // the same clock GPUI's own animation elements use, so the sidebar,
+        // right column, drawer, chrome, and mpv child move together.
+        let chat_phase = self.chat_epoch.elapsed();
+        self.images.clear_protected();
+        let mut animating = false;
         if let Some((started, from)) = self.fill_anim {
             let to = if self.fill_window { 1.0 } else { 0.0 };
-            let t = (started.elapsed().as_secs_f32() / FILL_ANIMATION.as_secs_f32()).min(1.0);
-            self.fill_amount = from + (to - from) * ease_in_out(t);
-            if t >= 1.0 {
+            let (value, done) = slide_amount(started, from, to, FILL_ANIMATION);
+            self.fill_amount = value;
+            if done {
                 self.fill_amount = to;
                 self.fill_anim = None;
             } else {
-                window.request_animation_frame();
+                animating = true;
             }
         }
         // The drawer and the margins the video sits above use the same frame
         // clock, so the player moves with the bar instead of a frame behind.
         if let Some((started, from)) = self.quality_anim {
             let to = if self.quality_open { 1.0 } else { 0.0 };
-            let t = (started.elapsed().as_secs_f32() / QUALITY_ANIMATION.as_secs_f32()).min(1.0);
-            self.quality_amount = from + (to - from) * ease_in_out(t);
-            if t >= 1.0 {
+            let (value, done) = slide_amount(started, from, to, QUALITY_ANIMATION);
+            self.quality_amount = value;
+            if done {
                 self.quality_amount = to;
                 self.quality_anim = None;
             } else {
-                window.request_animation_frame();
+                animating = true;
+            }
+        }
+        if let Some((started, from)) = self.controls_anim {
+            let to = if self.controls_visible { 1.0 } else { 0.0 };
+            let (value, done) = slide_amount(started, from, to, CONTROLS_ANIMATION);
+            self.controls_amount = value;
+            if done {
+                self.controls_amount = to;
+                self.controls_anim = None;
+            } else {
+                animating = true;
             }
         }
         self.window_bounds = window.bounds();
@@ -6828,51 +7779,62 @@ impl Render for SpectateApp {
         }
         if let Some((started, from)) = self.chat_anim {
             let to = if self.chat_open { 1.0 } else { 0.0 };
-            let t = (started.elapsed().as_secs_f32() / CHAT_ANIMATION.as_secs_f32()).min(1.0);
-            self.chat_amount = from + (to - from) * ease_in_out(t);
-            if t >= 1.0 {
+            let (value, done) = slide_amount(started, from, to, CHAT_ANIMATION);
+            self.chat_amount = value;
+            if done {
                 self.chat_amount = to;
                 self.chat_anim = None;
             } else {
-                window.request_animation_frame();
+                animating = true;
             }
         }
         if let Some((started, from)) = self.vods_anim {
             let to = if self.vods_open { 1.0 } else { 0.0 };
-            let t = (started.elapsed().as_secs_f32() / CHAT_ANIMATION.as_secs_f32()).min(1.0);
-            self.vods_amount = from + (to - from) * ease_in_out(t);
-            if t >= 1.0 {
+            let (value, done) = slide_amount(started, from, to, CHAT_ANIMATION);
+            self.vods_amount = value;
+            if done {
                 self.vods_amount = to;
                 self.vods_anim = None;
             } else {
-                window.request_animation_frame();
+                animating = true;
             }
         }
-        if let Some((started, _)) = self.sidebar_anim {
-            let t = (started.elapsed().as_secs_f32() / SIDEBAR_ANIMATION.as_secs_f32()).min(1.0);
-            if t >= 1.0 {
+        if let Some((started, from, to)) = self.sidebar_anim {
+            let target = self.sidebar_target_width_for(window_width);
+            let (current, done) = slide_amount(started, from, to, SIDEBAR_ANIMATION);
+            if (target - to).abs() > 0.5 {
+                // A resize can change the target while the slide is running.
+                // Start a new slide from where the sidebar is now instead of
+                // jumping to the new line at the old progress.
+                self.sidebar_anim = Some((Instant::now(), current, target));
+                animating = true;
+            } else if done {
                 self.sidebar_anim = None;
             } else {
-                window.request_animation_frame();
+                animating = true;
             }
         }
+        if animating {
+            window.request_animation_frame();
+        }
         // Move the mpv child in the same frame that paints these margins.
-        // Moving it from the animation timer let it lead the panels by a frame,
+        // Moving it from an animation timer let it lead the panels by a frame,
         // which showed as a shimmer along the video edges.
         self.fit_video();
         // Animate the wrapper geometry, not the panel layouts. Laying the
         // panels out at every intermediate size makes the first transition
-        // hitch and the text wobble while it runs.
+        // hitch and the text wobble while it runs. Keep the widths fractional
+        // so the slide does not step a whole pixel at a time.
         let fill = self.fill_progress();
         let visible = 1.0 - fill;
         let shell = self.shell_layout(window_width, window_height);
         let compact = shell.compact_top_bar;
-        let top_bar_height = (TOP_BAR_HEIGHT * visible).round();
-        let channel_height = (self.channel_bar_height_for(window_height) * visible).round();
-        let tag_height = (self.tags_height_for(window_height) * visible).round();
+        let top_bar_height = TOP_BAR_HEIGHT * visible;
+        let channel_height = self.channel_bar_height_for(window_height) * visible;
+        let tag_height = self.tags_height_for(window_height) * visible;
         let sidebar_width = self.sidebar_width_for(window_width);
         let chat_width = self.chat_width_for(window_width);
-        let sidebar_visible_width = (sidebar_width * visible).round();
+        let sidebar_visible_width = sidebar_width * visible;
         let focused = self.focus_handle.is_focused(window);
         let status_color = if self.status_is_error {
             rgb(ERROR)
@@ -7732,20 +8694,29 @@ impl Render for SpectateApp {
 
         // The day buttons share this row with the quality and VODs actions, so
         // all of them keep one height and one baseline.
+        let channel_compact = channel_bar_is_compact(self.video_pane_width(window));
         let mut channel_actions = div().flex_none().flex().items_center().gap(px(6.0));
         let (older_vod, newer_vod) = self.vod_neighbors();
         if let Some(older) = older_vod {
-            channel_actions = channel_actions.child(
-                bar_button(if compact { "Previous" } else { "Previous VOD" }, false)
+            channel_actions =
+                channel_actions.child(
+                    bar_button(
+                        if channel_compact {
+                            "Previous"
+                        } else {
+                            "Previous VOD"
+                        },
+                        false,
+                    )
                     .id("vod-previous")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.play_vod(older.clone(), cx)
-                    })),
-            );
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| this.play_vod(older.clone(), cx),
+                    )),
+                );
         }
         if let Some(newer) = newer_vod {
             channel_actions = channel_actions.child(
-                bar_button(if compact { "Next" } else { "Next VOD" }, false)
+                bar_button(if channel_compact { "Next" } else { "Next VOD" }, false)
                     .id("vod-next")
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.play_vod(newer.clone(), cx)
@@ -7771,11 +8742,7 @@ impl Render for SpectateApp {
         if !self.vods_open && (self.current_vod.is_none() || self.settings.vod_chat) {
             channel_actions = channel_actions.child(
                 bar_button(
-                    if chat_visible {
-                        "Hide chat"
-                    } else {
-                        "Show chat"
-                    },
+                    channel_chat_label(channel_compact, chat_visible),
                     chat_visible,
                 )
                 .id("toggle-chat")
@@ -7828,7 +8795,7 @@ impl Render for SpectateApp {
             "viewers"
         };
 
-        let viewer_block = viewer_count.filter(|_| !compact).map(|count| {
+        let viewer_block = viewer_count.filter(|_| !channel_compact).map(|count| {
             div()
                 .flex()
                 .items_center()
@@ -7847,7 +8814,13 @@ impl Render for SpectateApp {
                 )
         });
 
-        let mut identity = div().flex_1().min_w(px(0.0)).flex().flex_col().gap(px(4.0));
+        let mut identity = div()
+            .flex_1()
+            .min_w(px(CHANNEL_BAR_IDENTITY_MIN_WIDTH))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(4.0));
         identity = identity.child(
             div()
                 .flex()
@@ -7874,20 +8847,22 @@ impl Render for SpectateApp {
                     div()
                 }),
         );
-        // The VOD buttons sit on the title row, so what they step through is
-        // the title beside them instead of the player's settings row.
+        // Keep the full title on one line and let the identity column clip its
+        // tail. A truncate container here was collapsing to just its ellipsis.
         let title_line = match channel_title {
             Some(title) => div()
-                .min_w(px(0.0))
-                .flex_1()
-                .truncate()
+                .w_full()
+                .flex_none()
+                .whitespace_nowrap()
+                .overflow_hidden()
                 .text_size(px(12.0))
                 .text_color(rgb(TEXT))
                 .child(SharedString::from(title)),
             None => div()
-                .min_w(px(0.0))
-                .flex_1()
-                .truncate()
+                .w_full()
+                .flex_none()
+                .whitespace_nowrap()
+                .overflow_hidden()
                 .text_size(px(12.0))
                 .text_color(rgb(MUTED))
                 .child("Not streaming right now."),
@@ -8077,22 +9052,64 @@ impl Render for SpectateApp {
             .border_color(rgb(BORDER))
             .child(
                 div()
+                    .flex_1()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    .min_w(px(0.0))
                     .child(
                         div()
+                            .flex_none()
                             .text_size(px(13.0))
                             .font_weight(FontWeight::BOLD)
                             .child("Chat"),
                     )
                     .child(
                         div()
+                            .max_w(px(70.0))
+                            .min_w(px(0.0))
+                            .truncate()
                             .text_size(px(9.0))
                             .text_color(rgb(MUTED))
                             .child(self.chat_status.clone()),
-                    ),
+                    )
+                    .child(if let Some(user) = self.chat_highlight.user() {
+                        div().min_w(px(0.0)).child(
+                            div()
+                                .id("chat-highlight-clear")
+                                .cursor_pointer()
+                                .max_w(px(64.0))
+                                .min_w(px(0.0))
+                                .truncate()
+                                .px(px(5.0))
+                                .py(px(2.0))
+                                .rounded(px(3.0))
+                                .bg(rgb(SELECTED))
+                                .text_size(px(9.0))
+                                .text_color(rgb(TEXT))
+                                .hover(|style| style.bg(rgb(HOVER)))
+                                .child(SharedString::from(format!("Highlight @{user}  ×")))
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.clear_chat_highlight(cx)
+                                })),
+                        )
+                    } else {
+                        div()
+                    }),
             );
+
+        let density_slider = div()
+            .id("chat-density")
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(3.0))
+            .text_size(px(8.0))
+            .text_color(rgb(DIM))
+            .child("A")
+            .child(chat_density_slider(self.chat_density, cx))
+            // The 10px knob overhangs the 52px track by 5px at the top end.
+            .pr(px(5.0));
 
         let stats_button = div()
             .id("stats-toggle")
@@ -8115,7 +9132,14 @@ impl Render for SpectateApp {
             .text_color(rgb(TEXT))
             .child("Stats");
 
-        chat_header = chat_header.child(stats_button);
+        let header_actions = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(density_slider)
+            .child(stats_button);
+        chat_header = chat_header.child(header_actions);
 
         let stats_panel = {
             let hardware_decode = self.settings.hardware_decode;
@@ -8141,6 +9165,10 @@ impl Render for SpectateApp {
                 .clone()
                 .filter(|value| value != "no")
                 .unwrap_or_else(|| "software".to_string());
+            let speed = stats
+                .speed
+                .map(|speed| format!("{speed:.2}x"))
+                .unwrap_or_else(|| "1.00x".to_string());
             let quality = selected_quality_label.unwrap_or_else(|| "-".to_string());
 
             div()
@@ -8162,6 +9190,7 @@ impl Render for SpectateApp {
                 .child(stat_row("Buffer", buffer))
                 .child(stat_row("Dropped", dropped.to_string()))
                 .child(stat_row("Decode", hwdec))
+                .child(stat_row("Speed", speed))
                 .child(
                     div()
                         .id("toggle-hardware-decode")
@@ -8190,154 +9219,28 @@ impl Render for SpectateApp {
                             "off"
                         })),
                 )
+                .child(
+                    div()
+                        .mt(px(2.0))
+                        .pt(px(4.0))
+                        .border_t_1()
+                        .border_color(rgb(BORDER))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(div().text_color(rgb(MUTED)).child("Keys"))
+                        .child(div().text_color(rgb(DIM)).child(
+                            "Space pause  ·  ←/→ seek 10s  ·  Shift 60s  ·  ↑/↓ volume  ·  M mute",
+                        ))
+                        .child(
+                            div()
+                                .text_color(rgb(DIM))
+                                .child("Click the time label to toggle elapsed/remaining."),
+                        ),
+                )
         };
 
-        let mut rendered_messages = Vec::new();
-        let first_sequence = self
-            .chat_sequence
-            .saturating_sub(self.chat_messages.len() as u64);
-        self.chat_layout_first = first_sequence;
-        for (index, message) in self.chat_messages.iter().enumerate() {
-            let sequence = first_sequence + index as u64;
-            let mut emote_ordinal = 0usize;
-            let mut row = div()
-                .flex()
-                .flex_none()
-                .flex_wrap()
-                .items_center()
-                .gap(px(2.0))
-                .px(px(8.0))
-                .py(px(2.0))
-                .w(px((chat_width - 18.0).max(1.0)))
-                .text_size(px(12.0))
-                .line_height(px(17.0));
-            if sequence % 2 == 1 {
-                row = row.bg(rgb(CHAT_ALT));
-            }
-
-            for badge in &message.author.badges {
-                if let Some(label) = badge_label(&badge.name) {
-                    row = row.child(
-                        div()
-                            .px(px(3.0))
-                            .py(px(1.0))
-                            .rounded(px(2.0))
-                            .bg(rgb(RAISED))
-                            .text_size(px(8.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(MUTED))
-                            .child(label),
-                    );
-                }
-            }
-
-            let color = message
-                .author
-                .color
-                .as_deref()
-                .map(readable_name_color)
-                .unwrap_or(TEXT);
-            row = row.child(
-                div()
-                    .text_color(rgb(color))
-                    .font_weight(FontWeight::BOLD)
-                    .child(SharedString::from(format!("{}:", message.author.name))),
-            );
-
-            let mut previous_emote = false;
-            for fragment in resolve(
-                &message.text,
-                &message.emotes,
-                &self.seven_tv_channel,
-                &self.seven_tv_global,
-            ) {
-                match fragment {
-                    Fragment::Text(text) => {
-                        previous_emote = false;
-                        row = row.child(
-                            div()
-                                .flex_shrink()
-                                .min_w(px(0.0))
-                                .text_color(rgb(TEXT))
-                                .child(SharedString::from(text)),
-                        );
-                    }
-                    Fragment::Emote(emote) => {
-                        let zero_width_offset = if emote.zero_width && previous_emote {
-                            -22.0
-                        } else {
-                            0.0
-                        };
-                        previous_emote = true;
-
-                        let width = (26.0 * emote.width as f32 / emote.height.max(1) as f32)
-                            .clamp(12.0, 96.0);
-                        let hovered_emote = emote.clone();
-                        let ordinal = emote_ordinal;
-                        emote_ordinal += 1;
-                        let image_key = format!("emote:{}", emote.id);
-                        let image = self.images.get(&image_key).cloned();
-                        let pending = image.is_none()
-                            && !self.images.settled(&image_key)
-                            && self.image_is_pending(&image_key);
-                        let mut slot = div()
-                            .ml(px(zero_width_offset))
-                            .w(px(width))
-                            .h(px(26.0))
-                            .flex_shrink_0()
-                            .overflow_hidden()
-                            .id(SharedString::from(format!(
-                                "emote-hover:{sequence}:{ordinal}:{}",
-                                emote.id
-                            )))
-                            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                                this.hover_chat_emote(hovered_emote.clone(), *hovered, window, cx)
-                            }));
-
-                        if let Some(image) = image {
-                            slot = slot.child(
-                                // GPUI only advances a multi-frame image when
-                                // the image itself has an id.
-                                img(ImageSource::Render(image))
-                                    .id(SharedString::from(format!(
-                                        "emote-image:{sequence}:{ordinal}:{}",
-                                        emote.id
-                                    )))
-                                    .w_full()
-                                    .h_full()
-                                    .object_fit(ObjectFit::Contain),
-                            );
-                        } else if pending {
-                            // Reserve the loaded emote's box so the row does
-                            // not grow when the image arrives, and show a dim
-                            // skeleton instead of the raw emote name.
-                            slot = slot
-                                .child(div().w_full().h_full().rounded(px(3.0)).bg(rgb(BORDER)));
-                        } else {
-                            // A failed or evicted image needs an identifiable
-                            // fallback, but it still stays inside the slot.
-                            slot = slot.child(
-                                div()
-                                    .w_full()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .overflow_hidden()
-                                    .text_size(px(9.0))
-                                    .text_color(rgb(DIM))
-                                    .child(SharedString::from(emote.name.clone())),
-                            );
-                        }
-                        row = row.child(slot);
-                    }
-                }
-            }
-
-            rendered_messages.push(row);
-        }
-
-        let chat_list = if rendered_messages.is_empty() {
+        let chat_list: AnyElement = if self.chat_messages.is_empty() {
             div()
                 .id("chat-empty")
                 .flex_1()
@@ -8357,38 +9260,100 @@ impl Render for SpectateApp {
                         "Chat is not connected."
                     },
                 ))
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(rgb(DIM))
-                        .child("Read-only anonymous chat."),
-                )
+                .child(div().text_size(px(10.0)).text_color(rgb(DIM)).child(
+                    if self.current_vod.is_some() {
+                        "Read-only replay chat."
+                    } else if self.auth.as_ref().is_some_and(|auth| auth.can_chat) {
+                        "Signed in. Send a message below."
+                    } else {
+                        "Read-only anonymous chat."
+                    },
+                ))
+                .into_any_element()
         } else {
-            div()
-                .id("chat-scroll")
+            list(
+                self.chat_list.clone(),
+                cx.processor(move |this, index: usize, _, cx| {
+                    this.render_chat_row(index, chat_width, chat_phase, cx)
+                }),
+            )
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .into_any_element()
+        };
+
+        let composer = if self.current_vod.is_some() {
+            chat_composer_note("Chat replay is read-only.")
+        } else if self.chat.is_none() {
+            chat_composer_note("Chat is not connected.")
+        } else if self.auth.as_ref().is_some_and(|auth| auth.can_chat) {
+            let mut input = div()
+                .id("chat-composer")
                 .flex_1()
-                .min_h(px(0.0))
-                .w_full()
+                .min_w(px(0.0))
+                .h_full()
                 .flex()
-                .flex_col()
-                .overflow_y_scroll()
-                .track_scroll(&self.chat_scroll)
-                .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
-                    this.chat_scrolled = true;
-                    if !this.chat_follow
-                        || this.chat_scroll.max_offset().height <= px(0.0)
-                        || !scroll_wheel_up(event.delta)
-                    {
-                        return;
-                    }
-                    this.chat_follow = chat_after_wheel(this.chat_follow, true);
-                    this.chat_unread = 0;
-                    this.emote_hover = None;
-                    this.close_emote_card(cx);
+                .items_center()
+                .overflow_hidden()
+                .track_focus(&self.chat_focus)
+                .on_key_down(cx.listener(Self::on_chat_key))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.chat_focus.focus(window);
                     cx.notify();
-                }))
-                .gap(px(CHAT_ROW_GAP))
-                .children(rendered_messages)
+                }));
+            if self.chat_composer.is_empty() {
+                input = input.child(
+                    div()
+                        .truncate()
+                        .text_color(rgb(DIM))
+                        .child("Send a message"),
+                );
+            } else {
+                input = input.child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_color(rgb(TEXT))
+                        .child(SharedString::from(self.chat_composer.text().to_string())),
+                );
+                input = input.child(div().w(px(1.0)).h(px(13.0)).flex_none().bg(rgb(TEXT)));
+            }
+
+            div().px(px(12.0)).pb(px(12.0)).pt(px(6.0)).child(
+                div()
+                    .h(px(30.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(10.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_size(px(11.0))
+                    .child(input)
+                    .child(
+                        div()
+                            .id("send-chat")
+                            .flex_none()
+                            .cursor_pointer()
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(SELECTED))
+                            .text_color(rgb(TEXT))
+                            .hover(|style| style.bg(rgb(HOVER)))
+                            .child("Send")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.send_chat(cx);
+                            })),
+                    ),
+            )
+        } else if self.auth.is_some() {
+            chat_composer_note("Log out and back in to enable sending.")
+        } else {
+            chat_composer_note("Log in to send chat.")
         };
 
         let mut chat_body = div()
@@ -8471,26 +9436,7 @@ impl Render for SpectateApp {
                         ),
                 );
         }
-        chat_body = chat_body.child(chat_area).child(
-            div().px(px(12.0)).pb(px(12.0)).pt(px(6.0)).child(
-                div()
-                    .h(px(30.0))
-                    .flex()
-                    .items_center()
-                    .px(px(10.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(BG))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .text_size(px(10.0))
-                    .text_color(rgb(DIM))
-                    .child(if self.auth.is_some() {
-                        "Sending chat is not available yet"
-                    } else {
-                        "Chat is read-only. Sending is not available yet."
-                    }),
-            ),
-        );
+        chat_body = chat_body.child(chat_area).child(composer);
 
         let chat = div()
             .w(px(chat_width))
@@ -8512,7 +9458,12 @@ impl Render for SpectateApp {
         } else {
             None
         };
-        let right_visible_width = (right_width * visible).round();
+        let right_clip = if self.fullscreen_chat_column() {
+            1.0
+        } else {
+            visible
+        };
+        let right_visible_width = right_width * right_clip;
         let right_panel = right_panel.map(|panel| {
             div()
                 .w(px(right_visible_width))
@@ -9377,6 +10328,11 @@ impl Render for SpectateApp {
             root = root.child(splash);
         }
 
+        // Start visible image requests on this frame instead of waiting for
+        // the next 250ms poll. The rows were just painted, so these are the
+        // images the user is about to see.
+        self.load_requested_images(cx);
+
         root
     }
 }
@@ -9407,6 +10363,23 @@ impl Drop for SpectateApp {
             tracing::warn!(error = %err, "could not save settings while closing");
         }
     }
+}
+
+fn chat_composer_note(note: &'static str) -> Div {
+    div().px(px(12.0)).pb(px(12.0)).pt(px(6.0)).child(
+        div()
+            .h(px(30.0))
+            .flex()
+            .items_center()
+            .px(px(10.0))
+            .rounded(px(4.0))
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .text_size(px(10.0))
+            .text_color(rgb(DIM))
+            .child(note),
+    )
 }
 
 fn stat_row(label: &'static str, value: String) -> impl IntoElement {
@@ -9782,6 +10755,92 @@ fn volume_slider(shown_volume: f32, cx: &mut Context<SpectateApp>) -> Stateful<D
         )
 }
 
+fn chat_density_slider(density: ChatDensity, cx: &mut Context<SpectateApp>) -> Stateful<Div> {
+    let fraction = density.fraction();
+    let bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+    let down = bounds.clone();
+    let moved = bounds.clone();
+    let measure = bounds;
+
+    div()
+        .id("chat-density-slider")
+        .relative()
+        .flex_none()
+        .w(px(CHAT_DENSITY_TRACK_WIDTH))
+        .h(px(18.0))
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                if let Some(bounds) = down.get() {
+                    this.set_chat_density(
+                        ChatDensity::from_fraction(seek_fraction(
+                            f32::from(event.position.x),
+                            f32::from(bounds.origin.x),
+                            f32::from(bounds.size.width),
+                        )),
+                        cx,
+                    );
+                }
+            }),
+        )
+        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+            if event.dragging()
+                && let Some(bounds) = moved.get()
+            {
+                this.set_chat_density(
+                    ChatDensity::from_fraction(seek_fraction(
+                        f32::from(event.position.x),
+                        f32::from(bounds.origin.x),
+                        f32::from(bounds.size.width),
+                    )),
+                    cx,
+                );
+            }
+        }))
+        .child(
+            div()
+                .absolute()
+                .left(px(0.0))
+                .right(px(0.0))
+                .top(px(7.0))
+                .h(px(4.0))
+                .rounded(px(2.0))
+                .bg(rgb(TRACK)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(0.0))
+                .top(px(7.0))
+                .h(px(4.0))
+                .w(px(CHAT_DENSITY_TRACK_WIDTH * fraction))
+                .rounded(px(2.0))
+                .bg(rgb(TEXT)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px((CHAT_DENSITY_TRACK_WIDTH * fraction - 5.0).max(0.0)))
+                .top(px(4.0))
+                .w(px(10.0))
+                .h(px(10.0))
+                .rounded(px(5.0))
+                .bg(rgb(TEXT)),
+        )
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    measure.set(Some(bounds));
+                    bounds
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+}
+
 fn volume_icon(volume: f32, muted: bool) -> &'static str {
     if muted || volume <= 0.0 {
         icons::SOUND_OFF
@@ -9875,43 +10934,97 @@ fn should_lay_out_rail(target_is_rail: bool, animating: bool) -> bool {
     target_is_rail && !animating
 }
 
-/// The chat follows the newest message only at the bottom. The scroll offset
-/// is clamped to [-max, 0], so the bottom is the two values adding to zero.
-fn chat_follows(max_offset: Pixels, offset: Pixels) -> bool {
-    max_offset + offset <= px(2.0)
+/// Live always has chat; a VOD only when replay is on, and never while the
+/// archive list owns the column.
+fn chat_available_for(vods_open: bool, current_vod: bool, vod_chat: bool) -> bool {
+    !vods_open && (!current_vod || vod_chat)
 }
 
-/// The row's index in the last painted chat list. Sequence numbers keep the
-/// index right across trims that happen before the next layout.
-fn layout_index(front: u64, layout_first: u64) -> Option<usize> {
-    front.checked_sub(layout_first).map(|index| index as usize)
+/// Fullscreen reserves a right column for chat, but not for the archive list.
+fn fullscreen_chat_column(fullscreen: bool, vods_open: bool, vods_animating: bool) -> bool {
+    fullscreen && !vods_open && !vods_animating
 }
 
-/// How far the rows below move up when a chat row leaves the top: the row and
-/// the gap under it. The next row's top gives both without a second constant.
-fn removed_row_height(removed: Bounds<Pixels>, next: Option<Bounds<Pixels>>) -> f32 {
-    match next {
-        Some(next) => f32::from(next.top() - removed.top()),
-        None => f32::from(removed.size.height) + CHAT_ROW_GAP,
+/// A preview opens on a move without a button, or while dragging the seek track.
+/// An unrelated drag must not open it on the way past.
+fn scrub_preview_on_move(dragging: bool, seeking: bool) -> bool {
+    !dragging || seeking
+}
+
+/// Keep the full labelled row while it fits, then shorten labels, then drop
+/// the VOD options, and finally drop labels on the narrowest video pane. The
+/// tiers overlap the measured widths so no control is clipped at a boundary.
+fn player_bar_layout(pane_width: f32) -> PlayerBarLayout {
+    if pane_width >= PLAYER_BAR_FULL_WIDTH {
+        PlayerBarLayout::Full
+    } else if pane_width >= PLAYER_BAR_SHORT_WIDTH {
+        PlayerBarLayout::Short
+    } else if pane_width >= PLAYER_BAR_COMPACT_WIDTH {
+        PlayerBarLayout::Compact
+    } else {
+        PlayerBarLayout::Tiny
     }
 }
 
-/// The wheel turns forward for older messages. GPUI reports that as a
-/// positive y, in pixels or in lines.
-fn scroll_wheel_up(delta: ScrollDelta) -> bool {
-    f32::from(delta.pixel_delta(px(1.0)).y) > 0.0
+/// The channel bar's VOD actions and viewer block follow the video pane, not the
+/// whole window, so a wide window with chat open still leaves the title room.
+fn channel_bar_is_compact(pane_width: f32) -> bool {
+    pane_width < CHANNEL_BAR_COMPACT_WIDTH
 }
 
-/// A forward wheel tick pauses a chat that was following, and leaves a
-/// paused chat alone.
-fn chat_after_wheel(following: bool, up: bool) -> bool {
-    following && !up
+/// The compact channel bar shortens the chat toggle before the title does.
+fn channel_chat_label(compact: bool, visible: bool) -> &'static str {
+    if compact {
+        "Chat"
+    } else if visible {
+        "Hide chat"
+    } else {
+        "Show chat"
+    }
 }
 
-/// A paused chat follows again only when a wheel tick brought it back to the
-/// bottom. New messages on their own never resume it.
-fn chat_resumes(following: bool, scrolled: bool, at_bottom: bool) -> bool {
-    !following && scrolled && at_bottom
+/// Fullscreen uses the player-bar toggle instead of the normal chat state.
+fn chat_visible_in(fullscreen: bool, fullscreen_chat: bool, normal: bool) -> bool {
+    if fullscreen { fullscreen_chat } else { normal }
+}
+
+/// Follow only at the bottom. GPUI's bottom alignment models the pinned state
+/// as a logical top at the item count.
+fn chat_is_at_bottom(top_item: usize, item_count: usize) -> bool {
+    item_count == 0 || top_item >= item_count
+}
+
+/// Pick the frame for one animated emote from the app's single clock. Every
+/// copy of the emote sees the same phase, and a slow paint skips frames
+/// instead of accumulating a per-element delay.
+fn animated_frame(
+    elapsed: Duration,
+    frame_count: usize,
+    total: Duration,
+    mut delay: impl FnMut(usize) -> Duration,
+) -> usize {
+    if frame_count <= 1 {
+        return 0;
+    }
+    if total.is_zero() {
+        return 0;
+    }
+
+    let mut phase = elapsed.as_nanos() % total.as_nanos();
+    for index in 0..frame_count {
+        let frame = delay(index).as_nanos();
+        if phase < frame {
+            return index;
+        }
+        phase -= frame;
+    }
+    frame_count - 1
+}
+
+fn frame_delays(image: &RenderImage) -> Duration {
+    (0..image.frame_count())
+        .map(|index| Duration::from(image.delay(index)))
+        .sum()
 }
 
 /// The return button counts the messages that arrived while the chat was
@@ -9982,7 +11095,7 @@ fn follow_row(
                     .p(px(1.0))
                     .rounded_full()
                     .bg(rgb(PANEL))
-                    .child(icon_svg(icons::STAR, FAVORITE, 12.0)),
+                    .child(icon_svg(icons::STAR, BRAND, 12.0)),
             );
         }
         if channel.live {
@@ -10104,11 +11217,11 @@ fn follow_row(
                         .flex()
                         .items_center()
                         .gap(px(3.0))
-                        .children(favorite.then(|| {
-                            div()
-                                .flex_none()
-                                .child(icon_svg(icons::STAR, FAVORITE, 12.0))
-                        }))
+                        .children(
+                            favorite.then(|| {
+                                div().flex_none().child(icon_svg(icons::STAR, BRAND, 12.0))
+                            }),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -10344,7 +11457,7 @@ fn splash_bar(elapsed: Duration) -> impl IntoElement {
                 .h_full()
                 .w(px(SPLASH_BAR_FILL))
                 .rounded(px(SPLASH_BAR_HEIGHT / 2.0))
-                .bg(rgb(SIGNAL)),
+                .bg(rgb(BRAND)),
         )
 }
 
@@ -10353,16 +11466,23 @@ fn ease_in_out(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn format_duration(seconds: u64) -> String {
-    let hours = seconds / 3600;
-    let minutes = (seconds % 3600) / 60;
-    let seconds = seconds % 60;
+/// A fast start and a long settle reads as a slide instead of a shove.
+fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
 
-    if hours > 0 {
-        format!("{hours}:{minutes:02}:{seconds:02}")
-    } else {
-        format!("{minutes}:{seconds:02}")
+/// One animation clock for panels, chrome, and the video margins.
+fn slide_amount(started: Instant, from: f32, to: f32, duration: Duration) -> (f32, bool) {
+    let t = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0);
+    if t >= 1.0 {
+        return (to, true);
     }
+    (from + (to - from) * ease_out_cubic(t), false)
+}
+
+fn format_duration(seconds: u64) -> String {
+    crate::time_display::format_duration_label(seconds as f64)
 }
 
 /// A loaded stream is quiet unless it is the lower-quality ad preview.
@@ -10847,6 +11967,21 @@ mod tests {
     }
 
     #[test]
+    fn slide_easing_starts_and_finishes_on_its_ends() {
+        assert_eq!(super::ease_out_cubic(0.0), 0.0);
+        assert_eq!(super::ease_out_cubic(1.0), 1.0);
+        assert!(super::ease_out_cubic(0.5) > 0.5);
+
+        let started = std::time::Instant::now();
+        let duration = std::time::Duration::from_millis(200);
+        assert!(super::slide_amount(started, 0.0, 1.0, duration).0 < 0.0001);
+        let finished =
+            super::slide_amount(started.checked_sub(duration).unwrap(), 0.0, 1.0, duration);
+        assert_eq!(finished.0, 1.0);
+        assert!(finished.1);
+    }
+
+    #[test]
     fn a_collapsing_sidebar_keeps_the_expanded_layout_until_settled() {
         assert!(!super::should_lay_out_rail(true, true));
         assert!(super::should_lay_out_rail(true, false));
@@ -10971,28 +12106,124 @@ mod tests {
     }
 
     #[test]
-    fn the_chat_follows_only_at_the_bottom() {
-        assert!(super::chat_follows(super::px(100.0), super::px(-100.0)));
-        assert!(super::chat_follows(super::px(0.0), super::px(0.0)));
-        assert!(super::chat_follows(super::px(100.0), super::px(-99.0)));
-        assert!(!super::chat_follows(super::px(100.0), super::px(0.0)));
-        assert!(!super::chat_follows(super::px(100.0), super::px(-50.0)));
+    fn chat_is_available_on_live_and_replayed_vods_only() {
+        assert!(super::chat_available_for(false, false, false));
+        assert!(super::chat_available_for(false, true, true));
+        assert!(!super::chat_available_for(false, true, false));
+        assert!(!super::chat_available_for(true, false, true));
     }
 
     #[test]
-    fn the_wheel_points_up_for_older_messages() {
-        assert!(super::scroll_wheel_up(super::ScrollDelta::Lines(
-            super::point(0.0, 1.0)
-        )));
-        assert!(!super::scroll_wheel_up(super::ScrollDelta::Lines(
-            super::point(0.0, -1.0)
-        )));
-        assert!(super::scroll_wheel_up(super::ScrollDelta::Pixels(
-            super::point(super::px(0.0), super::px(2.0))
-        )));
-        assert!(!super::scroll_wheel_up(super::ScrollDelta::Pixels(
-            super::point(super::px(0.0), super::px(-2.0))
-        )));
+    fn fullscreen_chat_ignores_the_normal_chat_state() {
+        assert!(super::chat_visible_in(true, true, false));
+        assert!(!super::chat_visible_in(true, false, true));
+        assert!(super::chat_visible_in(false, true, true));
+        assert!(!super::chat_visible_in(false, true, false));
+    }
+
+    #[test]
+    fn fullscreen_chat_column_excludes_the_archive_list() {
+        assert!(super::fullscreen_chat_column(true, false, false));
+        assert!(!super::fullscreen_chat_column(true, true, false));
+        assert!(!super::fullscreen_chat_column(true, false, true));
+        assert!(!super::fullscreen_chat_column(false, false, false));
+    }
+
+    #[test]
+    fn a_drag_from_elsewhere_does_not_open_the_scrub_preview() {
+        assert!(super::scrub_preview_on_move(false, false));
+        assert!(super::scrub_preview_on_move(true, true));
+        assert!(!super::scrub_preview_on_move(true, false));
+    }
+
+    #[test]
+    fn the_fill_button_survives_every_width_tier() {
+        use super::PlayerBarLayout::{Compact, Full, Short, Tiny};
+
+        assert_eq!(Full.fill_label(false), Some("Fill"));
+        assert_eq!(Short.fill_label(false), Some("Fill"));
+        assert_eq!(Compact.fill_label(false), Some("Fill"));
+        assert_eq!(Tiny.fill_label(false), None);
+        assert_eq!(Full.fill_label(true), Some("Exit fill"));
+        assert_eq!(Tiny.fill_label(true), None);
+    }
+
+    #[test]
+    fn player_bar_shortens_before_it_hides_controls() {
+        use super::PlayerBarLayout::{Compact, Full, Short, Tiny};
+
+        assert_eq!(super::player_bar_layout(super::PLAYER_BAR_FULL_WIDTH), Full);
+        assert_eq!(
+            super::player_bar_layout(super::PLAYER_BAR_FULL_WIDTH - 1.0),
+            Short
+        );
+        assert_eq!(
+            super::player_bar_layout(super::PLAYER_BAR_SHORT_WIDTH),
+            Short
+        );
+        assert_eq!(
+            super::player_bar_layout(super::PLAYER_BAR_SHORT_WIDTH - 1.0),
+            Compact
+        );
+        assert_eq!(
+            super::player_bar_layout(super::PLAYER_BAR_COMPACT_WIDTH),
+            Compact
+        );
+        assert_eq!(
+            super::player_bar_layout(super::PLAYER_BAR_COMPACT_WIDTH - 1.0),
+            Tiny
+        );
+        assert_eq!(super::player_bar_layout(300.0), Tiny);
+    }
+
+    #[test]
+    fn a_narrow_vod_channel_bar_uses_short_actions() {
+        assert!(super::channel_bar_is_compact(899.0));
+        assert!(!super::channel_bar_is_compact(
+            super::CHANNEL_BAR_COMPACT_WIDTH
+        ));
+        assert!(!super::channel_bar_is_compact(1200.0));
+    }
+
+    #[test]
+    fn a_compact_channel_bar_uses_a_short_chat_label() {
+        assert_eq!(super::channel_chat_label(true, false), "Chat");
+        assert_eq!(super::channel_chat_label(true, true), "Chat");
+        assert_eq!(super::channel_chat_label(false, false), "Show chat");
+        assert_eq!(super::channel_chat_label(false, true), "Hide chat");
+    }
+
+    #[test]
+    fn chat_follows_only_at_the_end_of_the_list() {
+        assert!(super::chat_is_at_bottom(10, 10));
+        assert!(!super::chat_is_at_bottom(9, 10));
+        assert!(super::chat_is_at_bottom(0, 0));
+    }
+
+    #[test]
+    fn animated_emotes_share_one_frame_timeline() {
+        let delay = std::time::Duration::from_millis(20);
+        let total = std::time::Duration::from_millis(60);
+        let frame = |elapsed_ms| {
+            super::animated_frame(
+                std::time::Duration::from_millis(elapsed_ms),
+                3,
+                total,
+                |_| delay,
+            )
+        };
+
+        assert_eq!(frame(0), 0);
+        assert_eq!(frame(19), 0);
+        assert_eq!(frame(20), 1);
+        assert_eq!(frame(45), 2);
+        assert_eq!(frame(60), 0);
+        assert_eq!(frame(65), 0);
+        assert_eq!(super::animated_frame(delay, 1, total, |_| delay), 0);
+        assert_eq!(
+            super::animated_frame(delay, 3, std::time::Duration::ZERO, |_| delay),
+            0
+        );
     }
 
     #[test]
@@ -11000,44 +12231,6 @@ mod tests {
         assert_eq!(super::chat_return_label(0), "Back to latest");
         assert_eq!(super::chat_return_label(1), "1 new message");
         assert_eq!(super::chat_return_label(12), "12 new messages");
-    }
-
-    #[test]
-    fn a_batch_trim_reads_each_old_row_in_turn() {
-        assert_eq!(super::layout_index(10, 10), Some(0));
-        assert_eq!(super::layout_index(11, 10), Some(1));
-        assert_eq!(super::layout_index(12, 10), Some(2));
-        assert_eq!(super::layout_index(9, 10), None);
-    }
-
-    #[test]
-    fn a_trimmed_row_counts_its_gap() {
-        let row = super::Bounds {
-            origin: super::point(super::px(0.0), super::px(10.0)),
-            size: super::size(super::px(100.0), super::px(17.0)),
-        };
-        let next = super::Bounds {
-            origin: super::point(super::px(0.0), super::px(28.0)),
-            size: super::size(super::px(100.0), super::px(17.0)),
-        };
-        assert_eq!(super::removed_row_height(row, Some(next)), 18.0);
-        assert_eq!(super::removed_row_height(row, None), 18.0);
-    }
-
-    #[test]
-    fn a_wheel_up_pauses_a_following_chat() {
-        assert!(!super::chat_after_wheel(true, true));
-        assert!(super::chat_after_wheel(true, false));
-        assert!(!super::chat_after_wheel(false, true));
-        assert!(!super::chat_after_wheel(false, false));
-    }
-
-    #[test]
-    fn only_a_wheel_at_the_bottom_resumes_a_paused_chat() {
-        assert!(!super::chat_resumes(false, true, false));
-        assert!(!super::chat_resumes(false, false, true));
-        assert!(!super::chat_resumes(true, true, true));
-        assert!(super::chat_resumes(false, true, true));
     }
 
     #[test]

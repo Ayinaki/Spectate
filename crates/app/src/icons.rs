@@ -2,7 +2,6 @@ use std::borrow::Cow;
 
 use gpui::{AssetSource, Result, SharedString};
 
-pub const STOP: &str = "icons/square.svg";
 pub const CLOSE: &str = "icons/xmark.svg";
 /// Window-control glyphs: a 10px figure in a 14px box, authored for the Windows
 /// buttons rather than as scaled-down 24px icons. `window_control` owns the why.
@@ -28,7 +27,6 @@ pub const STAR: &str = "icons/star.svg";
 pub const ARROW_DOWN: &str = "icons/arrow-down.svg";
 
 const ICONS: &[(&str, &[u8])] = &[
-    (STOP, include_bytes!("../../../assets/icons/square.svg")),
     (CLOSE, include_bytes!("../../../assets/icons/xmark.svg")),
     (
         CAPTION_MINIMIZE,
@@ -112,7 +110,7 @@ mod tests {
         for (path, bytes) in ICONS {
             assert!(bytes.starts_with(b"<svg"), "{path} is not an embedded SVG");
         }
-        assert!(IconAssets.load(STOP).unwrap().is_some());
+        assert!(IconAssets.load(CLOSE).unwrap().is_some());
     }
 
     #[test]
