@@ -1370,6 +1370,44 @@ fn file_dialog(
     default_name: &str,
     save: bool,
 ) -> Option<PathBuf> {
+    let title = title.to_string();
+    let default_name = default_name.to_string();
+
+    on_dialog_thread(move || show_file_dialog(owner, &title, &default_name, save)).flatten()
+}
+
+/// A common dialog pumps the calling thread's message queue until it closes.
+/// On the GPUI thread that re-enters the window procedure while the app cell is
+/// already borrowed, and the panic that follows leaves the window procedure
+/// and aborts the process. Pump the dialog on its own thread with COM
+/// initialised, and wait for the choice here.
+#[cfg(windows)]
+fn on_dialog_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("spectate-dialog".to_string())
+        .spawn(move || {
+            let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+            let result = work();
+            if initialized {
+                unsafe { CoUninitialize() };
+            }
+            sender.send(result).ok();
+        })
+        .ok()?;
+
+    receiver.recv().ok()
+}
+
+#[cfg(windows)]
+fn show_file_dialog(
+    owner: Option<isize>,
+    title: &str,
+    default_name: &str,
+    save: bool,
+) -> Option<PathBuf> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT,
@@ -1432,6 +1470,26 @@ pub fn open_file_dialog(_owner: Option<isize>, _title: &str) -> Option<PathBuf> 
 
 #[cfg(all(test, windows))]
 mod tests {
+    #[test]
+    fn the_dialog_thread_has_com_and_is_not_the_caller() {
+        use windows::Win32::System::Com::{APTTYPE, APTTYPEQUALIFIER, CoGetApartmentType};
+
+        let caller = std::thread::current().id();
+        let (thread, initialized) = super::on_dialog_thread(|| {
+            let mut apartment: APTTYPE = unsafe { std::mem::zeroed() };
+            let mut qualifier: APTTYPEQUALIFIER = unsafe { std::mem::zeroed() };
+            let result = unsafe { CoGetApartmentType(&mut apartment, &mut qualifier) };
+            (std::thread::current().id(), result.is_ok())
+        })
+        .expect("the dialog thread should start");
+
+        assert_ne!(
+            thread, caller,
+            "a dialog must not pump the GPUI thread's queue"
+        );
+        assert!(initialized, "the dialog thread needs COM as an STA");
+    }
+
     #[test]
     fn a_cursor_on_the_client_edge_is_inside() {
         use super::point_inside_client;

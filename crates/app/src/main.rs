@@ -69,7 +69,8 @@ fn main() {
         None => {}
     }
 
-    logging::init();
+    let log_path = logging::init();
+    logging::install_panic_hook(log_path.as_deref());
     let settings_path = spectate_store::settings_path();
 
     let settings = match spectate_store::load(&settings_path) {

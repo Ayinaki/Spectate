@@ -4295,65 +4295,97 @@ impl SpectateApp {
     }
 
     fn export_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = win32::save_file_dialog(
-            self.hwnd,
-            "Export Spectate settings",
-            "spectate-settings.json",
-        ) else {
-            return;
-        };
+        // The dialog pumps a message loop, so it runs off this thread. Opening
+        // it here re-enters GPUI with its app state borrowed and aborts.
+        let owner = self.hwnd;
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    win32::save_file_dialog(
+                        owner,
+                        "Export Spectate settings",
+                        "spectate-settings.json",
+                    )
+                })
+                .await;
+            let Some(path) = picked else {
+                return;
+            };
 
-        // An existing file at the chosen path is copied beside itself first, so
-        // a mistaken overwrite leaves the old settings recoverable.
-        let written =
-            spectate_store::backup(&path).and_then(|_| spectate_store::save(&path, &self.settings));
-        match written {
-            Ok(()) => {
-                self.status =
-                    SharedString::from(format!("Settings exported to {}.", path.display()));
-                self.status_is_error = false;
-            }
-            Err(err) => {
-                self.status = SharedString::from(format!("Could not export settings: {err}"));
-                self.status_is_error = true;
-            }
-        }
-        cx.notify();
+            this.update(cx, |this, cx| {
+                // An existing file at the chosen path is copied beside itself first,
+                // so a mistaken overwrite leaves the old settings recoverable.
+                let written = spectate_store::backup(&path)
+                    .and_then(|_| spectate_store::save(&path, &this.settings));
+                match written {
+                    Ok(()) => {
+                        this.status =
+                            SharedString::from(format!("Settings exported to {}.", path.display()));
+                        this.status_is_error = false;
+                    }
+                    Err(err) => {
+                        this.status =
+                            SharedString::from(format!("Could not export settings: {err}"));
+                        this.status_is_error = true;
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn begin_import(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = win32::open_file_dialog(self.hwnd, "Import Spectate settings") else {
-            return;
-        };
-
-        // The import runs through the same load as launch, so a hand-edited or
-        // older file is sanitized before it can reach the store.
-        let imported = match spectate_store::load(&path) {
-            Ok(settings) => settings,
-            Err(err) => {
-                self.status =
-                    SharedString::from(format!("Could not import {}: {err}", path.display()));
-                self.status_is_error = true;
-                cx.notify();
+        // Same reason as the export dialog: never pump it on this thread.
+        let owner = self.hwnd;
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { win32::open_file_dialog(owner, "Import Spectate settings") })
+                .await;
+            let Some(path) = picked else {
                 return;
-            }
-        };
+            };
 
-        let replaced = replaced_settings(&self.settings, &imported);
-        if replaced.is_empty() {
-            self.status =
-                SharedString::from(format!("{} matches the current settings.", path.display()));
-            self.status_is_error = false;
-            cx.notify();
-            return;
-        }
+            this.update(cx, |this, cx| {
+                // The import runs through the same load as launch, so a hand-edited
+                // or older file is sanitized before it can reach the store.
+                let imported = match spectate_store::load(&path) {
+                    Ok(settings) => settings,
+                    Err(err) => {
+                        this.status = SharedString::from(format!(
+                            "Could not import {}: {err}",
+                            path.display()
+                        ));
+                        this.status_is_error = true;
+                        cx.notify();
+                        return;
+                    }
+                };
 
-        self.confirm = Some(Confirmation::Import {
-            path,
-            settings: Box::new(imported),
-            replaced,
-        });
-        cx.notify();
+                let replaced = replaced_settings(&this.settings, &imported);
+                if replaced.is_empty() {
+                    this.status = SharedString::from(format!(
+                        "{} matches the current settings.",
+                        path.display()
+                    ));
+                    this.status_is_error = false;
+                    cx.notify();
+                    return;
+                }
+
+                this.confirm = Some(Confirmation::Import {
+                    path,
+                    settings: Box::new(imported),
+                    replaced,
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn apply_import(&mut self, path: PathBuf, imported: Settings, cx: &mut Context<Self>) {

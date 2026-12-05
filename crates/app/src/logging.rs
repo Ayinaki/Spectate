@@ -42,6 +42,37 @@ pub fn init() -> Option<PathBuf> {
     Some(path)
 }
 
+/// A panic in an event handler otherwise leaves a debug console line and
+/// nothing in the log, and a release build has no console at all. Appending the
+/// message and backtrace to the log names the failure the next time it is
+/// reported.
+pub fn install_panic_hook(log: Option<&Path>) {
+    let log = log.map(Path::to_path_buf);
+
+    std::panic::set_hook(Box::new(move |info| {
+        let report = format!(
+            "panic: {info}\n{}",
+            std::backtrace::Backtrace::force_capture()
+        );
+        let written = log
+            .as_ref()
+            .is_some_and(|path| append(path, &report).is_ok());
+        if !written {
+            eprintln!("{report}");
+        }
+    }));
+}
+
+/// Append one report to the live log. Kept separate from the tracing writer so
+/// the hook does not depend on the subscriber being installed.
+fn append(path: &Path, text: &str) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(file, "\n{text}")
+}
+
 /// A log file that moves itself to `spectate.log.1` once it passes the cap.
 ///
 /// Rotation runs before a record is appended, never by truncating, so the
@@ -195,6 +226,16 @@ mod tests {
             "spectate starting\n",
             "the new build's startup line starts the live log"
         );
+    }
+
+    #[test]
+    fn a_panic_report_lands_in_the_log() {
+        let path = temp_log("panic");
+
+        super::append(&path, "panic: RefCell already borrowed").unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("RefCell already borrowed"));
     }
 
     #[test]
