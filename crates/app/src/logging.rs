@@ -12,6 +12,12 @@ const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
 /// lines from the build that ran before the current one.
 const PREVIOUS_LOG: &str = "spectate.log.1";
 
+/// The log file in the config directory, whether or not this run could open
+/// it. The settings sheet names it so a support run knows where to look.
+pub fn log_path() -> PathBuf {
+    spectate_store::config_dir().join("spectate.log")
+}
+
 /// Starts file logging in the config directory. Returns the log path, or None
 /// when the file could not be opened (the app still runs).
 pub fn init() -> Option<PathBuf> {

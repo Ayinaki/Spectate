@@ -407,6 +407,46 @@ enum Confirmation {
     ClearHistory,
 }
 
+/// The left column of the settings sheet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsSection {
+    Account,
+    Playback,
+    Chat,
+    Appearance,
+    Diagnostics,
+}
+
+impl SettingsSection {
+    const ALL: [Self; 5] = [
+        Self::Account,
+        Self::Playback,
+        Self::Chat,
+        Self::Appearance,
+        Self::Diagnostics,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Account => "Account",
+            Self::Playback => "Playback",
+            Self::Chat => "Chat",
+            Self::Appearance => "Appearance",
+            Self::Diagnostics => "Diagnostics",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Account => "settings-nav-account",
+            Self::Playback => "settings-nav-playback",
+            Self::Chat => "settings-nav-chat",
+            Self::Appearance => "settings-nav-appearance",
+            Self::Diagnostics => "settings-nav-diagnostics",
+        }
+    }
+}
+
 struct SpectateApp {
     settings: Settings,
     settings_path: PathBuf,
@@ -510,6 +550,9 @@ struct SpectateApp {
     quality_amount: f32,
     quality_anim: Option<(Instant, f32)>,
     stats_open: bool,
+    /// The in-app settings sheet, opened from the sidebar's account button.
+    settings_open: bool,
+    settings_section: SettingsSection,
     chat: Option<ChatConnection>,
     chat_channel: Option<String>,
     chat_status: SharedString,
@@ -1372,6 +1415,8 @@ impl SpectateApp {
             quality_amount: 0.0,
             quality_anim: None,
             stats_open: false,
+            settings_open: false,
+            settings_section: SettingsSection::Account,
             chat: None,
             chat_channel: None,
             chat_status: SharedString::from("Chat offline"),
@@ -2586,6 +2631,33 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// Open the settings sheet from the account button. The video is a separate
+    /// window above the shell, so it hides while the sheet is up and comes back
+    /// when the sheet closes.
+    fn open_settings(
+        &mut self,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_channel_search(cx);
+        self.close_follow_menu(cx);
+        self.set_quality_open(false, cx);
+        self.stats_open = false;
+        self.settings_section = section;
+        self.settings_open = true;
+        self.show_video(false);
+        self.screen_focus.focus(window);
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        self.focus_handle.focus(window);
+        self.restore_video();
+        cx.notify();
+    }
+
     fn logout(&mut self, cx: &mut Context<Self>) {
         StoredAuth::clear();
         self.auth_generation += 1;
@@ -3230,7 +3302,7 @@ impl SpectateApp {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.login_open {
+        if self.login_open || self.settings_open {
             return;
         }
         let keystroke = &event.keystroke;
@@ -3369,6 +3441,16 @@ impl SpectateApp {
                 "escape" => self.cancel_confirmation(cx),
                 "enter" => self.confirm_pending(cx),
                 _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // The sheet traps the keyboard while it is up: nothing behind it takes
+        // a transport or panel key, and Esc is the way out.
+        if self.settings_open {
+            if event.keystroke.key == "escape" {
+                self.close_settings(window, cx);
             }
             cx.stop_propagation();
             return;
@@ -5485,17 +5567,6 @@ impl SpectateApp {
         self.show_video(!audio_only);
     }
 
-    fn toggle_audio_only(&mut self, cx: &mut Context<Self>) {
-        self.settings.audio_only = !self.settings.audio_only;
-        let audio_only = self.settings.audio_only;
-        self.apply_audio_only(audio_only);
-        if !audio_only {
-            self.fit_video();
-        }
-        self.persist_settings("audio only");
-        cx.notify();
-    }
-
     /// Step back inside the proxy's DVR window on live. The proxy playlist has
     /// no program date time, so this is a relative mpv seek, not a timestamp.
     fn live_seek_back(&mut self, cx: &mut Context<Self>) {
@@ -5877,6 +5948,15 @@ impl SpectateApp {
         if self.settings.quality.as_deref() != Some(selected.id.as_str()) {
             self.settings.quality = Some(selected.id.clone());
             self.persist_settings("quality");
+        }
+
+        // The Audio rendition is the only audio-only switch now, so the mode
+        // follows the rendition this session starts on. A channel whose saved
+        // quality is a video one gets its video window back.
+        let audio_only = audio_only_for(&selected.id);
+        if self.settings.audio_only != audio_only {
+            self.settings.audio_only = audio_only;
+            self.persist_settings("audio only");
         }
 
         let generation = self
@@ -6353,6 +6433,12 @@ impl SpectateApp {
     }
 
     fn show_video(&mut self, show: bool) {
+        // The sheet has to cover the app, and the video is its own window above
+        // the shell. A playback restart behind the sheet stays hidden until it
+        // closes.
+        if show && self.settings_open {
+            return;
+        }
         if self.video_visible == show {
             return;
         }
@@ -8398,6 +8484,65 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// The rendition chips, shared by the channel bar drawer and the Playback
+    /// section of the settings sheet. A pick pins the rendition and is saved.
+    fn quality_chip_list(&mut self, id_prefix: &'static str, cx: &mut Context<Self>) -> Div {
+        let mut chips = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(9.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(DIM))
+                    .child("QUALITY"),
+            );
+        let mut ordered = self
+            .session
+            .as_ref()
+            .map(|session| session.master.variants.clone())
+            .unwrap_or_default();
+        ordered.sort_by_key(|variant| std::cmp::Reverse(quality_rank(variant)));
+        let selected = self
+            .session
+            .as_ref()
+            .map(|session| session.selected.clone())
+            .unwrap_or_default();
+        for variant in ordered {
+            let is_selected = variant.id == selected;
+            let variant_id = variant.id.clone();
+            let chip_id = SharedString::from(format!("{id_prefix}-{variant_id}"));
+            let label = variant_short_label(&variant);
+            let mut chip = div()
+                .id(chip_id)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.select_quality(variant_id.clone(), cx)
+                }))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .h(px(26.0))
+                .px(px(9.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgb(if is_selected { SIGNAL_DIM } else { BORDER }))
+                .bg(rgb(if is_selected { SELECTED } else { RAISED }))
+                .text_size(px(10.5))
+                .text_color(rgb(if is_selected { TEXT } else { MUTED }))
+                .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)));
+            if is_selected {
+                chip = chip.child(div().w(px(4.0)).h(px(4.0)).rounded(px(2.0)).bg(rgb(SIGNAL)));
+            }
+            chips = chips.child(chip.child(label));
+        }
+        chips
+    }
+
     /// A rendition picked by hand replaces the automatic one and stays picked:
     /// the adaptive step never argues with it.
     fn select_quality(&mut self, id: String, cx: &mut Context<Self>) {
@@ -8470,6 +8615,18 @@ impl SpectateApp {
             self.settings.quality = Some(variant.id.clone());
             self.remember_channel_quality(&channel, &variant.id);
             self.persist_settings("quality");
+        }
+        // The Audio rendition is the only audio-only switch now, so it also
+        // drives the saved mode the player bar used to hold. Picking a video
+        // rendition brings the video window back.
+        let audio_only = audio_only_for(&variant.id);
+        if self.settings.audio_only != audio_only {
+            self.settings.audio_only = audio_only;
+            self.apply_audio_only(audio_only);
+            if !audio_only {
+                self.fit_video();
+            }
+            self.persist_settings("audio only");
         }
         self.set_quality_open(false, cx);
 
@@ -9068,17 +9225,6 @@ impl SpectateApp {
                     .child(SharedString::from(format!("{shown_volume:.0}%"))),
             );
         }
-        let audio_only = self.settings.audio_only;
-        buttons = buttons.child(
-            player_button(if tiny { "Audio" } else { "Audio only" })
-                .id("toggle-audio-only")
-                .bg(if audio_only {
-                    rgb(SELECTED)
-                } else {
-                    rgb(RAISED)
-                })
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_audio_only(cx))),
-        );
         buttons = buttons.child(div().flex_1());
         if let Some(resolution) = resolution {
             buttons = buttons.child(
@@ -9112,7 +9258,7 @@ impl SpectateApp {
         buttons = buttons.child(time_label);
         if !is_vod && self.proxy.is_none() && !self.settings.hls_proxy {
             // Make the missing DVR window visible without opening Stats. The
-            // proxy toggle and the window length live in the Stats panel.
+            // proxy toggle and the window length live in the settings sheet.
             buttons = buttons.child(
                 div()
                     .flex_none()
@@ -9203,6 +9349,514 @@ impl SpectateApp {
             .child(seek_track)
             .child(buttons)
             .child(hover_block)
+    }
+
+    /// The in-app settings sheet: sections down the left, the chosen one on the
+    /// right. It covers the shell like the login panel, which is why the video
+    /// window hides while it is up.
+    fn settings_modal(&mut self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let bounds = window.bounds();
+        let (sheet_width, sheet_height) =
+            settings_sheet_size(f32::from(bounds.size.width), f32::from(bounds.size.height));
+
+        let mut nav = div()
+            .w(px(150.0))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .py(px(6.0))
+            .pr(px(10.0))
+            .border_r_1()
+            .border_color(rgb(BORDER));
+        for section in SettingsSection::ALL {
+            let active = self.settings_section == section;
+            nav = nav.child(
+                div()
+                    .id(section.id())
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.settings_section = section;
+                        cx.notify();
+                    }))
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.5))
+                    .bg(rgb(if active { SELECTED } else { PANEL }))
+                    .text_color(rgb(if active { TEXT } else { MUTED }))
+                    .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                    .child(section.label()),
+            );
+        }
+
+        let body = self.settings_body(cx);
+
+        let header = div()
+            .flex_none()
+            .h(px(46.0))
+            .px(px(16.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::BOLD)
+                    .child("Settings"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(rgb(DIM))
+                            .child("Esc or a click outside closes"),
+                    )
+                    .child(
+                        div()
+                            .id("settings-close")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.close_settings(window, cx)
+                            }))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .text_size(px(13.0))
+                            .text_color(rgb(MUTED))
+                            .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                            .child(icon_svg(icons::CLOSE, MUTED, 12.0)),
+                    ),
+            );
+
+        div()
+            .id("settings-backdrop")
+            .occlude()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(BG))
+            .on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| this.close_settings(window, cx)),
+            )
+            .child(
+                div()
+                    .id("settings-sheet")
+                    .w(px(sheet_width))
+                    .h(px(sheet_height))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .rounded(px(10.0))
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    // The sheet swallows its own presses, so only the backdrop
+                    // behind it dismisses.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _: &MouseDownEvent, _, _| {}),
+                    )
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, _| {}))
+                    .child(header)
+                    .child(
+                        div().flex_1().min_h(px(0.0)).flex().child(nav).child(
+                            div()
+                                .id("settings-body")
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_y_scroll()
+                                .p(px(16.0))
+                                .child(body),
+                        ),
+                    ),
+            )
+    }
+
+    fn settings_body(&mut self, cx: &mut Context<Self>) -> Div {
+        match self.settings_section {
+            SettingsSection::Account => self.settings_account(cx),
+            SettingsSection::Playback => self.settings_playback(cx),
+            SettingsSection::Chat => self.settings_chat(cx),
+            SettingsSection::Appearance => self.settings_appearance(),
+            SettingsSection::Diagnostics => self.settings_diagnostics(cx),
+        }
+    }
+
+    fn settings_account(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut body = div().flex().flex_col().gap(px(10.0));
+        body = body.child(settings_heading("TWITCH ACCOUNT"));
+        if let Some(auth) = self.auth.clone() {
+            let image = self.images.get(&avatar_key(&auth.avatar_url)).cloned();
+            let caption = if auth.can_follow {
+                "Twitch viewer"
+            } else {
+                "Signed in without follow access"
+            };
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(round_avatar(image, initial(&auth.display_name), 40.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .truncate()
+                                    .child(SharedString::from(auth.display_name.clone())),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(DIM))
+                                    .child(caption),
+                            ),
+                    ),
+            );
+            let mut actions = div().flex().items_center().gap(px(8.0)).child(
+                bar_button("Log out", false)
+                    .id("settings-logout")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.logout(cx);
+                        this.close_settings(window, cx);
+                    })),
+            );
+            if !auth.can_follow {
+                actions = actions.child(
+                    bar_button("Log in again", false)
+                        .id("settings-relogin")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.logout(cx);
+                            this.close_settings(window, cx);
+                            this.open_login(window, cx);
+                        })),
+                );
+            }
+            body = body.child(actions);
+        } else {
+            body = body
+                .child(settings_note(
+                    "Signed out. Playback stays anonymous; followed channels and chat sending need a Twitch login.",
+                ))
+                .child(
+                    bar_button("Log in with Twitch", false)
+                        .id("settings-login")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.close_settings(window, cx);
+                            this.open_login(window, cx);
+                        })),
+                );
+        }
+        body.child(settings_heading("SETTINGS FILE")).child(setting_row(
+            "Move settings to another PC",
+            Some(
+                "Export writes a settings.json to copy across. Import reads one through the same validation as launch, and copies the current file to settings.json.bak first.",
+            ),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    bar_button("Export settings", false)
+                        .id("settings-export")
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.export_settings(cx)),
+                        ),
+                )
+                .child(
+                    bar_button("Import settings", false)
+                        .id("settings-import")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.begin_import(cx))),
+                ),
+        ))
+    }
+
+    fn settings_playback(&mut self, cx: &mut Context<Self>) -> Div {
+        let (current, saved) = match self.session.as_ref() {
+            Some(session) => (
+                session
+                    .master
+                    .variants
+                    .iter()
+                    .find(|variant| variant.id == session.selected)
+                    .map(variant_label),
+                self.quality_for(&session.channel),
+            ),
+            None => (None, None),
+        };
+        let saved = saved.or_else(|| self.settings.quality.clone());
+        let dvr_label = if self.current_vod.is_some() {
+            "Not on a VOD".to_string()
+        } else if self.proxy.is_some() {
+            if self.proxy_seekable {
+                format!("{:.0} s", self.proxy_window_seconds)
+            } else {
+                "starting".to_string()
+            }
+        } else if self.settings.hls_proxy {
+            "waiting".to_string()
+        } else {
+            "off".to_string()
+        };
+        let hardware = self.settings.hardware_decode;
+        let hls_proxy = self.settings.hls_proxy;
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(settings_heading("QUALITY"))
+            .child(setting_row(
+                "Now playing",
+                None,
+                settings_value(current.unwrap_or_else(|| "Nothing playing".to_string())),
+            ))
+            .child(setting_row(
+                "Saved for this channel",
+                Some(
+                    "A pick is saved per channel and pins it; automatic quality steps never change it. Audio is the audio-only choice.",
+                ),
+                settings_value(saved.unwrap_or_else(|| "Auto (best available)".to_string())),
+            ));
+        if self.session.is_some() {
+            body = body.child(self.quality_chip_list("settings-quality", cx));
+            if !self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.web_session)
+            {
+                body = body.child(settings_note("2K (1440p) needs the Session token login."));
+            }
+        } else {
+            body = body.child(settings_note(
+                "Start a stream to pick a rendition here. The channel bar's quality button is the quick way in.",
+            ));
+        }
+        body.child(settings_heading("DECODE AND DELIVERY"))
+            .child(
+                setting_row(
+                    "Hardware decode",
+                    Some("Ask mpv for hardware decoding. Off forces software decode."),
+                    settings_switch(hardware),
+                )
+                .id("settings-hardware-decode")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.settings.hardware_decode = !this.settings.hardware_decode;
+                    this.persist_settings("hardware decode");
+                    if let Some(mpv) = this.mpv.as_mut()
+                        && let Err(err) = mpv.set_hardware_decode(this.settings.hardware_decode)
+                    {
+                        tracing::warn!(error = %err, "could not change hardware decoding");
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                setting_row(
+                    "HLS proxy",
+                    Some(
+                        "Runs live playback through the local proxy for the DVR window and clean ad splices. Changing this restarts live playback.",
+                    ),
+                    settings_switch(hls_proxy),
+                )
+                .id("settings-hls-proxy")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.settings.hls_proxy = !this.settings.hls_proxy;
+                    this.persist_settings("local proxy");
+                    if this.session.is_some() && this.current_vod.is_none() {
+                        this.go_live(cx);
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(settings_heading("REWIND"))
+            .child(setting_row(
+                "DVR window",
+                Some("Live rewind works inside this window, up to 60 s behind the edge."),
+                settings_value(dvr_label),
+            ))
+    }
+
+    fn settings_chat(&mut self, cx: &mut Context<Self>) -> Div {
+        let scale = self.settings.chat_density;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(settings_heading("TEXT"))
+            .child(setting_row(
+                "Chat text size",
+                Some("Sets the message size in the chat panel and its emote hover card."),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(chat_density_slider(self.chat_density, cx))
+                    .child(
+                        div()
+                            .w(px(34.0))
+                            .text_size(px(10.0))
+                            .text_color(rgb(MUTED))
+                            .child(SharedString::from(format!("{scale:.0} px"))),
+                    ),
+            ))
+            .child(settings_heading("LAYOUT"))
+            .child(setting_row(
+                "Panel width",
+                Some("The chat column follows the window: 300 px when there is room, hidden below 900 px."),
+                settings_value("Automatic".to_string()),
+            ))
+            .child(setting_row(
+                "Timestamps",
+                Some("Messages carry no timestamps in this build."),
+                settings_value("Off".to_string()),
+            ))
+            .child(settings_heading("EMOTES"))
+            .child(setting_row(
+                "Sets",
+                Some("The channel's 7TV set and the global set load on join, and a mid-stream set change is picked up live."),
+                settings_value("Twitch + 7TV".to_string()),
+            ))
+            .child(settings_note(
+                "Chat replay stays a player-bar toggle, because it only applies while an archive plays.",
+            ))
+    }
+
+    fn settings_appearance(&self) -> Div {
+        let scale = self.settings.chat_density;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(settings_heading("THEME"))
+            .child(setting_row(
+                "Theme",
+                Some("One dark theme. There is no light mode or accent picker in this build."),
+                settings_value("Dark".to_string()),
+            ))
+            .child(setting_row(
+                "Signal colours",
+                Some("Warm red marks live state and ad breaks; purple is the brand mark and favourite stars."),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(settings_swatch(SIGNAL))
+                    .child(settings_swatch(BRAND))
+                    .child(settings_swatch(MUTED))
+                    .child(settings_swatch(TEXT)),
+            ))
+            .child(settings_heading("TYPE"))
+            .child(setting_row(
+                "Shell font",
+                Some("The shell uses the system UI font at fixed sizes."),
+                settings_value("System".to_string()),
+            ))
+            .child(setting_row(
+                "Chat text size",
+                Some("Chat is the only adjustable type; its slider lives in Chat."),
+                settings_value(format!("{scale:.0} px")),
+            ))
+    }
+
+    fn settings_diagnostics(&mut self, cx: &mut Context<Self>) -> Div {
+        let log_path = crate::logging::log_path();
+        let settings_path = self.settings_path.clone();
+        let notice = if self.update_notice.is_empty() {
+            SharedString::from("Not checked yet")
+        } else {
+            self.update_notice.clone()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(settings_heading("BUILD"))
+            .child(setting_row(
+                "Version",
+                None,
+                settings_value(format!("v{}", env!("CARGO_PKG_VERSION"))),
+            ))
+            .child(setting_row(
+                "Update",
+                Some("Asks GitHub for the newest release. Release builds also check once on launch."),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(if self.update_notice_error { ERROR } else { MUTED }))
+                            .child(notice),
+                    )
+                    .child(
+                        bar_button(if self.update_checking {
+                            "Checking..."
+                        } else {
+                            "Check for updates"
+                        }, false)
+                        .id("settings-check-updates")
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.check_for_updates(cx)),
+                        ),
+                    ),
+            ))
+            .child(settings_heading("FILES"))
+            .child(setting_row(
+                "Log file",
+                Some("Warnings and playback events for support."),
+                settings_value(log_path.display().to_string()),
+            ))
+            .child(setting_row(
+                "Open the folder",
+                Some("Holds the log, the settings file, and the sealed login."),
+                bar_button("Open log folder", false)
+                    .id("settings-open-log")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, _| {
+                        let dir = spectate_store::config_dir();
+                        if !win32::open_url(&dir.display().to_string()) {
+                            tracing::warn!(path = %dir.display(), "could not open the config folder");
+                        }
+                    })),
+            ))
+            .child(setting_row(
+                "Rotation",
+                Some("The log rotates at 4 MiB; the previous run is kept beside it."),
+                settings_value("spectate.log.1".to_string()),
+            ))
+            .child(setting_row(
+                "Settings file",
+                Some("Export and Import in Account move this file between PCs."),
+                settings_value(settings_path.display().to_string()),
+            ))
+            .child(settings_note(
+                "Playback telemetry (resolution, codec, bitrate, buffer, drops) stays in the chat panel's Stats toggle.",
+            ))
     }
 }
 
@@ -9924,8 +10578,8 @@ impl Render for SpectateApp {
         let sidebar_footer = if let Some(auth) = self.auth.as_ref() {
             let image = self.images.get(&avatar_key(&auth.avatar_url)).cloned();
             if collapsed {
-                // The rail has room for one control. Expanding on the avatar
-                // keeps the account actions, including Log out, reachable.
+                // The rail has room for one control. The avatar is the account
+                // button: it opens the settings sheet, where Log out lives now.
                 div()
                     .p(px(8.0))
                     .border_t_1()
@@ -9934,10 +10588,11 @@ impl Render for SpectateApp {
                     .justify_center()
                     .child(
                         div()
-                            .id("account-expand")
-                            .on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_sidebar(cx)),
-                            )
+                            .id("account-settings")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.open_settings(SettingsSection::Account, window, cx)
+                            }))
                             .child(round_avatar(image, initial(&auth.display_name), 30.0)),
                     )
             } else {
@@ -9945,49 +10600,41 @@ impl Render for SpectateApp {
                     .p(px(10.0))
                     .border_t_1()
                     .border_color(rgb(BORDER))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(round_avatar(image, initial(&auth.display_name), 24.0))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.0))
+                            .id("account-settings")
+                            .cursor_pointer()
                             .flex()
-                            .flex_col()
+                            .items_center()
+                            .gap(px(8.0))
+                            .rounded(px(6.0))
+                            .px(px(4.0))
+                            .py(px(4.0))
+                            .hover(|style| style.bg(rgb(RAISED)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.open_settings(SettingsSection::Account, window, cx)
+                            }))
+                            .child(round_avatar(image, initial(&auth.display_name), 24.0))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .truncate()
-                                    .child(SharedString::from(auth.display_name.clone())),
-                            )
-                            .child(if auth.can_follow {
-                                div()
-                                    .id("viewer-caption")
-                                    .text_size(px(9.0))
-                                    .text_color(rgb(DIM))
-                                    .child("Twitch viewer")
-                            } else {
-                                div()
-                                    .id("re-login-side")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.logout(cx);
-                                        this.open_login(window, cx);
-                                    }))
-                                    .text_size(px(9.0))
-                                    .text_color(rgb(MUTED))
-                                    .hover(|style| style.text_color(rgb(TEXT)))
-                                    .child("Log in again")
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("logout-side")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.logout(cx)))
-                            .text_size(px(9.0))
-                            .text_color(rgb(MUTED))
-                            .hover(|style| style.text_color(rgb(TEXT)))
-                            .child("Log out"),
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .truncate()
+                                            .child(SharedString::from(auth.display_name.clone())),
+                                    )
+                                    .child(div().text_size(px(9.0)).text_color(rgb(DIM)).child(
+                                        if auth.can_follow {
+                                            "Twitch viewer · Settings"
+                                        } else {
+                                            "Signed in · Settings"
+                                        },
+                                    )),
+                            ),
                     )
             }
         } else {
@@ -10022,11 +10669,23 @@ impl Render for SpectateApp {
                         .text_color(rgb(DIM))
                         .child("Follows need a Twitch login."),
                 )
+                .child(
+                    div()
+                        .id("settings-open")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.open_settings(SettingsSection::Account, window, cx)
+                        }))
+                        .text_size(px(9.0))
+                        .text_color(rgb(MUTED))
+                        .hover(|style| style.text_color(rgb(TEXT)))
+                        .child("Settings"),
+                )
         };
 
         // The version line is also the manual update check. A launch check
         // that failed, or a build older than a release, otherwise has no way
-        // to retry short of restarting.
+        // to retry short of restarting. It stays under the account button so
+        // the update state is visible without opening the sheet.
         let update_hint = if self.update_notice.is_empty() {
             SharedString::from("Check for updates")
         } else {
@@ -10049,39 +10708,6 @@ impl Render for SpectateApp {
             .child(div().text_color(rgb(BORDER)).child("·"))
             .child(update_hint)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_for_updates(cx)));
-
-        // Settings move between machines through these two. They sit under the
-        // account row so they are one click away and visible without a login.
-        let settings_links = if collapsed {
-            div()
-        } else {
-            div()
-                .px(px(10.0))
-                .pb(px(8.0))
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .id("export-settings")
-                        .on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.export_settings(cx)),
-                        )
-                        .text_size(px(9.0))
-                        .text_color(rgb(MUTED))
-                        .hover(|style| style.text_color(rgb(TEXT)))
-                        .child("Export settings"),
-                )
-                .child(
-                    div()
-                        .id("import-settings")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.begin_import(cx)))
-                        .text_size(px(9.0))
-                        .text_color(rgb(MUTED))
-                        .hover(|style| style.text_color(rgb(TEXT)))
-                        .child("Import settings"),
-                )
-        };
 
         let sidebar_toggle = div()
             .id("sidebar-toggle")
@@ -10152,8 +10778,7 @@ impl Render for SpectateApp {
             .border_color(rgb(BORDER))
             .child(sidebar_header)
             .child(sidebar_body)
-            .child(sidebar_footer)
-            .child(settings_links);
+            .child(sidebar_footer);
         if !collapsed {
             sidebar_content = sidebar_content.child(check_updates);
         }
@@ -10487,55 +11112,16 @@ impl Render for SpectateApp {
         }
 
         let quality_drawer = if drawer_open {
-            let mut chips = div()
+            let chips = div()
                 .w_full()
                 .h(px(QUALITY_DRAWER_HEIGHT))
                 .flex_none()
                 .flex()
-                .flex_wrap()
                 .items_center()
-                .gap(px(6.0))
                 .px(px(18.0))
                 .py(px(8.0))
                 .overflow_hidden()
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(9.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(DIM))
-                        .child("QUALITY"),
-                );
-            let mut ordered = quality_variants;
-            ordered.sort_by_key(|variant| std::cmp::Reverse(quality_rank(variant)));
-            for variant in ordered {
-                let is_selected = variant.id == selected_quality;
-                let variant_id = variant.id.clone();
-                let chip_id = SharedString::from(format!("quality-{variant_id}"));
-                let label = variant_short_label(&variant);
-                let mut chip = div()
-                    .id(chip_id)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.select_quality(variant_id.clone(), cx)
-                    }))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .h(px(26.0))
-                    .px(px(9.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(rgb(if is_selected { SIGNAL_DIM } else { BORDER }))
-                    .bg(rgb(if is_selected { SELECTED } else { RAISED }))
-                    .text_size(px(10.5))
-                    .text_color(rgb(if is_selected { TEXT } else { MUTED }))
-                    .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)));
-                if is_selected {
-                    chip = chip.child(div().w(px(4.0)).h(px(4.0)).rounded(px(2.0)).bg(rgb(SIGNAL)));
-                }
-                chips = chips.child(chip.child(label));
-            }
+                .child(self.quality_chip_list("quality", cx));
             let mut drawer = div()
                 .w_full()
                 .h(px(drawer_height))
@@ -10685,19 +11271,6 @@ impl Render for SpectateApp {
                     }),
             );
 
-        let density_slider = div()
-            .id("chat-density")
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(3.0))
-            .text_size(px(8.0))
-            .text_color(rgb(DIM))
-            .child("A")
-            .child(chat_density_slider(self.chat_density, cx))
-            // The 10px knob overhangs the 52px track by 5px at the top end.
-            .pr(px(5.0));
-
         let stats_button = div()
             .id("stats-toggle")
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -10719,31 +11292,10 @@ impl Render for SpectateApp {
             .text_color(rgb(TEXT))
             .child("Stats");
 
-        let header_actions = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .child(density_slider)
-            .child(stats_button);
-        chat_header = chat_header.child(header_actions);
+        chat_header = chat_header.child(stats_button);
 
+        // The panel is read-only now: its switches moved to the settings sheet.
         let stats_panel = {
-            let hardware_decode = self.settings.hardware_decode;
-            let hls_proxy = self.settings.hls_proxy;
-            let dvr_label = if self.current_vod.is_some() {
-                "-".to_string()
-            } else if self.proxy.is_some() {
-                if self.proxy_seekable {
-                    format!("{:.0}s", self.proxy_window_seconds)
-                } else {
-                    "starting".to_string()
-                }
-            } else if hls_proxy {
-                "waiting".to_string()
-            } else {
-                "off".to_string()
-            };
             let resolution = decoded_resolution(&stats).unwrap_or_else(|| "-".to_string());
             let fps = stats
                 .fps
@@ -10796,97 +11348,6 @@ impl Render for SpectateApp {
             stats_panel
                 .child(stat_row("Decode", hwdec))
                 .child(stat_row("Speed", speed))
-                .child(
-                    div()
-                        .id("toggle-hardware-decode")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.settings.hardware_decode = !this.settings.hardware_decode;
-                            this.persist_settings("hardware decode");
-                            if let Some(mpv) = this.mpv.as_mut()
-                                && let Err(err) =
-                                    mpv.set_hardware_decode(this.settings.hardware_decode)
-                            {
-                                tracing::warn!(error = %err, "could not change hardware decoding");
-                            }
-                            cx.notify();
-                        }))
-                        .mt(px(2.0))
-                        .pt(px(4.0))
-                        .border_t_1()
-                        .border_color(rgb(BORDER))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_color(rgb(MUTED)).child("Hardware decode"))
-                        .child(div().text_color(rgb(TEXT)).child(if hardware_decode {
-                            "on"
-                        } else {
-                            "off"
-                        })),
-                )
-                .child(
-                    div()
-                        .mt(px(2.0))
-                        .pt(px(4.0))
-                        .border_t_1()
-                        .border_color(rgb(BORDER))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .id("toggle-hls-proxy")
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.settings.hls_proxy = !this.settings.hls_proxy;
-                                    this.persist_settings("local proxy");
-                                    if this.session.is_some() && this.current_vod.is_none() {
-                                        this.go_live(cx);
-                                    }
-                                    cx.notify();
-                                }))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(div().text_color(rgb(MUTED)).child("Local proxy"))
-                                .child(div().text_color(rgb(TEXT)).child(if hls_proxy {
-                                    "on"
-                                } else {
-                                    "off"
-                                })),
-                        )
-                        .child(div().text_color(rgb(DIM)).child(if hls_proxy {
-                            "DVR and clean ad splices run through this proxy."
-                        } else {
-                            "Turn this on for ad splicing and the DVR window."
-                        })),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_color(rgb(MUTED)).child("DVR window"))
-                        .child(div().text_color(rgb(TEXT)).child(dvr_label)),
-                )
-                .child(
-                    div()
-                        .mt(px(2.0))
-                        .pt(px(4.0))
-                        .border_t_1()
-                        .border_color(rgb(BORDER))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(div().text_color(rgb(MUTED)).child("Keys"))
-                        .child(div().text_color(rgb(DIM)).child(
-                            "Space pause  ·  ←/→ seek 10s  ·  Shift 60s  ·  ↑/↓ volume  ·  M mute",
-                        ))
-                        .child(
-                            div()
-                                .text_color(rgb(DIM))
-                                .child("Click the time label to toggle elapsed/remaining."),
-                        ),
-                )
         };
 
         let chat_list: AnyElement = if self.chat_messages.is_empty() {
@@ -11920,6 +12381,8 @@ impl Render for SpectateApp {
                 .child(card)
         });
 
+        let settings_modal = self.settings_open.then(|| self.settings_modal(window, cx));
+
         let confirm_modal = self.confirm.as_ref().map(|confirmation| {
             let (title, body, accept_label) = match confirmation {
                 Confirmation::ClearHistory => (
@@ -12117,6 +12580,9 @@ impl Render for SpectateApp {
         if let Some(modal) = login_modal {
             root = root.child(modal);
         }
+        if let Some(modal) = settings_modal {
+            root = root.child(modal);
+        }
         if let Some(modal) = confirm_modal {
             root = root.child(modal);
         }
@@ -12202,6 +12668,94 @@ fn chat_composer_note(note: &'static str) -> Div {
             .text_color(rgb(DIM))
             .child(note),
     )
+}
+
+/// The settings sheet leaves a margin around the client area and stays usable at
+/// the 640x480 minimum window.
+fn settings_sheet_size(width: f32, height: f32) -> (f32, f32) {
+    (
+        (width - 96.0).clamp(440.0, 760.0),
+        (height - 96.0).clamp(320.0, 560.0),
+    )
+}
+
+/// One settings line: the label and its explanation on the left, the control on
+/// the right.
+fn setting_row(label: &'static str, hint: Option<&'static str>, control: impl IntoElement) -> Div {
+    let mut text = div()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(div().text_size(px(11.5)).text_color(rgb(TEXT)).child(label));
+    if let Some(hint) = hint {
+        text = text.child(div().text_size(px(9.5)).text_color(rgb(MUTED)).child(hint));
+    }
+    div()
+        .w_full()
+        .py(px(5.0))
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .child(text)
+        .child(control)
+}
+
+fn settings_heading(label: &'static str) -> Div {
+    div()
+        .w_full()
+        .pt(px(4.0))
+        .text_size(px(9.0))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(DIM))
+        .child(label)
+}
+
+fn settings_note(note: &'static str) -> Div {
+    div().text_size(px(9.5)).text_color(rgb(DIM)).child(note)
+}
+
+fn settings_value(value: String) -> Div {
+    div()
+        .flex_none()
+        .max_w(px(300.0))
+        .truncate()
+        .text_size(px(11.0))
+        .text_color(rgb(TEXT))
+        .child(SharedString::from(value))
+}
+
+/// The on/off control the sheet's toggles use, sized like the player bar's
+/// buttons rather than a form switch.
+fn settings_switch(on: bool) -> Div {
+    div()
+        .flex_none()
+        .relative()
+        .w(px(30.0))
+        .h(px(16.0))
+        .rounded(px(8.0))
+        .bg(rgb(if on { SIGNAL_DIM } else { TRACK }))
+        .child(
+            div()
+                .absolute()
+                .top(px(2.0))
+                .left(px(if on { 16.0 } else { 2.0 }))
+                .w(px(12.0))
+                .h(px(12.0))
+                .rounded(px(6.0))
+                .bg(rgb(if on { SIGNAL } else { DIM })),
+        )
+}
+
+fn settings_swatch(color: u32) -> Div {
+    div()
+        .w(px(16.0))
+        .h(px(16.0))
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(color))
 }
 
 fn stat_row(label: &'static str, value: String) -> impl IntoElement {
@@ -13450,6 +14004,12 @@ fn format_viewers(viewers: u64) -> String {
     }
 }
 
+/// The Audio rendition is the audio-only mode, so its id decides the saved
+/// flag the player bar toggle used to own.
+fn audio_only_for(variant_id: &str) -> bool {
+    variant_id == "audio_only"
+}
+
 /// Best rendition first: resolution, then bitrate, with audio last.
 fn quality_rank(variant: &Variant) -> (u8, u32, u32) {
     if variant.id == "audio_only" {
@@ -13980,6 +14540,38 @@ mod tests {
             super::FOLLOW_CARD_HEIGHT,
             super::FOLLOW_CARD_IMAGE_HEIGHT + super::FOLLOW_CARD_BODY_HEIGHT
         );
+    }
+
+    #[test]
+    fn the_settings_sheet_fits_the_smallest_window() {
+        let (width, height) = super::settings_sheet_size(640.0, 480.0);
+        assert!(width < 640.0 && height < 480.0);
+        assert_eq!(super::settings_sheet_size(2560.0, 1440.0), (760.0, 560.0));
+    }
+
+    #[test]
+    fn every_settings_section_has_its_own_nav_entry() {
+        use super::SettingsSection;
+        let labels: Vec<&str> = SettingsSection::ALL
+            .iter()
+            .map(|section| section.label())
+            .collect();
+        assert_eq!(
+            labels,
+            ["Account", "Playback", "Chat", "Appearance", "Diagnostics"]
+        );
+        let ids: std::collections::BTreeSet<&str> = SettingsSection::ALL
+            .iter()
+            .map(|section| section.id())
+            .collect();
+        assert_eq!(ids.len(), SettingsSection::ALL.len());
+    }
+
+    #[test]
+    fn the_audio_rendition_is_the_only_audio_only_choice() {
+        assert!(super::audio_only_for("audio_only"));
+        assert!(!super::audio_only_for("chunked"));
+        assert!(!super::audio_only_for("720p60"));
     }
 
     #[test]
