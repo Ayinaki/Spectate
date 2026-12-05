@@ -27,7 +27,8 @@ use spectate_player::{
 };
 use spectate_proxy::{Proxy, ProxyConfig};
 use spectate_store::{
-    MAX_CHAT_WIDTH, MAX_VOLUME, MIN_CHAT_WIDTH, Settings, VodHistoryEntry, WindowSize,
+    DEFAULT_CHAT_SCALE, DEFAULT_CHAT_WIDTH, MAX_CHAT_WIDTH, MAX_VOLUME, MIN_CHAT_WIDTH, Settings,
+    VodHistoryEntry, WindowSize,
 };
 use spectate_twitch::{
     AccessToken, ChannelHit, ChannelProfile, Client, Credentials, DevicePoll, FollowedChannel,
@@ -477,20 +478,33 @@ impl SettingsSection {
 const ACCOUNT_CONTROLS: [usize; 3] = [0, 2, 3];
 const ACCOUNT_CONTROLS_FOLLOW: [usize; 4] = [0, 1, 2, 3];
 const PLAYBACK_CONTROLS: [usize; 2] = [0, 1];
-const CHAT_CONTROLS: [usize; 3] = [0, 1, 2];
 const DIAGNOSTICS_CONTROLS: [usize; 2] = [0, 1];
 
 fn settings_control_slots(
     section: SettingsSection,
+    settings: &Settings,
     signed_in: bool,
     can_follow: bool,
-) -> &'static [usize] {
+) -> Vec<usize> {
     match section {
-        SettingsSection::Account if signed_in && !can_follow => &ACCOUNT_CONTROLS_FOLLOW,
-        SettingsSection::Account => &ACCOUNT_CONTROLS,
-        SettingsSection::Playback => &PLAYBACK_CONTROLS,
-        SettingsSection::Chat => &CHAT_CONTROLS,
-        SettingsSection::Diagnostics => &DIAGNOSTICS_CONTROLS,
+        SettingsSection::Account if signed_in && !can_follow => ACCOUNT_CONTROLS_FOLLOW.to_vec(),
+        SettingsSection::Account => ACCOUNT_CONTROLS.to_vec(),
+        SettingsSection::Playback => PLAYBACK_CONTROLS.to_vec(),
+        SettingsSection::Chat => {
+            // Each reset follows the slider it restores and is only a tab stop
+            // while it is on screen.
+            let mut slots = vec![0];
+            if chat_text_reset_visible(settings) {
+                slots.push(3);
+            }
+            slots.push(1);
+            if chat_width_reset_visible(settings) {
+                slots.push(4);
+            }
+            slots.push(2);
+            slots
+        }
+        SettingsSection::Diagnostics => DIAGNOSTICS_CONTROLS.to_vec(),
     }
 }
 
@@ -1486,7 +1500,7 @@ impl SpectateApp {
                 .iter()
                 .map(|_| cx.focus_handle())
                 .collect(),
-            settings_body_focus: (0..4).map(|_| cx.focus_handle()).collect(),
+            settings_body_focus: (0..5).map(|_| cx.focus_handle()).collect(),
             settings_close_focus: cx.focus_handle(),
             local_utc_offset: win32::local_utc_offset_seconds(),
             settings_scroll: ScrollHandle::new(),
@@ -9931,6 +9945,29 @@ impl SpectateApp {
         let text_focus = self.settings_body_focus[0].clone();
         let width_focus = self.settings_body_focus[1].clone();
         let timestamps_focus = self.settings_body_focus[2].clone();
+        let text_reset_focus = self.settings_body_focus[3].clone();
+        let width_reset_focus = self.settings_body_focus[4].clone();
+
+        let mut text_reset = None;
+        if chat_text_reset_visible(&self.settings) {
+            text_reset = Some(
+                settings_reset_link("Reset", "settings-reset-chat-text", &text_reset_focus)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.set_chat_density(ChatDensity::default(), cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        let mut width_reset = None;
+        if chat_width_reset_visible(&self.settings) {
+            width_reset = Some(
+                settings_reset_link("Reset", "settings-reset-chat-width", &width_reset_focus)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.set_chat_width(DEFAULT_CHAT_WIDTH, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
 
         div()
             .flex()
@@ -9938,9 +9975,10 @@ impl SpectateApp {
             .child(settings_group(
                 "TEXT",
                 vec![
-                    setting_row(
+                    setting_row_with_action(
                         "Chat text size",
                         Some("Sets message and emote size in the chat column."),
+                        text_reset,
                         settings_control(
                             div()
                                 .flex()
@@ -9965,9 +10003,10 @@ impl SpectateApp {
             .child(settings_group(
                 "LAYOUT",
                 vec![
-                    setting_row(
+                    setting_row_with_action(
                         "Panel width",
                         Some("The chat column's width while the window has room for it."),
+                        width_reset,
                         settings_control(
                             div()
                                 .flex()
@@ -10131,8 +10170,10 @@ impl SpectateApp {
         targets.push(self.settings_close_focus.clone());
         let signed_in = self.auth.is_some();
         let can_follow = self.auth.as_ref().is_some_and(|auth| auth.can_follow);
-        for slot in settings_control_slots(self.settings_section, signed_in, can_follow) {
-            if let Some(handle) = self.settings_body_focus.get(*slot) {
+        for slot in
+            settings_control_slots(self.settings_section, &self.settings, signed_in, can_follow)
+        {
+            if let Some(handle) = self.settings_body_focus.get(slot) {
                 targets.push(handle.clone());
             }
         }
@@ -13059,13 +13100,32 @@ fn settings_click_hits_card(position: Point<Pixels>, width: f32, height: f32, am
 
 /// The label and explanation on the left of a control row.
 fn setting_label(label: &'static str, hint: Option<&'static str>) -> Div {
+    setting_label_with_action(label, hint, None)
+}
+
+/// The label line with a low-weight action after it, such as Reset. The action
+/// is absent at the default value, so the row never changes height when it
+/// appears.
+fn setting_label_with_action(
+    label: &'static str,
+    hint: Option<&'static str>,
+    action: Option<AnyElement>,
+) -> Div {
+    let mut line = div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(div().text_size(px(11.5)).text_color(rgb(TEXT)).child(label));
+    if let Some(action) = action {
+        line = line.child(action);
+    }
     let mut text = div()
         .flex_1()
         .min_w(px(0.0))
         .flex()
         .flex_col()
         .gap(px(2.0))
-        .child(div().text_size(px(11.5)).text_color(rgb(TEXT)).child(label));
+        .child(line);
     if let Some(hint) = hint {
         text = text.child(div().text_size(px(9.5)).text_color(rgb(MUTED)).child(hint));
     }
@@ -13088,6 +13148,15 @@ fn settings_control(control: impl IntoElement) -> Div {
 /// on the right. The clear border is the focus ring's footprint, so taking
 /// focus never moves the row.
 fn setting_row(label: &'static str, hint: Option<&'static str>, control: impl IntoElement) -> Div {
+    setting_row_with_action(label, hint, None, control)
+}
+
+fn setting_row_with_action(
+    label: &'static str,
+    hint: Option<&'static str>,
+    action: Option<AnyElement>,
+    control: impl IntoElement,
+) -> Div {
     div()
         .w_full()
         .px(px(8.0))
@@ -13097,7 +13166,7 @@ fn setting_row(label: &'static str, hint: Option<&'static str>, control: impl In
         .gap(px(12.0))
         .border_1()
         .border_color(rgba(0x00000000))
-        .child(setting_label(label, hint))
+        .child(setting_label_with_action(label, hint, action))
         .child(control)
 }
 
@@ -13226,6 +13295,26 @@ fn settings_slider_frame(
             .child(slider),
         handle,
     )
+}
+
+/// A small secondary action inside a row's label line: text only, so it does
+/// not compete with the control on the right. Focus turns it signal-coloured
+/// instead of adding a border, which would move the label.
+fn settings_reset_link(
+    label: &'static str,
+    id: &'static str,
+    handle: &FocusHandle,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .text_size(px(9.5))
+        .text_color(rgb(MUTED))
+        .cursor_pointer()
+        .track_focus(handle)
+        .focus(|style| style.text_color(rgb(SIGNAL)))
+        .hover(|style| style.text_color(rgb(TEXT)))
+        .child(label)
 }
 
 /// The on/off control the sheet's toggles use, sized like the player bar's
@@ -13704,10 +13793,23 @@ fn chat_width_fraction(width: f32) -> f32 {
 
 fn chat_width_from_fraction(fraction: f32) -> f32 {
     if !fraction.is_finite() {
-        return spectate_store::DEFAULT_CHAT_WIDTH;
+        return DEFAULT_CHAT_WIDTH;
     }
     let width = MIN_CHAT_WIDTH + fraction.clamp(0.0, 1.0) * (MAX_CHAT_WIDTH - MIN_CHAT_WIDTH);
     width.round()
+}
+
+/// Whether the text slider is away from the store's declared default, and so
+/// owes the user a way back.
+fn chat_text_reset_visible(settings: &Settings) -> bool {
+    (settings.chat_density - DEFAULT_CHAT_SCALE).abs() > f32::EPSILON
+}
+
+/// Whether the width slider is far enough from the default to need a reset.
+/// The half-pixel tolerance matches the setter, so the link disappears at the
+/// same point the value counts as unchanged.
+fn chat_width_reset_visible(settings: &Settings) -> bool {
+    settings.chat_width.is_finite() && (settings.chat_width - DEFAULT_CHAT_WIDTH).abs() >= 0.5
 }
 
 /// The one setting a slider writes, already converted from its position. The
@@ -15217,26 +15319,36 @@ mod tests {
     #[test]
     fn every_settings_section_has_a_real_control() {
         use super::{SettingsSection, settings_control_slots};
+        let settings = spectate_store::Settings::default();
         for section in SettingsSection::ALL {
             for (signed_in, can_follow) in [(false, false), (true, true), (true, false)] {
                 assert!(
-                    !settings_control_slots(section, signed_in, can_follow).is_empty(),
+                    !settings_control_slots(section, &settings, signed_in, can_follow).is_empty(),
                     "{} has no control when signed_in={signed_in} can_follow={can_follow}",
                     section.label()
                 );
             }
         }
         assert_eq!(
-            settings_control_slots(SettingsSection::Account, true, false),
-            &[0, 1, 2, 3]
+            settings_control_slots(SettingsSection::Account, &settings, true, false),
+            [0, 1, 2, 3]
         );
         assert_eq!(
-            settings_control_slots(SettingsSection::Account, false, false),
-            &[0, 2, 3]
+            settings_control_slots(SettingsSection::Account, &settings, false, false),
+            [0, 2, 3]
         );
         assert_eq!(
-            settings_control_slots(SettingsSection::Chat, true, true),
-            &[0, 1, 2]
+            settings_control_slots(SettingsSection::Chat, &settings, true, true),
+            [0, 1, 2]
+        );
+
+        // A slider away from its default adds a reset right after it.
+        let mut changed = settings.clone();
+        changed.chat_density = spectate_store::MAX_CHAT_SCALE;
+        changed.chat_width = spectate_store::DEFAULT_CHAT_WIDTH + 60.0;
+        assert_eq!(
+            settings_control_slots(SettingsSection::Chat, &changed, true, true),
+            [0, 3, 1, 4, 2]
         );
     }
 
@@ -15297,6 +15409,47 @@ mod tests {
         assert_eq!(settings.chat_density, spectate_store::MAX_CHAT_SCALE);
         assert_eq!(settings.chat_width, 330.0);
         assert_ne!(settings.chat_width, width);
+    }
+
+    /// Reset restores the store's declared default and leaves the other
+    /// control alone. Those constants are also what serde uses for a missing
+    /// field, so the reset and the initial value cannot drift apart.
+    #[test]
+    fn a_slider_reset_restores_only_its_own_default() {
+        use super::{
+            ChatDensity, SettingsSlider, SliderEdit, apply_slider_edit, chat_text_reset_visible,
+            chat_width_reset_visible, slider_edit,
+        };
+
+        let defaults = spectate_store::Settings::default();
+        assert_eq!(defaults.chat_width, spectate_store::DEFAULT_CHAT_WIDTH);
+        assert_eq!(defaults.chat_density, spectate_store::DEFAULT_CHAT_SCALE);
+        assert!(!chat_text_reset_visible(&defaults));
+        assert!(!chat_width_reset_visible(&defaults));
+
+        let mut settings = defaults.clone();
+        apply_slider_edit(&mut settings, slider_edit(SettingsSlider::ChatText, 1.0));
+        apply_slider_edit(&mut settings, slider_edit(SettingsSlider::ChatWidth, 1.0));
+        assert!(chat_text_reset_visible(&settings));
+        assert!(chat_width_reset_visible(&settings));
+
+        // The text reset writes only chat_density.
+        apply_slider_edit(
+            &mut settings,
+            SliderEdit::ChatText(ChatDensity::default().scale()),
+        );
+        assert_eq!(settings.chat_density, spectate_store::DEFAULT_CHAT_SCALE);
+        assert_eq!(settings.chat_width, spectate_store::MAX_CHAT_WIDTH);
+        assert!(!chat_text_reset_visible(&settings));
+
+        // The width reset writes only chat_width.
+        apply_slider_edit(
+            &mut settings,
+            SliderEdit::ChatWidth(spectate_store::DEFAULT_CHAT_WIDTH),
+        );
+        assert_eq!(settings.chat_width, spectate_store::DEFAULT_CHAT_WIDTH);
+        assert_eq!(settings.chat_density, spectate_store::DEFAULT_CHAT_SCALE);
+        assert!(!chat_width_reset_visible(&settings));
     }
 
     #[test]
