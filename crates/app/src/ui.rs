@@ -8938,7 +8938,7 @@ impl SpectateApp {
             return;
         }
         self.chat_density = density;
-        self.settings.chat_density = density.scale();
+        apply_slider_edit(&mut self.settings, SliderEdit::ChatText(density.scale()));
         self.persist_settings("chat density");
         cx.notify();
     }
@@ -8951,7 +8951,7 @@ impl SpectateApp {
         if (self.settings.chat_width - width).abs() < 0.5 {
             return;
         }
-        self.settings.chat_width = width;
+        apply_slider_edit(&mut self.settings, SliderEdit::ChatWidth(width));
         self.persist_settings("chat width");
         cx.notify();
     }
@@ -13710,15 +13710,40 @@ fn chat_width_from_fraction(fraction: f32) -> f32 {
     width.round()
 }
 
+/// The one setting a slider writes, already converted from its position. The
+/// click and drag paths on every slider go through this, so a control can only
+/// move the field it names.
+#[derive(Clone, Copy, PartialEq)]
+enum SliderEdit {
+    ChatText(f32),
+    ChatWidth(f32),
+}
+
+fn slider_edit(kind: SettingsSlider, fraction: f32) -> SliderEdit {
+    match kind {
+        SettingsSlider::ChatText => {
+            SliderEdit::ChatText(ChatDensity::from_fraction(fraction).scale())
+        }
+        SettingsSlider::ChatWidth => SliderEdit::ChatWidth(chat_width_from_fraction(fraction)),
+    }
+}
+
+fn apply_slider_edit(settings: &mut Settings, edit: SliderEdit) {
+    match edit {
+        SliderEdit::ChatText(scale) => settings.chat_density = scale,
+        SliderEdit::ChatWidth(width) => settings.chat_width = width,
+    }
+}
+
 fn apply_settings_slider(
     this: &mut SpectateApp,
     kind: SettingsSlider,
     fraction: f32,
     cx: &mut Context<SpectateApp>,
 ) {
-    match kind {
-        SettingsSlider::ChatText => this.set_chat_density(ChatDensity::from_fraction(fraction), cx),
-        SettingsSlider::ChatWidth => this.set_chat_width(chat_width_from_fraction(fraction), cx),
+    match slider_edit(kind, fraction) {
+        SliderEdit::ChatText(scale) => this.set_chat_density(ChatDensity::new(scale), cx),
+        SliderEdit::ChatWidth(width) => this.set_chat_width(width, cx),
     }
 }
 
@@ -13765,12 +13790,14 @@ fn settings_slider(
             if event.dragging()
                 && let Some(bounds) = moved.get()
             {
-                this.set_chat_density(
-                    ChatDensity::from_fraction(seek_fraction(
+                apply_settings_slider(
+                    this,
+                    kind,
+                    seek_fraction(
                         f32::from(event.position.x),
                         f32::from(bounds.origin.x),
                         f32::from(bounds.size.width),
-                    )),
+                    ),
                     cx,
                 );
             }
@@ -15240,6 +15267,36 @@ mod tests {
         }
         assert_eq!(super::chat_width_from_fraction(2.0), 420.0);
         assert_eq!(super::chat_width_from_fraction(-1.0), 240.0);
+    }
+
+    /// The slider that broke: dragging the width slider wrote the text size
+    /// because the drag path had its own hard-coded call. Both paths now go
+    /// through one edit, and this checks that each edit moves only its field.
+    #[test]
+    fn each_settings_slider_edits_only_its_own_setting() {
+        use super::{SettingsSlider, SliderEdit, apply_slider_edit, slider_edit};
+
+        let mut settings = spectate_store::Settings::default();
+        let text = settings.chat_density;
+        let width = settings.chat_width;
+
+        assert!(matches!(
+            slider_edit(SettingsSlider::ChatText, 0.5),
+            SliderEdit::ChatText(_)
+        ));
+        assert!(matches!(
+            slider_edit(SettingsSlider::ChatWidth, 0.5),
+            SliderEdit::ChatWidth(_)
+        ));
+
+        apply_slider_edit(&mut settings, slider_edit(SettingsSlider::ChatWidth, 0.5));
+        assert_eq!(settings.chat_width, 330.0);
+        assert_eq!(settings.chat_density, text);
+
+        apply_slider_edit(&mut settings, slider_edit(SettingsSlider::ChatText, 1.0));
+        assert_eq!(settings.chat_density, spectate_store::MAX_CHAT_SCALE);
+        assert_eq!(settings.chat_width, 330.0);
+        assert_ne!(settings.chat_width, width);
     }
 
     #[test]
