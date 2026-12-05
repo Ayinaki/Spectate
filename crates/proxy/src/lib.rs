@@ -16,7 +16,9 @@ mod upstream;
 
 pub use master::{RewrittenMaster, rewrite_master};
 pub use server::{DEFAULT_POLL, DEFAULT_WINDOW, Proxy, ProxyConfig, ProxyStatus};
-pub use splice::{Append, Rendered, Source, Splicer};
+pub use splice::{
+    Append, Rendered, Source, Splicer, WINDOW_MAX, WINDOW_MIN, WindowInfo, clamp_window,
+};
 pub use upstream::{CleanSession, TwitchUpstream, Upstream};
 
 #[derive(Debug, thiserror::Error)]

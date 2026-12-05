@@ -17,9 +17,9 @@ use gpui::{
     canvas, div, img, list, point, px, rgb, size, svg, uniform_list,
 };
 use spectate_chat::{
-    ChatConnection, ChatCredentials, ChatEvent, ChatMessage, ChatReplay, Composer, Emote, EmoteSet,
-    Fragment, LocalHighlight, ReplayMessage, RoomModes, SendBudget, SevenTv, SevenTvEvents,
-    emotes_only, next_page_offset, probe_page_offset, resolve,
+    Bttv, ChatConnection, ChatCredentials, ChatEvent, ChatMessage, ChatReplay, Composer, Emote,
+    EmoteSet, Ffz, Fragment, LocalHighlight, ReplayMessage, RoomModes, SendBudget, SevenTv,
+    SevenTvEvents, emotes_only, next_page_offset, probe_page_offset, resolve,
 };
 use spectate_player::{
     BackendStats, Event, Mpv, MpvOptions, Url, VideoBackend, compact_label, next_speed,
@@ -27,9 +27,9 @@ use spectate_player::{
 use spectate_proxy::{Proxy, ProxyConfig};
 use spectate_store::{MAX_VOLUME, Settings, VodHistoryEntry, WindowSize};
 use spectate_twitch::{
-    AccessToken, ChannelProfile, Client, Credentials, DevicePoll, FollowedChannel, MasterPlaylist,
-    MediaPlaylist, MutedSegment, Resolved, Storyboard, StoryboardTile, StreamMetadata,
-    TokenValidation, Variant, Vod, merge_muted,
+    AccessToken, ChannelHit, ChannelProfile, Client, Credentials, DevicePoll, FollowedChannel,
+    MasterPlaylist, MediaPlaylist, MutedSegment, Resolved, Storyboard, StoryboardTile,
+    StreamMetadata, TokenValidation, Variant, Vod, merge_muted,
 };
 
 use crate::auth::StoredAuth;
@@ -58,6 +58,65 @@ const PLAYER_BAR_FULL_WIDTH: f32 = 980.0;
 const PLAYER_BAR_SHORT_WIDTH: f32 = 760.0;
 /// Below this width, the VOD options are dropped and labels shorten again.
 const PLAYER_BAR_COMPACT_WIDTH: f32 = 620.0;
+/// The channel search dropdown. It lives in its own non-activating window so
+/// it can sit above the native video instead of reserving a full-width band.
+const SEARCH_ROW_HEIGHT: f32 = 34.0;
+const SEARCH_ROWS: usize = 6;
+const SEARCH_POPUP_WIDTH: f32 = 420.0;
+const SEARCH_POPUP_PADDING: f32 = 6.0;
+const SEARCH_POPUP_GAP: f32 = 1.0;
+const SEARCH_POPUP_BORDER: f32 = 1.0;
+const CHANNEL_FIELD_HEIGHT: f32 = 34.0;
+
+fn channel_search_popup_height(rows: usize) -> f32 {
+    let rows = rows.clamp(1, SEARCH_ROWS);
+    SEARCH_POPUP_PADDING * 2.0
+        + rows as f32 * SEARCH_ROW_HEIGHT
+        + rows.saturating_sub(1) as f32 * SEARCH_POPUP_GAP
+        + SEARCH_POPUP_BORDER * 2.0
+}
+
+/// The field bottom plus a small gap, measured inside the top bar.
+fn channel_search_top(fill: f32) -> f32 {
+    let bar = (TOP_BAR_HEIGHT * (1.0 - fill)).round();
+    ((bar - CHANNEL_FIELD_HEIGHT) / 2.0).max(0.0) + CHANNEL_FIELD_HEIGHT + 4.0
+}
+
+/// Left edge of the top-bar channel field, which is also the dropdown's left
+/// edge. Keep this in step with `render_top_bar`'s brand spacing.
+fn channel_search_left(compact: bool) -> f32 {
+    const BRAND_GAP: f32 = 9.0;
+    let padding = if compact { 10.0 } else { 16.0 };
+    let brand = BRAND_MARK_HEIGHT * (851.0 / 691.0)
+        + if compact {
+            0.0
+        } else {
+            BRAND_GAP + BRAND_WORDMARK_HEIGHT * (1787.0 / 238.0)
+        };
+    padding + brand + if compact { 8.0 } else { 12.0 }
+}
+
+/// A clean backup is worth opening only when there is none, or when a preview
+/// still needs upgrading. Polling the original list must not restart it.
+fn needs_clean_backup(has_clean_backup: bool, low_quality: bool) -> bool {
+    !has_clean_backup || low_quality
+}
+
+/// A break end returns to the stream the viewer was watching, never to the
+/// clean backup's URL or 360p preview URL.
+fn break_return_url(normal_url: &Url, had_clean_backup: bool) -> Option<Url> {
+    had_clean_backup.then(|| normal_url.clone())
+}
+
+fn clean_result_is_current(
+    session_generation: u64,
+    generation: u64,
+    session_attempt: u64,
+    attempt: u64,
+    in_break: bool,
+) -> bool {
+    in_break && session_generation == generation && session_attempt == attempt
+}
 /// The channel bar drops the long VOD action labels once the video pane is
 /// narrow, even when the whole window still has room for the full top bar.
 const CHANNEL_BAR_COMPACT_WIDTH: f32 = 900.0;
@@ -311,6 +370,13 @@ struct PlaybackSession {
     master_text: String,
     selected: String,
     normal_url: Url,
+    /// A clean backup is playing while the normal list is in a break. The
+    /// direct poller keeps watching `normal_url`, so it switches once per
+    /// break and returns when the normal list is clean again.
+    clean_backup: bool,
+    /// Bumped for every clean lookup and every break end, so a slow response
+    /// from an older break cannot become this break's backup.
+    clean_attempt: u64,
     in_break: bool,
     low_quality: bool,
     clean_pending: bool,
@@ -380,10 +446,15 @@ struct SpectateApp {
     vods_cancel: Option<Arc<AtomicBool>>,
     vod_info_cancel: Option<Arc<AtomicBool>>,
     session: Option<PlaybackSession>,
-    /// The running local HLS proxy, when the debug flag is on.
+    /// The running local HLS proxy, when live playback uses it.
     proxy: Option<Proxy>,
     /// The last proxy state shown in the status bar.
     proxy_shown: Option<(bool, bool)>,
+    /// The proxy window mirrored from its poll, so a paint does not lock it.
+    proxy_seekable: bool,
+    proxy_window_seconds: f64,
+    /// The estimated distance behind live after a relative DVR step.
+    live_behind: Option<f64>,
     /// A debug-build fault for the next proxy, used by the self check.
     #[cfg(debug_assertions)]
     proxy_fault: Option<Duration>,
@@ -528,6 +599,19 @@ struct SpectateApp {
     /// The live 7TV subscription for the current set, so a change mid-stream
     /// lands without a channel switch.
     seven_tv_events: Option<SevenTvEvents>,
+    /// Debounced public channel search, hosted by its own dropdown window.
+    channel_search: Vec<ChannelHit>,
+    channel_search_selected: usize,
+    channel_search_generation: u64,
+    /// The dropdown is open while the field holds a searchable query. It sits
+    /// above the native video window and does not reserve shell space.
+    channel_search_open: bool,
+    channel_search_busy: bool,
+    channel_search_cancel: Option<Arc<AtomicBool>>,
+    /// The dropdown's own window, above the video window.
+    channel_search_window: Option<WindowHandle<ChannelSearchView>>,
+    /// The last window title set, so the taskbar updates only on a change.
+    window_title: Option<String>,
     images: ImageCache<Arc<RenderImage>>,
     /// Decode tasks that have not reported back yet. Kept here rather than
     /// derived from the cache because clearing a prefix drops cache entries
@@ -814,6 +898,12 @@ fn emote_card_key(id: &str) -> String {
     format!("emote:{id}:card")
 }
 
+/// Chat images are keyed by URL, not id: native, FFZ, BTTV, and 7TV numeric
+/// ids can overlap, and an id-only key can show another source's image.
+fn emote_image_key(emote: &Emote) -> String {
+    format!("emote:{}", emote.url)
+}
+
 /// The emote id inside a card cache key, or None for a chat image key.
 fn emote_card_id(key: &str) -> Option<&str> {
     key.strip_prefix("emote:")
@@ -918,6 +1008,130 @@ impl Render for FollowMenuView {
                     })
                     .child("Reset to global settings")
             }))
+    }
+}
+
+/// The channel search dropdown. It is a regular GPUI view hosted by a small
+/// non-activating window, because the main window cannot paint over the native
+/// mpv video window.
+struct ChannelSearchView {
+    app: Entity<SpectateApp>,
+    hits: Vec<ChannelHit>,
+    selected: usize,
+    busy: bool,
+}
+
+impl ChannelSearchView {
+    fn sync(&mut self, hits: Vec<ChannelHit>, selected: usize, busy: bool) -> bool {
+        let changed = self.hits != hits || self.selected != selected || self.busy != busy;
+        self.hits = hits;
+        self.selected = selected;
+        self.busy = busy;
+        changed
+    }
+}
+
+impl Render for ChannelSearchView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let panel_height = channel_search_popup_height(self.hits.len());
+        let mut panel = div()
+            .w_full()
+            .h(px(panel_height))
+            .p(px(SEARCH_POPUP_PADDING))
+            .flex()
+            .flex_col()
+            .gap(px(SEARCH_POPUP_GAP))
+            .rounded(px(8.0))
+            .overflow_hidden()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER));
+
+        if self.hits.is_empty() {
+            return panel.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(SEARCH_ROW_HEIGHT))
+                    .px(px(10.0))
+                    .rounded(px(5.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(MUTED))
+                    .child(if self.busy {
+                        "Searching channels..."
+                    } else {
+                        "No channels found."
+                    }),
+            );
+        }
+
+        for (index, hit) in self.hits.iter().enumerate() {
+            let selected = index == self.selected;
+            let app = self.app.clone();
+            let login = hit.login.clone();
+            let enabled = !self.busy;
+            let detail = [hit.game.clone(), hit.viewers.map(format_viewers)]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let mut identity = div().min_w(px(0.0)).flex_1().flex().flex_col().child(
+                div()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(TEXT))
+                    .child(hit.display_name.clone()),
+            );
+            if hit.display_name != hit.login {
+                identity = identity.child(
+                    div()
+                        .truncate()
+                        .text_size(px(9.5))
+                        .text_color(rgb(MUTED))
+                        .child(format!("@{}", hit.login)),
+                );
+            }
+            let mut row = div()
+                .id(SharedString::from(format!("channel-search-{index}")))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .h(px(SEARCH_ROW_HEIGHT))
+                .px(px(10.0))
+                .rounded(px(5.0))
+                .bg(if selected { rgb(RAISED) } else { rgb(PANEL) })
+                .hover(|style| style.bg(rgb(HOVER)))
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    if !enabled {
+                        return;
+                    }
+                    app.update(cx, |app, cx| app.watch_channel(login.clone(), cx));
+                    window.remove_window();
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(if hit.live { rgb(SIGNAL) } else { rgb(DIM) }),
+                )
+                .child(identity);
+            if !detail.is_empty() {
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .max_w(px(150.0))
+                        .truncate()
+                        .text_size(px(9.5))
+                        .text_color(rgb(MUTED))
+                        .child(detail),
+                );
+            }
+            panel = panel.child(row);
+        }
+        panel
     }
 }
 
@@ -1107,6 +1321,9 @@ impl SpectateApp {
             session: None,
             proxy: None,
             proxy_shown: None,
+            proxy_seekable: false,
+            proxy_window_seconds: 0.0,
+            live_behind: None,
             #[cfg(debug_assertions)]
             proxy_fault: None,
             last_volume,
@@ -1192,6 +1409,14 @@ impl SpectateApp {
             seven_tv_global: EmoteSet::default(),
             seven_tv_generation: 0,
             seven_tv_events: None,
+            channel_search: Vec::new(),
+            channel_search_selected: 0,
+            channel_search_generation: 0,
+            channel_search_open: false,
+            channel_search_busy: false,
+            channel_search_cancel: None,
+            channel_search_window: None,
+            window_title: None,
             images: ImageCache::new_with_budget(
                 IMAGE_CACHE_LIMIT,
                 IMAGE_CACHE_BYTES,
@@ -1275,6 +1500,9 @@ impl SpectateApp {
                 {
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
                     this.follow_menu = false;
+                }
+                if moved && this.channel_search_open {
+                    this.close_channel_search(cx);
                 }
                 if placement == PlacementMode::Saved && !window.is_fullscreen() {
                     this.record_window_size(window);
@@ -2307,6 +2535,7 @@ impl SpectateApp {
     }
 
     fn open_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_channel_search(cx);
         self.login_open = true;
         self.login_method = LoginMethod::Pairing;
         self.token_input.clear();
@@ -2355,7 +2584,7 @@ impl SpectateApp {
     }
 
     fn restore_video(&mut self) {
-        if !self.video_ready || self.login_open {
+        if !self.video_ready || self.login_open || self.settings.audio_only {
             return;
         }
         if let (Some(owner), Some(video)) = (self.hwnd, self.video_hwnd)
@@ -2536,6 +2765,228 @@ impl SpectateApp {
         self.channel_anchor = None;
         self.channel_error = None;
         self.clear_status_error();
+    }
+
+    /// Debounce a public channel search for the top bar. A URL, a channel
+    /// path, and a one-character prefix are not searches; Enter still accepts
+    /// those through the resolver.
+    fn queue_channel_search(&mut self, cx: &mut Context<Self>) {
+        self.channel_search_generation += 1;
+        let generation = self.channel_search_generation;
+        self.channel_search_selected = 0;
+        if let Some(cancel) = self.channel_search_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        let Some(query) = channel_search_query(&self.channel_input) else {
+            self.close_channel_search(cx);
+            return;
+        };
+
+        // Keep the previous rows visible while the debounce and request run.
+        // Clearing them here makes the popup collapse and grow on every
+        // keystroke. Enter and row clicks ignore the stale rows while busy.
+        self.channel_search_busy = true;
+        self.channel_search_open = true;
+        self.sync_channel_search_window(cx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.channel_search_cancel = Some(cancel.clone());
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let result = cx
+                .background_executor()
+                .spawn(async move { Client::for_metadata().search_channels(&query, SEARCH_ROWS) })
+                .await;
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+
+            this.update(cx, |this, cx| {
+                if this.channel_search_generation != generation {
+                    return;
+                }
+                this.channel_search_busy = false;
+                match result {
+                    Ok(hits) => {
+                        this.channel_search = hits;
+                        this.channel_search_selected = 0;
+                    }
+                    Err(spectate_twitch::Error::InvalidSearch) => {
+                        this.channel_search.clear();
+                    }
+                    Err(err) => {
+                        this.channel_search.clear();
+                        tracing::warn!(error = %err, "channel search failed");
+                    }
+                }
+                this.sync_channel_search_window(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn close_channel_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.channel_search_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(handle) = self.channel_search_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        self.channel_search.clear();
+        self.channel_search_selected = 0;
+        self.channel_search_generation += 1;
+        self.channel_search_open = false;
+        self.channel_search_busy = false;
+    }
+
+    /// Keep the dropdown rows in step with the field. The window hugs the
+    /// panel, so its background follows the rows instead of framing a box
+    /// that is still empty while the search runs.
+    fn sync_channel_search_window(&mut self, cx: &mut Context<Self>) {
+        if !self.channel_search_open {
+            return;
+        }
+        let hits = self.channel_search.clone();
+        let selected = self.channel_search_selected;
+        let busy = self.channel_search_busy;
+        let height = channel_search_popup_height(self.channel_search.len());
+        if let Some(handle) = self.channel_search_window.as_ref() {
+            let update = handle
+                .update(cx, |view, window, cx| {
+                    if view.sync(hits, selected, busy) {
+                        cx.notify();
+                    }
+                    let hwnd = win32::window_handle(window);
+                    let bounds = window.bounds();
+                    // The dropdown hugs the panel, so its background and
+                    // shadow sit on the rows instead of around an empty box
+                    // while a search still runs. The open path keeps the top
+                    // clamped with all six rows reserved, so growing stays on
+                    // the display. The preview windows are borderless, so the
+                    // content size is the outer size at this DPI.
+                    let fit = hwnd.and_then(|hwnd| {
+                        ((f32::from(bounds.size.height) - height).abs() >= 0.5).then(|| {
+                            let scale = win32::window_dpi(hwnd) as f32 / 96.0;
+                            let width = (f32::from(bounds.size.width) * scale).round() as i32;
+                            let height = (height * scale).round() as i32;
+                            (hwnd, width, height)
+                        })
+                    });
+                    (hwnd, fit)
+                })
+                .ok();
+            if let Some((hwnd, fit)) = update {
+                if let Some((target, width, height)) = fit {
+                    // Resizing inside this update would run GPUI's window
+                    // callbacks nested, and `Window::resize` takes no
+                    // `SWP_NOACTIVATE`, which would take focus from the
+                    // field. Resize from a foreground task instead.
+                    cx.spawn(async move |_, _| {
+                        win32::resize_preview_window(target, width, height);
+                    })
+                    .detach();
+                }
+                if let Some(hwnd) = hwnd {
+                    win32::raise_preview_window(hwnd);
+                }
+            }
+        } else {
+            self.open_channel_search_window(cx);
+        }
+    }
+
+    fn open_channel_search_window(&mut self, cx: &mut Context<Self>) {
+        let width = f32::from(self.window_bounds.size.width);
+        let height = f32::from(self.window_bounds.size.height);
+        let compact = shell_layout(width, height, self.auth.is_some()).compact_top_bar;
+        let left_inside = channel_search_left(compact);
+        let popup_width = SEARCH_POPUP_WIDTH.min((width - left_inside - 12.0).max(220.0));
+        // The window hugs the panel, which starts one row tall while a search
+        // runs and grows with the results. The clamp below still reserves all
+        // six rows, so growing never runs past the display bottom.
+        let popup_height = channel_search_popup_height(self.channel_search.len());
+        let clamp_height = channel_search_popup_height(SEARCH_ROWS);
+        let origin = self.window_bounds.origin;
+        let mut left = f32::from(origin.x) + left_inside;
+        let mut top = f32::from(origin.y) + channel_search_top(self.fill_progress());
+        let display = cx.displays().into_iter().find(|display| {
+            let bounds = display.bounds();
+            origin.x >= bounds.origin.x
+                && origin.x < bounds.origin.x + bounds.size.width
+                && origin.y >= bounds.origin.y
+                && origin.y < bounds.origin.y + bounds.size.height
+        });
+        let display_id = display.as_ref().map(|display| display.id());
+        if let Some(bounds) = display.map(|display| display.bounds()) {
+            let min_left = f32::from(bounds.origin.x) + 4.0;
+            let max_left =
+                f32::from(bounds.origin.x) + f32::from(bounds.size.width) - popup_width - 4.0;
+            left = left.clamp(min_left, max_left.max(min_left));
+            let min_top = f32::from(bounds.origin.y) + 4.0;
+            let max_top =
+                f32::from(bounds.origin.y) + f32::from(bounds.size.height) - clamp_height - 4.0;
+            top = top.clamp(min_top, max_top.max(min_top));
+        }
+
+        let bounds = Bounds {
+            origin: point(px(left), px(top)),
+            size: size(px(popup_width), px(popup_height)),
+        };
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
+            kind: WindowKind::PopUp,
+            focus: false,
+            window_background: WindowBackgroundAppearance::Transparent,
+            titlebar: None,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        };
+
+        let hits = self.channel_search.clone();
+        let selected = self.channel_search_selected;
+        let busy = self.channel_search_busy;
+        let app = cx.entity();
+        let previous_foreground = win32::foreground_window();
+        let opened = cx.open_window(options, move |window, cx| {
+            if let Some(hwnd) = win32::window_handle(window) {
+                win32::make_preview_window(hwnd);
+            }
+            cx.new(|_| ChannelSearchView {
+                app,
+                hits,
+                selected,
+                busy,
+            })
+        });
+
+        match opened {
+            Ok(handle) => {
+                if let Some(previous) = previous_foreground {
+                    win32::restore_foreground_window(previous);
+                }
+                if let Some(hwnd) = handle
+                    .update(cx, |_, window, _| win32::window_handle(window))
+                    .ok()
+                    .flatten()
+                {
+                    win32::raise_preview_window(hwnd);
+                }
+                self.channel_search_window = Some(handle);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not open the channel search dropdown");
+            }
+        }
     }
 
     /// Editing the channel field replaces a validation error in the status line.
@@ -2783,15 +3234,59 @@ impl SpectateApp {
                 }
                 "x" => {
                     self.copy_channel_selection(cx, true);
+                    self.queue_channel_search(cx);
                 }
                 "v" => {
                     self.paste_channel(cx);
+                    self.queue_channel_search(cx);
                 }
                 _ => return,
             }
             cx.stop_propagation();
             cx.notify();
             return;
+        }
+
+        // Esc closes only the dropdown while it is open, so the query stays
+        // for another try. A second Esc reaches the field reset below.
+        if self.channel_search_open && keystroke.key.eq_ignore_ascii_case("escape") {
+            self.close_channel_search(cx);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
+        if !self.channel_search.is_empty() {
+            match keystroke.key.to_ascii_lowercase().as_str() {
+                "down" => {
+                    self.channel_search_selected =
+                        (self.channel_search_selected + 1) % self.channel_search.len();
+                    self.sync_channel_search_window(cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "up" => {
+                    let len = self.channel_search.len();
+                    self.channel_search_selected = (self.channel_search_selected + len - 1) % len;
+                    self.sync_channel_search_window(cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" if !self.channel_search_busy => {
+                    if let Some(login) = self
+                        .channel_search
+                        .get(self.channel_search_selected)
+                        .map(|hit| hit.login.clone())
+                    {
+                        self.watch_channel(login, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                _ => {}
+            }
         }
 
         let select = keystroke.modifiers.shift;
@@ -2802,11 +3297,13 @@ impl SpectateApp {
             "end" => self.move_channel_caret(self.channel_char_count(), select, cx),
             "backspace" => {
                 if self.delete_channel_backward() {
+                    self.queue_channel_search(cx);
                     cx.notify();
                 }
             }
             "delete" => {
                 if self.delete_channel_forward() {
+                    self.queue_channel_search(cx);
                     cx.notify();
                 }
             }
@@ -2838,6 +3335,7 @@ impl SpectateApp {
                     return;
                 }
                 if self.insert_channel_text(text) {
+                    self.queue_channel_search(cx);
                     cx.notify();
                 }
             }
@@ -3265,6 +3763,7 @@ impl SpectateApp {
     }
 
     fn toggle_fill_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_channel_search(cx);
         if self.fullscreen {
             // GPUI restores the style saved on entering fullscreen, which
             // brings the hint bits back; the window procedure clears them
@@ -3298,6 +3797,7 @@ impl SpectateApp {
     }
 
     fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_channel_search(cx);
         self.fill_window = false;
         let entering = !self.fullscreen;
         if entering {
@@ -3364,6 +3864,7 @@ impl SpectateApp {
 
     fn watch_channel(&mut self, channel: String, cx: &mut Context<Self>) {
         self.set_channel_input(channel.clone());
+        self.close_channel_search(cx);
         self.settings.channel = channel.clone();
 
         let save_result = if self.settings_saving {
@@ -3575,6 +4076,7 @@ impl SpectateApp {
     }
 
     fn open_vods(&mut self, cx: &mut Context<Self>) {
+        self.close_channel_search(cx);
         let Some(channel) = self.vod_channel() else {
             self.status = SharedString::from("Open a channel before browsing VODs.");
             self.status_is_error = true;
@@ -3586,6 +4088,7 @@ impl SpectateApp {
     }
 
     fn open_vods_for(&mut self, channel: String, cx: &mut Context<Self>) {
+        self.close_channel_search(cx);
         self.follow_hover = None;
         self.close_follow_card(cx);
         let channel = match spectate_twitch::normalize_channel(&channel) {
@@ -3684,6 +4187,7 @@ impl SpectateApp {
     }
 
     fn toggle_vods(&mut self, cx: &mut Context<Self>) {
+        self.close_channel_search(cx);
         if self.vods_open && !self.vods_history {
             self.set_vods_open(false);
             self.vod_menu = None;
@@ -3701,6 +4205,7 @@ impl SpectateApp {
     }
 
     fn toggle_vod_history(&mut self, cx: &mut Context<Self>) {
+        self.close_channel_search(cx);
         if self.vods_open && self.vods_history {
             self.set_vods_open(false);
             self.vod_menu = None;
@@ -3713,6 +4218,7 @@ impl SpectateApp {
     }
 
     fn open_vod_history(&mut self, cx: &mut Context<Self>) {
+        self.close_channel_search(cx);
         self.follow_hover = None;
         self.close_follow_card(cx);
         self.set_vods_open(true);
@@ -4900,6 +5406,7 @@ impl SpectateApp {
         if self.current_vod.is_some() {
             return;
         }
+        self.close_channel_search(cx);
         let Some((channel, fallback)) = self
             .session
             .as_ref()
@@ -4909,7 +5416,62 @@ impl SpectateApp {
         };
         self.status = SharedString::from("Returning to live...");
         self.status_is_error = false;
+        self.live_behind = None;
         self.start_resolve_with_fallback(channel, Some(fallback), cx);
+        cx.notify();
+    }
+
+    /// Hide the video window and drop its decoding, or restore both without
+    /// restarting the stream. Chat and the player bar stay in place.
+    fn apply_audio_only(&mut self, audio_only: bool) {
+        if let Some(mpv) = self.mpv.as_mut()
+            && let Err(err) = mpv.set_audio_only(audio_only)
+        {
+            tracing::warn!(error = %err, "could not change audio-only mode");
+        }
+        self.show_video(!audio_only);
+    }
+
+    fn toggle_audio_only(&mut self, cx: &mut Context<Self>) {
+        self.settings.audio_only = !self.settings.audio_only;
+        let audio_only = self.settings.audio_only;
+        self.apply_audio_only(audio_only);
+        if !audio_only {
+            self.fit_video();
+        }
+        self.persist_settings("audio only");
+        cx.notify();
+    }
+
+    /// Step back inside the proxy's DVR window on live. The proxy playlist has
+    /// no program date time, so this is a relative mpv seek, not a timestamp.
+    fn live_seek_back(&mut self, cx: &mut Context<Self>) {
+        if self.current_vod.is_some() {
+            return;
+        }
+        let seekable = self.proxy_seekable;
+        if !seekable {
+            self.status = SharedString::from("The DVR window is still filling.");
+            self.status_is_error = false;
+            cx.notify();
+            return;
+        }
+        let result = self.mpv.as_mut().map(|mpv| mpv.seek_relative(-10.0));
+        match result {
+            Some(Ok(())) => {
+                let behind = (self.live_behind.unwrap_or(0.0) + 10.0)
+                    .min(self.proxy_window_seconds.max(0.0));
+                self.live_behind = Some(behind);
+                self.status = SharedString::from("Playing behind live in the proxy window.");
+                self.status_is_error = false;
+            }
+            Some(Err(err)) => {
+                tracing::warn!(error = %err, "could not step back in the proxy window");
+                self.status = SharedString::from("Could not step back in the proxy window.");
+                self.status_is_error = true;
+            }
+            None => {}
+        }
         cx.notify();
     }
 
@@ -5276,6 +5838,8 @@ impl SpectateApp {
             master_text: resolved.master_text,
             selected: selected.id.clone(),
             normal_url: selected.url.clone(),
+            clean_backup: false,
+            clean_attempt: 0,
             in_break: false,
             low_quality: false,
             clean_pending: false,
@@ -5384,8 +5948,8 @@ impl SpectateApp {
         }
     }
 
-    /// Start the local HLS proxy for a freshly resolved live session. It is
-    /// off unless the debug build is told to use it.
+    /// Start the local HLS proxy for a freshly resolved live session. It runs
+    /// by default in release builds and follows the setting in any build.
     fn start_hls_proxy(&mut self, resolved: &Resolved) -> Option<Url> {
         self.start_hls_proxy_with(
             &resolved.channel,
@@ -5402,7 +5966,7 @@ impl SpectateApp {
         master: &MasterPlaylist,
         selected: &Variant,
     ) -> Option<Url> {
-        if !hls_proxy_enabled() {
+        if !hls_proxy_enabled(&self.settings) {
             return None;
         }
 
@@ -5437,6 +6001,8 @@ impl SpectateApp {
                 );
                 self.proxy = Some(proxy);
                 self.proxy_shown = Some((false, false));
+                self.proxy_seekable = false;
+                self.proxy_window_seconds = 0.0;
                 Some(url)
             }
             Err(err) => {
@@ -5456,6 +6022,10 @@ impl SpectateApp {
             return false;
         };
         let status = proxy.status();
+        let window_changed = self.proxy_seekable != status.window.seekable
+            || self.proxy_window_seconds != status.window.seconds;
+        self.proxy_seekable = status.window.seekable;
+        self.proxy_window_seconds = status.window.seconds;
 
         if let Some(fatal) = status.fatal.clone() {
             tracing::warn!(error = %fatal, "local HLS proxy stopped; streaming directly");
@@ -5476,7 +6046,7 @@ impl SpectateApp {
 
         let shown = (status.in_break, status.preview);
         if self.proxy_shown == Some(shown) {
-            return false;
+            return window_changed;
         }
         self.proxy_shown = Some(shown);
         self.status = if status.in_break && status.preview {
@@ -5501,6 +6071,7 @@ impl SpectateApp {
         self.video_ready = false;
         self.loading = true;
         self.muted_skip_at = None;
+        self.live_behind = None;
         self.show_video(false);
 
         if self.hwnd.is_none() {
@@ -5522,7 +6093,7 @@ impl SpectateApp {
         // Show the host before mpv creates its child. An embedded video that
         // is created in a hidden host does not paint until the host resizes.
         self.fit_video();
-        self.show_video(true);
+        self.show_video(!self.settings.audio_only);
 
         // MPV startup connects to named pipes and can wait seconds. Keep the
         // native host setup here, but start the process on a worker and carry
@@ -5600,6 +6171,7 @@ impl SpectateApp {
                 self.playback_cancel = None;
                 self.video_fitted = false;
                 self.video_fit = None;
+                self.apply_audio_only(self.settings.audio_only);
                 self.fit_video();
             }
             Err(spectate_player::Error::Cancelled) => {}
@@ -5669,7 +6241,13 @@ impl SpectateApp {
         self.show_video(false);
     }
 
-    fn load_url(&mut self, url: &Url, label: &str, start_paused: bool, cx: &mut Context<Self>) {
+    fn load_url(
+        &mut self,
+        url: &Url,
+        label: &str,
+        start_paused: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if let Some(mpv) = self.mpv.as_mut() {
             match mpv.load(url, start_paused) {
                 Ok(()) => {
@@ -5677,16 +6255,21 @@ impl SpectateApp {
                     self.status = SharedString::from(label.to_string());
                     self.status_is_error = false;
                     cx.notify();
+                    true
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "could not switch playlist");
                     self.status = SharedString::from(format!("Could not switch playlist: {err}"));
                     self.status_is_error = true;
                     cx.notify();
+                    false
                 }
             }
         } else if let Some(channel) = self.playing_channel.clone() {
             self.start_playback(url, &channel, cx);
+            true
+        } else {
+            false
         }
     }
 
@@ -5914,7 +6497,12 @@ impl SpectateApp {
             if minimized && self.video_visible {
                 self.show_video(false);
                 notify = true;
-            } else if !minimized && !self.login_open && self.video_ready && !self.video_visible {
+            } else if !minimized
+                && !self.login_open
+                && self.video_ready
+                && !self.video_visible
+                && !self.settings.audio_only
+            {
                 self.fit_video();
                 self.show_video(true);
                 win32::refresh_video_window(video);
@@ -5960,6 +6548,7 @@ impl SpectateApp {
                     if let (Some(owner), Some(video)) = (self.hwnd, self.video_hwnd)
                         && !win32::is_window_minimized(owner)
                         && !self.login_open
+                        && !self.settings.audio_only
                     {
                         self.show_video(true);
                         win32::refresh_video_window(video);
@@ -6213,6 +6802,7 @@ impl SpectateApp {
         self.seven_tv_events = None;
         self.seven_tv_channel = EmoteSet::default();
         self.seven_tv_global = EmoteSet::default();
+        self.close_channel_search(cx);
         self.close_emote_card(cx);
         self.emote_hover = None;
         self.vod_replay = None;
@@ -6698,7 +7288,7 @@ impl SpectateApp {
         let keys: Vec<String> = fragments
             .iter()
             .filter_map(|fragment| match fragment {
-                Fragment::Emote(emote) => Some(format!("emote:{}", emote.id)),
+                Fragment::Emote(emote) => Some(emote_image_key(emote)),
                 Fragment::Text(_) => None,
             })
             .collect();
@@ -6714,7 +7304,7 @@ impl SpectateApp {
             .unwrap_or_default()
             .iter()
             .filter_map(|fragment| match fragment {
-                Fragment::Emote(emote) => Some(format!("emote:{}", emote.id)),
+                Fragment::Emote(emote) => Some(emote_image_key(emote)),
                 Fragment::Text(_) => None,
             })
             .collect();
@@ -6756,8 +7346,17 @@ impl SpectateApp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let client = SevenTv::new().with_cancel(cancel);
-                    (client.channel_set(&channel_id), client.global_set())
+                    let seven_tv = SevenTv::new().with_cancel(cancel.clone());
+                    let ffz = Ffz::new().with_cancel(cancel.clone());
+                    let bttv = Bttv::new().with_cancel(cancel);
+                    (
+                        seven_tv.channel_set(&channel_id),
+                        seven_tv.global_set(),
+                        ffz.channel_set(&channel_id),
+                        ffz.global_set(),
+                        bttv.channel_set(&channel_id),
+                        bttv.global_set(),
+                    )
                 })
                 .await;
 
@@ -6766,10 +7365,29 @@ impl SpectateApp {
                     return;
                 }
 
+                let mut channel = EmoteSet::default();
+                let mut global = EmoteSet::default();
+                // Later inserts win on a name collision, so merge FFZ first,
+                // then BTTV, then 7TV. The 7TV hover card wins too.
+                for (set, label) in [(result.2, "FFZ channel"), (result.4, "BTTV channel")] {
+                    match set {
+                        Ok(set) => {
+                            tracing::info!(emotes = set.len(), %label, "channel emotes loaded");
+                            for emote in set.iter() {
+                                channel.insert(emote.clone());
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, %label, "could not load channel emotes");
+                        }
+                    }
+                }
                 match result.0 {
                     Ok(loaded) => {
                         tracing::info!(emotes = loaded.set.len(), "7TV channel emotes loaded");
-                        this.seven_tv_channel = loaded.set;
+                        for emote in loaded.set.iter() {
+                            channel.insert(emote.clone());
+                        }
                         // The set id is what the EventAPI subscribes to, so an
                         // emote change made mid-stream arrives without a rejoin.
                         if let Some(set_id) = loaded.id {
@@ -6780,15 +7398,25 @@ impl SpectateApp {
                         tracing::warn!(error = %err, "could not load 7TV channel emotes");
                     }
                 }
-                match result.1 {
-                    Ok(set) => {
-                        tracing::info!(emotes = set.len(), "7TV global emotes loaded");
-                        this.seven_tv_global = set;
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "could not load 7TV global emotes");
+                for (set, label) in [
+                    (result.3, "FFZ global"),
+                    (result.5, "BTTV global"),
+                    (result.1, "7TV global"),
+                ] {
+                    match set {
+                        Ok(set) => {
+                            tracing::info!(emotes = set.len(), %label, "global emotes loaded");
+                            for emote in set.iter() {
+                                global.insert(emote.clone());
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, %label, "could not load global emotes");
+                        }
                     }
                 }
+                this.seven_tv_channel = channel;
+                this.seven_tv_global = global;
 
                 this.queue_all_emote_images(cx);
                 cx.notify();
@@ -6954,7 +7582,7 @@ impl SpectateApp {
                     let hovered_emote = emote.clone();
                     let ordinal = emote_ordinal;
                     emote_ordinal += 1;
-                    let image_key = format!("emote:{}", emote.id);
+                    let image_key = emote_image_key(emote);
                     self.images.protect(&image_key);
                     let image = self.images.peek(&image_key).cloned();
                     if image.is_none()
@@ -7283,6 +7911,8 @@ impl SpectateApp {
                 .detach();
         }
         self.proxy_shown = None;
+        self.proxy_seekable = false;
+        self.proxy_window_seconds = 0.0;
     }
 
     fn watch_ads(&mut self, cx: &mut Context<Self>) {
@@ -7365,6 +7995,7 @@ impl SpectateApp {
                         tracing::info!("ad break detected");
                         if let Some(session) = self.session.as_mut() {
                             session.in_break = true;
+                            session.clean_backup = false;
                             session.clean_pending = false;
                             session.clean_retry_at = None;
                         }
@@ -7374,38 +8005,57 @@ impl SpectateApp {
                         cx.notify();
                     }
 
-                    self.start_clean(generation, cx);
+                    // Once a clean backup is playing, polling the original
+                    // list must not open another session every second. Wait
+                    // for this break to end, or try to upgrade a preview.
+                    if self.session.as_ref().is_some_and(|session| {
+                        needs_clean_backup(session.clean_backup, session.low_quality)
+                    }) {
+                        self.start_clean(generation, cx);
+                    }
                     return true;
                 }
 
-                if self
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| session.low_quality)
-                {
-                    // The preview is clean, but the break may still be active
-                    // on the full-quality lists. Keep trying to upgrade.
-                    self.start_clean(generation, cx);
-                    return true;
-                }
-
-                let was_in_break = self
+                let (was_in_break, had_clean_backup) = self
                     .session
                     .as_mut()
                     .map(|session| {
                         let was = session.in_break;
                         session.in_break = false;
+                        session.clean_attempt += 1;
                         session.clean_pending = false;
                         session.clean_retry_at = None;
-                        was
+                        session.low_quality = false;
+                        let had_clean_backup = session.clean_backup;
+                        session.clean_backup = false;
+                        (was, had_clean_backup)
                     })
-                    .unwrap_or(false);
+                    .unwrap_or((false, false));
                 if was_in_break {
-                    tracing::info!("ad break over");
-                    self.status = SharedString::from("Ad break over.");
-                    self.status_is_error = false;
-                    cx.notify();
+                    let normal_url = self.session.as_ref().and_then(|session| {
+                        break_return_url(&session.normal_url, had_clean_backup)
+                    });
+                    if let Some(url) = normal_url {
+                        tracing::info!("ad break over; returning to the original stream");
+                        self.status = SharedString::from(
+                            "Ad break over. Returning to the original stream...",
+                        );
+                        self.status_is_error = false;
+                        self.load_url(
+                            &url,
+                            "Ad break over. Returning to the original stream...",
+                            false,
+                            cx,
+                        );
+                    } else {
+                        tracing::info!("ad break over");
+                        self.status = SharedString::from("Ad break over.");
+                        self.status_is_error = false;
+                        cx.notify();
+                    }
+                    return true;
                 }
+
                 true
             }
             Err(err) => {
@@ -7460,10 +8110,14 @@ impl SpectateApp {
         };
         let channel = session.channel.clone();
         let preview_active = session.low_quality;
-        if let Some(session) = self.session.as_mut() {
+        let attempt = if let Some(session) = self.session.as_mut() {
             session.clean_pending = true;
             session.clean_retry_at = None;
-        }
+            session.clean_attempt += 1;
+            session.clean_attempt
+        } else {
+            return;
+        };
 
         self.status = SharedString::from(if preview_active {
             "Ad break. Trying to restore full quality..."
@@ -7580,7 +8234,7 @@ impl SpectateApp {
                 .await;
 
             this.update(cx, |this, cx| {
-                this.handle_clean_resolve(generation, result, cx);
+                this.handle_clean_resolve(generation, attempt, result, cx);
             })
             .ok();
         })
@@ -7590,13 +8244,20 @@ impl SpectateApp {
     fn handle_clean_resolve(
         &mut self,
         generation: u64,
+        attempt: u64,
         result: Result<(Resolved, bool), spectate_twitch::Error>,
         cx: &mut Context<Self>,
     ) {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        if session.ad_generation != generation || !session.in_break {
+        if !clean_result_is_current(
+            session.ad_generation,
+            generation,
+            session.clean_attempt,
+            attempt,
+            session.in_break,
+        ) {
             return;
         }
         session.clean_pending = false;
@@ -7604,11 +8265,12 @@ impl SpectateApp {
         match result {
             Ok((resolved, preview)) => {
                 let url = resolved.selected.url.clone();
-                session.normal_url = url.clone();
                 session.clean_retry_at = None;
 
                 if preview {
+                    let was_preview = session.low_quality;
                     session.low_quality = true;
+                    session.clean_retry_at = Some(Instant::now() + Duration::from_secs(5));
                     let label = variant_label(&resolved.selected);
                     self.status = SharedString::from(format!(
                         "Ad break. Full quality unavailable; playing {label} preview."
@@ -7618,28 +8280,46 @@ impl SpectateApp {
                         resolution = ?resolved.selected.resolution,
                         "clean preview resolved"
                     );
-                    self.load_url(
-                        &url,
-                        "Ad break. Switching to a low-quality preview...",
-                        false,
-                        cx,
-                    );
+                    // A preview that is already playing is the fallback; do
+                    // not reload it on every upgrade attempt.
+                    let loaded = if !was_preview {
+                        self.load_url(
+                            &url,
+                            "Ad break. Switching to a low-quality preview...",
+                            false,
+                            cx,
+                        )
+                    } else {
+                        true
+                    };
+                    if loaded {
+                        self.status_is_error = false;
+                    }
+                    if let Some(session) = self.session.as_mut() {
+                        session.clean_backup = true;
+                    }
                 } else {
                     tracing::info!(
                         variant = %resolved.selected.id,
                         "clean full-quality backup resolved"
                     );
-                    session.master = resolved.master;
-                    session.selected = resolved.selected.id;
-                    session.web_session = resolved.web_session;
-                    session.in_break = false;
+                    // The original list is still the poll target. Keep the
+                    // original master, selection, and web session too, so the
+                    // return path restores the exact stream the viewer left.
+                    // The break flag stays until that list reports a clean
+                    // tail.
                     session.low_quality = false;
-                    // The variant list and the 2K hint target both changed.
+                    // The playing URL changes under the picker; close it so a
+                    // stale click cannot switch renditions mid-break.
                     self.close_quality_now();
                     self.status = SharedString::from("Ad break. Switched to a clean stream.");
-                    self.load_url(&url, "Ad break. Switched to a clean stream...", false, cx);
+                    let loaded =
+                        self.load_url(&url, "Ad break. Switched to a clean stream...", false, cx);
+                    if loaded && let Some(session) = self.session.as_mut() {
+                        session.clean_backup = true;
+                        self.status_is_error = false;
+                    }
                 }
-                self.status_is_error = false;
             }
             Err(err) => {
                 session.clean_retry_at = Some(Instant::now() + Duration::from_secs(5));
@@ -7695,6 +8375,7 @@ impl SpectateApp {
         let master_text = session.master_text.clone();
         session.selected = variant.id.clone();
         session.normal_url = variant.url.clone();
+        session.clean_backup = false;
         session.in_break = false;
         session.low_quality = false;
         session.clean_pending = false;
@@ -7703,6 +8384,11 @@ impl SpectateApp {
         session.ad_errors = 0;
 
         self.pending_seek = if vod { resume_at } else { None };
+        if !vod {
+            // A new proxy starts at the live edge, so the old DVR offset no
+            // longer describes this playback.
+            self.live_behind = None;
+        }
         self.settings.quality = Some(variant.id.clone());
         self.remember_channel_quality(&channel, &variant.id);
         self.persist_settings("quality");
@@ -8088,6 +8774,30 @@ impl SpectateApp {
                     .id("go-live")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go_live(cx))),
             );
+            let seekable = self.proxy_seekable;
+            if seekable {
+                let back = if tiny {
+                    player_icon_button(icons::REWIND)
+                } else {
+                    player_icon_label_button(icons::REWIND, "-10s")
+                };
+                buttons =
+                    buttons.child(back.id("live-back").on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.live_seek_back(cx)),
+                    ));
+            } else if self.proxy.is_some() {
+                // The proxy is up but its playlist is still filling; keep the
+                // control visible so the DVR window can be found before it is
+                // ready to seek.
+                buttons = buttons.child(
+                    player_button("DVR")
+                        .id("live-back")
+                        .bg(rgb(RAISED))
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.live_seek_back(cx)),
+                        ),
+                );
+            }
         }
 
         if is_vod {
@@ -8164,6 +8874,17 @@ impl SpectateApp {
                     .child(SharedString::from(format!("{shown_volume:.0}%"))),
             );
         }
+        let audio_only = self.settings.audio_only;
+        buttons = buttons.child(
+            player_button(if tiny { "Audio" } else { "Audio only" })
+                .id("toggle-audio-only")
+                .bg(if audio_only {
+                    rgb(SELECTED)
+                } else {
+                    rgb(RAISED)
+                })
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_audio_only(cx))),
+        );
         buttons = buttons.child(div().flex_1());
         if let Some(resolution) = resolution {
             buttons = buttons.child(
@@ -8181,6 +8902,8 @@ impl SpectateApp {
             .text_color(if is_vod { rgb(MUTED) } else { rgb(SIGNAL) })
             .child(SharedString::from(if is_vod {
                 format_time_label(position, duration, self.time_display)
+            } else if let Some(behind) = self.live_behind {
+                format!("LIVE -{behind:.0}s")
             } else {
                 "LIVE".to_string()
             }));
@@ -8192,7 +8915,19 @@ impl SpectateApp {
                     this.toggle_time_display(cx);
                 }));
         }
-        buttons = buttons.child(time_label).child(
+        buttons = buttons.child(time_label);
+        if !is_vod && self.proxy.is_none() && !self.settings.hls_proxy {
+            // Make the missing DVR window visible without opening Stats. The
+            // proxy toggle and the window length live in the Stats panel.
+            buttons = buttons.child(
+                div()
+                    .flex_none()
+                    .text_size(px(9.0))
+                    .text_color(rgb(DIM))
+                    .child(if tiny { "DVR" } else { "DVR off" }),
+            );
+        }
+        buttons = buttons.child(
             (if tiny {
                 player_icon_button(if self.fullscreen {
                     icons::COLLAPSE
@@ -8781,7 +9516,7 @@ impl Render for SpectateApp {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.commit(cx)))
                     .flex()
                     .items_center()
-                    .h(px(34.0))
+                    .h(px(CHANNEL_FIELD_HEIGHT))
                     .px(px(if compact { 11.0 } else { 16.0 }))
                     .text_size(px(13.0))
                     .font_weight(FontWeight::BOLD)
@@ -9801,6 +10536,20 @@ impl Render for SpectateApp {
 
         let stats_panel = {
             let hardware_decode = self.settings.hardware_decode;
+            let hls_proxy = self.settings.hls_proxy;
+            let dvr_label = if self.current_vod.is_some() {
+                "-".to_string()
+            } else if self.proxy.is_some() {
+                if self.proxy_seekable {
+                    format!("{:.0}s", self.proxy_window_seconds)
+                } else {
+                    "starting".to_string()
+                }
+            } else if hls_proxy {
+                "waiting".to_string()
+            } else {
+                "off".to_string()
+            };
             let resolution = decoded_resolution(&stats).unwrap_or_else(|| "-".to_string());
             let fps = stats
                 .fps
@@ -9876,6 +10625,50 @@ impl Render for SpectateApp {
                         } else {
                             "off"
                         })),
+                )
+                .child(
+                    div()
+                        .mt(px(2.0))
+                        .pt(px(4.0))
+                        .border_t_1()
+                        .border_color(rgb(BORDER))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .id("toggle-hls-proxy")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.settings.hls_proxy = !this.settings.hls_proxy;
+                                    this.persist_settings("local proxy");
+                                    if this.session.is_some() && this.current_vod.is_none() {
+                                        this.go_live(cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_color(rgb(MUTED)).child("Local proxy"))
+                                .child(div().text_color(rgb(TEXT)).child(if hls_proxy {
+                                    "on"
+                                } else {
+                                    "off"
+                                })),
+                        )
+                        .child(div().text_color(rgb(DIM)).child(if hls_proxy {
+                            "DVR and clean ad splices run through this proxy."
+                        } else {
+                            "Turn this on for ad splicing and the DVR window."
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_color(rgb(MUTED)).child("DVR window"))
+                        .child(div().text_color(rgb(TEXT)).child(dvr_label)),
                 )
                 .child(
                     div()
@@ -11076,7 +11869,34 @@ impl Render for SpectateApp {
             .on_key_down(cx.listener(Self::on_global_key));
 
         root = root.child(top_bar);
+        let title = self
+            .playing_channel
+            .as_ref()
+            .map(|channel| format!("{channel} - Spectate"))
+            .unwrap_or_else(|| "Spectate".to_string());
+        if self.window_title.as_deref() != Some(title.as_str()) {
+            window.set_window_title(&title);
+            self.window_title = Some(title);
+        }
         root = root.child(content);
+        if self.channel_search_open {
+            // The first press outside the dropdown only dismisses it, like the
+            // followed-channel menu, so a hidden row cannot be watched.
+            root = root.child(
+                div()
+                    .id("channel-search-backdrop")
+                    .absolute()
+                    .top(px((TOP_BAR_HEIGHT * (1.0 - self.fill_progress())).round()))
+                    .left(px(0.0))
+                    .size_full()
+                    .occlude()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.close_channel_search(cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    })),
+            );
+        }
         if self.follow_menu {
             // The menu is its own window above the video, so this layer only
             // takes the left press that dismisses it. It runs first and stops
@@ -12511,10 +13331,27 @@ fn badge_label(name: &str) -> Option<&'static str> {
     }
 }
 
-/// The local HLS proxy is a debug-build experiment: default off, on only
-/// with `SPECTATE_HLS_PROXY=1`. The direct stream is always the fallback.
-fn hls_proxy_enabled() -> bool {
-    cfg!(debug_assertions) && std::env::var("SPECTATE_HLS_PROXY").is_ok_and(|value| value == "1")
+/// The local HLS proxy runs by default in release builds. A debug build keeps
+/// it off unless `SPECTATE_HLS_PROXY=1` or the setting is on. The direct
+/// stream is always the fallback.
+fn hls_proxy_enabled(settings: &Settings) -> bool {
+    settings.hls_proxy
+        || (cfg!(debug_assertions)
+            && std::env::var("SPECTATE_HLS_PROXY").is_ok_and(|value| value == "1"))
+}
+
+/// A top-bar value that can be a public channel search. A URL, a channel path,
+/// and a single character stay on Enter, where the resolver accepts them.
+fn channel_search_query(input: &str) -> Option<String> {
+    let query = input.trim().trim_start_matches('#').trim();
+    let chars = query.chars().count();
+    if !(2..=40).contains(&chars) {
+        return None;
+    }
+    if query.contains('/') || query.contains("://") || query.chars().any(char::is_control) {
+        return None;
+    }
+    Some(query.to_string())
 }
 
 fn mpv_path() -> PathBuf {
@@ -12594,6 +13431,64 @@ mod tests {
             super::replaced_settings(&current, &imported),
             "quality, volume, 1 channel override, 1 favourite"
         );
+    }
+
+    #[test]
+    fn channel_search_accepts_names_but_not_urls() {
+        assert_eq!(
+            super::channel_search_query(" shroud "),
+            Some("shroud".to_string())
+        );
+        assert_eq!(
+            super::channel_search_query("#shroud"),
+            Some("shroud".to_string())
+        );
+        assert_eq!(super::channel_search_query(" x "), None);
+        assert_eq!(
+            super::channel_search_query("https://www.twitch.tv/shroud"),
+            None
+        );
+        assert_eq!(super::channel_search_query("shroud/videos"), None);
+    }
+
+    #[test]
+    fn a_clean_backup_is_not_reopened_on_every_poll() {
+        let clean = super::Url::parse("https://video-edge.example/clean.m3u8").unwrap();
+
+        assert!(super::needs_clean_backup(false, false));
+        assert!(!super::needs_clean_backup(true, false));
+        assert!(super::needs_clean_backup(true, true));
+
+        let normal = super::Url::parse("https://video-edge.example/normal.m3u8").unwrap();
+        assert_eq!(super::break_return_url(&normal, true), Some(normal.clone()));
+        assert_eq!(super::break_return_url(&normal, false), None);
+        assert_ne!(super::break_return_url(&normal, true), Some(clean));
+    }
+
+    #[test]
+    fn a_late_clean_result_cannot_cross_a_break_boundary() {
+        assert!(super::clean_result_is_current(4, 4, 2, 2, true));
+        assert!(!super::clean_result_is_current(4, 4, 2, 1, true));
+        assert!(!super::clean_result_is_current(4, 4, 2, 2, false));
+        assert!(!super::clean_result_is_current(4, 5, 2, 2, true));
+    }
+
+    #[test]
+    fn the_search_popup_sits_under_the_field_and_grows_with_results() {
+        assert_eq!(
+            super::channel_search_popup_height(6),
+            super::SEARCH_POPUP_PADDING * 2.0
+                + super::SEARCH_ROW_HEIGHT * 6.0
+                + super::SEARCH_POPUP_GAP * 5.0
+                + super::SEARCH_POPUP_BORDER * 2.0
+        );
+        assert_eq!(
+            super::channel_search_popup_height(0),
+            super::channel_search_popup_height(1)
+        );
+        assert_eq!(super::channel_search_top(0.0), 49.0);
+        assert!((super::channel_search_left(true) - 50.0).abs() < 0.5);
+        assert!(super::channel_search_left(false) > super::channel_search_left(true));
     }
 
     #[test]

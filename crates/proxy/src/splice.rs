@@ -10,6 +10,12 @@ const MIN_ENTRIES: usize = 3;
 /// The tail join keeps this many segments when the sessions cannot be
 /// aligned by program date time.
 const TAIL_JOIN: usize = 4;
+/// The shortest DVR window the proxy will keep. A shorter window cannot
+/// cover a useful seek back.
+pub const WINDOW_MIN: Duration = Duration::from_secs(30);
+/// The longest DVR window the proxy will keep, so a stalled poll cannot pin
+/// minutes of segments in memory.
+pub const WINDOW_MAX: Duration = Duration::from_secs(300);
 
 /// Which upstream session a playlist came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +46,28 @@ pub struct Append {
     pub jumped: bool,
     /// A discontinuity was inserted before the first added segment.
     pub spliced: bool,
+}
+
+/// What the synthetic playlist currently holds. The rendered playlist carries
+/// no program date time, so this is a media sequence range and the total
+/// segment duration, not a playback timestamp.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WindowInfo {
+    /// The oldest media sequence still in the playlist.
+    pub start_sequence: Option<u64>,
+    /// The newest media sequence still in the playlist.
+    pub end_sequence: Option<u64>,
+    /// The total duration of the segments in the playlist, in seconds.
+    pub seconds: f64,
+    /// True when the window holds more than one segment, so a seek back can
+    /// land on an earlier one.
+    pub seekable: bool,
+}
+
+/// Keep the DVR window in the range the proxy can serve and test. The app
+/// passes its configured window through this before starting a proxy.
+pub fn clamp_window(window: Duration) -> Duration {
+    window.clamp(WINDOW_MIN, WINDOW_MAX)
 }
 
 /// The `BYTERANGE` attribute on an `#EXT-X-MAP` line: `<length>@<offset>`.
@@ -169,6 +197,26 @@ impl Splicer {
     /// The id of the oldest segment still in the window.
     pub fn oldest_id(&self) -> Option<u64> {
         self.entries.front().map(|entry| entry.id)
+    }
+
+    /// The sequence range and total duration of the playlist. A caller uses
+    /// this to draw a live seek control; `seconds` is the window length, not
+    /// a playback position.
+    pub fn window_info(&self) -> WindowInfo {
+        let start_sequence = self.entries.front().map(|entry| entry.sequence);
+        let end_sequence = self.entries.back().map(|entry| entry.sequence);
+        let seconds: f64 = self
+            .entries
+            .iter()
+            .map(|entry| f64::from(entry.duration))
+            .sum();
+
+        WindowInfo {
+            start_sequence,
+            end_sequence,
+            seconds,
+            seekable: self.entries.len() > 1 && seconds > 0.0,
+        }
     }
 
     /// Move a source's cursor over a playlist without adding anything. The
@@ -461,12 +509,13 @@ fn ceil_duration(duration: f32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
     use std::time::Duration;
 
     use spectate_twitch::parse_media;
     use url::Url;
 
-    use super::{ByteRange, Rendered, Source, Splicer};
+    use super::{ByteRange, Rendered, Source, Splicer, WINDOW_MAX, WINDOW_MIN, clamp_window};
 
     const NORMAL_CONTENT: &str = include_str!("../tests/fixtures/normal-content.m3u8");
     const NORMAL_ADS: &str = include_str!("../tests/fixtures/normal-ads.m3u8");
@@ -813,6 +862,52 @@ mod tests {
         let rendered = splicer.render();
         assert_eq!(rendered.body.matches("#EXTINF").count(), 2);
         assert_eq!(rendered.body.matches("#EXT-X-DISCONTINUITY").count(), 0);
+    }
+
+    #[test]
+    fn clamps_the_dvr_window_to_a_servable_range() {
+        assert_eq!(clamp_window(Duration::ZERO), WINDOW_MIN);
+        assert_eq!(clamp_window(Duration::from_secs(10)), WINDOW_MIN);
+        assert_eq!(
+            clamp_window(Duration::from_secs(120)),
+            Duration::from_secs(120)
+        );
+        assert_eq!(clamp_window(Duration::from_secs(3_600)), WINDOW_MAX);
+    }
+
+    #[test]
+    fn trimming_keeps_the_window_and_reports_it() {
+        let mut text = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n");
+        for index in 0..20 {
+            let _ = writeln!(
+                text,
+                "#EXTINF:2.000,live\nhttps://video-edge.test/w/{index}.ts"
+            );
+        }
+
+        let mut splicer = Splicer::new("/t", Duration::from_secs(30));
+        splicer.append(Source::Normal, &media(&text));
+        let rendered = splicer.render();
+        let window = splicer.window_info();
+
+        assert_eq!(rendered.body.matches("#EXTINF").count(), 15);
+        assert!(rendered.body.contains("#EXT-X-MEDIA-SEQUENCE:5\n"));
+        assert_eq!(splicer.len(), 15);
+        assert_eq!(window.start_sequence, Some(5));
+        assert_eq!(window.end_sequence, Some(19));
+        assert!((window.seconds - 30.0).abs() < 1e-6);
+        assert!(window.seekable);
+    }
+
+    #[test]
+    fn a_fresh_window_is_not_seekable() {
+        let splicer = Splicer::new("/t", Duration::from_secs(60));
+        let window = splicer.window_info();
+
+        assert_eq!(window.start_sequence, None);
+        assert_eq!(window.end_sequence, None);
+        assert_eq!(window.seconds, 0.0);
+        assert!(!window.seekable);
     }
 
     const TIMED_NORMAL: &str = r#"#EXTM3U

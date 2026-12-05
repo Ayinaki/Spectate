@@ -1,8 +1,10 @@
-//! Read-only Twitch chat, IRC parsing, and 7TV emote resolution.
+//! Read-only Twitch chat, IRC parsing, and 7TV, FFZ, and BTTV emote resolution.
 
+mod bttv;
 mod client;
 mod compose;
 mod emotes;
+mod ffz;
 mod highlight;
 mod irc;
 mod limit;
@@ -12,9 +14,17 @@ mod seven_tv_events;
 
 pub const USER_AGENT: &str = concat!("Spectate/", env!("CARGO_PKG_VERSION"));
 
+/// BTTV channel and global emote sets. The app merges these with the 7TV
+/// and FFZ sets into one channel set and one global set, preferring 7TV,
+/// then BTTV, then FFZ on a name collision.
+pub use bttv::Bttv;
 pub use client::{ChatConnection, ChatCredentials, ChatEvent};
 pub use compose::Composer;
 pub use emotes::{Emote, EmoteSet, Fragment, emotes_only, resolve};
+/// FFZ channel and global emote sets. The app merges these with the 7TV
+/// and BTTV sets into one channel set and one global set, preferring 7TV,
+/// then BTTV, then FFZ on a name collision.
+pub use ffz::Ffz;
 pub use highlight::LocalHighlight;
 pub use irc::{
     Author, Badge, ChatMessage, NativeEmote, ParsedLine, RoomModes, RoomStateUpdate, parse_line,

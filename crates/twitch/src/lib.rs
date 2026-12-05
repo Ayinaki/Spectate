@@ -4,6 +4,7 @@ mod client;
 mod device;
 mod metadata;
 mod playlist;
+mod search;
 mod storyboard;
 mod token;
 mod usher;
@@ -27,6 +28,7 @@ pub use playlist::{
     InitSection, MasterPlaylist, MediaPlaylist, Segment, Variant, is_ad_title, parse_master,
     parse_media,
 };
+pub use search::{ChannelHit, MAX_QUERY_CHARS, MAX_RESULTS, parse_search, search_request};
 pub use storyboard::{
     Storyboard, StoryboardTile, parse_seek_previews, parse_storyboard_info, storyboard_request,
 };
@@ -44,6 +46,8 @@ pub use vod::{
 pub enum Error {
     #[error("channel names use 1-25 letters, numbers, or underscores")]
     InvalidChannel,
+    #[error("search needs 1-40 characters without control characters")]
+    InvalidSearch,
     #[error("video ids are numbers")]
     InvalidVideo,
     #[error("twitch rejected the request: {0}")]

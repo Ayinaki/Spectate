@@ -332,6 +332,14 @@ fn the_media_playlist_drops_ads_and_proxies_segments() {
     assert!(status.in_break);
     assert!(status.break_ms.is_some(), "the splice time is recorded");
     assert!(status.spliced >= 1);
+
+    // The status describes the window by media sequence and total duration,
+    // because the synthetic playlist carries no program date time.
+    assert!(status.segments > 0);
+    assert_eq!(status.window.start_sequence, Some(0));
+    assert_eq!(status.window.end_sequence, Some(status.segments as u64 - 1));
+    assert!(status.window.seconds > 0.0);
+    assert!(status.window.seekable);
 }
 
 #[test]

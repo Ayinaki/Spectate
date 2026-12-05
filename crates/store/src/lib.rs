@@ -66,6 +66,11 @@ pub struct Settings {
     pub muted: bool,
     /// Ask mpv for hardware decoding. Off selects software decode.
     pub hardware_decode: bool,
+    /// Run live playback through the local HLS proxy. Release builds
+    /// default to on; a debug build can still opt in with the env var.
+    pub hls_proxy: bool,
+    /// Hide the video window and decode audio only, keeping chat visible.
+    pub audio_only: bool,
     /// The public client id of the viewer's Twitch app. Not a secret.
     #[serde(default)]
     pub twitch_client_id: String,
@@ -135,6 +140,8 @@ impl Default for Settings {
             volume: default_volume(),
             muted: false,
             hardware_decode: true,
+            hls_proxy: !cfg!(debug_assertions),
+            audio_only: false,
             twitch_client_id: String::new(),
             sidebar_collapsed: false,
             vod_positions: HashMap::new(),
@@ -313,6 +320,8 @@ mod tests {
             volume: 35.0,
             muted: true,
             hardware_decode: false,
+            hls_proxy: false,
+            audio_only: true,
             twitch_client_id: "abc123".to_string(),
             sidebar_collapsed: true,
             vod_positions: HashMap::from([("2943617316".to_string(), 1800.0)]),

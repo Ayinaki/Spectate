@@ -393,6 +393,35 @@ pub fn make_preview_window(hwnd: isize) {
 #[cfg(not(windows))]
 pub fn make_preview_window(_: isize) {}
 
+/// Set a preview window's size in place, keeping its position, its Z order,
+/// and the foreground window. GPUI's `Window::resize` posts `SetWindowPos`
+/// without `SWP_NOACTIVATE`, which activates the window and raises it to the
+/// top of its band, so a dropdown taking its results would steal focus from
+/// the field. The preview windows are borderless, so this outer size is their
+/// content size.
+#[cfg(windows)]
+pub fn resize_preview_window(hwnd: isize, width: i32, height: i32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos,
+    };
+
+    unsafe {
+        let _ = SetWindowPos(
+            HWND(hwnd),
+            HWND(0),
+            0,
+            0,
+            width,
+            height,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn resize_preview_window(_: isize, _: i32, _: i32) {}
+
 /// The video window is created first and owned by the app window, so Windows
 /// keeps every later popup below it and the opaque video covers the card.
 /// Raise the preview to the top of the non-topmost band, without activating.
