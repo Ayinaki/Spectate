@@ -564,6 +564,12 @@ struct SpectateApp {
     settings_dirty: bool,
     settings_dirty_at: Instant,
     settings_saving: bool,
+    /// A check is in flight, so a second request is ignored.
+    update_checking: bool,
+    /// The last manual check's result, shown beside the sidebar button. Empty
+    /// until the viewer asks for a check.
+    update_notice: SharedString,
+    update_notice_error: bool,
     update: UpdateState,
 }
 
@@ -1184,12 +1190,15 @@ impl SpectateApp {
             settings_dirty: false,
             settings_dirty_at: Instant::now(),
             settings_saving: false,
+            update_checking: false,
+            update_notice: SharedString::default(),
+            update_notice_error: false,
             update: UpdateState::Hidden,
         };
 
         app.restore_auth(cx);
         app.start_follow_refresh(cx);
-        app.start_update_check(cx);
+        app.start_update_check(cx, false);
 
         app.bounds_subscription =
             Some(cx.observe_window_bounds(window, move |this, window, cx| {
@@ -1322,24 +1331,59 @@ impl SpectateApp {
         .detach();
     }
 
-    fn start_update_check(&mut self, cx: &mut Context<Self>) {
+    /// Asks GitHub for a newer release. The launch check says nothing when the
+    /// build is current; a manual check reports its result beside the button.
+    fn start_update_check(&mut self, cx: &mut Context<Self>, manual: bool) {
+        if self.update_checking || matches!(self.update, UpdateState::Downloading(_)) {
+            return;
+        }
+        self.update_checking = true;
+        if manual {
+            self.update_notice = SharedString::from("Checking...");
+            self.update_notice_error = false;
+            cx.notify();
+        }
+
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { update::check() })
                 .await;
-            this.update(cx, |this, cx| match result {
-                Ok(Some(info)) => {
-                    tracing::info!(version = %info.version, "update available");
-                    this.update = UpdateState::Available(info);
-                    cx.notify();
+            this.update(cx, |this, cx| {
+                this.update_checking = false;
+                match result {
+                    Ok(Some(info)) => {
+                        tracing::info!(version = %info.version, "update available");
+                        this.update = UpdateState::Available(info);
+                        if manual {
+                            this.update_notice = SharedString::from("Update available");
+                            this.update_notice_error = false;
+                        }
+                    }
+                    Ok(None) => {
+                        tracing::debug!("no update available");
+                        if manual {
+                            this.update_notice = SharedString::from("Up to date");
+                            this.update_notice_error = false;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "update check failed");
+                        if manual {
+                            this.update_notice = SharedString::from("Check failed");
+                            this.update_notice_error = true;
+                        }
+                    }
                 }
-                Ok(None) => tracing::debug!("no update available"),
-                Err(err) => tracing::warn!(error = %err, "update check failed"),
+                cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        self.start_update_check(cx, true);
     }
 
     fn install_update(&mut self, cx: &mut Context<Self>) {
@@ -8564,6 +8608,32 @@ impl Render for SpectateApp {
                 )
         };
 
+        // The version line is also the manual update check. A launch check
+        // that failed, or a build older than a release, otherwise has no way
+        // to retry short of restarting.
+        let update_hint = if self.update_notice.is_empty() {
+            SharedString::from("Check for updates")
+        } else {
+            self.update_notice.clone()
+        };
+        let check_updates = div()
+            .id("check-updates")
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .pb(px(10.0))
+            .text_size(px(9.0))
+            .text_color(rgb(if self.update_notice_error { ERROR } else { DIM }))
+            .hover(|style| style.text_color(rgb(TEXT)))
+            .child(SharedString::from(format!(
+                "v{}",
+                env!("CARGO_PKG_VERSION")
+            )))
+            .child(div().text_color(rgb(BORDER)).child("·"))
+            .child(update_hint)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_for_updates(cx)));
+
         let sidebar_toggle = div()
             .id("sidebar-toggle")
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_sidebar(cx)))
@@ -8623,7 +8693,7 @@ impl Render for SpectateApp {
         } else {
             SIDEBAR_WIDTH
         };
-        let sidebar_content = div()
+        let mut sidebar_content = div()
             .w(px(sidebar_content_width))
             .h_full()
             .flex()
@@ -8634,6 +8704,9 @@ impl Render for SpectateApp {
             .child(sidebar_header)
             .child(sidebar_body)
             .child(sidebar_footer);
+        if !collapsed {
+            sidebar_content = sidebar_content.child(check_updates);
+        }
 
         let sidebar = div()
             .w(px(sidebar_visible_width))
