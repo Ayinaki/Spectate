@@ -210,7 +210,6 @@ Chat resolution is separate and equally pure:
 struct ChatMessage {
     author: Author,        // display name, color, badges
     fragments: Vec<Fragment>,
-    sent_at: i64,
 }
 
 enum Fragment {

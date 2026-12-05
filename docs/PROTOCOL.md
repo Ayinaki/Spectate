@@ -448,7 +448,7 @@ Read access works with a `justinfan` nick and no PASS. A live run connected anon
 
 The reader in `spectate-chat` requests both tags and commands, answers `PING` with `PONG`, parses `ROOMSTATE` for the room id and emote-only mode, and reconnects after a three second delay on a close or a transport error. A missing `@` tag block on `PRIVMSG` causes that line to be skipped rather than rendered with guessed fields.
 
-Tags on `PRIVMSG` carry what the UI needs: `display-name`, `color`, `badges`, `emotes`, `id`, `mod`, `room-id`, `tmi-sent-ts`, `user-id`. A `NOTICE` with `msg-id` reports a rejected send or login; a chat notice targets `#channel` and a login notice targets `*`. `CLEARCHAT`, `USERNOTICE`, and `ROOMSTATE` cover timeouts, subs and raids, and room modes.
+Tags on `PRIVMSG` carry what the UI needs: `display-name`, `color`, `badges`, `emotes`, `id`, `mod`, `room-id`, `user-id`. A `NOTICE` with `msg-id` reports a rejected send or login; a chat notice targets `#channel` and a login notice targets `*`. `CLEARCHAT`, `USERNOTICE`, and `ROOMSTATE` cover timeouts, subs and raids, and room modes.
 
 Sending needs an OAuth token with `chat:edit` and `chat:read`. Pairing requests both, and the client marks a login without both as read-only. The web `authToken` may or may not be accepted by TMI; do not assume it is. After a successful join, an authenticated client sends `PRIVMSG #channel :message` from a bounded command queue. Messages are trimmed, single-line, and at most 500 characters, and the socket thread drops queued sends when a connection ends. Twitch does not echo a sender's own `PRIVMSG` back on the same connection, so the client adds a local echo. The local budget allows 20 sends in 30 seconds.
 
