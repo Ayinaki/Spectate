@@ -5794,7 +5794,6 @@ impl SpectateApp {
                 },
                 text,
                 emotes: Vec::new(),
-                sent_at: 0,
             };
             self.chat_pending.push_back(message.id.clone());
             self.push_chat_message(message, cx);
@@ -6315,16 +6314,6 @@ impl SpectateApp {
             row = row.bg(rgb(SELECTED));
         } else if sequence % 2 == 1 {
             row = row.bg(rgb(CHAT_ALT));
-        }
-
-        if self.settings.vod_chat && self.current_vod.is_some() {
-            let offset = message.sent_at.max(0) as f64 / 1000.0;
-            row = row.child(
-                div()
-                    .flex_none()
-                    .text_color(rgb(DIM))
-                    .child(SharedString::from(format_duration(offset as u64))),
-            );
         }
 
         for badge in &message.author.badges {

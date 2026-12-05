@@ -245,7 +245,6 @@ fn to_replay(node: RawComment) -> Option<ReplayMessage> {
             },
             text,
             emotes,
-            sent_at: (offset * 1000.0).round() as i64,
         },
     })
 }
@@ -449,7 +448,6 @@ mod tests {
         assert_eq!(first.author.badges[0].version, "1");
         assert_eq!(first.text, "1st");
         assert!(first.emotes.is_empty());
-        assert_eq!(first.sent_at, 20_000);
 
         let second = &messages[1].message;
         assert_eq!(second.author.name, "Twistana");
