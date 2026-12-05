@@ -7,9 +7,14 @@ pub struct Emote {
     pub id: String,
     pub name: String,
     pub url: String,
-    /// The larger image for the hover card, preferring the 4x file.
-    /// Native Twitch emotes leave this empty because they have no card.
+    /// The animated image for the hover card, preferring the 2x GIF so it fits
+    /// the decoded-byte cap at 7TV's largest frame count. Native Twitch emotes
+    /// leave this empty because they have no card.
     pub preview_url: Option<String>,
+    /// Smaller and then static images to retry with, in order, if the animated
+    /// card download or decode exceeds the app's limits. Empty when
+    /// `preview_url` is already static.
+    pub preview_fallbacks: Vec<String>,
     pub zero_width: bool,
     pub width: u32,
     pub height: u32,
@@ -28,6 +33,7 @@ impl Emote {
             name: name.to_string(),
             url: format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/2.0"),
             preview_url: None,
+            preview_fallbacks: Vec::new(),
             zero_width: false,
             width: 28,
             height: 28,

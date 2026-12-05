@@ -12,8 +12,17 @@ pub const DEVICE_URL: &str = "https://id.twitch.tv/oauth2/device";
 pub const OAUTH_TOKEN_URL: &str = "https://id.twitch.tv/oauth2/token";
 pub const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
-/// The follows endpoint needs this scope, so pairing asks for it up front.
-pub const LOGIN_SCOPES: &[&str] = &["user:read:follows"];
+/// The follows endpoint needs `user:read:follows`. Sending and reading chat
+/// need the chat scopes, so pairing asks for all three up front.
+pub const LOGIN_SCOPES: &[&str] = &["user:read:follows", "chat:edit", "chat:read"];
+
+/// Sending needs both chat scopes. A token without them can still read chat
+/// anonymously, but the composer must stay disabled.
+pub fn has_chat_scope(scopes: &[String]) -> bool {
+    ["chat:edit", "chat:read"]
+        .iter()
+        .all(|required| scopes.iter().any(|scope| scope == required))
+}
 
 pub struct DeviceCode {
     pub device_code: String,
@@ -195,22 +204,35 @@ pub fn parse_device_poll(text: &str) -> Result<DevicePoll, Error> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEVICE_GRANT, DevicePoll, device_request, device_token_request, parse_device_code,
-        parse_device_poll, parse_device_token, refresh_request,
+        DEVICE_GRANT, DevicePoll, device_request, device_token_request, has_chat_scope,
+        parse_device_code, parse_device_poll, parse_device_token, refresh_request,
     };
     use crate::AccessToken;
 
     #[test]
-    fn the_device_request_asks_for_follows() {
+    fn the_device_request_asks_for_follows_and_chat() {
         let body = device_request("abc123");
         assert!(body.contains("client_id=abc123"));
-        assert!(body.contains("scopes=user%3Aread%3Afollows"));
+        assert!(body.contains("user%3Aread%3Afollows"));
+        assert!(body.contains("chat%3Aedit"));
+        assert!(body.contains("chat%3Aread"));
     }
 
     #[test]
-    fn the_token_request_carries_the_device_grant() {
+    fn chat_scopes_require_both_grants() {
+        let both = ["chat:edit".to_string(), "chat:read".to_string()];
+        assert!(has_chat_scope(&both));
+        assert!(!has_chat_scope(&["chat:edit".to_string()]));
+        assert!(!has_chat_scope(&["chat:read".to_string()]));
+        assert!(!has_chat_scope(&["user:read:follows".to_string()]));
+    }
+
+    #[test]
+    fn the_token_request_carries_the_device_grant_and_chat_scopes() {
         let body = device_token_request("abc123", "device-secret");
         assert!(body.contains("device_code=device-secret"));
+        assert!(body.contains("chat%3Aedit"));
+        assert!(body.contains("chat%3Aread"));
         assert!(body.contains(&format!(
             "grant_type={}",
             url::form_urlencoded::byte_serialize(DEVICE_GRANT.as_bytes()).collect::<String>()
@@ -278,6 +300,7 @@ mod tests {
             Some("refresh-secret")
         );
         assert_eq!(token.scopes, ["user:read:follows"]);
+        assert!(!has_chat_scope(&token.scopes));
         assert!(!format!("{token:?}").contains("secret"));
     }
 

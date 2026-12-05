@@ -5,6 +5,7 @@ pub enum Command {
     LoadFile(String),
     SetPaused(bool),
     SetVolume(f32),
+    SetSpeed(f64),
     Seek(f64),
     SetHardwareDecode(bool),
     Stop,
@@ -26,6 +27,7 @@ impl Command {
             Self::LoadFile(url) => json!(["loadfile", url, "replace"]),
             Self::SetPaused(paused) => json!(["set_property", "pause", paused]),
             Self::SetVolume(volume) => json!(["set_property", "volume", volume]),
+            Self::SetSpeed(speed) => json!(["set_property", "speed", speed]),
             // A keyframe seek can land behind the target and leave playback
             // inside the muted range it was meant to skip. Exact keeps one
             // skip to one seek.
@@ -122,6 +124,10 @@ mod tests {
         assert_eq!(
             Command::SetPaused(true).to_line(),
             "{\"command\":[\"set_property\",\"pause\",true]}\n"
+        );
+        assert_eq!(
+            Command::SetSpeed(1.25).to_line(),
+            "{\"command\":[\"set_property\",\"speed\",1.25]}\n"
         );
         assert_eq!(
             Command::Seek(91.5).to_line(),

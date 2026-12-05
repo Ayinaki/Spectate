@@ -1,16 +1,22 @@
 //! Read-only Twitch chat, IRC parsing, and 7TV emote resolution.
 
 mod client;
+mod compose;
 mod emotes;
+mod highlight;
 mod irc;
+mod limit;
 mod replay;
 mod seven_tv;
 
 pub const USER_AGENT: &str = concat!("Spectate/", env!("CARGO_PKG_VERSION"));
 
-pub use client::{ChatConnection, ChatEvent};
+pub use client::{ChatConnection, ChatCredentials, ChatEvent};
+pub use compose::Composer;
 pub use emotes::{Emote, EmoteSet, Fragment, resolve};
+pub use highlight::LocalHighlight;
 pub use irc::{Author, Badge, ChatMessage, NativeEmote, ParsedLine, parse_line};
+pub use limit::SendBudget;
 pub use replay::{ChatReplay, ReplayMessage, ReplayPage, next_page_offset, probe_page_offset};
 pub use seven_tv::{
     EmoteLookup, MAX_DOWNLOAD_BYTES, SevenTv, download, download_limited, parse_emote_owner,

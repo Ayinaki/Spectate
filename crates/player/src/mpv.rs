@@ -12,10 +12,12 @@ use serde_json::Value;
 use crate::protocol::{Command, Event, parse_line};
 use crate::{BackendStats, Result, Url, VideoBackend};
 
-/// A red speaker with an X, drawn as ASS vectors so it does not need an emoji font.
-const MUTED_ICON: &str = r#"{\an9\p1\c&H0000FF&\bord2\3c&H000000&\shad0}m 2 12 l 10 12 l 20 4 l 20 32 l 10 24 l 2 24 m 35 22 l 27 30 l 23 26 l 31 18 l 23 10 l 27 6 l 35 14 l 43 6 l 47 10 l 39 18 l 47 26 l 43 30"#;
+/// A brand-purple speaker with an X, drawn as ASS vectors so it does not need
+/// an emoji font. The ASS colour is #9146FF in BGR; keep it in step with the
+/// app's BRAND.
+const MUTED_ICON: &str = r#"{\an9\p1\c&HFF4691&\bord2\3c&H000000&\shad0}m 2 12 l 10 12 l 20 4 l 20 32 l 10 24 l 2 24 m 35 22 l 27 30 l 23 26 l 31 18 l 23 10 l 27 6 l 35 14 l 43 6 l 47 10 l 39 18 l 47 26 l 43 30"#;
 
-const OBSERVED: [(u64, &str); 14] = [
+const OBSERVED: [(u64, &str); 15] = [
     (1, "pause"),
     (2, "volume"),
     (3, "width"),
@@ -30,6 +32,7 @@ const OBSERVED: [(u64, &str); 14] = [
     (12, "audio-codec-name"),
     (13, "time-pos"),
     (14, "duration"),
+    (15, "speed"),
 ];
 
 static NEXT_PIPE: AtomicU64 = AtomicU64::new(0);
@@ -261,7 +264,7 @@ impl Mpv {
         self.events.try_recv().ok()
     }
 
-    /// Show or clear the red muted speaker icon in the video's top right.
+    /// Show or clear the brand-purple muted speaker icon in the video's top right.
     pub fn set_muted_icon(&mut self, visible: bool) -> Result<()> {
         let (format, data) = if visible {
             ("ass-events", MUTED_ICON)
@@ -295,6 +298,10 @@ impl VideoBackend for Mpv {
 
     fn set_volume(&mut self, volume: f32) -> Result<()> {
         self.send(&Command::SetVolume(volume))
+    }
+
+    fn set_speed(&mut self, speed: f64) -> Result<()> {
+        self.send(&Command::SetSpeed(speed))
     }
 
     fn set_hardware_decode(&mut self, enabled: bool) -> Result<()> {
@@ -377,6 +384,7 @@ fn apply_event(stats: &Mutex<BackendStats>, event: &Event) {
         "hwdec-current" => stats.hwdec = value.as_str().map(str::to_owned),
         "time-pos" => stats.time_pos = value.as_f64(),
         "duration" => stats.duration = value.as_f64(),
+        "speed" => stats.speed = value.as_f64(),
         _ => {}
     }
 }
@@ -406,6 +414,11 @@ mod tests {
     use super::{MpvOptions, apply_event, as_u32};
     use crate::BackendStats;
     use crate::protocol::Event;
+
+    #[test]
+    fn the_muted_icon_uses_the_brand_purple() {
+        assert!(super::MUTED_ICON.contains(r"\c&HFF4691&"));
+    }
 
     #[test]
     fn builds_embedding_arguments() {
@@ -449,6 +462,14 @@ mod tests {
             super::default_pipe_name(),
             super::default_pipe_name(),
             "two mpv instances need different pipes"
+        );
+    }
+
+    #[test]
+    fn speed_is_observed_as_property_fifteen() {
+        assert_eq!(
+            super::OBSERVED.iter().find(|(id, _)| *id == 15),
+            Some(&(15, "speed"))
         );
     }
 
@@ -498,6 +519,13 @@ mod tests {
                 value: json!(19_911.0),
             },
         );
+        apply_event(
+            &stats,
+            &Event::PropertyChange {
+                name: "speed".to_string(),
+                value: json!(1.25),
+            },
+        );
 
         let stats = stats.lock().unwrap();
         assert_eq!(stats.width, Some(1920));
@@ -506,6 +534,7 @@ mod tests {
         assert_eq!(stats.dropped_frames, Some(2));
         assert_eq!(stats.time_pos, Some(91.5));
         assert_eq!(stats.duration, Some(19_911.0));
+        assert_eq!(stats.speed, Some(1.25));
     }
 
     #[test]
