@@ -3448,6 +3448,7 @@ impl SpectateApp {
             && !keystroke.modifiers.alt
             && !keystroke.modifiers.platform
             && !self.focus_handle.is_focused(window)
+            && !self.channel_search_open
             && !self.chat_focus.is_focused(window)
             && let Some(action) = panel_action(&keystroke.key)
         {
