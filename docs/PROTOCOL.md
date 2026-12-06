@@ -78,7 +78,7 @@ client_id=<app client id>&refresh_token=<refresh_token>&grant_type=refresh_token
 
 Refresh tokens are single use and expire after 30 days idle. Save the new pair on every refresh.
 
-The access token lasts about four hours. Validate it after login and when restoring a saved session; a 401 on validate is retried once through the refresh grant, and a failed refresh returns the app to pairing.
+The access token lasts about four hours. Validate it after login and when restoring a saved session; a 401 on validate is retried through the refresh grant. Only a rejection of the grant clears the saved login: a timeout, a 5xx, or a rate limit keeps the session for the next attempt, and the renewed pair is saved before any later step can fail.
 
 ### Validate
 
