@@ -22,3 +22,16 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked --workspace
+
+  # A debug build compiles code a release build drops, so the workspace is
+  # checked once more with release cfgs before a tag can reach a release.
+  clippy-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (release)
+        run: cargo clippy --locked --release --workspace --all-targets -- -D warnings

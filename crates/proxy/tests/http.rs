@@ -29,6 +29,10 @@ struct Fake {
     clean: Mutex<Option<String>>,
     preview: Mutex<Option<String>>,
     bodies: Mutex<HashMap<String, Vec<u8>>>,
+    /// Every rendition a session resolve asked for, in request order.
+    requested: Mutex<Vec<String>>,
+    /// Hold each clean-session resolve this long, past a short break deadline.
+    session_delay: Mutex<Duration>,
     /// Simulate a break that covers every player type.
     no_sessions: AtomicBool,
     /// Simulate the normal playback token expiring, ads or not.
@@ -71,6 +75,8 @@ impl Fake {
             clean: Mutex::new(Some(CLEAN.to_string())),
             preview: Mutex::new(None),
             bodies: Mutex::new(bodies),
+            requested: Mutex::new(Vec::new()),
+            session_delay: Mutex::new(Duration::ZERO),
             no_sessions: AtomicBool::new(false),
             normal_fails: AtomicBool::new(false),
         }
@@ -94,6 +100,27 @@ impl Fake {
 
     fn set_body(&self, path: &str, bytes: Vec<u8>) {
         self.bodies.lock().unwrap().insert(path.to_string(), bytes);
+    }
+
+    fn requested(&self) -> Vec<String> {
+        self.requested.lock().unwrap().clone()
+    }
+
+    fn delay_sessions(&self, delay: Duration) {
+        *self.session_delay.lock().unwrap() = delay;
+    }
+
+    /// A session is only usable at the rendition the proxy asked for. The live
+    /// upstream refuses anything else, so the fake does too.
+    fn session_named(&self, wanted: &Variant) -> Result<(), Error> {
+        self.requested.lock().unwrap().push(wanted.id.clone());
+        if wanted.resolution != variant().resolution {
+            return Err(Error::Upstream(format!(
+                "the resolved session is {}, not the requested resolution",
+                wanted.id
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -134,14 +161,19 @@ impl Upstream for Fake {
     fn clean_session(
         &self,
         _channel: &str,
-        _wanted: &Variant,
+        wanted: &Variant,
         _cancel: &Arc<AtomicBool>,
     ) -> Result<CleanSession, Error> {
+        self.session_named(wanted)?;
+        let delay = *self.session_delay.lock().unwrap();
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         if self.no_sessions.load(Ordering::Relaxed) {
             return Err(Error::Upstream("every session is in the break".to_string()));
         }
         Ok(CleanSession {
-            variant: variant(),
+            variant: wanted.clone(),
             url: Url::parse("https://video-edge.test/clean/index.m3u8").unwrap(),
         })
     }
@@ -149,14 +181,15 @@ impl Upstream for Fake {
     fn preview_session(
         &self,
         _channel: &str,
-        _wanted: &Variant,
+        wanted: &Variant,
         _cancel: &Arc<AtomicBool>,
     ) -> Result<CleanSession, Error> {
+        self.session_named(wanted)?;
         if self.preview.lock().unwrap().is_none() {
             return Err(Error::Upstream("no preview was recorded".to_string()));
         }
         Ok(CleanSession {
-            variant: variant(),
+            variant: wanted.clone(),
             url: Url::parse("https://video-edge.test/preview/index.m3u8").unwrap(),
         })
     }
@@ -170,6 +203,17 @@ fn variant() -> Variant {
         resolution: Some((1280, 720)),
         frame_rate: Some(60.0),
         url: Url::parse("https://video-weaver.test/hls/720p60/index-dvr.m3u8").unwrap(),
+    }
+}
+
+fn hd_variant() -> Variant {
+    Variant {
+        id: "1080p60".to_string(),
+        bitrate_kbps: 6000,
+        codecs: "avc1.64002a,mp4a.40.2".to_string(),
+        resolution: Some((1920, 1080)),
+        frame_rate: Some(60.0),
+        url: Url::parse("https://video-weaver.test/hls/1080p60/index-dvr.m3u8").unwrap(),
     }
 }
 
@@ -350,6 +394,82 @@ fn the_media_playlist_drops_ads_and_proxies_segments() {
     assert_eq!(status.window.end_sequence, Some(status.segments as u64 - 1));
     assert!(status.window.seconds > 0.0);
     assert!(status.window.seekable);
+}
+
+#[test]
+fn a_clean_session_must_be_the_configured_rendition() {
+    let fake = Arc::new(Fake::new());
+    let proxy = Proxy::start(config(fake.clone())).unwrap();
+    let (_, media) = paths(&proxy);
+
+    wait_until(&media, |body| body.matches("#EXTINF").count() == 2);
+    fake.set_normal(NORMAL_ADS);
+    let body = wait_until(&media, |body| body.contains("#EXT-X-DISCONTINUITY"));
+
+    assert!(body.matches("#EXTINF").count() >= 4);
+    let status = proxy.status();
+    assert!(status.in_break, "the break should still be running");
+    assert!(!status.preview, "a full-quality session was available");
+    assert!(
+        fake.requested().iter().all(|id| id == "720p60"),
+        "the proxy resolved another rendition: {:?}",
+        fake.requested()
+    );
+}
+
+#[test]
+fn a_clean_session_at_another_rendition_is_refused() {
+    let fake = Arc::new(Fake::new());
+    let mut config = config(fake.clone());
+    config.variant = hd_variant();
+    config.break_timeout = Duration::from_millis(300);
+    let proxy = Proxy::start(config).unwrap();
+
+    // The fake only hands back 720p60, so nothing it returns can serve a
+    // proxy tuned for 1080p60; the break must fall back instead of splicing
+    // a session at another resolution.
+    fake.set_normal(NORMAL_ADS);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while proxy.status().fatal.is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the proxy accepted a session at the wrong rendition"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let fatal = proxy.status().fatal.unwrap();
+    assert!(fatal.contains("clean"), "unexpected fatal reason: {fatal}");
+    assert_eq!(proxy.status().spliced, 0, "an ad-break splice landed");
+    assert!(
+        !fake.requested().is_empty() && fake.requested().iter().all(|id| id == "1080p60"),
+        "the proxy did not ask for its own rendition: {:?}",
+        fake.requested()
+    );
+}
+
+#[test]
+fn a_slow_resolve_cannot_hold_the_break_deadline() {
+    let fake = Arc::new(Fake::new());
+    fake.set_normal(NORMAL_ADS);
+    fake.delay_sessions(Duration::from_secs(2));
+    let mut config = config(fake);
+    config.break_timeout = Duration::from_millis(250);
+    let proxy = Proxy::start(config).unwrap();
+
+    // The resolve is still running; the break must fall back before it ends.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while proxy.status().fatal.is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "a slow resolve paused the break deadline"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let fatal = proxy.status().fatal.unwrap();
+    assert!(fatal.contains("clean"), "unexpected fatal reason: {fatal}");
+    assert_eq!(proxy.status().spliced, 0, "a slow session was spliced");
 }
 
 #[test]

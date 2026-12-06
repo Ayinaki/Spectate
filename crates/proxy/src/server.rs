@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -30,6 +30,13 @@ pub const DEFAULT_BREAK_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long to wait before trying the full-quality sessions again while a
 /// preview plays.
 const UPGRADE_RETRY: Duration = Duration::from_secs(5);
+/// A clean-session resolve that outlives this is abandoned. Its client calls
+/// have their own timeouts, but a stuck one must not hold the break deadline.
+const RESOLVE_BUDGET: Duration = Duration::from_secs(8);
+/// Playlist fetches run on this many workers, created once per proxy.
+const FETCH_WORKERS: usize = 2;
+/// Fetch jobs waiting behind the workers. A full queue backs the caller off.
+const FETCH_BACKLOG: usize = 8;
 /// Segment ids this far behind the window start stay fetchable, so mpv never
 /// loses a segment it just asked for.
 const SEGMENT_GRACE: u64 = 300;
@@ -115,6 +122,8 @@ struct Shared {
     variant: Variant,
     normal_url: Url,
     upstream: Arc<dyn Upstream>,
+    /// Playlist fetches, so a poll does not create a thread every second.
+    fetchers: FetchPool,
     poll: Duration,
     break_timeout: Duration,
     #[cfg(debug_assertions)]
@@ -267,6 +276,7 @@ impl Proxy {
             variant: config.variant,
             normal_url: config.normal_url,
             upstream: config.upstream,
+            fetchers: FetchPool::start(FETCH_WORKERS, FETCH_BACKLOG),
             poll: config.poll.max(Duration::from_millis(20)),
             break_timeout: config.break_timeout,
             #[cfg(debug_assertions)]
@@ -677,6 +687,7 @@ struct PendingResolve {
     kind: ResolveKind,
     cancel: Arc<AtomicBool>,
     generation: u64,
+    started: Instant,
 }
 
 /// One playlist fetch in flight. The poll loop never blocks on the network;
@@ -748,24 +759,71 @@ fn retry_delay(attempt: u32) -> Duration {
     }
 }
 
-/// Fetch one playlist on its own thread. The poll loop only ever polls the
-/// receiver, so a slow upstream cannot block the media endpoint.
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// A fixed pool for playlist fetches. A thread per poll would create a new OS
+/// thread every second for the life of the proxy. The workers exit when the
+/// proxy drops its last `Shared`, which drops the sender.
+struct FetchPool {
+    jobs: SyncSender<Job>,
+}
+
+impl FetchPool {
+    fn start(workers: usize, backlog: usize) -> Self {
+        let (jobs, rx) = mpsc::sync_channel::<Job>(backlog.max(1));
+        let rx = Arc::new(Mutex::new(rx));
+
+        for index in 0..workers.max(1) {
+            let rx = Arc::clone(&rx);
+            let spawned = thread::Builder::new()
+                .name(format!("spectate-proxy-fetch{index}"))
+                .spawn(move || {
+                    loop {
+                        // The lock covers taking a job only; the fetch runs
+                        // without it, so both workers can be in the network.
+                        let job = {
+                            let Ok(rx) = rx.lock() else { return };
+                            rx.recv()
+                        };
+                        let Ok(job) = job else { return };
+                        job();
+                    }
+                });
+            if let Err(err) = spawned {
+                tracing::warn!(error = %err, "could not start a playlist fetch worker");
+            }
+        }
+
+        Self { jobs }
+    }
+
+    /// A full queue is a local backoff, not a lost poll: the caller retries on
+    /// its next tick through `retry_at`.
+    fn submit(&self, job: impl FnOnce() + Send + 'static) -> bool {
+        self.jobs.try_send(Box::new(job)).is_ok()
+    }
+}
+
+/// A resolve older than its budget is abandoned, so a stuck client cannot
+/// pause the break deadline or the retry ladder.
+fn resolve_overdue(started: Instant, now: Instant, budget: Duration) -> bool {
+    now.saturating_duration_since(started) >= budget
+}
+
+/// Queue one playlist fetch on the shared pool. The poll loop only ever polls
+/// the receiver, so a slow upstream cannot block the media endpoint.
 fn spawn_playlist(shared: &Shared, url: Url, generation: u64) -> Option<PendingPlaylist> {
     let (tx, rx) = mpsc::channel();
     let upstream = Arc::clone(&shared.upstream);
-    let spawned = thread::Builder::new()
-        .name("spectate-proxy-playlist".to_string())
-        .spawn(move || {
-            let result = upstream.media_playlist(&url);
-            let _ = tx.send(result);
-        });
+    let submitted = shared.fetchers.submit(move || {
+        let result = upstream.media_playlist(&url);
+        let _ = tx.send(result);
+    });
 
-    match spawned {
-        Ok(_) => Some(PendingPlaylist { rx, generation }),
-        Err(err) => {
-            tracing::warn!(error = %err, "could not start a playlist fetch");
-            None
-        }
+    if submitted {
+        Some(PendingPlaylist { rx, generation })
+    } else {
+        None
     }
 }
 
@@ -813,6 +871,7 @@ impl BreakState {
         let now = Instant::now();
 
         self.apply_pending(shared, now);
+        self.abandon_overdue(now);
         self.apply_normal_playlist(shared, now);
         self.apply_clean_playlist(shared, now);
         self.check_progress(shared, now);
@@ -821,6 +880,27 @@ impl BreakState {
         if self.in_break {
             self.poll_break(shared, now);
         }
+    }
+
+    /// A resolve on its own thread can outlive its deadline. Drop it at the
+    /// budget so the break deadline and the ladder keep moving; the thread
+    /// sees its cancel flag and exits on its own.
+    fn abandon_overdue(&mut self, now: Instant) {
+        let Some(pending) = self.pending.as_ref() else {
+            return;
+        };
+        if !resolve_overdue(pending.started, now, RESOLVE_BUDGET) {
+            return;
+        }
+
+        tracing::warn!("a clean-session resolve overran its budget; retrying");
+        if let Some(pending) = self.pending.take() {
+            pending.cancel.store(true, Ordering::Release);
+        }
+        // A result that was already sent must not land after the abandon.
+        self.resolve_generation = self.resolve_generation.wrapping_add(1);
+        self.retry_at = Some(now + retry_delay(self.retry_attempt));
+        self.retry_attempt = self.retry_attempt.saturating_add(1);
     }
 
     fn poll_normal(&mut self, shared: &Shared, now: Instant) {
@@ -953,8 +1033,7 @@ impl BreakState {
     /// mpv has played out the synthetic window it waits forever, so the proxy
     /// gives up and the app restarts the direct stream instead.
     fn check_progress(&mut self, shared: &Shared, now: Instant) {
-        if self.pending.is_some()
-            || self.normal_fetch.is_some()
+        if self.normal_fetch.is_some()
             || self.clean_fetch.is_some()
             || self.normal_retry_at.is_some()
             || self.retry_at.is_some()
@@ -1106,6 +1185,7 @@ impl BreakState {
             kind,
             cancel,
             generation,
+            started: now,
         });
     }
 
@@ -1133,16 +1213,14 @@ impl BreakState {
 
     fn poll_break(&mut self, shared: &Shared, now: Instant) {
         if self.clean.is_none() {
-            // Give up only when the break has gone this long without any
-            // clean content. A session that resolves but never serves a clean
+            // Give up when the break has gone this long without any clean
+            // content. A session that resolves but never serves a clean
             // segment counts, because the clock restarts at its last success.
-            // A resolve that is already running gets to finish; it is bounded
-            // by its own client timeout and cancelling it here would throw away
-            // the session it may be about to return.
-            if self.pending.is_none()
-                && self
-                    .no_clean_since
-                    .is_some_and(|since| now.duration_since(since) >= shared.break_timeout)
+            // A resolve does not pause this deadline; a stuck one would
+            // otherwise freeze the picture for as long as it takes.
+            if self
+                .no_clean_since
+                .is_some_and(|since| now.duration_since(since) >= shared.break_timeout)
             {
                 self.give_up(shared);
                 return;
@@ -1351,7 +1429,10 @@ fn sleep(duration: Duration, shared: &Shared) {
 
 #[cfg(test)]
 mod tests {
-    use super::{InitCache, InitKey};
+    use super::{FetchPool, InitCache, InitKey, resolve_overdue};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     fn key(name: &str) -> InitKey {
         (name.to_string(), None)
@@ -1418,6 +1499,75 @@ mod tests {
                 .get(&("url".to_string(), Some((0, 2))))
                 .map(|bytes| bytes.len()),
             Some(2)
+        );
+    }
+
+    #[test]
+    fn a_resolve_is_abandoned_at_its_budget() {
+        let started = Instant::now();
+        let budget = Duration::from_secs(8);
+
+        assert!(!resolve_overdue(
+            started,
+            started + Duration::from_millis(7_999),
+            budget
+        ));
+        assert!(resolve_overdue(
+            started,
+            started + Duration::from_secs(8),
+            budget
+        ));
+        assert!(resolve_overdue(
+            started,
+            started + Duration::from_secs(9),
+            budget
+        ));
+    }
+
+    #[test]
+    fn a_fixed_pool_bounds_playlist_fetches() {
+        let pool = FetchPool::start(2, 64);
+        let workers = Arc::new(Mutex::new(Vec::new()));
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+
+        for _ in 0..32 {
+            let workers = Arc::clone(&workers);
+            let running = Arc::clone(&running);
+            let peak = Arc::clone(&peak);
+            let done = Arc::clone(&done);
+            assert!(
+                pool.submit(move || {
+                    let id = std::thread::current().id();
+                    let mut seen = workers.lock().unwrap();
+                    if !seen.contains(&id) {
+                        seen.push(id);
+                    }
+                    drop(seen);
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(2));
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    done.fetch_add(1, Ordering::SeqCst);
+                }),
+                "the pool refused a job it had room for"
+            );
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while done.load(Ordering::SeqCst) < 32 {
+            assert!(Instant::now() < deadline, "the pool dropped jobs");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(
+            workers.lock().unwrap().len() <= 2,
+            "the pool started a thread per job"
+        );
+        assert!(
+            peak.load(Ordering::SeqCst) <= 2,
+            "the pool over-ran its workers"
         );
     }
 }

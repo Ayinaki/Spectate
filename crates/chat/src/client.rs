@@ -3,6 +3,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rand::Rng;
@@ -13,6 +14,14 @@ use crate::{ChatMessage, Error, ParsedLine, RoomModes, parse_line};
 
 const IRC_URL: &str = "wss://irc-ws.chat.twitch.tv:443";
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
+/// A write into a half-open peer can block until the OS gives up. Bound it, and
+/// treat a timeout as a dead link rather than a message to retry: half a line
+/// on the wire cannot be resumed.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A connection must stay up this long before it earns a backoff reset. A peer
+/// that accepts the socket and drops it at once would otherwise reset the
+/// ladder from its close reply and retry at one second forever.
+const STABLE_LINK: Duration = Duration::from_secs(30);
 /// Twitch sends its own PING about every five minutes. A link that has been
 /// silent this long gets one client PING, so a half-open TCP is noticed.
 const IDLE_PING: Duration = Duration::from_secs(90);
@@ -71,6 +80,7 @@ pub struct ChatConnection {
     send_enabled: bool,
     joined: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl ChatConnection {
@@ -112,7 +122,7 @@ impl ChatConnection {
         let thread_channel = channel.clone();
         let thread_url = url.to_string();
 
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             run(
                 thread_url,
                 thread_channel,
@@ -131,6 +141,7 @@ impl ChatConnection {
             send_enabled,
             joined,
             stop,
+            worker: Some(worker),
         })
     }
 
@@ -160,6 +171,19 @@ fn send_ready(send_enabled: bool, joined: bool) -> bool {
 impl Drop for ChatConnection {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+
+        // A channel switch must not wait for the old socket: the reader can sit
+        // in a 500 ms read or a write timeout. Join the thread on a reaper so
+        // it still cannot outlive the connection. The event receiver drops as
+        // soon as this returns, which unblocks a worker waiting on a full
+        // queue; the reaper then only waits for the socket to notice the stop.
+        if let Some(worker) = self.worker.take() {
+            let _ = std::thread::Builder::new()
+                .name("spectate-chat-reaper".to_string())
+                .spawn(move || {
+                    let _ = worker.join();
+                });
+        }
     }
 }
 
@@ -183,6 +207,12 @@ enum LinkAction {
     Wait,
     Ping,
     Dead,
+}
+
+/// Whether a connection has lasted long enough to prove the ladder works, and
+/// therefore may reset it.
+fn stable_link(connected_for: Duration) -> bool {
+    connected_for >= STABLE_LINK
 }
 
 fn link_action(idle: Duration, pinged: bool) -> LinkAction {
@@ -265,6 +295,8 @@ fn connect_once(
     link.joined.store(false, Ordering::Relaxed);
     let (mut socket, _) = tungstenite::connect(url)?;
     set_read_timeout(socket.get_mut())?;
+    set_write_timeout(socket.get_mut())?;
+    let connected_at = Instant::now();
 
     let guest = rand::rng().random_range(10_000..99_999);
     for line in registration_lines(channel, credentials, guest) {
@@ -309,7 +341,11 @@ fn connect_once(
 
         last_inbound = Instant::now();
         ping_sent = false;
-        *link.attempt = 0;
+        // Only a link that stayed up resets the ladder. Any line, including a
+        // close reply, proves the socket opened but not that it works.
+        if stable_link(connected_at.elapsed()) {
+            *link.attempt = 0;
+        }
 
         match message {
             Message::Text(text) => {
@@ -418,6 +454,14 @@ pub(crate) fn set_read_timeout(stream: &mut MaybeTlsStream<TcpStream>) -> io::Re
     match stream {
         MaybeTlsStream::Plain(stream) => stream.set_read_timeout(Some(READ_TIMEOUT)),
         MaybeTlsStream::Rustls(stream) => stream.sock.set_read_timeout(Some(READ_TIMEOUT)),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn set_write_timeout(stream: &mut MaybeTlsStream<TcpStream>) -> io::Result<()> {
+    match stream {
+        MaybeTlsStream::Plain(stream) => stream.set_write_timeout(Some(WRITE_TIMEOUT)),
+        MaybeTlsStream::Rustls(stream) => stream.sock.set_write_timeout(Some(WRITE_TIMEOUT)),
         _ => Ok(()),
     }
 }
@@ -551,6 +595,49 @@ mod tests {
         assert_eq!(link_action(IDLE_PING, false), LinkAction::Ping);
         assert_eq!(link_action(IDLE_PING, true), LinkAction::Wait);
         assert_eq!(link_action(DEAD_LINK, true), LinkAction::Dead);
+    }
+
+    #[test]
+    fn the_backoff_ladder_resets_only_after_a_stable_link() {
+        assert!(!stable_link(Duration::ZERO));
+        assert!(!stable_link(Duration::from_secs(29)));
+        assert!(stable_link(STABLE_LINK));
+        assert!(stable_link(Duration::from_secs(31)));
+    }
+
+    /// A channel switch closes the old connection while its reader may be in a
+    /// read or write timeout. The drop must return at once, and the worker must
+    /// still be joined: the test server sees its socket close.
+    #[test]
+    fn a_dropped_connection_does_not_wait_for_its_socket() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted, accepted_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            accepted.send(()).unwrap();
+            // Hold the link open until the client closes it.
+            while socket.read().is_ok() {}
+        });
+
+        let url = format!("ws://127.0.0.1:{port}");
+        let chat = ChatConnection::connect_url(&url, "somebody", None).unwrap();
+        accepted_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the test server accepted the socket");
+
+        let started = Instant::now();
+        drop(chat);
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_millis(250),
+            "the drop waited on the old socket thread: {waited:?}"
+        );
+
+        server.join().unwrap();
     }
 
     #[test]

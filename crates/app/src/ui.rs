@@ -535,6 +535,43 @@ impl RecoveryBackoff {
     }
 }
 
+/// What a recovery whose timer expired does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryStep {
+    /// The live session can be retried now.
+    Run,
+    /// A resolve is already working on the next attempt.
+    Wait,
+    /// The channel is still known, so the attempt goes back on the ladder.
+    Retry,
+    /// A VOD or a stopped session: nothing will retry.
+    Retire,
+}
+
+/// A due recovery must not disappear because it cannot run on this tick. A
+/// resolve in flight owns its own retry, a live session runs, and a session
+/// whose channel is still known goes back on the ladder. A VOD never joins
+/// the ladder, and a stopped session has nothing to play, so both retire the
+/// attempt instead of leaving a retry on screen that will not happen.
+fn recovery_step(resolving: bool, live: bool, vod: bool, channel_known: bool) -> RecoveryStep {
+    if resolving {
+        RecoveryStep::Wait
+    } else if live && !vod {
+        RecoveryStep::Run
+    } else if vod || !channel_known {
+        RecoveryStep::Retire
+    } else {
+        RecoveryStep::Retry
+    }
+}
+
+/// A live stream that never reaches `FileLoaded` is a failed attempt like any
+/// other, so it waits on the ladder. A VOD has no ladder; it just reports the
+/// failure.
+fn load_timeout_recovers(vod: bool) -> bool {
+    !vod
+}
+
 /// A load proves the stream healthy only once it has played this long. A
 /// resolve that opens and drops inside the window is another failed attempt,
 /// or a stream that always dies would retry at one second forever.
@@ -1902,7 +1939,7 @@ impl SpectateApp {
             "window bounds"
         );
 
-        #[cfg(debug_assertions)]
+        #[cfg(all(windows, debug_assertions))]
         if let Some(hwnd) = app.hwnd {
             win32::place_console_window(hwnd);
         }
@@ -7055,8 +7092,7 @@ impl SpectateApp {
         let mut notify = self.update_proxy(cx);
 
         if self.recover_at.is_some_and(|at| Instant::now() >= at) {
-            self.recover_at = None;
-            self.recover(cx);
+            self.recover_due(cx);
             notify = true;
         }
 
@@ -7451,12 +7487,8 @@ impl SpectateApp {
                 }
                 ChatEvent::Notice { message_id, text } => {
                     let rejected = message_id.as_deref().is_some_and(rejected_send_notice);
-                    if rejected {
-                        // The rejection belongs to the send that just left,
-                        // not the oldest echo still waiting for its ack.
-                        if let Some(id) = self.chat_pending.pop_back() {
-                            self.remove_chat_message(&id, cx);
-                        }
+                    if rejected && let Some(id) = take_rejected_echo(&mut self.chat_pending) {
+                        self.remove_chat_message(&id, cx);
                     }
                     self.chat_status = SharedString::from(format!("Twitch: {text}"));
                     notify = true;
@@ -7473,13 +7505,15 @@ impl SpectateApp {
         {
             self.loading = false;
             self.loading_since = None;
-            if self.session.as_ref().is_some_and(|session| session.vod) {
+            if load_timeout_recovers(self.session.as_ref().is_some_and(|session| session.vod)) {
+                self.status = SharedString::from("The stream did not start.");
+                self.status_is_error = true;
+                // Every other failure waits on the ladder. A load that never
+                // arrives is another failed attempt, not an immediate retry.
+                self.schedule_recovery(cx);
+            } else {
                 self.status = SharedString::from("The VOD did not start.");
                 self.status_is_error = true;
-            } else {
-                self.status = SharedString::from("The stream did not start. Reconnecting...");
-                self.status_is_error = true;
-                self.recover(cx);
             }
             notify = true;
         }
@@ -7544,6 +7578,38 @@ impl SpectateApp {
         if notify {
             cx.notify();
         }
+    }
+
+    /// Run a recovery whose timer has expired. It must not vanish because it
+    /// cannot run this tick: the attempt is either taken, left to a resolve
+    /// already in flight, put back on the ladder, or retired outright.
+    fn recover_due(&mut self, cx: &mut Context<Self>) {
+        let Some(at) = self.recover_at else {
+            return;
+        };
+        if Instant::now() < at {
+            return;
+        }
+        self.recover_at = None;
+
+        let live = self.session.as_ref().is_some_and(|session| !session.vod);
+        let vod = self.session.as_ref().is_some_and(|session| session.vod);
+        let channel_known = self.session.is_some() || self.playing_channel.is_some();
+
+        match recovery_step(self.recovering, live, vod, channel_known) {
+            RecoveryStep::Run => self.recover(cx),
+            // The resolve in flight schedules its own retry if it fails.
+            RecoveryStep::Wait => {}
+            RecoveryStep::Retry => self.schedule_recovery(cx),
+            RecoveryStep::Retire => {
+                self.recovery_backoff.reset();
+                if self.session.is_none() {
+                    self.status = SharedString::from("Playback stopped.");
+                    self.status_is_error = false;
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Schedule the next attempt instead of resolving on the same tick. A
@@ -14411,6 +14477,15 @@ fn login_failure_forgets_identity(signed_in: bool, from_modal: bool) -> bool {
     from_modal && !signed_in
 }
 
+/// The echo a rejection notice retires. Twitch sends no message id with these
+/// notices, so send order is the only match: notices answer sends in order, so
+/// the refused message is the oldest echo still pending. Accepted sends leave
+/// no reply and stay in the tail until evicted, so a send older than the
+/// refused one can be retired instead; Twitch offers no better handle.
+fn take_rejected_echo(pending: &mut VecDeque<String>) -> Option<String> {
+    pending.pop_front()
+}
+
 /// Twitch sends a `NOTICE` for room state as well as for a refused message.
 /// Only these ids mean the local echo must come off the screen. The list is
 /// Twitch's NOTICE reference: the `msg_` ids that refuse a send.
@@ -15960,6 +16035,44 @@ mod tests {
         assert_eq!(delays, vec![1, 2, 5, 10, 30, 30]);
         backoff.reset();
         assert_eq!(backoff.next_delay(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_due_recovery_is_never_dropped_silently() {
+        use super::RecoveryStep::{Retire, Retry, Run, Wait};
+
+        // A resolve in flight owns the next attempt.
+        assert_eq!(super::recovery_step(true, true, false, true), Wait);
+        // A live session retries now.
+        assert_eq!(super::recovery_step(false, true, false, true), Run);
+        // A session that is not live but still names a channel is rescheduled.
+        assert_eq!(super::recovery_step(false, false, false, true), Retry);
+        // A VOD has no ladder, and a stopped session has nothing to play.
+        assert_eq!(super::recovery_step(false, false, true, true), Retire);
+        assert_eq!(super::recovery_step(false, false, false, false), Retire);
+    }
+
+    #[test]
+    fn a_live_load_timeout_takes_the_ladder() {
+        assert!(super::load_timeout_recovers(false));
+        assert!(!super::load_timeout_recovers(true));
+    }
+
+    #[test]
+    fn a_rejection_notice_retires_the_oldest_pending_echo() {
+        let mut pending = super::VecDeque::new();
+        pending.extend(["a", "b", "c"].map(str::to_string));
+
+        assert_eq!(
+            super::take_rejected_echo(&mut pending),
+            Some("a".to_string())
+        );
+        assert_eq!(pending.len(), 2);
+        assert_eq!(
+            super::take_rejected_echo(&mut pending),
+            Some("b".to_string())
+        );
+        assert_eq!(super::take_rejected_echo(&mut super::VecDeque::new()), None);
     }
 
     #[test]
