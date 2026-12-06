@@ -17,6 +17,12 @@ use crate::{BackendStats, Result, Url, VideoBackend};
 /// app's BRAND.
 const MUTED_ICON: &str = r#"{\an9\p1\c&HFF4691&\bord2\3c&H000000&\shad0}m 2 12 l 10 12 l 20 4 l 20 32 l 10 24 l 2 24 m 35 22 l 27 30 l 23 26 l 31 18 l 23 10 l 27 6 l 35 14 l 43 6 l 47 10 l 39 18 l 47 26 l 43 30"#;
 
+/// The control client only sends commands and drains their replies. Without
+/// this, every global event mpv broadcasts (file-loaded, end-file, ...) queues
+/// a line nobody reads and the pipe eventually fills. Events keep arriving on
+/// the observer connection.
+const DISABLE_EVENTS: &str = "{\"command\":[\"disable_event\",\"all\"]}\n";
+
 const OBSERVED: [(u64, &str); 15] = [
     (1, "pause"),
     (2, "volume"),
@@ -198,13 +204,20 @@ impl Mpv {
             }
         });
 
-        let command_pipe = match connect(&pipe_path, Duration::from_secs(5), &cancel) {
+        let mut command_pipe = match connect(&pipe_path, Duration::from_secs(5), &cancel) {
             Ok(file) => file,
             Err(err) => {
                 stop_child(&mut child);
                 return Err(err);
             }
         };
+        if let Err(err) = command_pipe
+            .write_all(DISABLE_EVENTS.as_bytes())
+            .and_then(|_| command_pipe.flush())
+        {
+            stop_child(&mut child);
+            return Err(Error::Io(err));
+        }
         let (command_tx, command_rx) = mpsc::channel::<Command>();
         if let Err(err) = std::thread::Builder::new()
             .name("mpv-control".to_string())
@@ -262,6 +275,12 @@ impl Mpv {
 
     pub fn try_event(&self) -> Option<Event> {
         self.events.try_recv().ok()
+    }
+
+    /// Whether the mpv process is still alive. A crashed player never sends
+    /// `end-file`, so the app polls this instead of waiting for an event.
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
     }
 
     /// Show or clear the brand-purple muted speaker icon in the video's top right.
@@ -427,6 +446,14 @@ mod tests {
     #[test]
     fn the_muted_icon_uses_the_brand_purple() {
         assert!(super::MUTED_ICON.contains(r"\c&HFF4691&"));
+    }
+
+    #[test]
+    fn the_control_client_disables_event_broadcasts() {
+        let line: serde_json::Value =
+            serde_json::from_str(super::DISABLE_EVENTS.trim()).expect("valid mpv command");
+        assert_eq!(line["command"][0], "disable_event");
+        assert_eq!(line["command"][1], "all");
     }
 
     #[test]

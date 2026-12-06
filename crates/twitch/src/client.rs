@@ -98,6 +98,18 @@ impl Client {
         self
     }
 
+    /// A clone of this client that stops retrying when `cancel` is set. The
+    /// connection pool and auth are shared; only the cancellation is new. The
+    /// proxy uses one per break so an ended break cannot keep resolving.
+    pub fn cancellable(&self, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            agent: self.agent.clone(),
+            auth: self.auth.clone(),
+            web_login: self.web_login,
+            cancel: Some(cancel),
+        }
+    }
+
     /// Attribute playback token requests to a Twitch web session. Only a web
     /// login unlocks 2K; a pairing token can still play but is capped. A token
     /// the web client rejects falls back to the anonymous listing, so this
@@ -175,18 +187,31 @@ impl Client {
     }
 
     /// Public clients refresh without a secret. Twitch rotates the refresh
-    /// token, so the caller must save the returned one.
+    /// token, so the caller must save the returned one. The grant is never
+    /// retried: a rotated token that was consumed by the first request cannot
+    /// be replayed, and a retry would look like a revocation.
     pub fn refresh_token(
         &self,
         refresh: &AccessToken,
         client_id: &str,
     ) -> Result<DeviceToken, Error> {
-        let text = self.post_form(
-            OAUTH_TOKEN_URL,
-            &refresh_request(client_id, refresh.as_str()),
-        )?;
+        self.refresh_token_at(OAUTH_TOKEN_URL, refresh, client_id)
+    }
 
-        parse_device_token(&text)
+    fn refresh_token_at(
+        &self,
+        url: &str,
+        refresh: &AccessToken,
+        client_id: &str,
+    ) -> Result<DeviceToken, Error> {
+        let (status, text) =
+            self.post_form_raw(url, &refresh_request(client_id, refresh.as_str()))?;
+
+        if (200..300).contains(&status) {
+            return parse_device_token(&text);
+        }
+
+        Err(refresh_error(status, &text))
     }
 
     pub fn viewer(&self, token: &AccessToken, client_id: &str) -> Result<User, Error> {
@@ -311,13 +336,33 @@ impl Client {
     }
 
     /// Seek preview sheets for a VOD. Preview failures never block playback.
+    /// The info file and every sheet stay on Twitch's HTTPS CDNs, so a
+    /// compromised response cannot point the image fetcher at a LAN host.
     pub fn vod_storyboard(&self, video_id: &str) -> Result<Storyboard, Error> {
         let body = storyboard_request(video_id)?;
         let text = self.post_text(GQL_URL, &body)?;
         let info_url = parse_seek_previews(&text)?;
-        let info = self.get_text(&info_url)?;
 
-        parse_storyboard_info(&info, &info_url)
+        if !crate::storyboard::is_twitch_media_url(&info_url) {
+            return Err(Error::Twitch(
+                "seek previews are not served from Twitch".to_string(),
+            ));
+        }
+
+        let info = self.get_text(&info_url)?;
+        let storyboard = parse_storyboard_info(&info, &info_url)?;
+
+        if storyboard
+            .images
+            .iter()
+            .any(|url| !crate::storyboard::is_twitch_media_url(url))
+        {
+            return Err(Error::Twitch(
+                "seek previews are not served from Twitch".to_string(),
+            ));
+        }
+
+        Ok(storyboard)
     }
 
     pub fn master_playlist(&self, url: &Url) -> Result<MasterPlaylist, Error> {
@@ -346,8 +391,35 @@ impl Client {
         })
     }
 
+    /// One segment fetch with no retry. mpv already owns the retry budget for
+    /// a stalled proxy request, and a second attempt can outlive its timeout.
+    pub fn bytes_once(&self, url: &Url) -> Result<Vec<u8>, Error> {
+        self.check_cancel()?;
+        self.agent
+            .get(url.as_str())
+            .header("User-Agent", USER_AGENT)
+            .call()
+            .map_err(Error::from)
+            .and_then(read_bytes)
+    }
+
     pub fn media_playlist(&self, url: &Url) -> Result<MediaPlaylist, Error> {
         let text = self.get_text(url)?;
+
+        parse_media(&text, url)
+    }
+
+    /// One media playlist fetch with no retry, for the proxy poll. A retry
+    /// here doubles the time the window can be blocked.
+    pub fn media_playlist_once(&self, url: &Url) -> Result<MediaPlaylist, Error> {
+        self.check_cancel()?;
+        let text = self
+            .agent
+            .get(url.as_str())
+            .header("User-Agent", USER_AGENT)
+            .call()
+            .map_err(Error::from)
+            .and_then(read_body)?;
 
         parse_media(&text, url)
     }
@@ -667,9 +739,28 @@ fn auth_error(err: Error) -> Error {
     }
 }
 
+/// A refresh response that Twitch actually rejected is a dead login. Every
+/// other status is temporary and must not clear the saved session.
+fn refresh_error(status: u16, text: &str) -> Error {
+    let body = snippet(text);
+    let lower = body.to_ascii_lowercase();
+    let rejected = matches!(status, 400 | 401)
+        && ["invalid_grant", "invalid refresh token", "invalid client"]
+            .iter()
+            .any(|needle| lower.contains(needle));
+
+    if rejected {
+        Error::RefreshRejected
+    } else {
+        Error::Status(status, body)
+    }
+}
+
 fn retryable(err: &Error) -> bool {
     match err {
-        Error::Status(status, _) => *status >= 500,
+        // A rate limit is temporary. One jittered retry is the whole budget;
+        // the callers that can afford a longer wait schedule their own backoff.
+        Error::Status(status, _) => *status == 429 || *status >= 500,
         Error::Http(_) => true,
         _ => false,
     }
@@ -726,9 +817,134 @@ mod tests {
     }
 
     #[test]
-    fn only_transport_and_server_errors_retry() {
+    fn only_transport_server_and_rate_limit_errors_retry() {
         assert!(retryable(&Error::Http("connection reset".to_string())));
         assert!(retryable(&Error::Status(503, String::new())));
+        assert!(retryable(&Error::Status(429, String::new())));
         assert!(!retryable(&Error::Status(404, String::new())));
+    }
+
+    #[test]
+    fn a_revoked_refresh_is_kept_distinct_from_a_temporary_failure() {
+        assert!(matches!(
+            refresh_error(400, r#"{"message":"Invalid refresh token"}"#),
+            Error::RefreshRejected
+        ));
+        assert!(matches!(
+            refresh_error(401, "invalid_grant"),
+            Error::RefreshRejected
+        ));
+        assert!(matches!(
+            refresh_error(400, "invalid client"),
+            Error::RefreshRejected
+        ));
+        assert!(matches!(
+            refresh_error(503, "service unavailable"),
+            Error::Status(503, _)
+        ));
+        assert!(matches!(
+            refresh_error(400, "malformed request"),
+            Error::Status(400, _)
+        ));
+    }
+
+    #[test]
+    fn a_refresh_transport_error_never_looks_like_a_revocation() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+
+        let result = Client::new().refresh_token_at(
+            &format!("http://{address}/token"),
+            &AccessToken::new("refresh-token"),
+            "client-id",
+        );
+        assert!(matches!(result, Err(Error::Http(_))));
+    }
+
+    /// One request against a local socket. This is the refresh grant without
+    /// Twitch, so the status and body decide the error exactly as in prod.
+    fn refresh_endpoint(status: &str, body: &str) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Read the whole request before answering. Closing with the body
+            // still in flight makes Windows reset the connection and the
+            // client sees an error instead of the response.
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while let Ok(read) = stream.read(&mut chunk) {
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if request.len() >= end + 4 + length {
+                    break;
+                }
+            }
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+
+        format!("http://{address}/token")
+    }
+
+    #[test]
+    fn a_refresh_response_rotates_both_tokens() {
+        let url = refresh_endpoint(
+            "200 OK",
+            r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600,"scope":[],"token_type":"bearer"}"#,
+        );
+
+        let token = Client::new()
+            .refresh_token_at(&url, &AccessToken::new("old-refresh"), "client-id")
+            .unwrap();
+
+        assert_eq!(token.access_token.as_str(), "new-access");
+        assert_eq!(
+            token.refresh_token.as_ref().map(AccessToken::as_str),
+            Some("new-refresh")
+        );
+    }
+
+    #[test]
+    fn a_rejected_refresh_over_the_wire_is_a_revocation() {
+        let url = refresh_endpoint(
+            "400 Bad Request",
+            r#"{"status":400,"message":"Invalid refresh token"}"#,
+        );
+
+        let result =
+            Client::new().refresh_token_at(&url, &AccessToken::new("old-refresh"), "client-id");
+
+        assert!(matches!(result, Err(Error::RefreshRejected)));
+    }
+
+    #[test]
+    fn a_client_can_be_cloned_with_cancellation() {
+        let client = Client::new();
+        let cancelled = client.cancellable(Arc::new(AtomicBool::new(true)));
+        let result =
+            cancelled.media_playlist_once(&Url::parse("https://example.test/a.m3u8").unwrap());
+        assert!(matches!(result, Err(Error::Cancelled)));
     }
 }

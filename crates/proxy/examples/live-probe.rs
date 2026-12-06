@@ -61,6 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         resolved.selected.clone(),
         resolved.selected.url.clone(),
         resolved.master_text.clone(),
+        None,
     ))?;
     let playlist = proxy.playlist_url().clone();
 

@@ -66,6 +66,10 @@ pub enum Error {
     NoVariants,
     #[error("the Twitch login is missing or expired")]
     Unauthorized,
+    /// Twitch answered the refresh grant with a real rejection. A transport
+    /// error or a 5xx is not this: the saved login is still worth keeping.
+    #[error("Twitch rejected the saved login")]
+    RefreshRejected,
     #[error("request cancelled")]
     Cancelled,
 }

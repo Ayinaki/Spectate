@@ -131,7 +131,12 @@ impl Upstream for Fake {
             .ok_or_else(|| Error::Upstream("the recording has no body".to_string()))
     }
 
-    fn clean_session(&self, _channel: &str, _wanted: &Variant) -> Result<CleanSession, Error> {
+    fn clean_session(
+        &self,
+        _channel: &str,
+        _wanted: &Variant,
+        _cancel: &Arc<AtomicBool>,
+    ) -> Result<CleanSession, Error> {
         if self.no_sessions.load(Ordering::Relaxed) {
             return Err(Error::Upstream("every session is in the break".to_string()));
         }
@@ -141,7 +146,12 @@ impl Upstream for Fake {
         })
     }
 
-    fn preview_session(&self, _channel: &str, _wanted: &Variant) -> Result<CleanSession, Error> {
+    fn preview_session(
+        &self,
+        _channel: &str,
+        _wanted: &Variant,
+        _cancel: &Arc<AtomicBool>,
+    ) -> Result<CleanSession, Error> {
         if self.preview.lock().unwrap().is_none() {
             return Err(Error::Upstream("no preview was recorded".to_string()));
         }
@@ -340,6 +350,38 @@ fn the_media_playlist_drops_ads_and_proxies_segments() {
     assert_eq!(status.window.end_sequence, Some(status.segments as u64 - 1));
     assert!(status.window.seconds > 0.0);
     assert!(status.window.seekable);
+}
+
+#[test]
+fn a_recorded_session_walks_clean_break_and_back() {
+    let fake = Arc::new(Fake::new());
+    let proxy = Proxy::start(config(fake.clone())).unwrap();
+    let (_, media) = paths(&proxy);
+
+    // Normal content: no break and no splice.
+    wait_until(&media, |body| body.matches("#EXTINF").count() == 2);
+    assert!(!proxy.status().in_break);
+
+    // The recorded normal list grows ads; the proxy opens a clean session.
+    fake.set_normal(NORMAL_ADS);
+    wait_until(&media, |body| body.contains("#EXT-X-DISCONTINUITY"));
+    assert!(proxy.status().in_break);
+
+    // The next recorded normal window is clean, so the break ends and the
+    // session returns to the normal source.
+    fake.set_normal(NORMAL_CONTENT);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while proxy.status().in_break {
+        assert!(Instant::now() < deadline, "the break never ended");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!proxy.status().in_break);
+
+    let (status, body) = http_get(&media);
+    assert_eq!(status, 200);
+    let body = String::from_utf8(body).unwrap();
+    assert!(body.matches("#EXTINF").count() >= 4);
+    assert!(!body.contains("https://"));
 }
 
 #[test]

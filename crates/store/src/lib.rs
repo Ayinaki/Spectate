@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -28,6 +28,11 @@ pub const DEFAULT_CHAT_SCALE: f32 = 12.0;
 pub const MIN_CHAT_WIDTH: f32 = 240.0;
 pub const MAX_CHAT_WIDTH: f32 = 420.0;
 pub const DEFAULT_CHAT_WIDTH: f32 = 300.0;
+/// Saved VOD positions are one f64 each, but an account that watches for
+/// years should not make every settings write grow without bound.
+const MAX_VOD_POSITIONS: usize = 200;
+/// Twitch logins are at most 25 characters.
+const MAX_CHANNEL_CHARS: usize = 25;
 
 fn default_volume() -> f32 {
     100.0
@@ -212,11 +217,16 @@ impl Settings {
     /// Make every loaded setting safe to render. A hand-edited or corrupt
     /// settings file must not produce invalid layout.
     fn sanitize(&mut self) {
+        self.channel = channel_key(&self.channel)
+            .chars()
+            .take(MAX_CHANNEL_CHARS)
+            .collect();
         if !self.volume.is_finite() || !(0.0..=MAX_VOLUME).contains(&self.volume) {
             self.volume = default_volume();
         }
         self.chat_density = sane_chat_density(self.chat_density);
         self.chat_width = sane_chat_width(self.chat_width);
+        self.prune_vod_positions(None);
 
         for prefs in self.channel_prefs.values_mut() {
             if prefs
@@ -224,6 +234,32 @@ impl Settings {
                 .is_some_and(|volume| !volume.is_finite() || !(0.0..=MAX_VOLUME).contains(&volume))
             {
                 prefs.volume = None;
+            }
+        }
+    }
+
+    /// Remember a VOD's playhead and keep the map bounded. `id` is never the
+    /// entry removed: the viewer is watching it right now.
+    pub fn set_vod_position(&mut self, id: &str, position: f64) {
+        self.vod_positions.insert(id.to_string(), position);
+        self.prune_vod_positions(Some(id));
+    }
+
+    /// The map is unordered, so beyond the cap an arbitrary old entry goes.
+    /// The UI intentionally keeps a position after its history row is removed,
+    /// which is why this is not pruned by `vod_history`.
+    fn prune_vod_positions(&mut self, keep: Option<&str>) {
+        while self.vod_positions.len() > MAX_VOD_POSITIONS {
+            let old = self
+                .vod_positions
+                .keys()
+                .find(|key| Some(key.as_str()) != keep)
+                .cloned();
+            match old {
+                Some(key) => {
+                    self.vod_positions.remove(&key);
+                }
+                None => break,
             }
         }
     }
@@ -333,7 +369,12 @@ pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
 
     let json = serde_json::to_vec_pretty(settings).map_err(io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json)?;
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(&json)?;
+    // The rename can reach disk before the data without this flush, which
+    // leaves a zero-length settings file after a power loss.
+    file.sync_all()?;
+    drop(file);
     fs::rename(&tmp, path)
 }
 
@@ -478,6 +519,50 @@ mod tests {
     fn channel_keys_are_normalized() {
         assert_eq!(channel_key(" Tarik "), "tarik");
         assert_eq!(channel_key("#TARIK"), "tarik");
+    }
+
+    #[test]
+    fn a_huge_channel_setting_is_normalized_and_clamped() {
+        let mut settings = Settings {
+            channel: format!("#{}", "A".repeat(1000)),
+            ..Settings::default()
+        };
+
+        settings.sanitize();
+
+        assert_eq!(settings.channel, "a".repeat(MAX_CHANNEL_CHARS));
+    }
+
+    #[test]
+    fn vod_positions_are_capped_and_keep_the_current_video() {
+        let mut settings = Settings::default();
+        for index in 0..MAX_VOD_POSITIONS {
+            settings.set_vod_position(&format!("video-{index}"), index as f64);
+        }
+        assert_eq!(settings.vod_positions.len(), MAX_VOD_POSITIONS);
+
+        settings.set_vod_position("current", 42.0);
+
+        assert_eq!(settings.vod_positions.len(), MAX_VOD_POSITIONS);
+        assert_eq!(settings.vod_positions.get("current"), Some(&42.0));
+    }
+
+    #[test]
+    fn loading_caps_an_oversized_position_map() {
+        let dir = temp_dir("position-cap");
+        let path = dir.join("settings.json");
+        let mut settings = Settings::default();
+        for index in 0..MAX_VOD_POSITIONS + 50 {
+            settings
+                .vod_positions
+                .insert(format!("video-{index}"), index as f64);
+        }
+
+        save(&path, &settings).unwrap();
+        let loaded = load(&path).unwrap();
+
+        assert_eq!(loaded.vod_positions.len(), MAX_VOD_POSITIONS);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

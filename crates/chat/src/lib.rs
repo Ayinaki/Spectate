@@ -20,7 +20,7 @@ pub const USER_AGENT: &str = concat!("Spectate/", env!("CARGO_PKG_VERSION"));
 pub use bttv::Bttv;
 pub use client::{ChatConnection, ChatCredentials, ChatEvent};
 pub use compose::Composer;
-pub use emotes::{Emote, EmoteSet, Fragment, emotes_only, resolve};
+pub use emotes::{Emote, EmoteSet, Fragment, emotes_only, merge_sets, resolve};
 /// FFZ channel and global emote sets. The app merges these with the 7TV
 /// and BTTV sets into one channel set and one global set, preferring 7TV,
 /// then BTTV, then FFZ on a name collision.

@@ -5,6 +5,29 @@ use url::Url;
 use crate::Error;
 use crate::vod::normalize_video_id;
 
+/// A storyboard URL is fetched by the client, so it must stay on Twitch's
+/// HTTPS CDNs. Twitch's seek previews live on twitch.tv, ttvnw.net,
+/// jtvnw.net, twitchcdn.net, and CloudFront.
+const MEDIA_HOST_SUFFIXES: &[&str] = &[
+    "twitch.tv",
+    "ttvnw.net",
+    "jtvnw.net",
+    "twitchcdn.net",
+    "cloudfront.net",
+];
+
+pub(crate) fn is_twitch_media_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str().is_some_and(|host| {
+            MEDIA_HOST_SUFFIXES.iter().any(|suffix| {
+                host == *suffix
+                    || host
+                        .strip_suffix(*suffix)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            })
+        })
+}
+
 /// The seek preview sheets for one VOD. Twitch publishes a small JSON file
 /// that names the sheet images and their grid; the tiles are laid out left to
 /// right, top to bottom, one every `interval` seconds.
@@ -222,6 +245,29 @@ mod tests {
 
         let missing = r#"{"data":{"video":{"seekPreviewsURL":null}}}"#;
         assert!(parse_seek_previews(missing).is_err());
+    }
+
+    #[test]
+    fn only_twitch_media_hosts_are_accepted() {
+        let ok = [
+            "https://d3stzm2eumvgb4.cloudfront.net/hash/storyboards/1-high-0.jpg",
+            "https://vod-secure.twitch.tv/storyboards/1.jpg",
+            "https://cdn.jtvnw.net/storyboards/1.jpg",
+        ];
+        for url in ok {
+            assert!(is_twitch_media_url(&Url::parse(url).unwrap()), "{url}");
+        }
+
+        let bad = [
+            "http://d3stzm2eumvgb4.cloudfront.net/storyboards/1.jpg",
+            "https://127.0.0.1/storyboards/1.jpg",
+            "https://localhost/storyboards/1.jpg",
+            "https://evil.test/storyboards/1.jpg",
+            "https://cloudfront.net.evil.test/storyboards/1.jpg",
+        ];
+        for url in bad {
+            assert!(!is_twitch_media_url(&Url::parse(url).unwrap()), "{url}");
+        }
     }
 
     #[test]

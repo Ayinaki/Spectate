@@ -64,6 +64,87 @@ pub fn local_utc_offset_seconds() -> i64 {
     0
 }
 
+/// Holds the named mutex that marks this process as the only Spectate. The
+/// handle stays open until the guard drops at the end of `main`.
+#[cfg(windows)]
+pub struct SingleInstance {
+    handle: Option<windows::Win32::Foundation::HANDLE>,
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // SAFETY: the handle came from CreateMutexW and is owned here.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+            }
+        }
+    }
+}
+
+/// `Some` when this process owns the single-instance mutex. `None` means
+/// another Spectate already has it. A mutex that cannot be created at all is
+/// treated as available, so a weird permissions problem does not block launch.
+#[cfg(windows)]
+pub fn single_instance() -> Option<SingleInstance> {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::core::w;
+
+    // SAFETY: no security attributes, no initial ownership, and a static name.
+    let handle = match unsafe { CreateMutexW(None, false, w!("Local\\Spectate")) } {
+        Ok(handle) => handle,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not create the single-instance mutex");
+            return Some(SingleInstance { handle: None });
+        }
+    };
+
+    // Read the error before logging: another Win32 call can overwrite it.
+    // SAFETY: GetLastError has no preconditions.
+    let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    if already_running {
+        // SAFETY: this handle is owned by this branch and no longer needed.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return None;
+    }
+
+    Some(SingleInstance {
+        handle: Some(handle),
+    })
+}
+
+#[cfg(not(windows))]
+pub struct SingleInstance;
+
+#[cfg(not(windows))]
+pub fn single_instance() -> Option<SingleInstance> {
+    Some(SingleInstance)
+}
+
+#[cfg(windows)]
+pub fn already_running_message() {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
+    use windows::core::w;
+
+    // SAFETY: both strings are static and null-terminated by the `w!` macro.
+    unsafe {
+        MessageBoxW(
+            HWND::default(),
+            w!("Spectate is already running."),
+            w!("Spectate"),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn already_running_message() {}
+
 #[derive(Debug, Clone, Copy)]
 pub struct VideoRect {
     pub x: i32,

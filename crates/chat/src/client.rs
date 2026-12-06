@@ -3,7 +3,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rand::Rng;
 use tungstenite::Message;
@@ -13,7 +13,14 @@ use crate::{ChatMessage, Error, ParsedLine, RoomModes, parse_line};
 
 const IRC_URL: &str = "wss://irc-ws.chat.twitch.tv:443";
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
-const RETRY_DELAY: Duration = Duration::from_secs(3);
+/// Twitch sends its own PING about every five minutes. A link that has been
+/// silent this long gets one client PING, so a half-open TCP is noticed.
+const IDLE_PING: Duration = Duration::from_secs(90);
+/// No inbound line for this long means the link is dead even if the OS has not
+/// reported a close. The client pings at 90 seconds, so a healthy link answers
+/// well inside this window and a half-open socket is noticed in minutes rather
+/// than after the next server ping.
+const DEAD_LINK: Duration = Duration::from_secs(150);
 /// A reconnect burst must not turn into an unbounded queue on the reader
 /// thread. Messages beyond this backlog are dropped; connected, room id, and
 /// disconnected events still block so the UI cannot miss a state change.
@@ -43,6 +50,14 @@ pub enum ChatEvent {
     /// The room modes after a `ROOMSTATE`, sent on join and on every change.
     RoomModes(RoomModes),
     Message(ChatMessage),
+    /// This many queued sends were discarded by a disconnect. They never
+    /// reached Twitch, so the UI must remove their local echoes.
+    SendDropped(usize),
+    /// A moderator deleted this message. The id is absent when Twitch did not
+    /// name one, in which case nothing can be removed locally.
+    ClearMessage(Option<String>),
+    /// A `/clear` (no target) or a timeout (target is the login).
+    ClearChat(Option<String>),
     Notice {
         message_id: Option<String>,
         text: String,
@@ -60,6 +75,14 @@ pub struct ChatConnection {
 
 impl ChatConnection {
     pub fn connect(channel: &str, credentials: Option<ChatCredentials>) -> Result<Self, Error> {
+        Self::connect_url(IRC_URL, channel, credentials)
+    }
+
+    fn connect_url(
+        url: &str,
+        channel: &str,
+        credentials: Option<ChatCredentials>,
+    ) -> Result<Self, Error> {
         let channel = channel.trim().trim_start_matches('#').to_ascii_lowercase();
         if channel.is_empty()
             || channel.len() > 25
@@ -87,9 +110,11 @@ impl ChatConnection {
         let thread_stop = stop.clone();
         let thread_joined = joined.clone();
         let thread_channel = channel.clone();
+        let thread_url = url.to_string();
 
         std::thread::spawn(move || {
             run(
+                thread_url,
                 thread_channel,
                 credentials,
                 tx,
@@ -138,8 +163,36 @@ impl Drop for ChatConnection {
     }
 }
 
-fn discard_commands(commands: &Receiver<String>) {
-    while commands.try_recv().is_ok() {}
+fn discard_commands(commands: &Receiver<String>) -> usize {
+    let mut dropped = 0;
+    while commands.try_recv().is_ok() {
+        dropped += 1;
+    }
+    dropped
+}
+
+/// 1, 2, 4, 8, 16, 30, 30 seconds plus jitter. A reset connection starts over
+/// at one second.
+pub(crate) fn reconnect_delay(attempt: u32) -> Duration {
+    let seconds = (1u64 << attempt.min(5)).min(30);
+    Duration::from_secs(seconds) + Duration::from_millis(rand::rng().random_range(0..500))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkAction {
+    Wait,
+    Ping,
+    Dead,
+}
+
+fn link_action(idle: Duration, pinged: bool) -> LinkAction {
+    if idle >= DEAD_LINK {
+        LinkAction::Dead
+    } else if idle >= IDLE_PING && !pinged {
+        LinkAction::Ping
+    } else {
+        LinkAction::Wait
+    }
 }
 
 fn send_event(tx: &SyncSender<ChatEvent>, event: ChatEvent) -> bool {
@@ -156,6 +209,7 @@ fn send_event(tx: &SyncSender<ChatEvent>, event: ChatEvent) -> bool {
 }
 
 fn run(
+    url: String,
     channel: String,
     credentials: Option<ChatCredentials>,
     tx: SyncSender<ChatEvent>,
@@ -163,54 +217,60 @@ fn run(
     joined: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) {
+    let mut attempt = 0u32;
+
     while !stop.load(Ordering::Relaxed) {
-        match connect_once(
-            &channel,
-            credentials.as_ref(),
-            &tx,
-            &commands,
-            &joined,
-            &stop,
-        ) {
-            Ok(()) => {
-                joined.store(false, Ordering::Relaxed);
-                discard_commands(&commands);
-                if !send_event(&tx, ChatEvent::Disconnected("chat closed".to_string())) {
-                    return;
-                }
-            }
-            Err(err) => {
-                joined.store(false, Ordering::Relaxed);
-                discard_commands(&commands);
-                if !send_event(&tx, ChatEvent::Disconnected(err.to_string())) {
-                    return;
-                }
-            }
+        let link = LinkState {
+            joined: &joined,
+            stop: &stop,
+            attempt: &mut attempt,
+        };
+        let reason = match connect_once(&url, &channel, credentials.as_ref(), &tx, &commands, link)
+        {
+            Ok(()) => "chat closed".to_string(),
+            Err(err) => err.to_string(),
+        };
+
+        joined.store(false, Ordering::Relaxed);
+        let dropped = discard_commands(&commands);
+        if dropped > 0 && !send_event(&tx, ChatEvent::SendDropped(dropped)) {
+            return;
+        }
+        if !send_event(&tx, ChatEvent::Disconnected(reason)) {
+            return;
         }
 
-        if sleep_unless_stopped(RETRY_DELAY, &stop) {
+        let delay = reconnect_delay(attempt);
+        attempt = attempt.saturating_add(1);
+        if sleep_unless_stopped(delay, &stop) {
             return;
         }
     }
 }
 
+struct LinkState<'a> {
+    joined: &'a AtomicBool,
+    stop: &'a AtomicBool,
+    attempt: &'a mut u32,
+}
+
 fn connect_once(
+    url: &str,
     channel: &str,
     credentials: Option<&ChatCredentials>,
     tx: &SyncSender<ChatEvent>,
     commands: &Receiver<String>,
-    joined: &AtomicBool,
-    stop: &AtomicBool,
+    link: LinkState<'_>,
 ) -> Result<(), Error> {
-    joined.store(false, Ordering::Relaxed);
-    let (mut socket, _) = tungstenite::connect(IRC_URL)?;
+    link.joined.store(false, Ordering::Relaxed);
+    let (mut socket, _) = tungstenite::connect(url)?;
     set_read_timeout(socket.get_mut())?;
 
     let guest = rand::rng().random_range(10_000..99_999);
     for line in registration_lines(channel, credentials, guest) {
         socket.send(Message::text(line.to_string()))?;
     }
-    joined.store(true, Ordering::Relaxed);
+    link.joined.store(true, Ordering::Relaxed);
 
     if !send_event(tx, ChatEvent::Connected) {
         return Ok(());
@@ -218,10 +278,23 @@ fn connect_once(
 
     let mut sent_room = false;
     let mut modes = RoomModes::default();
+    let mut last_inbound = Instant::now();
+    let mut ping_sent = false;
 
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if link.stop.load(Ordering::Relaxed) {
             return Ok(());
+        }
+
+        match link_action(last_inbound.elapsed(), ping_sent) {
+            LinkAction::Dead => {
+                return Err(Error::Twitch("chat link is dead".to_string()));
+            }
+            LinkAction::Ping => {
+                socket.send(Message::text("PING :tmi.twitch.tv"))?;
+                ping_sent = true;
+            }
+            LinkAction::Wait => {}
         }
 
         while let Ok(line) = commands.try_recv() {
@@ -233,6 +306,10 @@ fn connect_once(
             Err(err) if is_timeout(&err) => continue,
             Err(err) => return Err(err.into()),
         };
+
+        last_inbound = Instant::now();
+        ping_sent = false;
+        *link.attempt = 0;
 
         match message {
             Message::Text(text) => {
@@ -260,6 +337,16 @@ fn connect_once(
                             message_id, text, ..
                         } => {
                             if !send_event(tx, ChatEvent::Notice { message_id, text }) {
+                                return Ok(());
+                            }
+                        }
+                        ParsedLine::ClearMessage { message_id } => {
+                            if !send_event(tx, ChatEvent::ClearMessage(message_id)) {
+                                return Ok(());
+                            }
+                        }
+                        ParsedLine::ClearChat { target } => {
+                            if !send_event(tx, ChatEvent::ClearChat(target)) {
                                 return Ok(());
                             }
                         }
@@ -453,5 +540,41 @@ mod tests {
         assert!(!send_ready(false, true));
         assert!(!send_ready(true, false));
         assert!(send_ready(true, true));
+    }
+
+    #[test]
+    fn a_silent_link_pings_then_dies() {
+        assert_eq!(
+            link_action(Duration::from_secs(89), false),
+            LinkAction::Wait
+        );
+        assert_eq!(link_action(IDLE_PING, false), LinkAction::Ping);
+        assert_eq!(link_action(IDLE_PING, true), LinkAction::Wait);
+        assert_eq!(link_action(DEAD_LINK, true), LinkAction::Dead);
+    }
+
+    #[test]
+    fn reconnect_backoff_is_capped_and_jittered() {
+        for (attempt, base) in [(0, 1), (1, 2), (2, 4), (3, 8), (4, 16), (5, 30), (9, 30)] {
+            let delay = reconnect_delay(attempt);
+            assert!(delay >= Duration::from_secs(base), "{attempt}: {delay:?}");
+            assert!(
+                delay < Duration::from_secs(base) + Duration::from_millis(500),
+                "{attempt}: {delay:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn discarded_sends_are_counted_and_reported() {
+        let (commands, receiver) = mpsc::sync_channel(4);
+        commands.send("one".to_string()).unwrap();
+        commands.send("two".to_string()).unwrap();
+        assert_eq!(discard_commands(&receiver), 2);
+        assert_eq!(discard_commands(&receiver), 0);
+
+        let (events, received) = mpsc::sync_channel(4);
+        assert!(send_event(&events, ChatEvent::SendDropped(2)));
+        assert!(matches!(received.try_recv(), Ok(ChatEvent::SendDropped(2))));
     }
 }
