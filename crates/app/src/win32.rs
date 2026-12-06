@@ -1096,7 +1096,7 @@ pub fn place_console_window(app_hwnd: isize) {
     }
 }
 
-#[cfg(not(all(windows, debug_assertions)))]
+#[cfg(all(not(windows), debug_assertions))]
 pub fn place_console_window(_: isize) {}
 
 /// OBS's Game Capture source hooks the process that owns the foreground

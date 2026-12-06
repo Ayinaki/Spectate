@@ -202,12 +202,14 @@ mod tests {
         stored("old-token", Some("old-refresh"))
             .save_to(&path)
             .unwrap();
+        // The call site passes the refresh token the refresh actually tried.
+        let tried = AccessToken::new("old-refresh");
 
         let failure = classify_refresh_failure(&Error::Http("connection reset".to_string()));
         assert_eq!(failure, RefreshFailure::Transient);
-        // The non-modal auth path only removes the file for Revoked.
+        // The non-modal auth path only clears the file for Revoked.
         if failure == RefreshFailure::Revoked {
-            fs::remove_file(&path).unwrap();
+            StoredAuth::clear_rejected_at(&path, Some(&tried));
         }
         assert!(
             StoredAuth::load_from(&path).is_some(),
@@ -217,7 +219,7 @@ mod tests {
         let failure = classify_refresh_failure(&Error::RefreshRejected);
         assert_eq!(failure, RefreshFailure::Revoked);
         if failure == RefreshFailure::Revoked {
-            fs::remove_file(&path).unwrap();
+            StoredAuth::clear_rejected_at(&path, Some(&tried));
         }
         assert!(
             StoredAuth::load_from(&path).is_none(),
