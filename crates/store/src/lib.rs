@@ -71,6 +71,19 @@ where
     })
 }
 
+/// The last account that logged in. Kept after logout so the signed-out
+/// Account row can offer it by name and avatar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LastIdentity {
+    pub login: String,
+    pub display_name: String,
+    pub avatar_url: String,
+    /// The ISO 8601 creation timestamp from the Twitch profile, empty when the
+    /// profile did not carry one.
+    #[serde(default)]
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -91,6 +104,10 @@ pub struct Settings {
     /// The public client id of the viewer's Twitch app. Not a secret.
     #[serde(default)]
     pub twitch_client_id: String,
+    /// The last account that logged in, kept after sign-out so the Account row
+    /// can offer it by name.
+    #[serde(default)]
+    pub last_identity: Option<LastIdentity>,
     pub sidebar_collapsed: bool,
     /// Saved playback positions for VODs, keyed by video id.
     #[serde(default)]
@@ -166,6 +183,7 @@ impl Default for Settings {
             hls_proxy: !cfg!(debug_assertions),
             audio_only: false,
             twitch_client_id: String::new(),
+            last_identity: None,
             sidebar_collapsed: false,
             vod_positions: HashMap::new(),
             vod_history: Vec::new(),
@@ -349,6 +367,12 @@ mod tests {
             hls_proxy: false,
             audio_only: true,
             twitch_client_id: "abc123".to_string(),
+            last_identity: Some(LastIdentity {
+                login: "viewer".to_string(),
+                display_name: "Viewer".to_string(),
+                avatar_url: "https://example.test/avatar.png".to_string(),
+                created_at: "2014-09-12T01:23:45Z".to_string(),
+            }),
             sidebar_collapsed: true,
             vod_positions: HashMap::from([("2943617316".to_string(), 1800.0)]),
             vod_history: vec![VodHistoryEntry {
@@ -379,6 +403,22 @@ mod tests {
 
         save(&path, &settings).unwrap();
         assert_eq!(load(&path).unwrap(), settings);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A settings file written before the remembered account existed loads with
+    /// no identity instead of failing the parse.
+    #[test]
+    fn old_settings_files_without_an_identity_still_load() {
+        let dir = temp_dir("no-identity");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"channel":"tarik","volume":40.0}"#).unwrap();
+
+        let settings = load(&path).unwrap();
+        assert_eq!(settings.last_identity, None);
+        assert_eq!(settings.channel, "tarik");
 
         fs::remove_dir_all(&dir).unwrap();
     }

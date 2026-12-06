@@ -27,8 +27,8 @@ use spectate_player::{
 };
 use spectate_proxy::{Proxy, ProxyConfig};
 use spectate_store::{
-    DEFAULT_CHAT_SCALE, DEFAULT_CHAT_WIDTH, MAX_CHAT_WIDTH, MAX_VOLUME, MIN_CHAT_WIDTH, Settings,
-    VodHistoryEntry, WindowSize,
+    DEFAULT_CHAT_SCALE, DEFAULT_CHAT_WIDTH, LastIdentity, MAX_CHAT_WIDTH, MAX_VOLUME,
+    MIN_CHAT_WIDTH, Settings, VodHistoryEntry, WindowSize,
 };
 use spectate_twitch::{
     AccessToken, ChannelHit, ChannelProfile, Client, Credentials, DevicePoll, FollowedChannel,
@@ -529,21 +529,15 @@ impl SettingsSection {
 }
 
 /// The body controls each section offers to the keyboard, by slot in
-/// `SpectateApp::settings_body_focus`. A hidden control (Log in again without
-/// a signed-in-but-limited token) is simply absent from the list.
-const ACCOUNT_CONTROLS: [usize; 3] = [0, 2, 3];
-const ACCOUNT_CONTROLS_FOLLOW: [usize; 4] = [0, 1, 2, 3];
+/// `SpectateApp::settings_body_focus`. The account row's first two slots are
+/// the primary action (Log out, or Log in as the remembered name) and the
+/// switch-account action.
+const ACCOUNT_CONTROLS: [usize; 4] = [0, 1, 2, 3];
 const PLAYBACK_CONTROLS: [usize; 2] = [0, 1];
 const DIAGNOSTICS_CONTROLS: [usize; 2] = [0, 1];
 
-fn settings_control_slots(
-    section: SettingsSection,
-    settings: &Settings,
-    signed_in: bool,
-    can_follow: bool,
-) -> Vec<usize> {
+fn settings_control_slots(section: SettingsSection, settings: &Settings) -> Vec<usize> {
     match section {
-        SettingsSection::Account if signed_in && !can_follow => ACCOUNT_CONTROLS_FOLLOW.to_vec(),
         SettingsSection::Account => ACCOUNT_CONTROLS.to_vec(),
         SettingsSection::Playback => PLAYBACK_CONTROLS.to_vec(),
         SettingsSection::Chat => {
@@ -2178,6 +2172,7 @@ impl SpectateApp {
 
     fn restore_auth(&mut self, cx: &mut Context<Self>) {
         let Some(stored) = StoredAuth::load() else {
+            self.load_remembered_avatar();
             self.finish_boot(cx);
             return;
         };
@@ -2190,6 +2185,84 @@ impl SpectateApp {
         });
         self.auth = Some(auth.clone());
         self.authenticate(auth.token, refresh, false, cx);
+    }
+
+    /// Draw the remembered account's avatar on a signed-out boot. The bytes
+    /// were written at login, so this reads the config folder and never asks
+    /// Twitch for an image the viewer is no longer signed in to.
+    fn load_remembered_avatar(&mut self) {
+        let Some(identity) = self.settings.last_identity.as_ref() else {
+            return;
+        };
+        if identity.avatar_url.is_empty() {
+            return;
+        }
+        let key = avatar_key(&identity.avatar_url);
+        if self.images.peek(&key).is_some() {
+            return;
+        }
+        let Some(bytes) = crate::last_avatar::load() else {
+            return;
+        };
+        let Ok(decoded) = crate::image_decode::decode_image_with_dimension(
+            &bytes,
+            crate::image_decode::MAX_DIMENSION,
+        ) else {
+            tracing::debug!("the remembered avatar could not be decoded");
+            return;
+        };
+        if self.images.begin_load(key.clone()) {
+            self.images
+                .finish_load_weighted(key, decoded.image, decoded.bytes);
+        }
+    }
+
+    /// Keep the avatar of a fresh login for the signed-out account row. One
+    /// request per avatar change; later boots read the file instead.
+    fn save_identity_avatar(&mut self, url: String, cx: &mut Context<Self>) {
+        if url.is_empty() {
+            return;
+        }
+        // The old file belongs to the previous account. A failed download must
+        // leave the letter fallback rather than a stale face under the new name.
+        crate::last_avatar::clear();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    spectate_chat::download_limited(
+                        &small_avatar_url(&url),
+                        crate::image_decode::MAX_INPUT_BYTES,
+                    )
+                })
+                .await;
+            this.update(cx, |_, _| match result {
+                Ok(bytes) => {
+                    if let Err(err) = crate::last_avatar::save(&bytes) {
+                        tracing::debug!(error = %err, "could not keep the remembered avatar");
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "could not fetch the remembered avatar");
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Drop the remembered account and its avatar. Sign-out keeps them; a
+    /// different-account login and a failed sign-in call this instead.
+    fn forget_identity(&mut self, cx: &mut Context<Self>) {
+        let Some(identity) = self.settings.last_identity.take() else {
+            return;
+        };
+        if self.auth.is_none() && !identity.avatar_url.is_empty() {
+            self.images.remove(&avatar_key(&identity.avatar_url));
+        }
+        crate::last_avatar::clear();
+        self.persist_settings("last account");
+        cx.notify();
     }
 
     fn authenticate(
@@ -2337,6 +2410,7 @@ impl SpectateApp {
                     Ok(followed) => (followed, None),
                     Err(note) => (Vec::new(), Some(SharedString::from(note))),
                 };
+                let created_at = viewer.created_at.clone();
                 let auth = AuthState {
                     token,
                     refresh_token,
@@ -2365,6 +2439,22 @@ impl SpectateApp {
                     "Twitch login ready"
                 );
 
+                let avatar_changed = self
+                    .settings
+                    .last_identity
+                    .as_ref()
+                    .is_none_or(|old| old.avatar_url != auth.avatar_url);
+                self.settings.last_identity = Some(LastIdentity {
+                    login: auth.login.clone(),
+                    display_name: auth.display_name.clone(),
+                    avatar_url: auth.avatar_url.clone(),
+                    created_at,
+                });
+                self.persist_settings("last account");
+                if avatar_changed {
+                    self.save_identity_avatar(auth.avatar_url.clone(), cx);
+                }
+
                 self.followed_generation += 1;
                 self.auth = Some(auth);
                 self.followed = followed;
@@ -2385,7 +2475,9 @@ impl SpectateApp {
             Err(err) => {
                 self.finish_boot(cx);
                 let unauthorized = matches!(err, spectate_twitch::Error::Unauthorized);
-                if unauthorized {
+                // A failed switch keeps the login that still works; only the
+                // boot and refresh paths own the saved session.
+                if unauthorized && !from_modal {
                     self.auth = None;
                     self.followed.clear();
                     StoredAuth::clear();
@@ -2396,6 +2488,9 @@ impl SpectateApp {
                 }
 
                 if from_modal {
+                    if login_failure_forgets_identity(self.auth.is_some(), from_modal) {
+                        self.forget_identity(cx);
+                    }
                     self.login_error = true;
                     self.login_status = SharedString::from(format!("{err}"));
                 } else {
@@ -2818,6 +2913,9 @@ impl SpectateApp {
     }
 
     fn logout(&mut self, cx: &mut Context<Self>) {
+        // The remembered identity stays in settings so the signed-out row can
+        // offer the same account again. Only "use another account" or a failed
+        // sign-in drops it.
         StoredAuth::clear();
         self.auth_generation += 1;
         self.followed_generation += 1;
@@ -9770,7 +9868,7 @@ impl SpectateApp {
 
     fn settings_account(&mut self, cx: &mut Context<Self>) -> Div {
         let primary_focus = self.settings_body_focus[0].clone();
-        let relogin_focus = self.settings_body_focus[1].clone();
+        let switch_focus = self.settings_body_focus[1].clone();
         let export_focus = self.settings_body_focus[2].clone();
         let import_focus = self.settings_body_focus[3].clone();
 
@@ -9778,40 +9876,44 @@ impl SpectateApp {
         if let Some(auth) = self.auth.clone() {
             let image = self.images.get(&avatar_key(&auth.avatar_url)).cloned();
             let caption = if auth.can_follow {
-                "Twitch viewer"
+                let created_at = self
+                    .settings
+                    .last_identity
+                    .as_ref()
+                    .filter(|identity| identity.login == auth.login)
+                    .map(|identity| identity.created_at.as_str())
+                    .unwrap_or_default();
+                SharedString::from(account_caption(created_at, self.followed.len()))
             } else {
-                "Signed in without follow access"
+                SharedString::from("Signed in without follow access")
             };
-            let mut actions =
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(settings_focusable(
-                        bar_button("Log out", false)
-                            .id("settings-logout")
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.logout(cx);
-                                this.close_settings(window, cx);
-                            })),
-                        &primary_focus,
-                    ));
-            if !auth.can_follow {
-                actions = actions.child(settings_focusable(
-                    bar_button("Log in again", false)
-                        .id("settings-relogin")
+            // Both actions ride the identity line, with Log out last so it
+            // keeps the right edge. Switching accounts leaves the current
+            // login in place until the new one lands, so the identity and the
+            // follow list never blink out for a logout.
+            let actions = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(settings_focusable(
+                    bar_button("Switch account", false)
+                        .id("settings-switch")
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.logout(cx);
                             this.close_settings(window, cx);
                             this.open_login(window, cx);
                         })),
-                    &relogin_focus,
+                    &switch_focus,
+                ))
+                .child(settings_focusable(
+                    bar_button("Log out", false)
+                        .id("settings-logout")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.logout(cx);
+                            this.close_settings(window, cx);
+                        })),
+                    &primary_focus,
                 ));
-            }
-            // Log out acts on this identity, so it rides the identity line as
-            // the row's action. Under its own rule it read as the start of the
-            // next block; the group's closing rule now ends the account block.
             rows.push(
                 div()
                     .w_full()
@@ -9843,6 +9945,74 @@ impl SpectateApp {
                             ),
                     )
                     .child(actions)
+                    .into_any_element(),
+            );
+        } else if let Some(identity) = self.settings.last_identity.clone() {
+            // The remembered account stays visible but dimmed, clearly not the
+            // current user, with one click to bring it back.
+            let image = self.images.get(&avatar_key(&identity.avatar_url)).cloned();
+            let login_label = format!("Log in as {}", identity.display_name);
+            rows.push(
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(10.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(div().flex_none().opacity(0.55).child(round_avatar(
+                        image,
+                        initial(&identity.display_name),
+                        36.0,
+                    )))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .opacity(0.55)
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .truncate()
+                                    .child(SharedString::from(identity.display_name.clone())),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(DIM))
+                                    .child("Signed out"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(settings_focusable(
+                                bar_button(login_label, false)
+                                    .id("settings-login-as")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.close_settings(window, cx);
+                                        this.open_login(window, cx);
+                                    })),
+                                &primary_focus,
+                            ))
+                            .child(settings_focusable(
+                                bar_button("Use another account", false)
+                                    .id("settings-login-other")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.forget_identity(cx);
+                                        this.close_settings(window, cx);
+                                        this.open_login(window, cx);
+                                    })),
+                                &switch_focus,
+                            )),
+                    )
                     .into_any_element(),
             );
         } else {
@@ -10239,11 +10409,7 @@ impl SpectateApp {
     fn settings_focus_targets(&self) -> Vec<FocusHandle> {
         let mut targets: Vec<FocusHandle> = self.settings_nav_focus.to_vec();
         targets.push(self.settings_close_focus.clone());
-        let signed_in = self.auth.is_some();
-        let can_follow = self.auth.as_ref().is_some_and(|auth| auth.can_follow);
-        for slot in
-            settings_control_slots(self.settings_section, &self.settings, signed_in, can_follow)
-        {
+        for slot in settings_control_slots(self.settings_section, &self.settings) {
             if let Some(handle) = self.settings_body_focus.get(slot) {
                 targets.push(handle.clone());
             }
@@ -13549,6 +13715,31 @@ fn short_date(created_at: &str) -> Option<String> {
     (date.as_bytes().get(4) == Some(&b'-')).then(|| date.to_string())
 }
 
+/// The Account caption: the join year from the profile and the live follow
+/// count. A missing or malformed date drops the year instead of inventing one.
+fn account_caption(created_at: &str, followed: usize) -> String {
+    let count = if followed == 0 {
+        "no follows".to_string()
+    } else {
+        format!("{followed} followed")
+    };
+    match profile_year(created_at) {
+        Some(year) => format!("Since {year}, {count}"),
+        None => count,
+    }
+}
+
+fn profile_year(created_at: &str) -> Option<u16> {
+    let year = created_at.get(0..4)?.parse::<u16>().ok()?;
+    (2000..=2100).contains(&year).then_some(year)
+}
+
+/// A failed sign-in must not leave a remembered name looking current. A failed
+/// switch while still signed in keeps the account that is actually active.
+fn login_failure_forgets_identity(signed_in: bool, from_modal: bool) -> bool {
+    from_modal && !signed_in
+}
+
 fn resume_position(length_seconds: u64, saved: Option<f64>) -> Option<f64> {
     let position = saved?;
     if !position.is_finite() || position < 1.0 {
@@ -15495,24 +15686,20 @@ mod tests {
         use super::{SettingsSection, settings_control_slots};
         let settings = spectate_store::Settings::default();
         for section in SettingsSection::ALL {
-            for (signed_in, can_follow) in [(false, false), (true, true), (true, false)] {
-                assert!(
-                    !settings_control_slots(section, &settings, signed_in, can_follow).is_empty(),
-                    "{} has no control when signed_in={signed_in} can_follow={can_follow}",
-                    section.label()
-                );
-            }
+            assert!(
+                !settings_control_slots(section, &settings).is_empty(),
+                "{} has no control",
+                section.label()
+            );
         }
+        // The account row always offers its primary action, the switch-account
+        // action, then the settings file pair.
         assert_eq!(
-            settings_control_slots(SettingsSection::Account, &settings, true, false),
+            settings_control_slots(SettingsSection::Account, &settings),
             [0, 1, 2, 3]
         );
         assert_eq!(
-            settings_control_slots(SettingsSection::Account, &settings, false, false),
-            [0, 2, 3]
-        );
-        assert_eq!(
-            settings_control_slots(SettingsSection::Chat, &settings, true, true),
+            settings_control_slots(SettingsSection::Chat, &settings),
             [0, 1, 2]
         );
 
@@ -15521,9 +15708,51 @@ mod tests {
         changed.chat_density = spectate_store::MAX_CHAT_SCALE;
         changed.chat_width = spectate_store::DEFAULT_CHAT_WIDTH + 60.0;
         assert_eq!(
-            settings_control_slots(SettingsSection::Chat, &changed, true, true),
+            settings_control_slots(SettingsSection::Chat, &changed),
             [0, 3, 1, 4, 2]
         );
+    }
+
+    #[test]
+    fn account_caption_reads_the_profile_year_and_follow_count() {
+        assert_eq!(
+            super::account_caption("2014-09-12T01:23:45Z", 145),
+            "Since 2014, 145 followed"
+        );
+        assert_eq!(
+            super::account_caption("2014-09-12", 1),
+            "Since 2014, 1 followed"
+        );
+    }
+
+    /// A profile without a usable date still shows the count, never a blank or
+    /// an invented year.
+    #[test]
+    fn account_caption_drops_a_missing_or_malformed_date() {
+        assert_eq!(super::account_caption("", 145), "145 followed");
+        assert_eq!(super::account_caption("unknown", 145), "145 followed");
+        assert_eq!(super::account_caption("14-09-12", 145), "145 followed");
+        assert_eq!(super::profile_year("2014-09-12T01:23:45Z"), Some(2014));
+        assert_eq!(super::profile_year("999"), None);
+    }
+
+    #[test]
+    fn account_caption_names_an_empty_follow_list() {
+        assert_eq!(
+            super::account_caption("2014-09-12T01:23:45Z", 0),
+            "Since 2014, no follows"
+        );
+        assert_eq!(super::account_caption("", 0), "no follows");
+    }
+
+    /// Sign-out keeps the remembered identity. A failed sign-in from the
+    /// signed-out state drops it, and a failed switch while signed in keeps the
+    /// account that is still active.
+    #[test]
+    fn a_failed_sign_in_forgets_the_remembered_identity() {
+        assert!(super::login_failure_forgets_identity(false, true));
+        assert!(!super::login_failure_forgets_identity(true, true));
+        assert!(!super::login_failure_forgets_identity(false, false));
     }
 
     #[test]

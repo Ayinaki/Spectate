@@ -7,6 +7,7 @@ mod chat_style;
 mod icons;
 mod image_cache;
 mod image_decode;
+mod last_avatar;
 mod layout;
 mod logging;
 mod placement;
