@@ -9,7 +9,7 @@ use rand::Rng;
 use tungstenite::Message;
 use tungstenite::stream::MaybeTlsStream;
 
-use crate::{ChatMessage, Error, ParsedLine, parse_line};
+use crate::{ChatMessage, Error, ParsedLine, RoomModes, parse_line};
 
 const IRC_URL: &str = "wss://irc-ws.chat.twitch.tv:443";
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
@@ -40,6 +40,8 @@ pub enum ChatEvent {
     Connected,
     Disconnected(String),
     RoomId(String),
+    /// The room modes after a `ROOMSTATE`, sent on join and on every change.
+    RoomModes(RoomModes),
     Message(ChatMessage),
     Notice {
         message_id: Option<String>,
@@ -215,6 +217,7 @@ fn connect_once(
     }
 
     let mut sent_room = false;
+    let mut modes = RoomModes::default();
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -239,12 +242,18 @@ fn connect_once(
                             socket.send(Message::text(format!("PONG :{token}")))?;
                         }
                         ParsedLine::Reconnect => return Ok(()),
-                        ParsedLine::RoomId(id) => {
-                            if !sent_room {
+                        ParsedLine::RoomState(update) => {
+                            if let Some(id) = update.room_id.clone()
+                                && !sent_room
+                            {
                                 sent_room = true;
                                 if !send_event(tx, ChatEvent::RoomId(id)) {
                                     return Ok(());
                                 }
+                            }
+                            modes.apply(&update);
+                            if !send_event(tx, ChatEvent::RoomModes(modes.clone())) {
+                                return Ok(());
                             }
                         }
                         ParsedLine::Notice {
@@ -318,7 +327,7 @@ fn validate_message(message: &str) -> Option<&str> {
     .then_some(message)
 }
 
-fn set_read_timeout(stream: &mut MaybeTlsStream<TcpStream>) -> io::Result<()> {
+pub(crate) fn set_read_timeout(stream: &mut MaybeTlsStream<TcpStream>) -> io::Result<()> {
     match stream {
         MaybeTlsStream::Plain(stream) => stream.set_read_timeout(Some(READ_TIMEOUT)),
         MaybeTlsStream::Rustls(stream) => stream.sock.set_read_timeout(Some(READ_TIMEOUT)),
@@ -326,7 +335,7 @@ fn set_read_timeout(stream: &mut MaybeTlsStream<TcpStream>) -> io::Result<()> {
     }
 }
 
-fn is_timeout(err: &tungstenite::Error) -> bool {
+pub(crate) fn is_timeout(err: &tungstenite::Error) -> bool {
     matches!(
         err,
         tungstenite::Error::Io(err)
@@ -337,7 +346,7 @@ fn is_timeout(err: &tungstenite::Error) -> bool {
     )
 }
 
-fn sleep_unless_stopped(duration: Duration, stop: &AtomicBool) -> bool {
+pub(crate) fn sleep_unless_stopped(duration: Duration, stop: &AtomicBool) -> bool {
     let mut remaining = duration;
     let step = Duration::from_millis(100);
 

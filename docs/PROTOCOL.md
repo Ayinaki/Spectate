@@ -446,7 +446,7 @@ JOIN #<channel>
 
 Read access works with a `justinfan` nick and no PASS. A live run connected anonymously, joined a channel, and received a tagged `PRIVMSG`.
 
-The reader in `spectate-chat` requests both tags and commands, answers `PING` with `PONG`, parses `ROOMSTATE` for the room id and emote-only mode, and reconnects after a three second delay on a close or a transport error. A missing `@` tag block on `PRIVMSG` causes that line to be skipped rather than rendered with guessed fields.
+The reader in `spectate-chat` requests both tags and commands, answers `PING` with `PONG`, parses `ROOMSTATE` for the room id and the emote-only, slow, followers-only, and subs-only modes, and reconnects after a three second delay on a close or a transport error. A missing `@` tag block on `PRIVMSG` causes that line to be skipped rather than rendered with guessed fields.
 
 Tags on `PRIVMSG` carry what the UI needs: `display-name`, `color`, `badges`, `emotes`, `id`, `mod`, `room-id`, `user-id`. A `NOTICE` with `msg-id` reports a rejected send or login; a chat notice targets `#channel` and a login notice targets `*`. `CLEARCHAT`, `USERNOTICE`, and `ROOMSTATE` cover timeouts, subs and raids, and room modes.
 
@@ -474,7 +474,7 @@ Zero-width emotes have a flag set in `flags`; clients test bit 256. They draw on
 
 Badges and paints are on the 7TV user object, not the emote set, so they need a lookup per chatter and a cache keyed by Twitch user ID. The plan puts them in v3.
 
-For live emote-set changes, the EventAPI at `wss://events.7tv.io/v3` takes subscriptions such as `emote_set.update<object_id={set_id}>`. Refetching on channel join is enough for v1 and v2; a long session can miss a mid-stream change.
+For live emote-set changes Spectate opens one EventAPI websocket at `wss://events.7tv.io/v3` per viewed channel. On the server's `[1] HELLO` it sends `{"op":35,"d":{"type":"emote_set.update","condition":{"object_id":"{set_id}"}}}`, using the set id from the join fetch. A dispatch (op 0) for that set id only marks the set stale; once the burst of changes stops, the app refetches the set through the same retry and backoff as the join fetch and swaps it in, so a change made mid-stream renders without a rejoin. The socket reconnects after three seconds on a close, a `Reconnect` op, an end of stream, or a transport error, and a refetch that fails is retried after five. A channel switch drops the socket with the set.
 
 Third-party clients report a rate limit of roughly 10 requests per second. That is generous for set fetches and tight for per-user lookups, so cache sets per channel and images by emote ID.
 

@@ -7,7 +7,13 @@ pub enum Command {
     SetVolume(f32),
     SetSpeed(f64),
     Seek(f64),
+    /// Seek by an offset inside the demuxer's seekable range. The live
+    /// proxy window keeps recent segments, so a back step can use this.
+    SeekRelative(f64),
     SetHardwareDecode(bool),
+    /// Drop or restore video decoding for audio-only playback. Audio and the
+    /// rest of the session keep running either way.
+    SetAudioOnly(bool),
     Stop,
     Quit,
     OsdOverlay {
@@ -32,11 +38,19 @@ impl Command {
             // inside the muted range it was meant to skip. Exact keeps one
             // skip to one seek.
             Self::Seek(seconds) => json!(["seek", seconds, "absolute+exact"]),
+            Self::SeekRelative(seconds) => json!(["seek", seconds, "relative+exact"]),
             Self::SetHardwareDecode(enabled) => {
                 json!([
                     "set_property",
                     "hwdec",
                     if *enabled { "auto-safe" } else { "no" }
+                ])
+            }
+            Self::SetAudioOnly(audio_only) => {
+                json!([
+                    "set_property",
+                    "vid",
+                    if *audio_only { "no" } else { "auto" }
                 ])
             }
             Self::Stop => json!(["stop"]),
@@ -134,8 +148,20 @@ mod tests {
             "{\"command\":[\"seek\",91.5,\"absolute+exact\"]}\n"
         );
         assert_eq!(
+            Command::SeekRelative(-10.0).to_line(),
+            "{\"command\":[\"seek\",-10.0,\"relative+exact\"]}\n"
+        );
+        assert_eq!(
             Command::SetHardwareDecode(false).to_line(),
             "{\"command\":[\"set_property\",\"hwdec\",\"no\"]}\n"
+        );
+        assert_eq!(
+            Command::SetAudioOnly(true).to_line(),
+            "{\"command\":[\"set_property\",\"vid\",\"no\"]}\n"
+        );
+        assert_eq!(
+            Command::SetAudioOnly(false).to_line(),
+            "{\"command\":[\"set_property\",\"vid\",\"auto\"]}\n"
         );
         let icon = r#"{\an9\p1\c&H0000FF&}"#;
         let overlay = Command::OsdOverlay {

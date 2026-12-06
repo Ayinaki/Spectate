@@ -11,6 +11,58 @@
 //! owned top-level window, positioned over GPUI's client area.
 
 use gpui::Window;
+use std::path::PathBuf;
+
+/// `GetLocalTime` writes one of these. The app declares the call here rather
+/// than enabling another `windows` crate feature for a single lookup.
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct SystemTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn GetLocalTime(time: *mut SystemTime);
+}
+
+/// Local time minus UTC, in seconds, for a chat send time. Read once at
+/// launch: a daylight-saving change mid-session leaves labels an hour out
+/// until the next start instead of shifting them all at once.
+#[cfg(windows)]
+pub fn local_utc_offset_seconds() -> i64 {
+    let mut local = SystemTime::default();
+    // SAFETY: GetLocalTime fills one SYSTEMTIME through a live, correctly
+    // sized pointer and has no other precondition.
+    unsafe { GetLocalTime(&mut local) };
+
+    let utc = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0);
+    let local_seconds =
+        i64::from(local.hour) * 3_600 + i64::from(local.minute) * 60 + i64::from(local.second);
+    let mut offset = local_seconds - utc.rem_euclid(86_400);
+    if offset >= 43_200 {
+        offset -= 86_400;
+    } else if offset < -43_200 {
+        offset += 86_400;
+    }
+    offset
+}
+
+#[cfg(not(windows))]
+pub fn local_utc_offset_seconds() -> i64 {
+    0
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct VideoRect {
@@ -391,6 +443,35 @@ pub fn make_preview_window(hwnd: isize) {
 
 #[cfg(not(windows))]
 pub fn make_preview_window(_: isize) {}
+
+/// Set a preview window's size in place, keeping its position, its Z order,
+/// and the foreground window. GPUI's `Window::resize` posts `SetWindowPos`
+/// without `SWP_NOACTIVATE`, which activates the window and raises it to the
+/// top of its band, so a dropdown taking its results would steal focus from
+/// the field. The preview windows are borderless, so this outer size is their
+/// content size.
+#[cfg(windows)]
+pub fn resize_preview_window(hwnd: isize, width: i32, height: i32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos,
+    };
+
+    unsafe {
+        let _ = SetWindowPos(
+            HWND(hwnd),
+            HWND(0),
+            0,
+            0,
+            width,
+            height,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn resize_preview_window(_: isize, _: i32, _: i32) {}
 
 /// The video window is created first and owned by the app window, so Windows
 /// keeps every later popup below it and the opaque video covers the card.
@@ -1319,8 +1400,147 @@ pub fn open_url(_: &str) -> bool {
     false
 }
 
+/// A save dialog for choosing where an exported settings file goes. None when
+/// the viewer cancels. The dialog pumps its own message loop, so it blocks the
+/// caller until it closes.
+#[cfg(windows)]
+pub fn save_file_dialog(owner: Option<isize>, title: &str, default_name: &str) -> Option<PathBuf> {
+    file_dialog(owner, title, default_name, true)
+}
+
+/// An open dialog for choosing a settings file to import. None on cancel.
+#[cfg(windows)]
+pub fn open_file_dialog(owner: Option<isize>, title: &str) -> Option<PathBuf> {
+    file_dialog(owner, title, "settings.json", false)
+}
+
+#[cfg(windows)]
+fn file_dialog(
+    owner: Option<isize>,
+    title: &str,
+    default_name: &str,
+    save: bool,
+) -> Option<PathBuf> {
+    let title = title.to_string();
+    let default_name = default_name.to_string();
+
+    on_dialog_thread(move || show_file_dialog(owner, &title, &default_name, save)).flatten()
+}
+
+/// A common dialog pumps the calling thread's message queue until it closes.
+/// On the GPUI thread that re-enters the window procedure while the app cell is
+/// already borrowed, and the panic that follows leaves the window procedure
+/// and aborts the process. Pump the dialog on its own thread with COM
+/// initialised, and wait for the choice here.
+#[cfg(windows)]
+fn on_dialog_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("spectate-dialog".to_string())
+        .spawn(move || {
+            let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+            let result = work();
+            if initialized {
+                unsafe { CoUninitialize() };
+            }
+            sender.send(result).ok();
+        })
+        .ok()?;
+
+    receiver.recv().ok()
+}
+
+#[cfg(windows)]
+fn show_file_dialog(
+    owner: Option<isize>,
+    title: &str,
+    default_name: &str,
+    save: bool,
+) -> Option<PathBuf> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    // The dialog writes the chosen path back into this buffer.
+    let mut file: Vec<u16> = default_name.encode_utf16().collect();
+    file.resize(1024, 0);
+    let filter: Vec<u16> = "Spectate settings (*.json)\0*.json\0All files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner.map(HWND).unwrap_or_default(),
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: if save {
+            OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST
+        } else {
+            OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST
+        },
+        ..Default::default()
+    };
+
+    let picked = unsafe {
+        if save {
+            GetSaveFileNameW(&mut dialog)
+        } else {
+            GetOpenFileNameW(&mut dialog)
+        }
+    };
+    if !picked.as_bool() {
+        return None;
+    }
+
+    let len = file.iter().position(|ch| *ch == 0).unwrap_or(file.len());
+    Some(PathBuf::from(String::from_utf16_lossy(&file[..len])))
+}
+
+#[cfg(not(windows))]
+pub fn save_file_dialog(
+    _owner: Option<isize>,
+    _title: &str,
+    _default_name: &str,
+) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn open_file_dialog(_owner: Option<isize>, _title: &str) -> Option<PathBuf> {
+    None
+}
+
 #[cfg(all(test, windows))]
 mod tests {
+    #[test]
+    fn the_dialog_thread_has_com_and_is_not_the_caller() {
+        use windows::Win32::System::Com::{APTTYPE, APTTYPEQUALIFIER, CoGetApartmentType};
+
+        let caller = std::thread::current().id();
+        let (thread, initialized) = super::on_dialog_thread(|| {
+            let mut apartment: APTTYPE = unsafe { std::mem::zeroed() };
+            let mut qualifier: APTTYPEQUALIFIER = unsafe { std::mem::zeroed() };
+            let result = unsafe { CoGetApartmentType(&mut apartment, &mut qualifier) };
+            (std::thread::current().id(), result.is_ok())
+        })
+        .expect("the dialog thread should start");
+
+        assert_ne!(
+            thread, caller,
+            "a dialog must not pump the GPUI thread's queue"
+        );
+        assert!(initialized, "the dialog thread needs COM as an STA");
+    }
+
     #[test]
     fn a_cursor_on_the_client_edge_is_inside() {
         use super::point_inside_client;

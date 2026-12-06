@@ -61,9 +61,146 @@ impl ChatDensity {
     }
 }
 
+/// WCAG AA for normal text. An author name is small, so the stricter
+/// normal-text floor is the one it has to meet.
+pub(crate) const MIN_CONTRAST: f32 = 4.5;
+
+/// Twitch sends any hex as an author colour, so a name can land on a value
+/// that disappears into the surface it is painted on. Keep the hue and the
+/// saturation, move only the lightness away from the background until the
+/// name clears the contrast floor: a dark chat lightens it, a light chat
+/// darkens it.
+///
+/// `None` means the tag was not `#RRGGBB`, and the caller keeps its normal
+/// text colour.
+pub fn author_color(color: &str, background: u32) -> Option<u32> {
+    let start = parse_hex(color)?;
+    let backdrop = unpack(background);
+    if contrast(start, backdrop) >= MIN_CONTRAST {
+        return Some(pack(start));
+    }
+
+    let (hue, saturation, start_lightness) = to_hsl(start);
+    let step = if luminance(backdrop) < 0.5 {
+        0.01
+    } else {
+        -0.01
+    };
+    let mut lightness = start_lightness;
+    for _ in 0..100 {
+        lightness = (lightness + step).clamp(0.0, 1.0);
+        let candidate = from_hsl(hue, saturation, lightness);
+        if contrast(candidate, backdrop) >= MIN_CONTRAST {
+            return Some(pack(candidate));
+        }
+        if lightness == 0.0 || lightness == 1.0 {
+            break;
+        }
+    }
+
+    // The end of the ramp: white on a dark chat, black on a light one. Only a
+    // mid-grey backdrop leaves the floor out of reach from both ends.
+    Some(if step > 0.0 { 0xffffff } else { 0x000000 })
+}
+
+fn parse_hex(color: &str) -> Option<(u8, u8, u8)> {
+    let hex = color.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok().map(unpack)
+}
+
+pub(crate) fn unpack(color: u32) -> (u8, u8, u8) {
+    (
+        ((color >> 16) & 0xff) as u8,
+        ((color >> 8) & 0xff) as u8,
+        (color & 0xff) as u8,
+    )
+}
+
+fn pack((r, g, b): (u8, u8, u8)) -> u32 {
+    (r as u32) << 16 | (g as u32) << 8 | b as u32
+}
+
+pub(crate) fn contrast(color: (u8, u8, u8), background: (u8, u8, u8)) -> f32 {
+    let color = luminance(color);
+    let background = luminance(background);
+    (color.max(background) + 0.05) / (color.min(background) + 0.05)
+}
+
+fn luminance((r, g, b): (u8, u8, u8)) -> f32 {
+    0.2126 * linear_channel(r) + 0.7152 * linear_channel(g) + 0.0722 * linear_channel(b)
+}
+
+fn linear_channel(channel: u8) -> f32 {
+    let channel = channel as f32 / 255.0;
+    if channel <= 0.04045 {
+        channel / 12.92
+    } else {
+        ((channel + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn to_hsl((r, g, b): (u8, u8, u8)) -> (f32, f32, f32) {
+    let r = r as f32 / 255.0;
+    let g = g as f32 / 255.0;
+    let b = b as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let lightness = (max + min) / 2.0;
+    let delta = max - min;
+    if delta <= f32::EPSILON {
+        return (0.0, 0.0, lightness);
+    }
+
+    let saturation = if lightness > 0.5 {
+        delta / (2.0 - max - min)
+    } else {
+        delta / (max + min)
+    };
+    let hue = if max == r {
+        ((g - b) / delta).rem_euclid(6.0)
+    } else if max == g {
+        (b - r) / delta + 2.0
+    } else {
+        (r - g) / delta + 4.0
+    };
+    (hue * 60.0, saturation, lightness)
+}
+
+fn from_hsl(hue: f32, saturation: f32, lightness: f32) -> (u8, u8, u8) {
+    let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
+    let sector = hue.rem_euclid(360.0) / 60.0;
+    let second = chroma * (1.0 - (sector.rem_euclid(2.0) - 1.0).abs());
+    let (r, g, b) = match sector as u32 {
+        0 => (chroma, second, 0.0),
+        1 => (second, chroma, 0.0),
+        2 => (0.0, chroma, second),
+        3 => (0.0, second, chroma),
+        4 => (second, 0.0, chroma),
+        _ => (chroma, 0.0, second),
+    };
+    let base = lightness - chroma / 2.0;
+    (
+        channel((r + base) * 255.0),
+        channel((g + base) * 255.0),
+        channel((b + base) * 255.0),
+    )
+}
+
+fn channel(value: f32) -> u8 {
+    value.clamp(0.0, 255.0).round() as u8
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ChatDensity;
+    use super::{ChatDensity, MIN_CONTRAST, author_color, contrast, parse_hex, to_hsl, unpack};
+
+    /// The chat panel and the stripe the list paints on alternate rows.
+    const DARK: u32 = 0x121213;
+    /// A light chat surface this clamp must also survive, should one ship.
+    const LIGHT: u32 = 0xf4f1ea;
 
     #[test]
     fn default_sits_in_the_supported_range() {
@@ -112,5 +249,71 @@ mod tests {
             assert!(pair[0].row_padding() < pair[1].row_padding());
             assert!(pair[0].emote_size() < pair[1].emote_size());
         }
+    }
+
+    #[test]
+    fn awkward_author_colors_clear_the_floor_on_both_backgrounds() {
+        let colors = [
+            "#000000", "#000005", "#00008b", "#191970", "#2b2b2b", "#0b0b0c", "#121213", "#1a1a1c",
+            "#2a2926", "#3a3a3a", "#808080", "#8b0000", "#006400", "#2f4f4f", "#ffffff", "#f4f1ea",
+            "#ffffe0", "#eee8aa", "#ffefd5", "#e0e0e0",
+        ];
+
+        for background in [DARK, LIGHT] {
+            let backdrop = unpack(background);
+            for color in colors {
+                let adjusted = author_color(color, background)
+                    .unwrap_or_else(|| panic!("{color} should parse"));
+                let ratio = contrast(unpack(adjusted), backdrop);
+                assert!(
+                    ratio >= MIN_CONTRAST,
+                    "{color} on {background:06x} became {adjusted:06x} at {ratio:.2}:1"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_clamp_moves_lightness_and_keeps_the_hue() {
+        let colors = [
+            "#00008b", "#191970", "#8b0000", "#006400", "#2f4f4f", "#ffefd5", "#ffffff",
+        ];
+
+        for color in colors {
+            let original = parse_hex(color).expect("test colour parses");
+            let (hue, saturation, _) = to_hsl(original);
+
+            for background in [DARK, LIGHT] {
+                let adjusted = author_color(color, background).expect("test colour parses");
+                // Only a colour under the floor moves; a readable one keeps
+                // its exact value.
+                let needs_change = contrast(original, unpack(background)) < MIN_CONTRAST;
+                assert_eq!(
+                    adjusted != super::pack(original),
+                    needs_change,
+                    "{color} on {background:06x} became {adjusted:06x}"
+                );
+                let (adjusted_hue, adjusted_saturation, _) = to_hsl(unpack(adjusted));
+
+                let drift = (adjusted_hue - hue).rem_euclid(360.0);
+                let drift = drift.min(360.0 - drift);
+                assert!(drift < 6.0, "{color} hue moved {drift:.1} degrees");
+                assert!(
+                    (adjusted_saturation - saturation).abs() < 0.06,
+                    "{color} saturation moved {saturation:.2} to {adjusted_saturation:.2}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn readable_colors_and_invalid_tags_are_handled() {
+        assert_eq!(author_color("#ffffff", DARK), Some(0xffffff));
+        assert_eq!(author_color("#ff0000", DARK), Some(0xff0000));
+        assert_eq!(author_color("#000000", LIGHT), Some(0x000000));
+
+        assert_eq!(author_color("not-a-color", DARK), None);
+        assert_eq!(author_color("#12345", DARK), None);
+        assert_eq!(author_color("", DARK), None);
     }
 }

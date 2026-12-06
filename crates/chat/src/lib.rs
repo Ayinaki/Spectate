@@ -1,27 +1,41 @@
-//! Read-only Twitch chat, IRC parsing, and 7TV emote resolution.
+//! Read-only Twitch chat, IRC parsing, and 7TV, FFZ, and BTTV emote resolution.
 
+mod bttv;
 mod client;
 mod compose;
 mod emotes;
+mod ffz;
 mod highlight;
 mod irc;
 mod limit;
 mod replay;
 mod seven_tv;
+mod seven_tv_events;
 
 pub const USER_AGENT: &str = concat!("Spectate/", env!("CARGO_PKG_VERSION"));
 
+/// BTTV channel and global emote sets. The app merges these with the 7TV
+/// and FFZ sets into one channel set and one global set, preferring 7TV,
+/// then BTTV, then FFZ on a name collision.
+pub use bttv::Bttv;
 pub use client::{ChatConnection, ChatCredentials, ChatEvent};
 pub use compose::Composer;
-pub use emotes::{Emote, EmoteSet, Fragment, resolve};
+pub use emotes::{Emote, EmoteSet, Fragment, emotes_only, resolve};
+/// FFZ channel and global emote sets. The app merges these with the 7TV
+/// and BTTV sets into one channel set and one global set, preferring 7TV,
+/// then BTTV, then FFZ on a name collision.
+pub use ffz::Ffz;
 pub use highlight::LocalHighlight;
-pub use irc::{Author, Badge, ChatMessage, NativeEmote, ParsedLine, parse_line};
+pub use irc::{
+    Author, Badge, ChatMessage, NativeEmote, ParsedLine, RoomModes, RoomStateUpdate, parse_line,
+};
 pub use limit::SendBudget;
 pub use replay::{ChatReplay, ReplayMessage, ReplayPage, next_page_offset, probe_page_offset};
 pub use seven_tv::{
-    EmoteLookup, MAX_DOWNLOAD_BYTES, SevenTv, download, download_limited, parse_emote_owner,
-    parse_global, parse_set, parse_user_response,
+    ChannelSet, EmoteLookup, MAX_DOWNLOAD_BYTES, SevenTv, download, download_limited,
+    parse_emote_owner, parse_global, parse_set, parse_user_response,
 };
+pub use seven_tv_events::SevenTvEvents;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

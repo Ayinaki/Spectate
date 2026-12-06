@@ -12,7 +12,7 @@ use url::Url;
 
 use crate::Error;
 use crate::master::rewrite_master;
-use crate::splice::{Append, ByteRange, Source, Splicer};
+use crate::splice::{Append, ByteRange, Source, Splicer, WindowInfo, clamp_window};
 use crate::upstream::{CleanSession, Upstream};
 
 /// The DVR window the proxy keeps. Twitch's own media playlist is a rolling
@@ -99,6 +99,10 @@ pub struct ProxyStatus {
     pub break_ms: Option<u64>,
     /// Segments in the synthetic playlist.
     pub segments: usize,
+    /// The playlist's sequence range and total duration. The playlist carries
+    /// no program date time, so `seconds` is the window length, not a playback
+    /// position.
+    pub window: WindowInfo,
     /// Set when the proxy gave up; the app falls back to the direct stream.
     pub fatal: Option<String>,
 }
@@ -245,7 +249,7 @@ impl Proxy {
         let addr = listener.local_addr().map_err(Error::Bind)?;
         let url = Url::parse(&format!("http://{addr}{base}/master.m3u8"))?;
 
-        let window = config.window;
+        let window = clamp_window(config.window);
         let shared = Arc::new(Shared {
             token,
             index: config.index,
@@ -547,6 +551,7 @@ fn media(shared: &Shared) -> Response {
     }
     let segments = inner.splicer.len();
     inner.status.segments = segments;
+    inner.status.window = inner.splicer.window_info();
 
     Response::playlist(rendered.body)
 }
@@ -902,6 +907,7 @@ fn append(shared: &Shared, source: Source, playlist: &MediaPlaylist) -> Append {
 
         let outcome = inner.splicer.append(source, playlist);
         inner.status.segments = inner.splicer.len();
+        inner.status.window = inner.splicer.window_info();
         if outcome.spliced {
             inner.status.spliced += 1;
         }

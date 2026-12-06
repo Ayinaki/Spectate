@@ -6,17 +6,17 @@ use rand::Rng;
 use url::Url;
 
 use crate::{
-    AccessToken, CLIENT_ID, ChannelProfile, Credentials, DEVICE_URL, DeviceCode, DevicePoll,
-    DeviceToken, Error, FollowedChannel, GQL_URL, HELIX_URL, MasterPlaylist, MediaPlaylist,
-    MutedSegment, OAUTH_TOKEN_URL, PlaybackToken, PlayerType, Storyboard, StreamMetadata,
-    TokenInfo, TokenValidation, USER_AGENT, User, VALIDATE_URL, Variant, Vod, device_request,
-    device_token_request, merge_followed, metadata_request, normalize_channel, parse_device_code,
-    parse_device_poll, parse_device_token, parse_followed, parse_master, parse_media,
-    parse_metadata, parse_profile, parse_seek_previews, parse_storyboard_info, parse_streams,
-    parse_token_response, parse_token_value, parse_users, parse_validation, parse_vod_muted,
-    parse_vod_token_response, parse_vods, pick_matching_variant, pick_variant, profile_request,
-    refresh_request, storyboard_request, token_request, usher_url, vod_muted_request,
-    vod_token_request, vod_usher_url, vods_request,
+    AccessToken, CLIENT_ID, ChannelHit, ChannelProfile, Credentials, DEVICE_URL, DeviceCode,
+    DevicePoll, DeviceToken, Error, FollowedChannel, GQL_URL, HELIX_URL, MasterPlaylist,
+    MediaPlaylist, MutedSegment, OAUTH_TOKEN_URL, PlaybackToken, PlayerType, Storyboard,
+    StreamMetadata, TokenInfo, TokenValidation, USER_AGENT, User, VALIDATE_URL, Variant, Vod,
+    device_request, device_token_request, merge_followed, metadata_request, normalize_channel,
+    parse_device_code, parse_device_poll, parse_device_token, parse_followed, parse_master,
+    parse_media, parse_metadata, parse_profile, parse_search, parse_seek_previews,
+    parse_storyboard_info, parse_streams, parse_token_response, parse_token_value, parse_users,
+    parse_validation, parse_vod_muted, parse_vod_token_response, parse_vods, pick_matching_variant,
+    pick_variant, profile_request, refresh_request, search_request, storyboard_request,
+    token_request, usher_url, vod_muted_request, vod_token_request, vod_usher_url, vods_request,
 };
 
 #[derive(Debug, Clone)]
@@ -116,6 +116,16 @@ impl Client {
         let text = self.post_text(GQL_URL, &body)?;
 
         parse_metadata(&text, &channel)
+    }
+
+    /// Anonymous channel search through the web client. Returns live and
+    /// offline channels in Twitch's order, at most ten. A failure leaves the
+    /// channel field usable; nothing depends on it.
+    pub fn search_channels(&self, query: &str, limit: usize) -> Result<Vec<ChannelHit>, Error> {
+        let body = search_request(query)?;
+        let text = self.post_text(GQL_URL, &body)?;
+
+        parse_search(&text, limit)
     }
 
     /// Check a viewer token with Twitch. The response carries the client id

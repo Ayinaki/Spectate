@@ -94,8 +94,8 @@ impl Check {
     }
 
     fn wait(&mut self, app: &mut SpectateApp) -> Result<(), String> {
-        if !hls_proxy_enabled() {
-            return Err("SPECTATE_HLS_PROXY=1 is not set".to_string());
+        if !hls_proxy_enabled(&app.settings) {
+            return Err("the local HLS proxy is not enabled for this launch".to_string());
         }
         if self.since.elapsed() >= START_TIMEOUT {
             return Err("playback never started through the proxy".to_string());
@@ -204,6 +204,7 @@ impl Check {
         if let Some(session) = app.session.as_mut() {
             session.selected = original;
             session.normal_url = normal_url;
+            session.clean_backup = false;
         }
         app.persist_settings("quality");
         app.stop_playback(cx);

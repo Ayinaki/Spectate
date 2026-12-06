@@ -40,7 +40,7 @@ impl SevenTv {
         self
     }
 
-    pub fn channel_set(&self, channel_id: &str) -> Result<EmoteSet, Error> {
+    pub fn channel_set(&self, channel_id: &str) -> Result<ChannelSet, Error> {
         if channel_id.is_empty() || !channel_id.chars().all(|ch| ch.is_ascii_digit()) {
             return Err(Error::InvalidChannel);
         }
@@ -48,12 +48,28 @@ impl SevenTv {
         let text = self.get_text(&format!("{API_BASE}/users/twitch/{channel_id}"))?;
         let lookup = parse_user_response(&text)?;
         if let Some(set) = lookup.set {
-            return Ok(set);
+            return Ok(ChannelSet {
+                id: lookup.set_id,
+                set,
+            });
         }
 
         let Some(set_id) = lookup.set_id else {
             return Err(Error::MissingEmoteSet);
         };
+        let set = self.emote_set(&set_id)?;
+        Ok(ChannelSet {
+            id: Some(set_id),
+            set,
+        })
+    }
+
+    /// Fetch one emote set by id. The split user response uses it, and the
+    /// live watcher refetches through it after a change.
+    pub fn emote_set(&self, set_id: &str) -> Result<EmoteSet, Error> {
+        if !valid_set_id(set_id) {
+            return Err(Error::Twitch("invalid emote set id".to_string()));
+        }
         let text = self.get_text(&format!("{API_BASE}/emote-sets/{set_id}"))?;
         parse_set(&text)
     }
@@ -161,6 +177,13 @@ impl SevenTv {
     }
 }
 
+/// A channel's resolved emote set. The id is the key the EventAPI subscribes
+/// to, and it is `None` only when 7TV returned neither an inline set nor one.
+pub struct ChannelSet {
+    pub id: Option<String>,
+    pub set: EmoteSet,
+}
+
 impl Default for SevenTv {
     fn default() -> Self {
         Self::new()
@@ -200,10 +223,23 @@ pub struct EmoteLookup {
 
 pub fn parse_user_response(text: &str) -> Result<EmoteLookup, Error> {
     let response: UserResponse = serde_json::from_str(text)?;
+    let inline_id = response
+        .emote_set
+        .as_ref()
+        .map(|set| set.id.clone())
+        .filter(|id| !id.is_empty());
     Ok(EmoteLookup {
         set: response.emote_set.map(|set| to_set(set, false)),
-        set_id: response.emote_set_id,
+        set_id: response.emote_set_id.or(inline_id),
     })
+}
+
+/// 7TV object ids are ULIDs. The check also keeps an id safe to paste into a
+/// subscribe frame's JSON.
+pub(crate) fn valid_set_id(set_id: &str) -> bool {
+    !set_id.is_empty()
+        && set_id.len() <= 40
+        && set_id.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
 pub fn parse_set(text: &str) -> Result<EmoteSet, Error> {
@@ -220,6 +256,7 @@ pub fn parse_global(text: &str) -> Result<EmoteSet, Error> {
     let response: GlobalResponse = serde_json::from_str(text)?;
     Ok(to_set(
         SetResponse {
+            id: String::new(),
             emotes: response.emotes,
         },
         true,
@@ -432,6 +469,8 @@ struct EmoteResponse {
 
 #[derive(Deserialize)]
 struct SetResponse {
+    #[serde(default)]
+    id: String,
     #[serde(default)]
     emotes: Vec<RawEmote>,
 }
@@ -730,6 +769,13 @@ mod tests {
                 .unwrap();
         assert!(lookup.set.is_none());
         assert_eq!(lookup.set_id.as_deref(), Some("01SET"));
+    }
+
+    #[test]
+    fn an_inline_set_carries_its_id_for_the_live_watcher() {
+        let lookup = parse_user_response(r#"{"emote_set":{"id":"01INLINE","emotes":[]}}"#).unwrap();
+        assert!(lookup.set.is_some());
+        assert_eq!(lookup.set_id.as_deref(), Some("01INLINE"));
     }
 
     #[test]

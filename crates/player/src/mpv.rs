@@ -308,8 +308,17 @@ impl VideoBackend for Mpv {
         self.send(&Command::SetHardwareDecode(enabled))
     }
 
+    fn set_audio_only(&mut self, audio_only: bool) -> Result<()> {
+        self.send(&Command::SetAudioOnly(audio_only))
+    }
+
     fn seek(&mut self, seconds: f64) -> Result<()> {
         self.send(&Command::Seek(seconds))
+    }
+
+    /// Step back inside the loaded playlist, used by the live proxy window.
+    fn seek_relative(&mut self, seconds: f64) -> Result<()> {
+        self.send(&Command::SeekRelative(seconds))
     }
 
     fn stop(&mut self) -> Result<()> {

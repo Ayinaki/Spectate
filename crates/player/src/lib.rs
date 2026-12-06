@@ -34,7 +34,18 @@ pub trait VideoBackend {
     fn set_volume(&mut self, volume: f32) -> Result<()>;
     fn set_speed(&mut self, speed: f64) -> Result<()>;
     fn set_hardware_decode(&mut self, enabled: bool) -> Result<()>;
+    /// Drop video decoding without disturbing audio or the playback session.
+    /// The default keeps a backend that has no video track compiling; the app
+    /// still hides the video window itself.
+    fn set_audio_only(&mut self, _audio_only: bool) -> Result<()> {
+        Ok(())
+    }
     fn seek(&mut self, seconds: f64) -> Result<()>;
+    /// Step by a relative offset inside the loaded playlist. The live proxy
+    /// window keeps recent segments; a backend without one can ignore it.
+    fn seek_relative(&mut self, _seconds: f64) -> Result<()> {
+        Ok(())
+    }
     fn stop(&mut self) -> Result<()>;
     fn stats(&self) -> BackendStats;
 }

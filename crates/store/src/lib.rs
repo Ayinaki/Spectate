@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const APP_DIR: &str = "Spectate";
+/// A file in the executable's folder that makes the build portable.
+const PORTABLE_MARKER: &str = "portable.txt";
+/// The folder a portable build keeps its config, log, and history in.
+const PORTABLE_DIR: &str = "config";
 const MIN_WINDOW_WIDTH: f32 = 640.0;
 const MIN_WINDOW_HEIGHT: f32 = 480.0;
 const MAX_WINDOW_SIZE: f32 = 16_384.0;
@@ -19,6 +23,11 @@ pub const MAX_VOLUME: f32 = 100.0;
 pub const MIN_CHAT_SCALE: f32 = 10.0;
 pub const MAX_CHAT_SCALE: f32 = 16.0;
 pub const DEFAULT_CHAT_SCALE: f32 = 12.0;
+/// The chat column's width in logical pixels. The layout's own breakpoint
+/// falls back to the default when a window is too narrow to show chat.
+pub const MIN_CHAT_WIDTH: f32 = 240.0;
+pub const MAX_CHAT_WIDTH: f32 = 420.0;
+pub const DEFAULT_CHAT_WIDTH: f32 = 300.0;
 
 fn default_volume() -> f32 {
     100.0
@@ -36,6 +45,18 @@ fn sane_chat_density(scale: f32) -> f32 {
     }
 }
 
+fn default_chat_width() -> f32 {
+    DEFAULT_CHAT_WIDTH
+}
+
+fn sane_chat_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.clamp(MIN_CHAT_WIDTH, MAX_CHAT_WIDTH)
+    } else {
+        DEFAULT_CHAT_WIDTH
+    }
+}
+
 /// Older settings kept 0, 1, or 2 for compact, cozy, or comfortable text.
 fn deserialize_chat_density<'de, D>(deserializer: D) -> Result<f32, D::Error>
 where
@@ -50,6 +71,19 @@ where
     })
 }
 
+/// The last account that logged in. Kept after logout so the signed-out
+/// Account row can offer it by name and avatar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LastIdentity {
+    pub login: String,
+    pub display_name: String,
+    pub avatar_url: String,
+    /// The ISO 8601 creation timestamp from the Twitch profile, empty when the
+    /// profile did not carry one.
+    #[serde(default)]
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -62,9 +96,18 @@ pub struct Settings {
     pub muted: bool,
     /// Ask mpv for hardware decoding. Off selects software decode.
     pub hardware_decode: bool,
+    /// Run live playback through the local HLS proxy. Release builds
+    /// default to on; a debug build can still opt in with the env var.
+    pub hls_proxy: bool,
+    /// Hide the video window and decode audio only, keeping chat visible.
+    pub audio_only: bool,
     /// The public client id of the viewer's Twitch app. Not a secret.
     #[serde(default)]
     pub twitch_client_id: String,
+    /// The last account that logged in, kept after sign-out so the Account row
+    /// can offer it by name.
+    #[serde(default)]
+    pub last_identity: Option<LastIdentity>,
     pub sidebar_collapsed: bool,
     /// Saved playback positions for VODs, keyed by video id.
     #[serde(default)]
@@ -84,6 +127,12 @@ pub struct Settings {
         deserialize_with = "deserialize_chat_density"
     )]
     pub chat_density: f32,
+    /// The chat column's width in logical pixels while the window is wide
+    /// enough to show chat.
+    #[serde(default = "default_chat_width")]
+    pub chat_width: f32,
+    /// Show the send time in front of each live chat message.
+    pub chat_timestamps: bool,
     /// Show the VOD time as time remaining instead of elapsed.
     pub time_remaining: bool,
     /// Per-channel choices, keyed by the normalized channel login.
@@ -131,13 +180,18 @@ impl Default for Settings {
             volume: default_volume(),
             muted: false,
             hardware_decode: true,
+            hls_proxy: !cfg!(debug_assertions),
+            audio_only: false,
             twitch_client_id: String::new(),
+            last_identity: None,
             sidebar_collapsed: false,
             vod_positions: HashMap::new(),
             vod_history: Vec::new(),
             vod_skip_muted: false,
             vod_chat: false,
             chat_density: DEFAULT_CHAT_SCALE,
+            chat_width: DEFAULT_CHAT_WIDTH,
+            chat_timestamps: false,
             time_remaining: false,
             channel_prefs: HashMap::new(),
             favorite_channels: BTreeSet::new(),
@@ -162,6 +216,7 @@ impl Settings {
             self.volume = default_volume();
         }
         self.chat_density = sane_chat_density(self.chat_density);
+        self.chat_width = sane_chat_width(self.chat_width);
 
         for prefs in self.channel_prefs.values_mut() {
             if prefs
@@ -190,12 +245,23 @@ impl WindowSize {
     }
 }
 
-/// `%APPDATA%\Spectate`, or the current directory when APPDATA is unset.
+/// `%APPDATA%\Spectate`, or `config` beside the executable when a
+/// `portable.txt` marker sits there, or the current directory when APPDATA is
+/// unset.
 pub fn config_dir() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(APP_DIR)
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    resolve_config_dir(exe_dir, std::env::var_os("APPDATA").map(PathBuf::from))
+}
+
+/// The portable choice depends only on the executable's folder and APPDATA, so
+/// it can be tested without touching either.
+fn resolve_config_dir(exe_dir: Option<PathBuf>, appdata: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = exe_dir.filter(|dir| dir.join(PORTABLE_MARKER).is_file()) {
+        return dir.join(PORTABLE_DIR);
+    }
+    appdata.unwrap_or_else(|| PathBuf::from(".")).join(APP_DIR)
 }
 
 pub fn settings_path() -> PathBuf {
@@ -238,6 +304,19 @@ pub fn load(path: &Path) -> Result<Settings, LoadError> {
     let mut settings: Settings = serde_json::from_str(&text).map_err(LoadError::Parse)?;
     settings.sanitize();
     Ok(settings)
+}
+
+/// Copies the settings at `path` to `settings.json.bak` beside it, before a
+/// replacement writes over the only copy. Returns the copy's path, or None
+/// when there was nothing to copy. A failed copy is an error, so the caller
+/// keeps the current file instead of overwriting it.
+pub fn backup(path: &Path) -> io::Result<Option<PathBuf>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let copy = path.with_extension("json.bak");
+    fs::copy(path, &copy)?;
+    Ok(Some(copy))
 }
 
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
@@ -285,7 +364,15 @@ mod tests {
             volume: 35.0,
             muted: true,
             hardware_decode: false,
+            hls_proxy: false,
+            audio_only: true,
             twitch_client_id: "abc123".to_string(),
+            last_identity: Some(LastIdentity {
+                login: "viewer".to_string(),
+                display_name: "Viewer".to_string(),
+                avatar_url: "https://example.test/avatar.png".to_string(),
+                created_at: "2014-09-12T01:23:45Z".to_string(),
+            }),
             sidebar_collapsed: true,
             vod_positions: HashMap::from([("2943617316".to_string(), 1800.0)]),
             vod_history: vec![VodHistoryEntry {
@@ -300,6 +387,8 @@ mod tests {
             vod_skip_muted: true,
             vod_chat: true,
             chat_density: 13.5,
+            chat_width: 360.0,
+            chat_timestamps: true,
             time_remaining: true,
             channel_prefs: HashMap::from([(
                 "tarik".to_string(),
@@ -314,6 +403,22 @@ mod tests {
 
         save(&path, &settings).unwrap();
         assert_eq!(load(&path).unwrap(), settings);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A settings file written before the remembered account existed loads with
+    /// no identity instead of failing the parse.
+    #[test]
+    fn old_settings_files_without_an_identity_still_load() {
+        let dir = temp_dir("no-identity");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"channel":"tarik","volume":40.0}"#).unwrap();
+
+        let settings = load(&path).unwrap();
+        assert_eq!(settings.last_identity, None);
+        assert_eq!(settings.channel, "tarik");
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -360,6 +465,8 @@ mod tests {
         assert!(!settings.vod_skip_muted);
         assert!(!settings.vod_chat);
         assert_eq!(settings.chat_density, 12.0);
+        assert_eq!(settings.chat_width, 300.0);
+        assert!(!settings.chat_timestamps);
         assert!(!settings.time_remaining);
         assert!(settings.channel_prefs.is_empty());
         assert!(settings.favorite_channels.is_empty());
@@ -399,6 +506,20 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_chat_width_is_sanitized_on_load() {
+        let dir = temp_dir("chat-width");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+
+        for (written, expected) in [("900", MAX_CHAT_WIDTH), ("10", MIN_CHAT_WIDTH)] {
+            fs::write(&path, format!(r#"{{"chat_width": {written}}}"#)).unwrap();
+            assert_eq!(load(&path).unwrap().chat_width, expected);
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn old_moment_settings_still_load_and_rewrite_without_moments() {
         let dir = temp_dir("old-moments");
         let path = dir.join("settings.json");
@@ -431,6 +552,118 @@ mod tests {
             fs::write(&path, format!(r#"{{"chat_density": {tier}}}"#)).unwrap();
             assert_eq!(load(&path).unwrap().chat_density, scale);
         }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn portable_marker_beside_the_executable_keeps_config_there() {
+        let portable = temp_dir("portable");
+        let appdata = temp_dir("portable-appdata");
+        fs::create_dir_all(&portable).unwrap();
+        fs::write(portable.join(PORTABLE_MARKER), "").unwrap();
+
+        assert_eq!(
+            resolve_config_dir(Some(portable.clone()), Some(appdata.clone())),
+            portable.join(PORTABLE_DIR)
+        );
+
+        fs::remove_dir_all(&portable).unwrap();
+    }
+
+    #[test]
+    fn without_the_marker_config_lives_under_appdata() {
+        let exe = temp_dir("installed");
+        let appdata = temp_dir("installed-appdata");
+        fs::create_dir_all(&exe).unwrap();
+
+        assert_eq!(
+            resolve_config_dir(Some(exe.clone()), Some(appdata.clone())),
+            appdata.join(APP_DIR)
+        );
+        assert_eq!(
+            resolve_config_dir(None, None),
+            PathBuf::from(".").join(APP_DIR)
+        );
+
+        fs::remove_dir_all(&exe).unwrap();
+    }
+
+    #[test]
+    fn exported_settings_import_back_whole() {
+        let dir = temp_dir("export-import");
+        let exported = dir.join("spectate-settings.json");
+        let mut original = Settings {
+            channel: "tarik".to_string(),
+            quality: Some("720p60".to_string()),
+            volume: 40.0,
+            ..Settings::default()
+        };
+        original.channel_prefs.insert(
+            "shroud".to_string(),
+            ChannelPrefs {
+                quality: Some("1080p60".to_string()),
+                volume: Some(70.0),
+                muted: Some(true),
+            },
+        );
+        original.favorite_channels.insert("tarik".to_string());
+
+        save(&exported, &original).unwrap();
+        let imported = load(&exported).unwrap();
+        assert_eq!(imported, original);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn importing_a_corrupt_file_is_rejected() {
+        let dir = temp_dir("import-corrupt");
+        let path = dir.join("hand-edited.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"volume": 40, "channel": "tarik""#).unwrap();
+
+        assert!(matches!(load(&path), Err(LoadError::Parse(_))));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn importing_ignores_unknown_fields_and_sanitizes_values() {
+        let dir = temp_dir("import-unknown");
+        let path = dir.join("newer.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &path,
+            r#"{
+                "channel": "tarik",
+                "volume": 130,
+                "chat_density": 99,
+                "channel_prefs": {"shroud": {"volume": 900.0}},
+                "future_setting": true
+            }"#,
+        )
+        .unwrap();
+
+        let settings = load(&path).unwrap();
+        assert_eq!(settings.channel, "tarik");
+        assert_eq!(settings.volume, MAX_VOLUME);
+        assert_eq!(settings.chat_density, MAX_CHAT_SCALE);
+        assert_eq!(settings.channel_prefs["shroud"].volume, None);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn backup_copies_the_old_settings_beside_them() {
+        let dir = temp_dir("backup");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, "old").unwrap();
+
+        let copy = backup(&path).unwrap().unwrap();
+        assert_eq!(copy, dir.join("settings.json.bak"));
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "old");
 
         fs::remove_dir_all(&dir).unwrap();
     }

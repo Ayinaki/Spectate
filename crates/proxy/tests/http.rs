@@ -332,6 +332,14 @@ fn the_media_playlist_drops_ads_and_proxies_segments() {
     assert!(status.in_break);
     assert!(status.break_ms.is_some(), "the splice time is recorded");
     assert!(status.spliced >= 1);
+
+    // The status describes the window by media sequence and total duration,
+    // because the synthetic playlist carries no program date time.
+    assert!(status.segments > 0);
+    assert_eq!(status.window.start_sequence, Some(0));
+    assert_eq!(status.window.end_sequence, Some(status.segments as u64 - 1));
+    assert!(status.window.seconds > 0.0);
+    assert!(status.window.seekable);
 }
 
 #[test]
@@ -523,4 +531,43 @@ fn dropping_the_proxy_closes_the_socket() {
     }
 
     panic!("the proxy socket stayed open after it was dropped");
+}
+
+/// A moving upstream window, the shape Twitch serves: `count` two second
+/// segments starting at `media_sequence`.
+fn rolling(media_sequence: u64, count: u64) -> String {
+    let mut text =
+        format!("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{media_sequence}\n");
+    for sequence in media_sequence..media_sequence + count {
+        text.push_str(&format!(
+            "#EXTINF:2.000,live\nhttps://video-edge.test/roll/{sequence}.ts\n"
+        ));
+    }
+
+    text
+}
+
+#[test]
+fn a_segment_behind_the_live_edge_is_still_served() {
+    let fake = Arc::new(Fake::new());
+    fake.set_body("/roll/10.ts", b"ten".to_vec());
+    fake.set_normal(&rolling(0, 40));
+    let proxy = Proxy::start(config(fake.clone())).unwrap();
+    let (_, media) = paths(&proxy);
+
+    // Eighty seconds offered, and the sixty second window keeps the newest
+    // thirty segments.
+    let body = wait_until(&media, |body| {
+        body.contains("#EXT-X-MEDIA-SEQUENCE:10\n") && body.matches("#EXTINF").count() == 30
+    });
+    let oldest = segment_uris(&body)[0].to_string();
+
+    // The window slides on. A viewer rewinds, and mpv asks for a segment that
+    // has already left the playlist.
+    fake.set_normal(&rolling(40, 40));
+    wait_until(&media, |body| body.contains("#EXT-X-MEDIA-SEQUENCE:50\n"));
+
+    let (status, bytes) = http_get(&media.join(&oldest).unwrap());
+    assert_eq!(status, 200, "the rewind target stopped being served");
+    assert_eq!(bytes, b"ten");
 }

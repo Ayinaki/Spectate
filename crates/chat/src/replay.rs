@@ -245,6 +245,7 @@ fn to_replay(node: RawComment) -> Option<ReplayMessage> {
             },
             text,
             emotes,
+            sent_at: None,
         },
     })
 }

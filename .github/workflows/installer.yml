@@ -32,3 +32,87 @@ jobs:
             dist/Spectate-Setup-*.exe
             dist/Spectate-Setup-*.exe.sha256
           if-no-files-found: error
+
+  # No GPU on a runner, so playback here would only prove software decode.
+  # The install-over-previous pass and the version read are what this checks.
+  smoke:
+    needs: windows-x86_64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: spectate-installer-${{ inputs.version }}
+          path: dist/new
+
+      - name: Install the previous release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          $pages = gh api "repos/${{ github.repository }}/releases?per_page=100" --paginate --slurp |
+            ConvertFrom-Json
+          $releases = $pages | ForEach-Object { $_ }
+          $previous = $releases |
+            Where-Object {
+              -not $_.draft -and
+              $_.tag_name -match '^v?\d+\.\d+\.\d+$' -and
+              $_.tag_name.TrimStart('v') -ne $env:VERSION.TrimStart('v')
+            } |
+            Sort-Object { [version]$_.tag_name.TrimStart('v') } -Descending |
+            Select-Object -First 1
+          if (-not $previous) {
+            throw "no release older than $($env:VERSION) to install over"
+          }
+          $asset = $previous.assets |
+            Where-Object { $_.name -like 'Spectate-Setup-*.exe' } |
+            Select-Object -First 1
+          if (-not $asset) { throw "$($previous.tag_name) has no installer" }
+
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "dist/previous-setup.exe"
+          Unblock-File "dist/previous-setup.exe"
+          $setup = Start-Process -FilePath "dist/previous-setup.exe" `
+            -ArgumentList '/SILENT', '/CLOSEAPPLICATIONS', '/NORESTART' -Wait -PassThru
+          if ($setup.ExitCode -ne 0) {
+            throw "previous installer exited $($setup.ExitCode)"
+          }
+          Write-Host "installed $($previous.tag_name)"
+
+      - name: Install the new build over it
+        shell: pwsh
+        run: |
+          # The silent installer launches the app afterwards; stop it so the
+          # next install replaces the executable.
+          Get-Process spectate -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep -Milliseconds 500
+
+          $setup = Get-ChildItem dist/new/Spectate-Setup-*.exe | Select-Object -First 1
+          if (-not $setup) { throw "the packaged installer artifact is missing" }
+          Unblock-File $setup.FullName
+          $process = Start-Process -FilePath $setup.FullName `
+            -ArgumentList '/SILENT', '/CLOSEAPPLICATIONS', '/NORESTART' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "installer exited $($process.ExitCode)" }
+
+      - name: Read the version back
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          Get-Process spectate -ErrorAction SilentlyContinue | Stop-Process -Force
+
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\Spectate\spectate.exe'
+          if (-not (Test-Path $exe)) { throw "the installer did not place $exe" }
+
+          $stdout = Join-Path $env:RUNNER_TEMP 'version.txt'
+          $stderr = Join-Path $env:RUNNER_TEMP 'version.err.txt'
+          $run = Start-Process -FilePath $exe -ArgumentList '--version' `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr `
+            -NoNewWindow -Wait -PassThru
+          $version = (Get-Content $stdout -Raw).Trim()
+          Write-Host $version
+          if ($run.ExitCode -ne 0) {
+            throw "spectate --version exited $($run.ExitCode): $(Get-Content $stderr -Raw)"
+          }
+          if (-not $version.StartsWith("spectate $($env:VERSION.TrimStart('v'))")) {
+            throw "expected spectate $($env:VERSION), got: $version"
+          }
