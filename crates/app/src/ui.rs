@@ -703,6 +703,23 @@ fn settings_control_slots(section: SettingsSection, settings: &Settings) -> Vec<
     }
 }
 
+/// The tab stops the sheet puts before a section's body controls: the four
+/// section entries, then the close button. `SpectateApp::settings_focus`
+/// counts them first, so this is the offset from a body position to its focus
+/// index. `the_keyboard_cursor_is_the_only_thing_that_rings_a_row_control`
+/// keeps it equal to the list it describes.
+const SETTINGS_LEADING_TARGETS: usize = 5;
+
+/// Whether the sheet's keyboard cursor is on the body control in `slot`. Only
+/// Tab, Shift+Tab, opening the sheet, and picking a section move the cursor, so
+/// a ring drawn from this can never come from a mouse press.
+fn settings_slot_keyboard_focus(focus: usize, slots: &[usize], slot: usize) -> bool {
+    slots
+        .iter()
+        .position(|entry| *entry == slot)
+        .is_some_and(|position| focus == SETTINGS_LEADING_TARGETS + position)
+}
+
 struct SpectateApp {
     settings: Settings,
     settings_path: PathBuf,
@@ -788,6 +805,9 @@ struct SpectateApp {
     /// The settings slider whose track took the press that is still held. A
     /// pointer move only moves that slider, never one the press passed over.
     settings_slider_drag: Option<SettingsSlider>,
+    /// The reset button the held press landed on, if any. It only colours that
+    /// control: a press that ends anywhere writes nothing.
+    settings_reset_press: ResetPress,
     fullscreen: bool,
     /// Show the chat column in fullscreen, toggled from the player bar.
     fullscreen_chat: bool,
@@ -1702,6 +1722,7 @@ impl SpectateApp {
             time_display,
             chat_density,
             settings_slider_drag: None,
+            settings_reset_press: ResetPress::default(),
             fullscreen: false,
             fullscreen_chat: false,
             fill_window: false,
@@ -3156,6 +3177,7 @@ impl SpectateApp {
         self.settings_section = section;
         self.settings_open = true;
         self.settings_slider_drag = None;
+        self.settings_reset_press = ResetPress::default();
         // Reopening during the close animation carries on from where the card
         // is instead of snapping back to the start.
         self.settings_anim = Some((Instant::now(), self.settings_amount));
@@ -3176,6 +3198,7 @@ impl SpectateApp {
         self.settings_open = false;
         self.settings_anim = Some((Instant::now(), self.settings_amount));
         self.settings_slider_drag = None;
+        self.settings_reset_press = ResetPress::default();
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -9804,6 +9827,26 @@ impl SpectateApp {
         }
     }
 
+    /// Reconcile a held reset press with the pointer, so it can never outlive
+    /// the button: a release on the control, a release anywhere else, and a
+    /// release outside the window all arrive here as `held == false`.
+    fn track_settings_reset_press(&mut self, held: bool, cx: &mut Context<Self>) {
+        let press = self.settings_reset_press.after_pointer(held);
+        if press != self.settings_reset_press {
+            self.settings_reset_press = press;
+            cx.notify();
+        }
+    }
+
+    /// End any held slider drag. The press's own slider, a release anywhere in
+    /// the window, and a pointer move with the button up all end here, so a
+    /// drag cannot outlive its button.
+    fn end_settings_slider_drag(&mut self, cx: &mut Context<Self>) {
+        if self.settings_slider_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
     fn cycle_vod_speed(&mut self, cx: &mut Context<Self>) {
         if self.current_vod.is_none() {
             return;
@@ -10767,12 +10810,16 @@ impl SpectateApp {
         let hardware_reset_focus = self.settings_body_focus[2].clone();
 
         let hardware_reset = settings_reset(
-            "settings-reset-hardware",
-            SettingReset::HardwareDecode.changes(&self.settings),
+            SettingReset::HardwareDecode,
+            &self.settings,
+            self.settings_reset_press,
+            settings_slot_keyboard_focus(
+                self.settings_focus,
+                &settings_control_slots(SettingsSection::Playback, &self.settings),
+                2,
+            ),
             &hardware_reset_focus,
-            cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.reset_setting(SettingReset::HardwareDecode, cx);
-            }),
+            cx,
         );
 
         let quality: AnyElement = if self.session.is_some() {
@@ -10864,29 +10911,30 @@ impl SpectateApp {
         let width_reset_focus = self.settings_body_focus[4].clone();
         let timestamps_reset_focus = self.settings_body_focus[5].clone();
 
+        let slots = settings_control_slots(SettingsSection::Chat, &self.settings);
         let text_reset = settings_reset(
-            "settings-reset-chat-text",
-            SettingReset::ChatText.changes(&self.settings),
+            SettingReset::ChatText,
+            &self.settings,
+            self.settings_reset_press,
+            settings_slot_keyboard_focus(self.settings_focus, &slots, 3),
             &text_reset_focus,
-            cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.reset_setting(SettingReset::ChatText, cx);
-            }),
+            cx,
         );
         let width_reset = settings_reset(
-            "settings-reset-chat-width",
-            SettingReset::ChatWidth.changes(&self.settings),
+            SettingReset::ChatWidth,
+            &self.settings,
+            self.settings_reset_press,
+            settings_slot_keyboard_focus(self.settings_focus, &slots, 4),
             &width_reset_focus,
-            cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.reset_setting(SettingReset::ChatWidth, cx);
-            }),
+            cx,
         );
         let timestamps_reset = settings_reset(
-            "settings-reset-chat-timestamps",
-            SettingReset::ChatTimestamps.changes(&self.settings),
+            SettingReset::ChatTimestamps,
+            &self.settings,
+            self.settings_reset_press,
+            settings_slot_keyboard_focus(self.settings_focus, &slots, 5),
             &timestamps_reset_focus,
-            cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.reset_setting(SettingReset::ChatTimestamps, cx);
-            }),
+            cx,
         );
 
         div()
@@ -14310,56 +14358,109 @@ fn settings_slider_frame(
     )
 }
 
+/// The reset's box, the same in every state and under the pointer. A press may
+/// change its colours and nothing else, so the row cannot move under the hand.
+const SETTINGS_RESET_WIDTH: f32 = 42.0;
+const SETTINGS_RESET_HEIGHT: f32 = 20.0;
+
 /// The way back to a setting's default, at the end of the row's control
-/// column. It keeps the same box in both states and only dims when the value
-/// already is the default, so it never competes with the title, never moves
-/// the row, and says by itself whether pressing it would change anything.
+/// column. The box is one fixed size in every state; the press is tracked here
+/// rather than through gpui's active style, which a release beside the control
+/// leaves behind; and the ring belongs to the keyboard cursor alone, so nothing
+/// a mouse press does can outlive the press itself.
 fn settings_reset(
-    id: &'static str,
-    enabled: bool,
+    reset: SettingReset,
+    settings: &Settings,
+    press: ResetPress,
+    keyboard_focus: bool,
     handle: &FocusHandle,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &mut Context<SpectateApp>,
 ) -> AnyElement {
+    let enabled = reset.changes(settings);
+    let pressed = enabled && press.is_on(reset);
     let mut button = div()
-        .id(id)
+        .id(reset.id())
         .flex_none()
-        .h(px(20.0))
-        .px(px(6.0))
+        .w(px(SETTINGS_RESET_WIDTH))
+        .h(px(SETTINGS_RESET_HEIGHT))
         .flex()
         .items_center()
         .justify_center()
         .rounded(px(4.0))
         .border_1()
-        .border_color(rgba(0x00000000))
+        // The ring's 1px is always laid out; only its colour changes, and only
+        // the keyboard cursor brings it in.
+        .border_color(if keyboard_focus {
+            rgb(ACCENT_RING)
+        } else {
+            rgba(0x00000000)
+        })
         .text_size(px(9.5))
-        .text_color(rgb(if enabled { MUTED } else { DIM }))
+        .text_color(rgb(if keyboard_focus {
+            ACCENT_ON_DARK
+        } else if enabled {
+            MUTED
+        } else {
+            DIM
+        }))
+        .opacity(if enabled { 1.0 } else { 0.4 })
         .child("Reset");
     if enabled {
-        button = button
-            .track_focus(handle)
-            .focus(|style| {
-                style
-                    .border_color(rgb(ACCENT_RING))
-                    .text_color(rgb(ACCENT_ON_DARK))
-            })
-            .cursor_pointer()
-            .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-            .active(|style| style.bg(rgb(HOVER)));
-    } else {
-        button = button.opacity(0.4);
+        button = button.track_focus(handle).cursor_pointer();
+        if !pressed {
+            button = button.hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)));
+        }
     }
-    // The press is claimed in both states: a dimmed reset sits in a row whose
-    // whole surface toggles, and falling through would flip the very setting
-    // it cannot restore.
+    if pressed {
+        button = button.bg(rgb(HOVER));
+    }
     button
-        .on_click(
-            move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
-                cx.stop_propagation();
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                 if enabled {
-                    on_click(event, window, cx);
+                    this.settings_reset_press = ResetPress::start(reset);
+                    cx.notify();
                 }
-            },
+            }),
         )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                this.track_settings_reset_press(false, cx);
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                this.track_settings_reset_press(false, cx);
+            }),
+        )
+        // A release outside the window is reported to no element, so a pointer
+        // move with the button up ends the press as well.
+        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+            this.track_settings_reset_press(event.dragging(), cx);
+        }))
+        // The value changes on a completed click on this control and nowhere
+        // else: gpui emits a mouse click only when the press and the release
+        // both landed on it, so a press, a drag, or a release beside it writes
+        // nothing. The press is claimed in both states too, because a dimmed
+        // reset sits in a row whose whole surface toggles, and falling through
+        // would flip the very setting it cannot restore.
+        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            this.track_settings_reset_press(false, cx);
+            if !enabled {
+                return;
+            }
+            // gpui also moves focus to whatever a press lands on, so an Enter
+            // afterwards would reach this button. A keyboard click only counts
+            // while the sheet's keyboard cursor is on this control.
+            if event.is_keyboard() && !keyboard_focus {
+                return;
+            }
+            this.reset_setting(reset, cx);
+        }))
         .into_any_element()
 }
 
@@ -14966,6 +15067,41 @@ impl SettingReset {
             SettingReset::HardwareDecode => settings.hardware_decode = DEFAULT_HARDWARE_DECODE,
         }
     }
+
+    /// The id the control carries in the element tree, so the press state and
+    /// the keyboard ring always name the same button.
+    fn id(self) -> &'static str {
+        match self {
+            SettingReset::ChatText => "settings-reset-chat-text",
+            SettingReset::ChatWidth => "settings-reset-chat-width",
+            SettingReset::ChatTimestamps => "settings-reset-chat-timestamps",
+            SettingReset::HardwareDecode => "settings-reset-hardware",
+        }
+    }
+}
+
+/// A press on a reset button, and only that: the button it landed on. Nothing
+/// is written from this state, so all it can do is colour that one control
+/// while the button is held, and it ends with the button wherever the release
+/// lands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ResetPress(Option<SettingReset>);
+
+impl ResetPress {
+    fn start(reset: SettingReset) -> Self {
+        Self(Some(reset))
+    }
+
+    fn is_on(self, reset: SettingReset) -> bool {
+        self.0 == Some(reset)
+    }
+
+    /// The press a pointer event leaves behind. `held` is whether the left
+    /// button is down: with the button up no press survives, whether the
+    /// release landed on the control, beside it, or outside the window.
+    fn after_pointer(self, held: bool) -> Self {
+        if held { self } else { Self(None) }
+    }
 }
 
 /// The panel width as a slider position across the supported range.
@@ -15072,7 +15208,13 @@ fn settings_slider(
             }),
         )
         .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-            if !slider_accepts_drag(this.settings_slider_drag, kind) || !event.dragging() {
+            if !event.dragging() {
+                // A release outside the window reaches no element, so a
+                // pointer move with the button up ends the drag here.
+                this.end_settings_slider_drag(cx);
+                return;
+            }
+            if !slider_accepts_drag(this.settings_slider_drag, kind) {
                 return;
             }
             if let Some(bounds) = moved.get() {
@@ -15090,14 +15232,14 @@ fn settings_slider(
         }))
         .on_mouse_up(
             MouseButton::Left,
-            cx.listener(|this, _: &MouseUpEvent, _, _| {
-                this.settings_slider_drag = None;
+            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                this.end_settings_slider_drag(cx);
             }),
         )
         .on_mouse_up_out(
             MouseButton::Left,
-            cx.listener(|this, _: &MouseUpEvent, _, _| {
-                this.settings_slider_drag = None;
+            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                this.end_settings_slider_drag(cx);
             }),
         )
         .child(
@@ -16725,6 +16867,104 @@ mod tests {
             settings_control_slots(SettingsSection::Chat, &changed),
             [0, 3, 1, 4, 2]
         );
+    }
+
+    /// A press on a reset is a colour and nothing more: it must not write, it
+    /// must not survive the button coming up, and only a completed click on the
+    /// control restores the documented default.
+    #[test]
+    fn a_reset_press_ends_with_the_button_and_writes_nothing() {
+        use super::{ResetPress, SettingReset};
+        use spectate_store::{DEFAULT_CHAT_SCALE, MAX_CHAT_SCALE};
+
+        let mut settings = spectate_store::Settings {
+            chat_density: MAX_CHAT_SCALE,
+            ..spectate_store::Settings::default()
+        };
+
+        let press = ResetPress::start(SettingReset::ChatText);
+        assert!(press.is_on(SettingReset::ChatText));
+        assert!(!press.is_on(SettingReset::ChatWidth));
+        // Holding the button is not a write.
+        assert!((settings.chat_density - MAX_CHAT_SCALE).abs() <= f32::EPSILON);
+        // Nor is any pointer event while it is held.
+        assert!(press.after_pointer(true).is_on(SettingReset::ChatText));
+
+        // The release, wherever it lands, ends the press and still writes
+        // nothing: a release beside the control is not a click.
+        let released = press.after_pointer(false);
+        assert!(!released.is_on(SettingReset::ChatText));
+        assert!((settings.chat_density - MAX_CHAT_SCALE).abs() <= f32::EPSILON);
+
+        // The completed click is what writes, and it writes the default.
+        SettingReset::ChatText.apply(&mut settings);
+        assert_eq!(settings.chat_density, DEFAULT_CHAT_SCALE);
+        assert!(!SettingReset::ChatText.changes(&settings));
+    }
+
+    /// The ring on a row control belongs to the keyboard cursor alone, so a
+    /// mouse press can never leave one behind on a control it is no longer
+    /// over, and a press that never reaches the keyboard cursor cannot size
+    /// or colour anything.
+    #[test]
+    fn the_keyboard_cursor_is_the_only_thing_that_rings_a_row_control() {
+        use super::{
+            SETTINGS_LEADING_TARGETS, SettingsSection, settings_control_slots,
+            settings_slot_keyboard_focus,
+        };
+
+        // Four section entries and the close button come first in the tab
+        // order, so the body's first control is the sixth target.
+        assert_eq!(
+            SETTINGS_LEADING_TARGETS,
+            SettingsSection::ALL.len() + 1,
+            "the leading targets must match the nav column and the close button"
+        );
+
+        let settings = spectate_store::Settings::default();
+        let slots = settings_control_slots(SettingsSection::Chat, &settings);
+        assert_eq!(slots, [0, 1, 2]);
+        assert!(settings_slot_keyboard_focus(
+            SETTINGS_LEADING_TARGETS,
+            &slots,
+            0
+        ));
+        assert!(settings_slot_keyboard_focus(
+            SETTINGS_LEADING_TARGETS + 1,
+            &slots,
+            1
+        ));
+        assert!(settings_slot_keyboard_focus(
+            SETTINGS_LEADING_TARGETS + 2,
+            &slots,
+            2
+        ));
+        // Past the last control, and on the nav entries and the close button,
+        // no row control is focused.
+        assert!(!settings_slot_keyboard_focus(
+            SETTINGS_LEADING_TARGETS + 3,
+            &slots,
+            2
+        ));
+        for focus in 0..SETTINGS_LEADING_TARGETS {
+            assert!(!settings_slot_keyboard_focus(focus, &slots, 0));
+        }
+
+        // A reset joins the order right after the control it restores.
+        let mut changed = settings.clone();
+        changed.chat_density = spectate_store::MAX_CHAT_SCALE;
+        let slots = settings_control_slots(SettingsSection::Chat, &changed);
+        assert_eq!(slots, [0, 3, 1, 2]);
+        assert!(settings_slot_keyboard_focus(
+            SETTINGS_LEADING_TARGETS + 1,
+            &slots,
+            3
+        ));
+        assert!(!settings_slot_keyboard_focus(
+            SETTINGS_LEADING_TARGETS + 1,
+            &slots,
+            0
+        ));
     }
 
     fn stored_login(scopes: &[&str], refresh: Option<&str>) -> super::AuthState {
