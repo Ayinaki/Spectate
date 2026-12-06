@@ -39,4 +39,8 @@ pub enum Error {
     /// it never contains a URL, a token, or a segment address.
     #[error("upstream: {0}")]
     Upstream(String),
+    /// An upstream HTTP rejection, kept structured so the poll loop can tell a
+    /// rate limit from a dead session without parsing the message.
+    #[error("upstream HTTP {status}: {message}")]
+    Status { status: u16, message: String },
 }

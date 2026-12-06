@@ -166,6 +166,29 @@ fn agent(timeout: Duration) -> ureq::Agent {
         .into()
 }
 
+/// The updater runs whatever it downloads, so the release JSON cannot point it
+/// at an arbitrary host. GitHub serves the API, the release page, and the
+/// redirected asset bodies from these hosts.
+fn trusted_update_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    matches!(
+        host.as_str(),
+        "github.com" | "api.github.com" | "objects.githubusercontent.com" | "githubusercontent.com"
+    ) || host.ends_with(".githubusercontent.com")
+}
+
 fn plan(release: Release, current: &Version) -> Result<Option<UpdateInfo>, String> {
     let version = Version::parse(release.tag_name.trim().trim_start_matches('v'))
         .map_err(|err| format!("release tag is not a version: {err}"))?;
@@ -178,6 +201,10 @@ fn plan(release: Release, current: &Version) -> Result<Option<UpdateInfo>, Strin
         .iter()
         .find(|asset| asset.name == format!("{INSTALLER_PREFIX}-{version}.exe"))
         .ok_or_else(|| format!("release {version} has no installer"))?;
+
+    if !trusted_update_url(&installer.browser_download_url) {
+        return Err(format!("release {version} has an untrusted installer URL"));
+    }
 
     let checksum = installer
         .digest
@@ -192,6 +219,14 @@ fn plan(release: Release, current: &Version) -> Result<Option<UpdateInfo>, Strin
                 .map(|asset| Checksum::Asset(asset.browser_download_url.clone()))
         })
         .ok_or_else(|| format!("release {version} has no installer checksum"))?;
+
+    let checksum = match checksum {
+        Checksum::Sha256(hash) => Checksum::Sha256(hash),
+        Checksum::Asset(url) if trusted_update_url(&url) => Checksum::Asset(url),
+        Checksum::Asset(_) => {
+            return Err(format!("release {version} has an untrusted checksum URL"));
+        }
+    };
 
     Ok(Some(UpdateInfo {
         version,
@@ -295,12 +330,12 @@ mod tests {
             vec![
                 asset(
                     "spectate-v0.2.0-windows-x86_64.zip",
-                    "https://example.test/spectate.zip",
+                    "https://github.com/Ayinaki/Spectate/releases/download/v0.2.0/spectate-v0.2.0-windows-x86_64.zip",
                     None,
                 ),
                 asset(
                     "Spectate-Setup-0.2.0.exe",
-                    "https://example.test/spectate-setup.exe",
+                    "https://github.com/Ayinaki/Spectate/releases/download/v0.2.0/Spectate-Setup-0.2.0.exe",
                     Some(&digest()),
                 ),
             ],
@@ -312,7 +347,7 @@ mod tests {
         assert_eq!(info.version, Version::parse("0.2.0").unwrap());
         assert_eq!(
             info.installer_url,
-            "https://example.test/spectate-setup.exe"
+            "https://github.com/Ayinaki/Spectate/releases/download/v0.2.0/Spectate-Setup-0.2.0.exe"
         );
         assert!(matches!(info.checksum, Checksum::Sha256(ref hash) if hash == &"a".repeat(64)));
     }
@@ -321,7 +356,7 @@ mod tests {
     fn an_older_or_equal_release_is_not_an_update() {
         let installer = asset(
             "Spectate-Setup-0.1.0.exe",
-            "https://example.test/spectate-setup.exe",
+            "https://github.com/Ayinaki/Spectate/releases/download/v0.2.0/Spectate-Setup-0.2.0.exe",
             Some(&digest()),
         );
 
@@ -350,12 +385,12 @@ mod tests {
             vec![
                 asset(
                     "Spectate-Setup-0.2.0.exe",
-                    "https://example.test/spectate-setup.exe",
+                    "https://github.com/Ayinaki/Spectate/releases/download/v0.2.0/Spectate-Setup-0.2.0.exe",
                     None,
                 ),
                 asset(
                     "Spectate-Setup-0.2.0.exe.sha256",
-                    "https://example.test/spectate-setup.exe.sha256",
+                    "https://github.com/Ayinaki/Spectate/releases/download/v0.2.0/Spectate-Setup-0.2.0.exe.sha256",
                     None,
                 ),
             ],
@@ -366,7 +401,7 @@ mod tests {
             .expect("an update");
         assert!(matches!(
             info.checksum,
-            Checksum::Asset(ref url) if url == "https://example.test/spectate-setup.exe.sha256"
+            Checksum::Asset(ref url) if url == "https://github.com/Ayinaki/Spectate/releases/download/v0.2.0/Spectate-Setup-0.2.0.exe.sha256"
         ));
     }
 
@@ -376,7 +411,7 @@ mod tests {
             "v0.2.0",
             vec![asset(
                 "spectate-v0.2.0-windows-x86_64.zip",
-                "https://example.test/spectate.zip",
+                "https://github.com/Ayinaki/Spectate/releases/download/v0.2.0/spectate-v0.2.0-windows-x86_64.zip",
                 None,
             )],
         );
@@ -391,13 +426,73 @@ mod tests {
             "v0.2.0",
             vec![asset(
                 "Spectate-Setup-0.2.0.exe",
-                "https://example.test/spectate-setup.exe",
+                "https://github.com/Ayinaki/Spectate/releases/download/v0.2.0/Spectate-Setup-0.2.0.exe",
                 None,
             )],
         );
 
         let err = plan(release, &Version::parse("0.1.0").unwrap()).unwrap_err();
         assert!(err.contains("no installer checksum"));
+    }
+
+    #[test]
+    fn only_github_https_urls_are_trusted() {
+        for url in [
+            "https://github.com/Ayinaki/Spectate/releases/download/v0.2.0/Spectate-Setup-0.2.0.exe",
+            "https://api.github.com/repos/Ayinaki/Spectate/releases/latest",
+            "https://objects.githubusercontent.com/github-production-release-asset/x",
+            "https://raw.githubusercontent.com/Ayinaki/Spectate/main/x",
+        ] {
+            assert!(trusted_update_url(url), "{url}");
+        }
+
+        for url in [
+            "http://github.com/x",
+            "https://localhost/x",
+            "https://127.0.0.1/x",
+            "https://example.test/x",
+            "https://github.com.evil.test/x",
+            "https://github.com@evil.test/x",
+        ] {
+            assert!(!trusted_update_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn an_untrusted_installer_url_is_rejected() {
+        let release = release(
+            "v0.2.0",
+            vec![asset(
+                "Spectate-Setup-0.2.0.exe",
+                "https://example.test/spectate-setup.exe",
+                Some(&digest()),
+            )],
+        );
+
+        let err = plan(release, &Version::parse("0.1.0").unwrap()).unwrap_err();
+        assert!(err.contains("untrusted installer URL"), "{err}");
+    }
+
+    #[test]
+    fn an_untrusted_checksum_url_is_rejected() {
+        let release = release(
+            "v0.2.0",
+            vec![
+                asset(
+                    "Spectate-Setup-0.2.0.exe",
+                    "https://github.com/Ayinaki/Spectate/releases/download/v0.2.0/Spectate-Setup-0.2.0.exe",
+                    None,
+                ),
+                asset(
+                    "Spectate-Setup-0.2.0.exe.sha256",
+                    "https://example.test/spectate-setup.exe.sha256",
+                    None,
+                ),
+            ],
+        );
+
+        let err = plan(release, &Version::parse("0.1.0").unwrap()).unwrap_err();
+        assert!(err.contains("untrusted checksum URL"), "{err}");
     }
 
     #[test]

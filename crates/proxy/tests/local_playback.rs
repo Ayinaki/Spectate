@@ -13,6 +13,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use spectate_player::{Event, Mpv, MpvOptions, VideoBackend};
@@ -84,6 +86,7 @@ impl Upstream for Local {
         &self,
         _channel: &str,
         _wanted: &Variant,
+        _cancel: &Arc<AtomicBool>,
     ) -> Result<spectate_proxy::CleanSession, Error> {
         Ok(spectate_proxy::CleanSession {
             variant: variant(),
@@ -95,6 +98,7 @@ impl Upstream for Local {
         &self,
         _channel: &str,
         _wanted: &Variant,
+        _cancel: &Arc<AtomicBool>,
     ) -> Result<spectate_proxy::CleanSession, Error> {
         Err(Error::Upstream("no preview in the local test".to_string()))
     }
@@ -372,6 +376,7 @@ impl Upstream for Fmp4 {
         &self,
         _channel: &str,
         _wanted: &Variant,
+        _cancel: &Arc<AtomicBool>,
     ) -> Result<spectate_proxy::CleanSession, Error> {
         Err(Error::Upstream(
             "no clean session in the fMP4 test".to_string(),
@@ -382,6 +387,7 @@ impl Upstream for Fmp4 {
         &self,
         _channel: &str,
         _wanted: &Variant,
+        _cancel: &Arc<AtomicBool>,
     ) -> Result<spectate_proxy::CleanSession, Error> {
         Err(Error::Upstream("no preview in the fMP4 test".to_string()))
     }

@@ -13,6 +13,9 @@ const API_BASE: &str = "https://7tv.io/v3";
 const ZERO_WIDTH_FLAG: i64 = 256;
 /// Emote downloads are bounded; a broken body must not grow without limit.
 pub const MAX_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
+/// A set or user response is small. The split-set fetch used to read without
+/// a cap, unlike FFZ and BTTV.
+const MAX_SET_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct SevenTv {
     agent: ureq::Agent,
@@ -141,10 +144,7 @@ impl SevenTv {
             self.check_cancel()?;
             match self.agent.get(url).header("User-Agent", USER_AGENT).call() {
                 Ok(mut response) => {
-                    return response
-                        .body_mut()
-                        .read_to_string()
-                        .map_err(|err| Error::Http(err.to_string()));
+                    return read_text_limited(response.body_mut().as_reader(), MAX_SET_BODY_BYTES);
                 }
                 Err(err) if !retried && retryable(&err) => {
                     retried = true;
@@ -214,6 +214,10 @@ fn read_limited(mut reader: impl Read, limit: usize) -> Result<Vec<u8>, Error> {
         return Err(Error::DownloadTooLarge(limit));
     }
     Ok(bytes)
+}
+
+fn read_text_limited(reader: impl Read, limit: usize) -> Result<String, Error> {
+    String::from_utf8(read_limited(reader, limit)?).map_err(|err| Error::Http(err.to_string()))
 }
 
 pub struct EmoteLookup {
@@ -535,7 +539,7 @@ mod tests {
 
     use super::{
         Error, SevenTv, parse_emote_owner, parse_global, parse_set, parse_user_response,
-        read_limited,
+        read_limited, read_text_limited,
     };
 
     const SET: &str = r#"{
@@ -700,6 +704,22 @@ mod tests {
 
         let oversized = read_limited(Cursor::new(vec![7u8; 17]), 16);
         assert!(matches!(oversized, Err(Error::DownloadTooLarge(16))));
+    }
+
+    #[test]
+    fn a_set_body_is_capped_and_must_be_utf8() {
+        assert_eq!(
+            read_text_limited(Cursor::new(b"{\"emotes\":[]}".to_vec()), 64).unwrap(),
+            "{\"emotes\":[]}"
+        );
+        assert!(matches!(
+            read_text_limited(Cursor::new(vec![7u8; 17]), 16),
+            Err(Error::DownloadTooLarge(16))
+        ));
+        assert!(matches!(
+            read_text_limited(Cursor::new(vec![0xff, 0xfe]), 16),
+            Err(Error::Http(_))
+        ));
     }
 
     #[test]

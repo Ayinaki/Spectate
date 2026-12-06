@@ -2,8 +2,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -150,6 +150,9 @@ const SCRUB_PREVIEW_IMAGE_HEIGHT: f32 = 124.0;
 const SCRUB_PREVIEW_LABEL_HEIGHT: f32 = 32.0;
 const SCRUB_PREVIEW_HEIGHT: f32 = SCRUB_PREVIEW_IMAGE_HEIGHT + SCRUB_PREVIEW_LABEL_HEIGHT;
 const CHAT_LIMIT: usize = 200;
+/// Local echoes waiting for a rejection notice. Older accepted sends do not
+/// need an entry, but there is no echo ack to match, so keep a bounded tail.
+const CHAT_PENDING_LIMIT: usize = 64;
 /// The chat list's row gap, also counted when a trimmed row shifts the offset.
 const CHAT_ROW_GAP: f32 = 1.0;
 const IMAGE_CACHE_LIMIT: usize = 400;
@@ -191,6 +194,8 @@ const SPLASH_BAR_CYCLE: Duration = Duration::from_millis(1100);
 const REPLAY_QUEUE_MIN: usize = 30;
 /// The replay refetches from the new position after a jump this large.
 const REPLAY_SEEK_THRESHOLD: f64 = 4.0;
+/// Consecutive empty replay pages before a VOD is treated as having no chat.
+const REPLAY_EMPTY_PROBES: u8 = 20;
 /// The splash holds at full opacity before it fades out.
 const BOOT_HOLD: Duration = Duration::from_millis(700);
 const BOOT_FADE: Duration = Duration::from_millis(260);
@@ -378,7 +383,30 @@ struct AuthSuccess {
     follows: Result<Vec<FollowedChannel>, String>,
 }
 
-type AuthOutcome = Result<AuthSuccess, spectate_twitch::Error>;
+enum AuthFailure {
+    /// Twitch rejected the refresh grant. The saved login is dead.
+    Revoked,
+    /// The saved token expired and there is no refresh token to renew it.
+    /// The file is kept so the identity survives until a new token is pasted.
+    ExpiredNoRefresh,
+    /// A transport, server, or profile failure. Keep the current login and let
+    /// the follow poll retry.
+    Other(spectate_twitch::Error),
+}
+
+impl std::fmt::Display for AuthFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Revoked => write!(f, "Twitch session expired. Log in again."),
+            Self::ExpiredNoRefresh => {
+                write!(f, "Twitch session expired. Paste a new session token.")
+            }
+            Self::Other(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+type AuthOutcome = Result<AuthSuccess, AuthFailure>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LoginMethod {
@@ -417,9 +445,15 @@ impl AuthState {
             login: stored.login,
             display_name: stored.display_name,
             can_chat: spectate_twitch::has_chat_scope(&stored.scopes),
+            // Derived from the saved scopes, not from the one validation that
+            // happens at boot. A boot-time network failure must not hide the
+            // followed list for the whole session.
+            can_follow: stored
+                .scopes
+                .iter()
+                .any(|scope| scope == "user:read:follows"),
             scopes: stored.scopes,
             avatar_url: stored.avatar_url,
-            can_follow: false,
         }
     }
 
@@ -463,6 +497,41 @@ struct PlaybackSession {
     /// Whether the current master came from a web viewer session. A saved web
     /// token that Twitch rejects falls back to anonymous and clears this.
     web_session: bool,
+}
+
+/// The recovery ladder. One failed resolve must not end playback, and a
+/// stream that keeps failing must not turn into a resolve loop.
+#[derive(Default)]
+struct RecoveryBackoff {
+    attempt: u32,
+}
+
+impl RecoveryBackoff {
+    fn next_delay(&mut self) -> Duration {
+        const DELAYS: [u64; 5] = [1, 2, 5, 10, 30];
+        let index = (self.attempt as usize).min(DELAYS.len() - 1);
+        self.attempt = self.attempt.saturating_add(1);
+        Duration::from_secs(DELAYS[index])
+    }
+
+    fn reset(&mut self) {
+        self.attempt = 0;
+    }
+}
+
+/// A playlist error that a retry cannot fix. Everything else is worth another
+/// poll.
+fn fatal_playlist_error(err: &spectate_twitch::Error) -> bool {
+    matches!(
+        err,
+        spectate_twitch::Error::Unauthorized | spectate_twitch::Error::Status(401 | 403 | 404, _)
+    )
+}
+
+/// A hand-picked VOD rendition is a VOD preference, not this channel's live
+/// quality.
+fn should_remember_quality(remember: bool, vod: bool) -> bool {
+    remember && !vod
 }
 
 /// An action that rewrites saved data, held until the viewer accepts it.
@@ -589,7 +658,14 @@ struct SpectateApp {
     video_ready: bool,
     video_visible: bool,
     loading: bool,
+    /// A load that never produces `FileLoaded` must not leave "Tuning" up
+    /// forever. mpv's own network timeout is ten seconds.
+    loading_since: Option<Instant>,
     recovering: bool,
+    /// When the next automatic recovery attempt is due.
+    recover_at: Option<Instant>,
+    /// The retry ladder for recovery and mpv restarts.
+    recovery_backoff: RecoveryBackoff,
     playing_channel: Option<String>,
     stream_info: Option<StreamMetadata>,
     stream_info_error: Option<SharedString>,
@@ -681,6 +757,11 @@ struct SpectateApp {
     settings_scroll: ScrollHandle,
     chat: Option<ChatConnection>,
     chat_channel: Option<String>,
+    /// When a failed chat connect may be tried again.
+    chat_retry_at: Option<Instant>,
+    /// Queued sends lost by the last disconnect, reported by the following
+    /// `Disconnected` event.
+    chat_dropped: usize,
     chat_status: SharedString,
     /// The room's modes from the last `ROOMSTATE`. Twitch reports only changed
     /// tags after the join, so this is the merged state. Reset with the room.
@@ -777,6 +858,12 @@ struct SpectateApp {
     vod_sequence_generation: u64,
     chat_room_id: Option<String>,
     seven_tv_channel_id: Option<String>,
+    /// When a failed 7TV channel lookup may be tried again on a stable socket.
+    seven_tv_retry_at: Option<Instant>,
+    /// The FFZ and BTTV channel sets, kept so a live 7TV update can be merged
+    /// over them instead of replacing them.
+    ffz_channel: EmoteSet,
+    bttv_channel: EmoteSet,
     seven_tv_channel: EmoteSet,
     seven_tv_global: EmoteSet,
     seven_tv_generation: u64,
@@ -858,6 +945,11 @@ struct SpectateApp {
     settings_dirty: bool,
     settings_dirty_at: Instant,
     settings_saving: bool,
+    /// Serializes the debounced save and the shutdown save, and lets a stale
+    /// snapshot decline to write over a newer one.
+    settings_save_lock: Arc<Mutex<()>>,
+    settings_epoch: Arc<AtomicU64>,
+    settings_closing: Arc<AtomicBool>,
     /// A check is in flight, so a second request is ignored.
     update_checking: bool,
     /// The last manual check's result, shown beside the sidebar button. Empty
@@ -938,6 +1030,9 @@ struct VodReplay {
     fetching: bool,
     exhausted: bool,
     errors: u8,
+    /// Consecutive pages with no comments. A quiet stretch is worth probing;
+    /// a VOD with chat disabled is not worth hundreds of requests.
+    empty_probes: u8,
     retry_at: Option<Instant>,
     generation: u64,
 }
@@ -1490,7 +1585,10 @@ impl SpectateApp {
             video_ready: false,
             video_visible: false,
             loading: false,
+            loading_since: None,
             recovering: false,
+            recover_at: None,
+            recovery_backoff: RecoveryBackoff::default(),
             playing_channel: None,
             stream_info: None,
             stream_info_error: None,
@@ -1555,6 +1653,8 @@ impl SpectateApp {
             settings_scroll: ScrollHandle::new(),
             chat: None,
             chat_channel: None,
+            chat_retry_at: None,
+            chat_dropped: 0,
             chat_status: SharedString::from("Chat offline"),
             chat_modes: RoomModes::default(),
             chat_slow_at: None,
@@ -1606,6 +1706,9 @@ impl SpectateApp {
             vod_sequence_generation: 0,
             chat_room_id: None,
             seven_tv_channel_id: None,
+            seven_tv_retry_at: None,
+            ffz_channel: EmoteSet::default(),
+            bttv_channel: EmoteSet::default(),
             seven_tv_channel: EmoteSet::default(),
             seven_tv_global: EmoteSet::default(),
             seven_tv_generation: 0,
@@ -1665,6 +1768,9 @@ impl SpectateApp {
             settings_dirty: false,
             settings_dirty_at: Instant::now(),
             settings_saving: false,
+            settings_save_lock: Arc::new(Mutex::new(())),
+            settings_epoch: Arc::new(AtomicU64::new(0)),
+            settings_closing: Arc::new(AtomicBool::new(false)),
             update_checking: false,
             update_notice: SharedString::default(),
             update_notice_error: false,
@@ -1814,10 +1920,21 @@ impl SpectateApp {
         self.settings_saving = true;
         let settings = self.settings.clone();
         let path = self.settings_path.clone();
+        let epoch = self.settings_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let lock = Arc::clone(&self.settings_save_lock);
+        let latest = Arc::clone(&self.settings_epoch);
+        let closing = Arc::clone(&self.settings_closing);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { spectate_store::save(&path, &settings) })
+                .spawn(async move {
+                    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    // A newer snapshot, or a shutdown save, has already won.
+                    if closing.load(Ordering::Acquire) || latest.load(Ordering::Acquire) != epoch {
+                        return Ok(());
+                    }
+                    spectate_store::save(&path, &settings)
+                })
                 .await;
             this.update(cx, |this, _| {
                 this.settings_saving = false;
@@ -2278,6 +2395,9 @@ impl SpectateApp {
         self.login_error = false;
         self.login_status = SharedString::from("Checking the token with Twitch...");
         self.followed_loading = true;
+        // The identity that owns the saved file. A rotated token is persisted
+        // under it before anything else can fail.
+        let identity = self.auth.as_ref().map(AuthState::stored);
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -2290,38 +2410,64 @@ impl SpectateApp {
                         Ok(validation) => validation,
                         Err(spectate_twitch::Error::Unauthorized) => {
                             let Some(saved) = refresh.take() else {
-                                return Err(spectate_twitch::Error::Unauthorized);
+                                return Err(AuthFailure::ExpiredNoRefresh);
                             };
                             tracing::info!("refreshing the saved Twitch login");
-                            let renewed = client
+                            let renewed = match client
                                 .refresh_token(&saved.refresh_token, &saved.client_id)
-                                .map_err(|err| {
+                            {
+                                Ok(renewed) => renewed,
+                                Err(err) => {
                                     tracing::warn!(
                                         step = "token refresh",
                                         error = %err,
                                         "Twitch login step failed"
                                     );
-                                    spectate_twitch::Error::Unauthorized
-                                })?;
+                                    return Err(match crate::auth::classify_refresh_failure(&err) {
+                                        crate::auth::RefreshFailure::Revoked => {
+                                            AuthFailure::Revoked
+                                        }
+                                        crate::auth::RefreshFailure::Transient => {
+                                            AuthFailure::Other(err)
+                                        }
+                                    });
+                                }
+                            };
                             token = renewed.access_token;
+                            let next_refresh = renewed
+                                .refresh_token
+                                .or_else(|| Some(saved.refresh_token.clone()));
                             refresh = Some(AuthRefresh {
-                                refresh_token: renewed
-                                    .refresh_token
-                                    .unwrap_or(saved.refresh_token),
-                                client_id: saved.client_id,
+                                refresh_token: next_refresh
+                                    .clone()
+                                    .unwrap_or_else(|| saved.refresh_token.clone()),
+                                client_id: saved.client_id.clone(),
                             });
+                            // Twitch has already invalidated the old refresh
+                            // token. Save the new pair before validation,
+                            // profile, or follows can fail.
+                            if !from_modal && let Some(mut stored) = identity.clone() {
+                                stored.token = token.clone();
+                                stored.refresh_token = next_refresh;
+                                if let Err(err) = stored.save() {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "could not save the renewed Twitch login"
+                                    );
+                                }
+                            }
                             client.validate_token(&token).map_err(|err| {
                                 tracing::warn!(
                                     step = "token recheck",
                                     error = %err,
                                     "Twitch login step failed"
                                 );
-                                err
+                                AuthFailure::Other(err)
                             })?
                         }
                         Err(err) => {
                             tracing::warn!(step = "token check", error = %err, "Twitch login step failed");
-                            return Err(err);
+                            return Err(AuthFailure::Other(err));
                         }
                     };
                     // One public profile query supplies the display name and
@@ -2330,7 +2476,7 @@ impl SpectateApp {
                     // second Helix lookup for the viewer.
                     let viewer = client.channel_profile(&validation.login).map_err(|err| {
                         tracing::warn!(step = "viewer profile", error = %err, "Twitch login step failed");
-                        err
+                        AuthFailure::Other(err)
                     })?;
                     let follows = if validation
                         .scopes
@@ -2360,7 +2506,7 @@ impl SpectateApp {
                     };
                     let refresh_token = refresh.map(|refresh| refresh.refresh_token);
 
-                    Ok::<_, spectate_twitch::Error>(AuthSuccess {
+                    Ok::<_, AuthFailure>(AuthSuccess {
                         token,
                         refresh_token,
                         validation,
@@ -2456,6 +2602,8 @@ impl SpectateApp {
                 }
 
                 self.followed_generation += 1;
+                self.follow_hover = None;
+                self.close_follow_card(cx);
                 self.auth = Some(auth);
                 self.followed = followed;
                 self.sort_followed();
@@ -2472,33 +2620,58 @@ impl SpectateApp {
                     self.restore_video();
                 }
             }
-            Err(err) => {
+            Err(failure) => {
                 self.finish_boot(cx);
-                let unauthorized = matches!(err, spectate_twitch::Error::Unauthorized);
-                // A failed switch keeps the login that still works; only the
-                // boot and refresh paths own the saved session.
-                if unauthorized && !from_modal {
-                    self.auth = None;
-                    self.followed.clear();
-                    StoredAuth::clear();
-                    self.followed_error =
-                        Some(SharedString::from("Twitch session expired. Log in again."));
-                    self.chat_budget.reset();
-                    self.reconnect_chat(cx);
-                }
+                self.follow_hover = None;
+                self.close_follow_card(cx);
+                tracing::warn!(error = %failure, "could not load the Twitch login");
 
                 if from_modal {
-                    if login_failure_forgets_identity(self.auth.is_some(), from_modal) {
+                    // An expired pasted token or a transport error keeps the
+                    // remembered account so the token tab can offer it again.
+                    // Only a real rejection drops the identity.
+                    let revoked = matches!(&failure, AuthFailure::Revoked);
+                    if revoked && login_failure_forgets_identity(self.auth.is_some(), from_modal) {
                         self.forget_identity(cx);
                     }
+                    if matches!(&failure, AuthFailure::ExpiredNoRefresh) {
+                        self.login_method = LoginMethod::Token;
+                    }
                     self.login_error = true;
-                    self.login_status = SharedString::from(format!("{err}"));
+                    self.login_status = SharedString::from(format!("{failure}"));
                 } else {
-                    self.followed_error = Some(SharedString::from(format!(
-                        "Could not load followed channels: {err}"
-                    )));
+                    match failure {
+                        AuthFailure::Revoked => {
+                            self.auth = None;
+                            self.followed.clear();
+                            StoredAuth::clear();
+                            self.followed_error =
+                                Some(SharedString::from("Twitch session expired. Log in again."));
+                            self.chat_budget.reset();
+                            self.reconnect_chat(cx);
+                        }
+                        AuthFailure::ExpiredNoRefresh => {
+                            // Keep the file and the remembered identity. The
+                            // account row offers the token tab instead of a
+                            // fresh pairing.
+                            self.auth = None;
+                            self.followed.clear();
+                            self.login_method = LoginMethod::Token;
+                            self.followed_error = Some(SharedString::from(
+                                "Twitch session expired. Paste a new session token.",
+                            ));
+                            self.chat_budget.reset();
+                            self.reconnect_chat(cx);
+                        }
+                        AuthFailure::Other(err) => {
+                            // Keep the login already in memory so the follow
+                            // poll can retry when the network returns.
+                            self.followed_error = Some(SharedString::from(format!(
+                                "Could not load followed channels: {err}"
+                            )));
+                        }
+                    }
                 }
-                tracing::warn!(error = %err, "could not load the Twitch login");
             }
         }
 
@@ -2925,6 +3098,8 @@ impl SpectateApp {
         self.followed.clear();
         self.followed_error = None;
         self.followed_loading = false;
+        self.follow_hover = None;
+        self.close_follow_card(cx);
         self.login_status = SharedString::from("Logged out.");
         self.chat_budget.reset();
         self.reconnect_chat(cx);
@@ -3010,6 +3185,8 @@ impl SpectateApp {
 
         match result {
             Ok(followed) => {
+                self.follow_hover = None;
+                self.close_follow_card(cx);
                 self.followed = followed;
                 self.sort_followed();
                 self.followed_error = None;
@@ -3031,11 +3208,18 @@ impl SpectateApp {
                     );
                     return;
                 }
-                StoredAuth::clear();
+                // A pasted session token has no refresh token. Keep the file
+                // and the remembered identity; sign the live state out and
+                // point the account row at the token tab so the viewer can
+                // paste the next one.
                 self.auth = None;
                 self.followed.clear();
-                self.followed_error =
-                    Some(SharedString::from("Twitch session expired. Log in again."));
+                self.login_method = LoginMethod::Token;
+                self.followed_error = Some(SharedString::from(
+                    "Twitch session expired. Paste a new session token.",
+                ));
+                self.chat_budget.reset();
+                self.reconnect_chat(cx);
                 tracing::warn!("the saved Twitch login expired");
             }
             Err(err) => {
@@ -4254,6 +4438,9 @@ impl SpectateApp {
         self.status_is_error = false;
         self.stop_playback(cx);
         self.session = None;
+        // A channel switch is a fresh session, not a retry of the old one.
+        self.recovery_backoff.reset();
+        self.recover_at = None;
         self.stop_chat(cx);
         self.set_vods_open(false);
         self.vods_loading = false;
@@ -4655,10 +4842,16 @@ impl SpectateApp {
             };
 
             this.update(cx, |this, cx| {
+                // Do not carry the account name, history, or playheads into a
+                // file the viewer may share. The fixes are still exported.
+                let mut export = this.settings.clone();
+                export.last_identity = None;
+                export.vod_history.clear();
+                export.vod_positions.clear();
                 // An existing file at the chosen path is copied beside itself first,
                 // so a mistaken overwrite leaves the old settings recoverable.
                 let written = spectate_store::backup(&path)
-                    .and_then(|_| spectate_store::save(&path, &this.settings));
+                    .and_then(|_| spectate_store::save(&path, &export));
                 match written {
                     Ok(()) => {
                         this.status =
@@ -5262,6 +5455,8 @@ impl SpectateApp {
     ) {
         self.resolve_generation += 1;
         let generation = self.resolve_generation;
+        // A manual resolve supersedes any scheduled recovery.
+        self.recover_at = None;
         if let Some(cancel) = self.resolve_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -5291,6 +5486,7 @@ impl SpectateApp {
                     return;
                 }
 
+                let was_recovering = this.recovering;
                 this.recovering = false;
                 match resolved {
                     Ok(resolved) => {
@@ -5301,6 +5497,7 @@ impl SpectateApp {
                             bitrate_kbps = resolved.selected.bitrate_kbps,
                             "channel resolved"
                         );
+                        this.recover_at = None;
                         this.begin_session(resolved, None, cx);
                     }
                     Err(err) => {
@@ -5309,7 +5506,16 @@ impl SpectateApp {
                             this.load_url(&url, "Returning to live...", false, cx);
                             return;
                         }
-                        this.status = SharedString::from(format!("Could not resolve: {err}"));
+                        if was_recovering {
+                            let delay = this.recovery_backoff.next_delay();
+                            this.recover_at = Some(Instant::now() + delay);
+                            this.status = SharedString::from(format!(
+                                "Could not resolve: {err}. Retrying in {}s.",
+                                delay.as_secs()
+                            ));
+                        } else {
+                            this.status = SharedString::from(format!("Could not resolve: {err}"));
+                        }
                         this.status_is_error = true;
                     }
                 }
@@ -6146,7 +6352,7 @@ impl SpectateApp {
             if previous.is_some_and(|previous| (previous - position).abs() < 1.0) {
                 false
             } else {
-                self.settings.vod_positions.insert(video_id, position);
+                self.settings.set_vod_position(&video_id, position);
                 true
             }
         };
@@ -6166,6 +6372,7 @@ impl SpectateApp {
             cancel.store(true, Ordering::Release);
         }
         self.drop_proxy(cx);
+        self.recover_at = None;
         let channel = resolved.channel.clone();
         let selected = resolved.selected.clone();
         let is_vod = vod.is_some();
@@ -6204,10 +6411,9 @@ impl SpectateApp {
         self.pending_seek = resume_at;
         self.last_vod_save = Instant::now();
 
-        if self.settings.quality.as_deref() != Some(selected.id.as_str()) {
-            self.settings.quality = Some(selected.id.clone());
-            self.persist_settings("quality");
-        }
+        // The resolved rendition is not a viewer choice. Persisting it here
+        // would overwrite a saved 2K or 720p preference with the fallback the
+        // resolver happened to pick.
 
         // The Audio rendition is the only audio-only switch now, so the mode
         // follows the rendition this session starts on. A channel whose saved
@@ -6381,6 +6587,9 @@ impl SpectateApp {
             selected.clone(),
             selected.url.clone(),
             master_text.to_string(),
+            self.auth
+                .as_ref()
+                .map(|auth| (auth.token.clone(), is_web_login(&auth.client_id))),
         );
         // The debug self check injects one fault. An ordinary launch never
         // sets it, and a release build does not have the field.
@@ -6470,6 +6679,7 @@ impl SpectateApp {
         self.status_is_error = false;
         self.video_ready = false;
         self.loading = true;
+        self.loading_since = Some(Instant::now());
         self.muted_skip_at = None;
         self.live_behind = None;
         self.adaptive.reset();
@@ -6482,6 +6692,7 @@ impl SpectateApp {
             self.status = SharedString::from("No native window handle for video.");
             self.status_is_error = true;
             self.loading = false;
+            self.loading_since = None;
             cx.notify();
             return;
         }
@@ -6490,6 +6701,7 @@ impl SpectateApp {
             self.status = SharedString::from("Could not create the video window.");
             self.status_is_error = true;
             self.loading = false;
+            self.loading_since = None;
             cx.notify();
             return;
         };
@@ -6582,10 +6794,20 @@ impl SpectateApp {
             Err(err) => {
                 tracing::error!(error = %err, "could not start mpv");
                 self.playback_cancel = None;
-                self.status = SharedString::from(format!("Could not start mpv: {err}"));
-                self.status_is_error = true;
                 self.loading = false;
+                self.loading_since = None;
                 self.show_video(false);
+                self.status_is_error = true;
+                if self.session.as_ref().is_some_and(|session| !session.vod) {
+                    let delay = self.recovery_backoff.next_delay();
+                    self.recover_at = Some(Instant::now() + delay);
+                    self.status = SharedString::from(format!(
+                        "Could not start the player: {err}. Retrying in {}s.",
+                        delay.as_secs()
+                    ));
+                } else {
+                    self.status = SharedString::from(format!("Could not start mpv: {err}"));
+                }
             }
         }
 
@@ -6642,6 +6864,7 @@ impl SpectateApp {
         self.video_fit = None;
         self.video_ready = false;
         self.loading = false;
+        self.loading_since = None;
         self.show_video(false);
     }
 
@@ -6656,6 +6879,7 @@ impl SpectateApp {
             match mpv.load(url, start_paused) {
                 Ok(()) => {
                     self.loading = true;
+                    self.loading_since = Some(Instant::now());
                     self.status = SharedString::from(label.to_string());
                     self.status_is_error = false;
                     cx.notify();
@@ -6791,6 +7015,64 @@ impl SpectateApp {
         // A dead proxy restarts mpv on the direct stream, so settle that before
         // reading events from the player it replaced.
         let mut notify = self.update_proxy(cx);
+
+        if self.recover_at.is_some_and(|at| Instant::now() >= at) {
+            self.recover_at = None;
+            self.recover(cx);
+            notify = true;
+        }
+
+        // mpv can exit without an end-file event. Without this check the shell
+        // keeps saying playing over a black surface forever.
+        if self.mpv.as_mut().is_some_and(|mpv| !mpv.is_running()) {
+            if let Some(mpv) = self.mpv.take() {
+                self.retire_mpv(mpv, cx);
+            }
+            self.loading = false;
+            self.loading_since = None;
+            self.video_ready = false;
+            self.show_video(false);
+            if self.session.as_ref().is_some_and(|session| session.vod) {
+                self.status = SharedString::from("The VOD player stopped.");
+                self.status_is_error = true;
+                self.session = None;
+                self.stop_playback(cx);
+                self.stop_chat(cx);
+            } else {
+                self.status = SharedString::from("The player stopped.");
+                self.status_is_error = true;
+                self.schedule_recovery(cx);
+            }
+            notify = true;
+        }
+
+        // A failed 7TV lookup is retried on a stable chat socket. Without
+        // this, one 7TV outage would leave the channel with no 7TV emotes
+        // until the viewer rejoined.
+        if self.seven_tv_channel_id.is_none()
+            && self
+                .seven_tv_retry_at
+                .is_some_and(|at| at <= Instant::now())
+            && let Some(id) = self
+                .chat_room_id
+                .clone()
+                .or_else(|| self.vod_channel_id.clone())
+        {
+            self.start_seven_tv(id, cx);
+            notify = true;
+        }
+
+        // A failed chat connect is retried while the session is live, so one
+        // transient socket failure does not cost the whole channel.
+        if self.chat.is_none()
+            && self.session.as_ref().is_some_and(|session| !session.vod)
+            && self.chat_retry_at.is_none_or(|at| at <= Instant::now())
+            && let Some(channel) = self.chat_channel.clone()
+        {
+            self.start_chat(&channel, cx);
+            notify = true;
+        }
+
         notify |= self.adaptive_quality(cx);
         notify |= self.close_pointer_previews(cx);
         notify |= std::mem::take(&mut self.chat_images_dirty);
@@ -6925,6 +7207,11 @@ impl SpectateApp {
             match event {
                 Event::FileLoaded => {
                     self.loading = false;
+                    self.loading_since = None;
+                    // A stream that actually loaded is healthy. This is the
+                    // only place the recovery ladder resets.
+                    self.recovery_backoff.reset();
+                    self.recover_at = None;
                     let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
                     // A successful load clears the identity block's status line;
                     // the player bar and Stats carry the decoded resolution.
@@ -6972,6 +7259,7 @@ impl SpectateApp {
                     }
 
                     self.loading = false;
+                    self.loading_since = None;
                     self.video_ready = false;
                     self.show_video(false);
 
@@ -6991,12 +7279,12 @@ impl SpectateApp {
                             self.status_is_error = false;
                         } else {
                             self.status = if reason == "eof" {
-                                SharedString::from("Stream ended. Reconnecting...")
+                                SharedString::from("Stream ended.")
                             } else {
-                                SharedString::from(format!("Playback stopped: {reason}"))
+                                SharedString::from(format!("Playback stopped: {reason}."))
                             };
                             self.status_is_error = reason != "eof";
-                            self.recover(cx);
+                            self.schedule_recovery(cx);
                         }
                     }
                     notify = true;
@@ -7026,10 +7314,20 @@ impl SpectateApp {
             match event {
                 ChatEvent::Connected => {
                     self.chat_status = SharedString::from("Connected");
+                    self.chat_retry_at = None;
+                    self.chat_dropped = 0;
                     notify = true;
                 }
                 ChatEvent::Disconnected(reason) => {
-                    self.chat_status = SharedString::from(format!("Reconnecting: {reason}"));
+                    let dropped = std::mem::take(&mut self.chat_dropped);
+                    self.chat_status = if dropped > 0 {
+                        SharedString::from(format!(
+                            "{dropped} message{} not sent. Reconnecting: {reason}",
+                            if dropped == 1 { "" } else { "s" }
+                        ))
+                    } else {
+                        SharedString::from(format!("Reconnecting: {reason}"))
+                    };
                     notify = true;
                 }
                 ChatEvent::RoomId(id) => {
@@ -7049,18 +7347,88 @@ impl SpectateApp {
                     self.push_chat_message(message, cx);
                     notify = true;
                 }
-                ChatEvent::Notice { message_id, text } => {
-                    if message_id
-                        .as_deref()
-                        .is_some_and(|id| id.starts_with("msg_"))
-                        && let Some(id) = self.chat_pending.pop_front()
-                    {
+                ChatEvent::SendDropped(count) => {
+                    // The socket went away before these were written. Remove
+                    // their local echoes and say so, rather than leaving text
+                    // on screen that Twitch never received. The following
+                    // `Disconnected` event repeats the count, because it
+                    // normally rewrites this status.
+                    self.chat_dropped = count;
+                    let mut dropped = Vec::new();
+                    for _ in 0..count {
+                        if let Some(id) = self.chat_pending.pop_back() {
+                            dropped.push(id);
+                        }
+                    }
+                    for id in dropped {
                         self.remove_chat_message(&id, cx);
+                    }
+                    if count > 0 {
+                        self.chat_status = SharedString::from(format!(
+                            "{count} message{} not sent. Reconnecting...",
+                            if count == 1 { "" } else { "s" }
+                        ));
+                    }
+                    notify = true;
+                }
+                ChatEvent::ClearMessage(id) => {
+                    if let Some(id) = id {
+                        self.remove_chat_message(&id, cx);
+                    }
+                    notify = true;
+                }
+                ChatEvent::ClearChat(target) => {
+                    match target {
+                        // A timeout clears that viewer's retained lines.
+                        Some(login) => {
+                            let ids: Vec<String> = self
+                                .chat_messages
+                                .iter()
+                                .filter(|message| message.author.name.eq_ignore_ascii_case(&login))
+                                .map(|message| message.id.clone())
+                                .collect();
+                            for id in ids {
+                                self.remove_chat_message(&id, cx);
+                            }
+                        }
+                        // A room clear removes everything on screen.
+                        None => self.clear_chat_rows(cx),
+                    }
+                    notify = true;
+                }
+                ChatEvent::Notice { message_id, text } => {
+                    let rejected = message_id.as_deref().is_some_and(rejected_send_notice);
+                    if rejected {
+                        // The rejection belongs to the send that just left,
+                        // not the oldest echo still waiting for its ack.
+                        if let Some(id) = self.chat_pending.pop_back() {
+                            self.remove_chat_message(&id, cx);
+                        }
                     }
                     self.chat_status = SharedString::from(format!("Twitch: {text}"));
                     notify = true;
                 }
             }
+        }
+
+        // A stream that never reaches `FileLoaded` would otherwise sit on
+        // "Tuning" forever, including an `eof` that arrives while loading.
+        if self.loading
+            && self
+                .loading_since
+                .is_some_and(|at| at.elapsed() >= Duration::from_secs(15))
+        {
+            self.loading = false;
+            self.loading_since = None;
+            if self.session.as_ref().is_some_and(|session| session.vod) {
+                self.status = SharedString::from("The VOD did not start.");
+                self.status_is_error = true;
+            } else {
+                self.status = SharedString::from("The stream did not start. Reconnecting...");
+                self.status_is_error = true;
+                self.recover(cx);
+            }
+            notify = true;
         }
 
         if self.mpv.is_some() && !self.video_fitted {
@@ -7125,6 +7493,24 @@ impl SpectateApp {
         }
     }
 
+    /// Schedule the next attempt instead of resolving on the same tick. A
+    /// stream that resolves and then dies immediately would otherwise loop at
+    /// one second forever; the ladder only resets after `FileLoaded`.
+    fn schedule_recovery(&mut self, cx: &mut Context<Self>) {
+        if self.recovering
+            || self.recover_at.is_some()
+            || self.session.as_ref().is_some_and(|session| session.vod)
+        {
+            return;
+        }
+
+        let delay = self.recovery_backoff.next_delay();
+        self.recover_at = Some(Instant::now() + delay);
+        self.status =
+            SharedString::from(format!("{} Retrying in {}s.", self.status, delay.as_secs()));
+        cx.notify();
+    }
+
     fn recover(&mut self, cx: &mut Context<Self>) {
         if self.recovering || self.session.as_ref().is_some_and(|session| session.vod) {
             return;
@@ -7134,6 +7520,7 @@ impl SpectateApp {
         };
 
         self.recovering = true;
+        self.recover_at = None;
         self.status = SharedString::from("Reconnecting...");
         self.status_is_error = false;
         self.start_resolve(channel, cx);
@@ -7151,7 +7538,11 @@ impl SpectateApp {
             return;
         }
 
-        self.stop_chat(cx);
+        // A retry on the same channel keeps the retained rows and emotes. Only
+        // a real channel change clears them.
+        if self.chat.is_some() || self.chat_channel.as_deref() != Some(channel) {
+            self.stop_chat(cx);
+        }
         self.chat_channel = Some(channel.to_string());
         self.chat_status = SharedString::from("Connecting...");
 
@@ -7166,9 +7557,17 @@ impl SpectateApp {
         match ChatConnection::connect(channel, credentials) {
             Ok(chat) => {
                 self.chat = Some(chat);
+                self.chat_retry_at = None;
             }
             Err(err) => {
-                self.chat_status = SharedString::from(format!("Chat unavailable: {err}"));
+                // One failed socket must not cost the whole session. The next
+                // update tick tries again once this pause has passed.
+                let delay = Duration::from_secs(5);
+                self.chat_retry_at = Some(Instant::now() + delay);
+                self.chat_status = SharedString::from(format!(
+                    "Chat unavailable: {err}. Retrying in {}s.",
+                    delay.as_secs()
+                ));
             }
         }
 
@@ -7202,6 +7601,8 @@ impl SpectateApp {
         }
         self.chat = None;
         self.chat_channel = None;
+        self.chat_retry_at = None;
+        self.chat_dropped = 0;
         self.chat_status = SharedString::from("Chat offline");
         self.clear_chat_rows(cx);
         self.chat_room_id = None;
@@ -7209,6 +7610,9 @@ impl SpectateApp {
         self.chat_slow_at = None;
         self.chat_wait_seconds = 0;
         self.seven_tv_channel_id = None;
+        self.seven_tv_retry_at = None;
+        self.ffz_channel = EmoteSet::default();
+        self.bttv_channel = EmoteSet::default();
         self.seven_tv_generation += 1;
         self.seven_tv_events = None;
         self.seven_tv_channel = EmoteSet::default();
@@ -7330,6 +7734,9 @@ impl SpectateApp {
                 sent_at: unix_now().map(|seconds| seconds * 1_000),
             };
             self.chat_pending.push_back(message.id.clone());
+            while self.chat_pending.len() > CHAT_PENDING_LIMIT {
+                self.chat_pending.pop_front();
+            }
             self.push_chat_message(message, cx);
         } else {
             self.chat_status = SharedString::from("Send failed. Reconnect chat and try again.");
@@ -7388,6 +7795,7 @@ impl SpectateApp {
             fetching: false,
             exhausted: false,
             errors: 0,
+            empty_probes: 0,
             retry_at: None,
             generation: 0,
         });
@@ -7426,6 +7834,7 @@ impl SpectateApp {
             replay.previous_ids.clear();
             replay.exhausted = false;
             replay.errors = 0;
+            replay.empty_probes = 0;
             replay.retry_at = None;
             replay.fetching = false;
         } else {
@@ -7536,8 +7945,14 @@ impl SpectateApp {
                 replay.last_offset = next_page_offset(replay.last_offset, page_last, fresh);
                 if count == 0 {
                     // A quiet stretch or a VOD whose chat starts late is not
-                    // the end; probe forward until the VOD's length.
-                    if let Some(next) = probe_page_offset(replay.last_offset, replay.length) {
+                    // the end; probe forward until the VOD's length. A VOD
+                    // with chat disabled would otherwise be probed for hours.
+                    replay.empty_probes = replay.empty_probes.saturating_add(1);
+                    if replay.empty_probes >= REPLAY_EMPTY_PROBES {
+                        replay.exhausted = true;
+                        replay.retry_at = None;
+                    } else if let Some(next) = probe_page_offset(replay.last_offset, replay.length)
+                    {
                         replay.last_offset = next;
                         replay.retry_at = Some(Instant::now() + Duration::from_secs(2));
                     } else {
@@ -7546,6 +7961,7 @@ impl SpectateApp {
                     }
                 } else {
                     replay.exhausted = false;
+                    replay.empty_probes = 0;
                     replay.retry_at = None;
                 }
                 tracing::debug!(count, "VOD chat page loaded");
@@ -7742,9 +8158,9 @@ impl SpectateApp {
         if self.seven_tv_channel_id.as_deref() == Some(channel_id.as_str()) {
             return;
         }
-        self.seven_tv_channel_id = Some(channel_id.clone());
         self.seven_tv_generation += 1;
         let generation = self.seven_tv_generation;
+        self.seven_tv_retry_at = None;
         self.seven_tv_events = None;
         if let Some(cancel) = self.seven_tv_cancel.take() {
             cancel.store(true, Ordering::Release);
@@ -7753,22 +8169,47 @@ impl SpectateApp {
         self.seven_tv_cancel = Some(cancel.clone());
         self.seven_tv_channel = EmoteSet::default();
         self.seven_tv_global = EmoteSet::default();
+        let loaded_channel = channel_id.clone();
 
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let seven_tv = SevenTv::new().with_cancel(cancel.clone());
-                    let ffz = Ffz::new().with_cancel(cancel.clone());
-                    let bttv = Bttv::new().with_cancel(cancel);
-                    (
-                        seven_tv.channel_set(&channel_id),
-                        seven_tv.global_set(),
-                        ffz.channel_set(&channel_id),
-                        ffz.global_set(),
-                        bttv.channel_set(&channel_id),
-                        bttv.global_set(),
-                    )
+                    // Six independent requests: one slow provider must not
+                    // hold up the other five, and one failure is local.
+                    std::thread::scope(|scope| {
+                        let seven_channel = scope.spawn(|| {
+                            SevenTv::new()
+                                .with_cancel(cancel.clone())
+                                .channel_set(&channel_id)
+                        });
+                        let seven_global =
+                            scope.spawn(|| SevenTv::new().with_cancel(cancel.clone()).global_set());
+                        let ffz_channel = scope.spawn(|| {
+                            Ffz::new()
+                                .with_cancel(cancel.clone())
+                                .channel_set(&channel_id)
+                        });
+                        let ffz_global =
+                            scope.spawn(|| Ffz::new().with_cancel(cancel.clone()).global_set());
+                        let bttv_channel = scope.spawn(|| {
+                            Bttv::new()
+                                .with_cancel(cancel.clone())
+                                .channel_set(&channel_id)
+                        });
+                        let bttv_global =
+                            scope.spawn(|| Bttv::new().with_cancel(cancel.clone()).global_set());
+                        let panic =
+                            || spectate_chat::Error::Http("emote fetch panicked".to_string());
+                        (
+                            seven_channel.join().unwrap_or_else(|_| Err(panic())),
+                            seven_global.join().unwrap_or_else(|_| Err(panic())),
+                            ffz_channel.join().unwrap_or_else(|_| Err(panic())),
+                            ffz_global.join().unwrap_or_else(|_| Err(panic())),
+                            bttv_channel.join().unwrap_or_else(|_| Err(panic())),
+                            bttv_global.join().unwrap_or_else(|_| Err(panic())),
+                        )
+                    })
                 })
                 .await;
 
@@ -7777,39 +8218,50 @@ impl SpectateApp {
                     return;
                 }
 
-                let mut channel = EmoteSet::default();
+                let mut ffz = EmoteSet::default();
+                let mut bttv = EmoteSet::default();
                 let mut global = EmoteSet::default();
-                // Later inserts win on a name collision, so merge FFZ first,
-                // then BTTV, then 7TV. The 7TV hover card wins too.
-                for (set, label) in [(result.2, "FFZ channel"), (result.4, "BTTV channel")] {
+                for (set, label, target) in [
+                    (result.2, "FFZ channel", &mut ffz),
+                    (result.4, "BTTV channel", &mut bttv),
+                ] {
                     match set {
                         Ok(set) => {
                             tracing::info!(emotes = set.len(), %label, "channel emotes loaded");
-                            for emote in set.iter() {
-                                channel.insert(emote.clone());
-                            }
+                            *target = set;
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, %label, "could not load channel emotes");
                         }
                     }
                 }
-                match result.0 {
+                let seven = match result.0 {
                     Ok(loaded) => {
                         tracing::info!(emotes = loaded.set.len(), "7TV channel emotes loaded");
-                        for emote in loaded.set.iter() {
-                            channel.insert(emote.clone());
-                        }
+                        // The id is set only after a successful lookup, so a
+                        // failed 7TV load is retried instead of being cached
+                        // as "this channel has no 7TV" for the whole session.
+                        this.seven_tv_channel_id = Some(loaded_channel.clone());
                         // The set id is what the EventAPI subscribes to, so an
                         // emote change made mid-stream arrives without a rejoin.
                         if let Some(set_id) = loaded.id {
                             this.seven_tv_events = SevenTvEvents::watch(&set_id);
                         }
+                        loaded.set
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "could not load 7TV channel emotes");
+                        // The chat socket may stay up for hours, so a failed
+                        // lookup needs its own retry timer, not just a rejoin.
+                        this.seven_tv_retry_at = Some(Instant::now() + Duration::from_secs(60));
+                        EmoteSet::default()
                     }
-                }
+                };
+                this.ffz_channel = ffz;
+                this.bttv_channel = bttv;
+                let channel =
+                    spectate_chat::merge_sets(&this.ffz_channel, &this.bttv_channel, &seven);
+
                 for (set, label) in [
                     (result.3, "FFZ global"),
                     (result.5, "BTTV global"),
@@ -7850,7 +8302,10 @@ impl SpectateApp {
         };
 
         tracing::info!(emotes = set.len(), "7TV emote set changed");
-        self.seven_tv_channel = set;
+        // The live update carries only the 7TV set. Re-merge it over the FFZ
+        // and BTTV sets loaded at join, or a 7TV edit would delete them.
+        self.seven_tv_channel =
+            spectate_chat::merge_sets(&self.ffz_channel, &self.bttv_channel, &set);
         self.queue_all_emote_images(cx);
         true
     }
@@ -8491,10 +8946,7 @@ impl SpectateApp {
                 let message = err.to_string();
                 tracing::warn!(error = %message, "ad playlist poll failed");
 
-                let fatal = message.contains("404")
-                    || message.contains("403")
-                    || message.contains("401")
-                    || message.contains("token");
+                let fatal = fatal_playlist_error(&err);
                 let errors = self
                     .session
                     .as_mut()
@@ -8898,6 +9350,8 @@ impl SpectateApp {
         let vod = session.vod;
         let master = session.master.clone();
         let master_text = session.master_text.clone();
+        let previous_selected = session.selected.clone();
+        let previous_url = session.normal_url.clone();
         session.selected = variant.id.clone();
         session.normal_url = variant.url.clone();
         session.clean_backup = false;
@@ -8914,7 +9368,9 @@ impl SpectateApp {
             // longer describes this playback.
             self.live_behind = None;
         }
-        if remember {
+        // A VOD rendition is not this channel's live preference. Saving it
+        // here would silently change the quality the next live join picks.
+        if should_remember_quality(remember, vod) {
             self.settings.quality = Some(variant.id.clone());
             self.remember_channel_quality(&channel, &variant.id);
             self.persist_settings("quality");
@@ -8942,17 +9398,31 @@ impl SpectateApp {
         };
         let url = proxy_url.as_ref().unwrap_or(&variant.url);
 
-        if self.mpv.is_some() {
+        let loaded = if self.mpv.is_some() {
             self.load_url(
                 url,
                 &format!("Switching to {}...", variant_label(&variant)),
                 paused,
                 cx,
-            );
+            )
         } else {
             self.start_playback(url, &channel, cx);
-        }
-        if !vod && self.proxy.is_none() {
+            true
+        };
+        if !loaded {
+            // The player still has the previous stream. Put the session state
+            // back before recovering, so the chips and mpv cannot disagree.
+            if let Some(session) = self.session.as_mut() {
+                session.selected = previous_selected;
+                session.normal_url = previous_url;
+            }
+            if vod {
+                self.status = SharedString::from("Could not switch the VOD quality.");
+                self.status_is_error = true;
+            } else {
+                self.recover(cx);
+            }
+        } else if !vod && self.proxy.is_none() {
             self.watch_ads(cx);
         }
         cx.notify();
@@ -13231,9 +13701,17 @@ impl Drop for SpectateApp {
         if !self.settings_dirty && !self.settings_saving {
             return;
         }
+        // Order this against a debounced write: the in-flight snapshot must
+        // finish first, and a stale one that has not started must decline.
+        self.settings_closing.store(true, Ordering::Release);
+        let guard = self
+            .settings_save_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Err(err) = spectate_store::save(&self.settings_path, &self.settings) {
             tracing::warn!(error = %err, "could not save settings while closing");
         }
+        drop(guard);
     }
 }
 
@@ -13738,6 +14216,34 @@ fn profile_year(created_at: &str) -> Option<u16> {
 /// switch while still signed in keeps the account that is actually active.
 fn login_failure_forgets_identity(signed_in: bool, from_modal: bool) -> bool {
     from_modal && !signed_in
+}
+
+/// Twitch sends a `NOTICE` for room state as well as for a refused message.
+/// Only these ids mean the local echo must come off the screen. The list is
+/// Twitch's NOTICE reference: the `msg_` ids that refuse a send.
+fn rejected_send_notice(id: &str) -> bool {
+    matches!(
+        id,
+        "msg_banned"
+            | "msg_bad_characters"
+            | "msg_channel_blocked"
+            | "msg_channel_suspended"
+            | "msg_duplicate"
+            | "msg_emoteonly"
+            | "msg_followersonly"
+            | "msg_followersonly_followed"
+            | "msg_followersonly_zero"
+            | "msg_r9k"
+            | "msg_ratelimit"
+            | "msg_rejected"
+            | "msg_rejected_mandatory"
+            | "msg_requires_verified_phone_number"
+            | "msg_slowmode"
+            | "msg_subsonly"
+            | "msg_suspended"
+            | "msg_timedout"
+            | "msg_verified_email"
+    )
 }
 
 fn resume_position(length_seconds: u64, saved: Option<f64>) -> Option<f64> {
@@ -15242,6 +15748,39 @@ mod tests {
             None
         );
         assert_eq!(super::channel_search_query("shroud/videos"), None);
+    }
+
+    #[test]
+    fn recovery_backoff_grows_then_resets_after_a_load() {
+        let mut backoff = super::RecoveryBackoff::default();
+        let delays: Vec<u64> = (0..6).map(|_| backoff.next_delay().as_secs()).collect();
+
+        assert_eq!(delays, vec![1, 2, 5, 10, 30, 30]);
+        backoff.reset();
+        assert_eq!(backoff.next_delay(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_vod_pick_is_not_saved_as_the_live_quality() {
+        assert!(super::should_remember_quality(true, false));
+        assert!(!super::should_remember_quality(true, true));
+        assert!(!super::should_remember_quality(false, false));
+    }
+
+    #[test]
+    fn only_a_refused_send_notice_drops_the_echo() {
+        for id in [
+            "msg_slowmode",
+            "msg_emoteonly",
+            "msg_subsonly",
+            "msg_timedout",
+            "msg_ratelimit",
+        ] {
+            assert!(super::rejected_send_notice(id), "{id}");
+        }
+        for id in ["delete_message_success", "slow_on", "subs_on", "tos_ban"] {
+            assert!(!super::rejected_send_notice(id), "{id}");
+        }
     }
 
     #[test]

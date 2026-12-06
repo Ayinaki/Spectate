@@ -70,6 +70,13 @@ fn main() {
         None => {}
     }
 
+    // One copy owns settings and the rotating refresh token. A second launch
+    // would race both, so it exits before it touches either file.
+    let Some(_instance) = win32::single_instance() else {
+        win32::already_running_message();
+        return;
+    };
+
     let log_path = logging::init();
     logging::install_panic_hook(log_path.as_deref());
     let settings_path = spectate_store::settings_path();
@@ -84,7 +91,24 @@ fn main() {
             Settings::default()
         }
         Err(err) => {
-            tracing::warn!(error = %err, "settings unreadable, starting with defaults");
+            // Keep the broken file instead of letting the first save overwrite
+            // it with defaults. The .bak is what a support message can inspect.
+            let backup = settings_path.with_extension("json.bak");
+            // Windows will not rename over an existing file. Replacing an
+            // older backup still keeps this launch's broken file.
+            let _ = std::fs::remove_file(&backup);
+            match std::fs::rename(&settings_path, &backup) {
+                Ok(()) => tracing::warn!(
+                    error = %err,
+                    backup = %backup.display(),
+                    "settings unreadable; moved the file aside and starting with defaults"
+                ),
+                Err(rename) => tracing::warn!(
+                    error = %err,
+                    rename_error = %rename,
+                    "settings unreadable; starting with defaults"
+                ),
+            }
             Settings::default()
         }
     };

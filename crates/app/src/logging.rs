@@ -194,11 +194,19 @@ struct LogHandle<'a> {
 
 impl Write for LogHandle<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.log.inner.lock().expect("log lock").write(buf)
+        self.log
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.log.inner.lock().expect("log lock").flush()
+        self.log
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .flush()
     }
 }
 

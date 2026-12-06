@@ -14,14 +14,13 @@ use serde_json::Value;
 use tungstenite::Message;
 
 use crate::Error;
-use crate::client::{is_timeout, set_read_timeout, sleep_unless_stopped};
+use crate::client::{is_timeout, reconnect_delay, set_read_timeout, sleep_unless_stopped};
 use crate::emotes::EmoteSet;
 use crate::seven_tv::{SevenTv, valid_set_id};
 
 const EVENTS_URL: &str = "wss://events.7tv.io/v3";
-/// A dropped socket reconnects on the chat reader's delay, so a 7TV restart or
-/// a rate limit does not turn into a reconnect spin.
-const RETRY_DELAY: Duration = Duration::from_secs(3);
+/// 7TV asks a rate-limited client to wait five minutes after close code 4007.
+const RATE_LIMIT_PAUSE: Duration = Duration::from_secs(300);
 /// A dispatch marks the set stale and the refetch runs once the burst of
 /// changes stops. A refetch that fails waits this long before trying again, so
 /// a 7TV outage is retried without a request per read.
@@ -71,11 +70,18 @@ impl Drop for SevenTvEvents {
 }
 
 fn run(set_id: &str, latest: &Mutex<Option<EmoteSet>>, stop: &Arc<AtomicBool>) {
+    let mut attempt = 0u32;
+
     while !stop.load(Ordering::Relaxed) {
         // A failed socket is retried rather than reported: the set fetched at
         // join stays in place, and the next dispatch arrives after a reconnect.
-        let _ = watch_once(set_id, latest, stop);
-        if sleep_unless_stopped(RETRY_DELAY, stop) {
+        let heard = watch_once(set_id, latest, stop).unwrap_or(false);
+        if heard {
+            attempt = 0;
+        }
+        let delay = reconnect_delay(attempt);
+        attempt = attempt.saturating_add(1);
+        if sleep_unless_stopped(delay, stop) {
             return;
         }
     }
@@ -85,15 +91,21 @@ fn watch_once(
     set_id: &str,
     latest: &Mutex<Option<EmoteSet>>,
     stop: &Arc<AtomicBool>,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let (mut socket, _) = tungstenite::connect(EVENTS_URL)?;
     set_read_timeout(socket.get_mut())?;
     let mut stale = false;
     let mut last_refresh: Option<Instant> = None;
+    let mut last_message = Instant::now();
+    let mut heartbeat: Option<Duration> = None;
 
     loop {
         if stop.load(Ordering::Relaxed) {
-            return Ok(());
+            return Ok(true);
+        }
+
+        if heartbeat.is_some_and(|interval| last_message.elapsed() >= interval * 3) {
+            return Err(Error::Twitch("7TV heartbeat missed".to_string()));
         }
 
         let message = match socket.read() {
@@ -112,20 +124,37 @@ fn watch_once(
             Err(err) => return Err(err.into()),
         };
 
+        last_message = Instant::now();
+
         match message {
             Message::Text(text) => match parse_event(text.as_str()) {
-                SetEvent::Hello => {
+                SetEvent::Hello(interval) => {
+                    heartbeat = interval;
                     socket.send(Message::text(subscribe_frame(set_id)))?;
                 }
                 SetEvent::Changed(changed) if changed == set_id => stale = true,
                 SetEvent::Changed(_) | SetEvent::Ignore => {}
-                SetEvent::Reconnect => return Ok(()),
+                // A server-requested reconnect or a clean close is not a
+                // healthy session; let the reconnect ladder back off.
+                SetEvent::Reconnect => return Ok(false),
             },
             Message::Ping(payload) => socket.send(Message::Pong(payload))?,
-            Message::Close(_) => return Ok(()),
+            Message::Close(frame) => {
+                if let Some(pause) = frame
+                    .map(|frame| u16::from(frame.code))
+                    .and_then(close_delay)
+                {
+                    let _ = sleep_unless_stopped(pause, stop);
+                }
+                return Ok(false);
+            }
             Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => {}
         }
     }
+}
+
+fn close_delay(code: u16) -> Option<Duration> {
+    (code == 4007).then_some(RATE_LIMIT_PAUSE)
 }
 
 fn refresh(
@@ -142,8 +171,9 @@ fn refresh(
 
 #[derive(Debug, PartialEq, Eq)]
 enum SetEvent {
-    /// The session is ready and the subscription can be sent.
-    Hello,
+    /// The session is ready and the subscription can be sent, with the
+    /// server's heartbeat interval when it named one.
+    Hello(Option<Duration>),
     /// A change to the set with this id.
     Changed(String),
     /// The server asked for a reconnect.
@@ -158,7 +188,14 @@ fn parse_event(text: &str) -> SetEvent {
     };
 
     match value.get("op").and_then(Value::as_u64) {
-        Some(OP_HELLO) => SetEvent::Hello,
+        Some(OP_HELLO) => SetEvent::Hello(
+            value
+                .get("d")
+                .and_then(|data| data.get("heartbeat_interval"))
+                .and_then(Value::as_u64)
+                .filter(|millis| *millis > 0)
+                .map(Duration::from_millis),
+        ),
         Some(OP_RECONNECT) | Some(OP_END_OF_STREAM) => SetEvent::Reconnect,
         Some(OP_DISPATCH) => {
             let Some(payload) = value.get("d") else {
@@ -188,7 +225,9 @@ fn subscribe_frame(set_id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{SetEvent, parse_event, subscribe_frame};
+    use std::time::Duration;
+
+    use super::{SetEvent, close_delay, parse_event, subscribe_frame};
     use crate::seven_tv::valid_set_id;
 
     const SET_ID: &str = "01HKFR1QNG000DQX3MV0V8XFFP";
@@ -202,11 +241,22 @@ mod tests {
     }
 
     #[test]
-    fn hello_asks_for_the_subscription() {
+    fn hello_asks_for_the_subscription_and_keeps_the_heartbeat() {
         assert_eq!(
             parse_event(r#"{"op":1,"d":{"heartbeat_interval":17500},"t":null}"#),
-            SetEvent::Hello
+            SetEvent::Hello(Some(Duration::from_millis(17_500)))
         );
+        assert_eq!(
+            parse_event(r#"{"op":1,"d":{},"t":null}"#),
+            SetEvent::Hello(None)
+        );
+    }
+
+    #[test]
+    fn only_the_rate_limit_close_asks_for_a_long_pause() {
+        assert_eq!(close_delay(4007), Some(Duration::from_secs(300)));
+        assert_eq!(close_delay(4006), None);
+        assert_eq!(close_delay(1000), None);
     }
 
     #[test]

@@ -85,6 +85,14 @@ pub enum ParsedLine {
         channel: Option<String>,
         text: String,
     },
+    /// A moderator deleted one message. Twitch sometimes omits the id.
+    ClearMessage {
+        message_id: Option<String>,
+    },
+    /// A `/clear` (no target) or a timeout (the trailing login).
+    ClearChat {
+        target: Option<String>,
+    },
     Ping(String),
     Reconnect,
     Ignore,
@@ -131,6 +139,18 @@ pub fn parse_line(line: &str) -> ParsedLine {
                     .filter(|channel| !channel.is_empty())
                     .map(str::to_string),
                 text,
+            }
+        }
+        "CLEARMSG" => ParsedLine::ClearMessage {
+            message_id: tags
+                .get("target-msg-id")
+                .filter(|id| !id.is_empty())
+                .cloned(),
+        },
+        "CLEARCHAT" => {
+            let (_, trailing) = split_trailing(tail);
+            ParsedLine::ClearChat {
+                target: trailing.filter(|target| !target.is_empty()),
             }
         }
         "PRIVMSG" => {
@@ -421,6 +441,32 @@ tmi-sent-ts=1760000000000 :theuser!theuser@theuser.tmi.twitch.tv PRIVMSG #monste
                 channel: Some("monstercat".to_string()),
                 text: "This room is in slow mode.".to_string(),
             }
+        );
+    }
+
+    #[test]
+    fn parses_clear_message_and_clear_chat() {
+        assert_eq!(
+            parse_line(
+                "@login=mod;room-id=1;target-msg-id=abc-123 :tmi.twitch.tv CLEARMSG #c :a deleted line"
+            ),
+            ParsedLine::ClearMessage {
+                message_id: Some("abc-123".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_line("@login=mod;room-id=1;target-msg-id= :tmi.twitch.tv CLEARMSG #c :no id"),
+            ParsedLine::ClearMessage { message_id: None }
+        );
+        assert_eq!(
+            parse_line("@room-id=1 :tmi.twitch.tv CLEARCHAT #c :baduser"),
+            ParsedLine::ClearChat {
+                target: Some("baduser".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_line("@room-id=1 :tmi.twitch.tv CLEARCHAT #c"),
+            ParsedLine::ClearChat { target: None }
         );
     }
 

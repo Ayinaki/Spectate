@@ -2,12 +2,13 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rand::Rng;
-use spectate_twitch::{MediaPlaylist, Variant};
+use spectate_twitch::{AccessToken, MediaPlaylist, Variant};
 use url::Url;
 
 use crate::Error;
@@ -29,8 +30,6 @@ pub const DEFAULT_BREAK_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long to wait before trying the full-quality sessions again while a
 /// preview plays.
 const UPGRADE_RETRY: Duration = Duration::from_secs(5);
-/// How long to wait before opening fresh sessions when none is clean.
-const SESSION_RETRY: Duration = Duration::from_secs(5);
 /// Segment ids this far behind the window start stay fetchable, so mpv never
 /// loses a segment it just asked for.
 const SEGMENT_GRACE: u64 = 300;
@@ -70,6 +69,7 @@ impl ProxyConfig {
         variant: Variant,
         normal_url: Url,
         master_text: String,
+        auth: Option<(AccessToken, bool)>,
     ) -> Self {
         Self {
             channel,
@@ -77,7 +77,7 @@ impl ProxyConfig {
             variant,
             normal_url,
             master_text,
-            upstream: Arc::new(crate::upstream::TwitchUpstream::new()),
+            upstream: Arc::new(crate::upstream::TwitchUpstream::new(auth)),
             window: DEFAULT_WINDOW,
             poll: DEFAULT_POLL,
             break_timeout: DEFAULT_BREAK_TIMEOUT,
@@ -124,6 +124,15 @@ struct Shared {
     inner: Mutex<Inner>,
     /// Wakes the media endpoint once the first playlist has segments.
     ready: Condvar,
+}
+
+impl Shared {
+    fn has_segments(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|inner| !inner.splicer.is_empty())
+            .unwrap_or(false)
+    }
 }
 
 struct Inner {
@@ -365,6 +374,19 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
             }
+            // Windows reports a client that reset between SYN and accept as
+            // an aborted connection, and an interrupted accept is also
+            // normal. Neither means the listener is dead.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
             Err(_) => break,
         }
     }
@@ -519,7 +541,15 @@ fn media(shared: &Shared) -> Response {
     // there is something to play. A break with no clean session ends in a
     // fatal status, which also stops the wait.
     if inner.splicer.is_empty() {
-        let deadline = Instant::now() + shared.break_timeout + Duration::from_secs(2);
+        // mpv gives up at ten seconds. Answer one second before that so the
+        // first load fails inside the proxy, not after a second resolve. A
+        // deliberately short timeout (tests) still gets a moment to reach its
+        // fatal state.
+        let deadline = Instant::now()
+            + shared
+                .break_timeout
+                .saturating_sub(Duration::from_secs(1))
+                .max(Duration::from_secs(1));
         while inner.splicer.is_empty() && inner.status.fatal.is_none() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -538,12 +568,17 @@ fn media(shared: &Shared) -> Response {
     }
 
     let rendered = inner.splicer.render();
+    // Init sections are only useful while a segment in the current window
+    // references them. Keep every id this window renders and drop the rest;
+    // the map otherwise grows for the life of a long fMP4 session.
+    let keep: Vec<u64> = rendered.inits.iter().map(|(id, _, _)| *id).collect();
     for (id, url) in rendered.segments {
         inner.segments.insert(id, url);
     }
     for (id, url, byterange) in rendered.inits {
         inner.inits.insert(id, (url, byterange));
     }
+    inner.inits.retain(|id, _| keep.contains(id));
     if let Some(oldest) = inner.splicer.oldest_id() {
         inner
             .segments
@@ -631,17 +666,117 @@ fn init(shared: &Shared, id: &str) -> Response {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResolveKind {
+    Break,
+    Upgrade,
+}
+
+struct PendingResolve {
+    rx: Receiver<Result<(CleanSession, bool), Error>>,
+    kind: ResolveKind,
+    cancel: Arc<AtomicBool>,
+    generation: u64,
+}
+
+/// One playlist fetch in flight. The poll loop never blocks on the network;
+/// it starts at most one normal and one clean fetch and applies their results
+/// on a later tick.
+struct PendingPlaylist {
+    rx: Receiver<Result<MediaPlaylist, Error>>,
+    /// Invalidates a charted clean URL after a break ends or the session
+    /// changes.
+    generation: u64,
+}
+
 struct BreakState {
     in_break: bool,
     clean: Option<CleanSession>,
     break_started: Option<Instant>,
     /// When the current run without any clean session began.
     no_clean_since: Option<Instant>,
+    /// Backoff for the clean session list and for new break sessions.
     retry_at: Option<Instant>,
+    /// Backoff for the normal list only, so a 429 there cannot stop the clean
+    /// session that is already playing.
+    normal_retry_at: Option<Instant>,
     upgrade_at: Option<Instant>,
     clean_playing: bool,
     failures: u32,
+    pending: Option<PendingResolve>,
+    normal_fetch: Option<PendingPlaylist>,
+    clean_fetch: Option<PendingPlaylist>,
+    playlist_generation: u64,
+    resolve_generation: u64,
+    retry_attempt: u32,
+    /// The last time a content segment landed in the synthetic playlist.
+    last_progress: Option<Instant>,
+    /// Three target durations, clamped so a short playlist cannot trip the
+    /// watchdog instantly and a long one cannot hide a stall for a minute.
+    progress_after: Duration,
+}
+
+impl Default for BreakState {
+    fn default() -> Self {
+        Self {
+            in_break: false,
+            clean: None,
+            break_started: None,
+            no_clean_since: None,
+            retry_at: None,
+            normal_retry_at: None,
+            upgrade_at: None,
+            clean_playing: false,
+            failures: 0,
+            pending: None,
+            normal_fetch: None,
+            clean_fetch: None,
+            playlist_generation: 0,
+            resolve_generation: 0,
+            retry_attempt: 0,
+            last_progress: None,
+            progress_after: Duration::from_secs(6),
+        }
+    }
+}
+
+fn retry_delay(attempt: u32) -> Duration {
+    match attempt {
+        0 => Duration::from_secs(5),
+        1 => Duration::from_secs(10),
+        _ => Duration::from_secs(30),
+    }
+}
+
+/// Fetch one playlist on its own thread. The poll loop only ever polls the
+/// receiver, so a slow upstream cannot block the media endpoint.
+fn spawn_playlist(shared: &Shared, url: Url, generation: u64) -> Option<PendingPlaylist> {
+    let (tx, rx) = mpsc::channel();
+    let upstream = Arc::clone(&shared.upstream);
+    let spawned = thread::Builder::new()
+        .name("spectate-proxy-playlist".to_string())
+        .spawn(move || {
+            let result = upstream.media_playlist(&url);
+            let _ = tx.send(result);
+        });
+
+    match spawned {
+        Ok(_) => Some(PendingPlaylist { rx, generation }),
+        Err(err) => {
+            tracing::warn!(error = %err, "could not start a playlist fetch");
+            None
+        }
+    }
+}
+
+fn progress_window(target_duration: f32) -> Duration {
+    let seconds = if target_duration.is_finite() && target_duration > 0.0 {
+        (target_duration * 3.0).clamp(6.0, 15.0)
+    } else {
+        6.0
+    };
+
+    Duration::from_secs_f32(seconds)
 }
 
 fn poll_loop(shared: Arc<Shared>) {
@@ -667,21 +802,73 @@ fn poll_loop(shared: Arc<Shared>) {
 
         sleep(shared.poll.saturating_sub(started.elapsed()), &shared);
     }
+
+    // A break can still be resolving when the app stops playback. Cancel it
+    // so its retries stop and a late result cannot touch a dead proxy.
+    state.cancel_pending();
 }
 
 impl BreakState {
     fn poll(&mut self, shared: &Shared) {
         let now = Instant::now();
 
-        match shared.upstream.media_playlist(&shared.normal_url) {
+        self.apply_pending(shared, now);
+        self.apply_normal_playlist(shared, now);
+        self.apply_clean_playlist(shared, now);
+        self.check_progress(shared, now);
+        self.poll_normal(shared, now);
+
+        if self.in_break {
+            self.poll_break(shared, now);
+        }
+    }
+
+    fn poll_normal(&mut self, shared: &Shared, now: Instant) {
+        if self.normal_fetch.is_some() {
+            return;
+        }
+        if self.normal_retry_at.is_some_and(|at| now < at) {
+            return;
+        }
+        self.normal_retry_at = None;
+
+        match spawn_playlist(shared, shared.normal_url.clone(), 0) {
+            Some(fetch) => self.normal_fetch = Some(fetch),
+            None => {
+                self.normal_retry_at = Some(now + retry_delay(self.retry_attempt));
+                self.retry_attempt = self.retry_attempt.saturating_add(1);
+            }
+        }
+    }
+
+    fn apply_normal_playlist(&mut self, shared: &Shared, now: Instant) {
+        let Some(fetch) = self.normal_fetch.as_ref() else {
+            return;
+        };
+        let result = match fetch.rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(Error::Upstream(
+                "the normal playlist fetch stopped".to_string(),
+            )),
+        };
+        let Some(_fetch) = self.normal_fetch.take() else {
+            return;
+        };
+
+        match result {
             Ok(media) => {
                 self.failures = 0;
+                self.normal_retry_at = None;
 
                 if media.has_clean_tail() {
                     if self.in_break {
                         self.end_break(shared);
                     }
-                    append(shared, Source::Normal, &media);
+                    let outcome = append(shared, Source::Normal, &media);
+                    if outcome.added > 0 {
+                        self.note_progress(now, &media);
+                    }
                 } else {
                     // Keep the normal cursor moving through the ad segments
                     // while a clean session plays, so the exit rejoins after
@@ -692,119 +879,36 @@ impl BreakState {
                     }
                 }
             }
-            Err(err) => self.on_error(shared, err),
-        }
-
-        if self.in_break {
-            self.poll_break(shared, now);
+            Err(err) => self.on_error(shared, err, now),
         }
     }
 
-    fn begin_break(&mut self, shared: &Shared, now: Instant) {
-        self.in_break = true;
-        self.clean = None;
-        self.clean_playing = false;
-        self.break_started = Some(now);
-        self.no_clean_since = Some(now);
-        self.retry_at = None;
-        self.upgrade_at = None;
-        tracing::info!("ad break detected; opening fresh sessions");
-        set_status(shared, |status| {
-            status.in_break = true;
-            status.preview = false;
-        });
-        self.open_session(shared, now);
-    }
-
-    fn open_session(&mut self, shared: &Shared, now: Instant) {
-        match shared
-            .upstream
-            .clean_session(&shared.channel, &shared.variant)
-        {
-            Ok(clean) => {
-                tracing::info!(variant = %clean.variant.id, "clean full-quality session found");
-                self.clean = Some(clean);
-                self.retry_at = None;
-                self.upgrade_at = None;
-                restart_splice(shared, Source::Clean);
-                set_status(shared, |status| status.preview = false);
-                return;
-            }
-            Err(err) => {
-                tracing::info!(error = %err, "no clean full-quality session yet");
-            }
-        }
-
-        match shared
-            .upstream
-            .preview_session(&shared.channel, &shared.variant)
-        {
-            Ok(preview) => {
-                tracing::info!(
-                    variant = %preview.variant.id,
-                    resolution = ?preview.variant.resolution,
-                    "clean preview session found"
-                );
-                self.clean = Some(preview);
-                self.retry_at = None;
-                self.upgrade_at = Some(now + UPGRADE_RETRY);
-                restart_splice(shared, Source::Clean);
-                set_status(shared, |status| status.preview = true);
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "no clean session for the break");
-                self.retry_at = Some(now + SESSION_RETRY);
-            }
-        }
-    }
-
-    fn poll_break(&mut self, shared: &Shared, now: Instant) {
-        if self.clean.is_none() {
-            // Give up only when the break has gone this long without any
-            // clean content. A session that resolves but never serves a clean
-            // segment counts, because the clock restarts at its last success.
-            if self
-                .no_clean_since
-                .is_some_and(|since| now.duration_since(since) >= shared.break_timeout)
-            {
-                self.give_up(shared);
-                return;
-            }
-            if self.retry_at.is_some_and(|retry| now >= retry) {
-                self.open_session(shared, now);
-            }
-            return;
-        }
-
-        if let Some(at) = self.upgrade_at
-            && now >= at
-        {
-            // Keep trying the full-quality lists while a preview plays.
-            match shared
-                .upstream
-                .clean_session(&shared.channel, &shared.variant)
-            {
-                Ok(full) => {
-                    tracing::info!("upgraded the preview to a full-quality session");
-                    self.clean = Some(full);
-                    self.no_clean_since = None;
-                    self.upgrade_at = None;
-                    restart_splice(shared, Source::Clean);
-                    set_status(shared, |status| status.preview = false);
-                }
-                Err(_) => self.upgrade_at = Some(now + UPGRADE_RETRY),
-            }
-        }
-
-        let Some(clean) = self.clean.clone() else {
+    fn apply_clean_playlist(&mut self, shared: &Shared, now: Instant) {
+        let Some(fetch) = self.clean_fetch.as_ref() else {
             return;
         };
+        let result = match fetch.rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(Error::Upstream(
+                "the clean playlist fetch stopped".to_string(),
+            )),
+        };
+        let Some(fetch) = self.clean_fetch.take() else {
+            return;
+        };
+        if fetch.generation != self.playlist_generation || !self.in_break || self.clean.is_none() {
+            return;
+        }
 
-        match shared.upstream.media_playlist(&clean.url) {
+        match result {
             Ok(media) if media.has_clean_tail() => {
+                self.retry_at = None;
+                self.retry_attempt = 0;
                 let outcome = append(shared, Source::Clean, &media);
                 if outcome.added > 0 {
                     self.no_clean_since = None;
+                    self.note_progress(now, &media);
                 }
                 if outcome.added > 0 && !self.clean_playing {
                     self.clean_playing = true;
@@ -818,21 +922,272 @@ impl BreakState {
             }
             Ok(_) => {
                 tracing::info!("the clean session caught the break; opening another");
+                self.cancel_pending();
                 self.clean = None;
                 self.no_clean_since.get_or_insert(now);
-                self.retry_at = Some(now + SESSION_RETRY);
+                self.retry_at = Some(now + retry_delay(self.retry_attempt));
+                self.retry_attempt = self.retry_attempt.saturating_add(1);
+            }
+            Err(err) if is_rate_limited(&err) => {
+                tracing::warn!(error = %err, "clean playlist is rate limited");
+                self.retry_at = Some(now + retry_delay(self.retry_attempt));
+                self.retry_attempt = self.retry_attempt.saturating_add(1);
             }
             Err(err) => {
                 tracing::warn!(error = %err, "clean playlist poll failed");
+                self.cancel_pending();
                 self.clean = None;
                 self.no_clean_since.get_or_insert(now);
-                self.retry_at = Some(now + SESSION_RETRY);
+                self.retry_at = Some(now + retry_delay(self.retry_attempt));
+                self.retry_attempt = self.retry_attempt.saturating_add(1);
+            }
+        }
+    }
+
+    fn note_progress(&mut self, now: Instant, media: &MediaPlaylist) {
+        self.last_progress = Some(now);
+        self.progress_after = progress_window(media.target_duration);
+    }
+
+    /// A playlist that keeps returning the same window is not healthy. Once
+    /// mpv has played out the synthetic window it waits forever, so the proxy
+    /// gives up and the app restarts the direct stream instead.
+    fn check_progress(&mut self, shared: &Shared, now: Instant) {
+        if self.pending.is_some()
+            || self.normal_fetch.is_some()
+            || self.clean_fetch.is_some()
+            || self.normal_retry_at.is_some()
+            || self.retry_at.is_some()
+        {
+            return;
+        }
+        if self.in_break && self.clean.is_none() {
+            return;
+        }
+        let Some(last) = self.last_progress else {
+            return;
+        };
+        if now.duration_since(last) < self.progress_after {
+            return;
+        }
+        if !shared.has_segments() {
+            return;
+        }
+
+        tracing::warn!("the upstream playlist stopped advancing");
+        set_status(shared, |status| {
+            status.fatal = Some("the upstream playlist stopped advancing".to_string());
+        });
+        shared.stop.store(true, Ordering::Relaxed);
+    }
+
+    fn apply_pending(&mut self, shared: &Shared, now: Instant) {
+        let Some(pending) = self.pending.as_ref() else {
+            return;
+        };
+        let result = match pending.rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(Error::Upstream(
+                "the clean-session resolve stopped".to_string(),
+            )),
+        };
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        if pending.generation != self.resolve_generation {
+            return;
+        }
+
+        match (pending.kind, result) {
+            (ResolveKind::Break, Ok((clean, preview))) => {
+                tracing::info!(
+                    variant = %clean.variant.id,
+                    preview,
+                    "clean session found"
+                );
+                self.clean = Some(clean);
+                // A fetch for the previous session must not consume this one's
+                // restart marker.
+                self.clean_fetch = None;
+                self.playlist_generation = self.playlist_generation.wrapping_add(1);
+                self.retry_at = None;
+                self.upgrade_at = preview.then_some(now + UPGRADE_RETRY);
+                self.no_clean_since = None;
+                self.retry_attempt = 0;
+                self.last_progress = Some(now);
+                restart_splice(shared, Source::Clean);
+                set_status(shared, |status| status.preview = preview);
+            }
+            (ResolveKind::Break, Err(err)) => {
+                tracing::warn!(error = %err, "no clean session for the break");
+                self.retry_at = Some(now + retry_delay(self.retry_attempt));
+                self.retry_attempt = self.retry_attempt.saturating_add(1);
+            }
+            (ResolveKind::Upgrade, Ok((clean, _))) => {
+                tracing::info!("upgraded the preview to a full-quality session");
+                self.clean = Some(clean);
+                self.clean_fetch = None;
+                self.playlist_generation = self.playlist_generation.wrapping_add(1);
+                self.no_clean_since = None;
+                self.upgrade_at = None;
+                self.retry_attempt = 0;
+                self.last_progress = Some(now);
+                restart_splice(shared, Source::Clean);
+                set_status(shared, |status| status.preview = false);
+            }
+            (ResolveKind::Upgrade, Err(err)) => {
+                tracing::info!(error = %err, "could not upgrade the preview");
+                self.upgrade_at = Some(now + UPGRADE_RETRY);
+            }
+        }
+    }
+
+    fn cancel_pending(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            pending.cancel.store(true, Ordering::Release);
+        }
+        self.normal_fetch = None;
+        self.clean_fetch = None;
+        // A result that was already sent must not land after the break ended.
+        self.resolve_generation = self.resolve_generation.wrapping_add(1);
+        self.playlist_generation = self.playlist_generation.wrapping_add(1);
+    }
+
+    /// One in-flight resolve at a time. The network work runs on its own
+    /// thread; the poll loop only checks whether it has finished.
+    fn request_session(&mut self, shared: &Shared, kind: ResolveKind, now: Instant) {
+        if self.pending.is_some() {
+            return;
+        }
+        self.resolve_generation = self.resolve_generation.wrapping_add(1);
+        let generation = self.resolve_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let upstream = Arc::clone(&shared.upstream);
+        let channel = shared.channel.clone();
+        let variant = shared.variant.clone();
+        let thread_cancel = Arc::clone(&cancel);
+
+        let spawned = thread::Builder::new()
+            .name("spectate-proxy-resolve".to_string())
+            .spawn(move || {
+                let result = match kind {
+                    ResolveKind::Break => {
+                        match upstream.clean_session(&channel, &variant, &thread_cancel) {
+                            Ok(clean) => Ok((clean, false)),
+                            Err(err) => {
+                                tracing::info!(
+                                    error = %err,
+                                    "no clean full-quality session yet"
+                                );
+                                upstream
+                                    .preview_session(&channel, &variant, &thread_cancel)
+                                    .map(|preview| (preview, true))
+                            }
+                        }
+                    }
+                    ResolveKind::Upgrade => upstream
+                        .clean_session(&channel, &variant, &thread_cancel)
+                        .map(|clean| (clean, false)),
+                };
+                let _ = tx.send(result);
+            });
+
+        if let Err(err) = spawned {
+            tracing::warn!(error = %err, "could not start a clean-session resolve");
+            self.retry_at = Some(now + retry_delay(self.retry_attempt));
+            self.retry_attempt = self.retry_attempt.saturating_add(1);
+            return;
+        }
+
+        self.pending = Some(PendingResolve {
+            rx,
+            kind,
+            cancel,
+            generation,
+        });
+    }
+
+    fn begin_break(&mut self, shared: &Shared, now: Instant) {
+        self.in_break = true;
+        self.clean = None;
+        self.clean_fetch = None;
+        self.playlist_generation = self.playlist_generation.wrapping_add(1);
+        self.clean_playing = false;
+        self.break_started = Some(now);
+        self.no_clean_since = Some(now);
+        self.retry_at = None;
+        self.normal_retry_at = None;
+        self.upgrade_at = None;
+        self.retry_attempt = 0;
+        self.last_progress = Some(now);
+        self.progress_after = Duration::from_secs(6);
+        tracing::info!("ad break detected; opening fresh sessions");
+        set_status(shared, |status| {
+            status.in_break = true;
+            status.preview = false;
+        });
+        self.request_session(shared, ResolveKind::Break, now);
+    }
+
+    fn poll_break(&mut self, shared: &Shared, now: Instant) {
+        if self.clean.is_none() {
+            // Give up only when the break has gone this long without any
+            // clean content. A session that resolves but never serves a clean
+            // segment counts, because the clock restarts at its last success.
+            // A resolve that is already running gets to finish; it is bounded
+            // by its own client timeout and cancelling it here would throw away
+            // the session it may be about to return.
+            if self.pending.is_none()
+                && self
+                    .no_clean_since
+                    .is_some_and(|since| now.duration_since(since) >= shared.break_timeout)
+            {
+                self.give_up(shared);
+                return;
+            }
+            if self.pending.is_none() && self.retry_at.is_some_and(|retry| now >= retry) {
+                self.request_session(shared, ResolveKind::Break, now);
+            }
+            return;
+        }
+
+        if self.pending.is_none()
+            && let Some(at) = self.upgrade_at
+            && now >= at
+        {
+            self.request_session(shared, ResolveKind::Upgrade, now);
+        }
+
+        // A 429 on the clean list backs this fetch off, but keeps the current
+        // session so its already-buffered segments can play out. Clear it once
+        // it has passed, or the progress watchdog stays disabled for the rest
+        // of the break.
+        if self.retry_at.is_some_and(|at| now < at) {
+            return;
+        }
+        self.retry_at = None;
+
+        if self.clean_fetch.is_some() {
+            return;
+        }
+        let Some(clean) = self.clean.clone() else {
+            return;
+        };
+
+        match spawn_playlist(shared, clean.url, self.playlist_generation) {
+            Some(fetch) => self.clean_fetch = Some(fetch),
+            None => {
+                self.retry_at = Some(now + retry_delay(self.retry_attempt));
+                self.retry_attempt = self.retry_attempt.saturating_add(1);
             }
         }
     }
 
     fn give_up(&mut self, shared: &Shared) {
         tracing::warn!("no clean session during the ad break; falling back to the direct stream");
+        self.cancel_pending();
         set_status(shared, |status| {
             status.fatal = Some("no clean stream during the ad break".to_string());
         });
@@ -845,8 +1200,11 @@ impl BreakState {
         self.break_started = None;
         self.no_clean_since = None;
         self.retry_at = None;
+        self.normal_retry_at = None;
         self.upgrade_at = None;
+        self.retry_attempt = 0;
         self.clean_playing = false;
+        self.cancel_pending();
         tracing::info!("ad break over");
         set_status(shared, |status| {
             status.in_break = false;
@@ -854,22 +1212,33 @@ impl BreakState {
         });
     }
 
-    fn on_error(&mut self, shared: &Shared, err: Error) {
+    fn on_error(&mut self, shared: &Shared, err: Error, now: Instant) {
         let message = err.to_string();
 
         // A clean session has its own playback token. The normal list failing
         // (an expired token, a 404) must not stop a clean session that is
-        // already serving content, so keep polling the clean list.
+        // already serving content, so keep polling the clean list. A 429 only
+        // backs off the normal list, never the clean one.
         if self.clean.is_some() {
             tracing::warn!(
                 error = %message,
                 "normal playlist poll failed; keeping the clean session"
             );
+            if is_rate_limited(&err) {
+                self.normal_retry_at = Some(now + retry_delay(self.retry_attempt));
+                self.retry_attempt = self.retry_attempt.saturating_add(1);
+            }
             return;
         }
         // During a break with no clean session yet, the break timeout decides;
         // the normal list failing is what the timeout exists for.
         if self.in_break {
+            // A rate limit still deserves a pause while the break timeout runs
+            // its own clock.
+            if is_rate_limited(&err) {
+                self.normal_retry_at = Some(now + retry_delay(self.retry_attempt));
+                self.retry_attempt = self.retry_attempt.saturating_add(1);
+            }
             tracing::warn!(
                 error = %message,
                 "normal playlist poll failed during the break"
@@ -877,13 +1246,22 @@ impl BreakState {
             return;
         }
 
+        if is_rate_limited(&err) {
+            self.failures = 0;
+            self.normal_retry_at = Some(now + retry_delay(self.retry_attempt));
+            self.retry_attempt = self.retry_attempt.saturating_add(1);
+            tracing::warn!(error = %message, "normal playlist is rate limited");
+            return;
+        }
+
         self.failures += 1;
+        self.retry_attempt = 0;
         tracing::warn!(
             error = %message,
             failures = self.failures,
             "normal playlist poll failed"
         );
-        if fatal_playlist_error(&message) || self.failures >= 3 {
+        if fatal_playlist_error(&err) || self.failures >= 3 {
             tracing::warn!("giving up on the normal session");
             set_status(shared, |status| status.fatal = Some(message));
             // Stop the server so the app's fallback sees a dead proxy. The
@@ -893,10 +1271,20 @@ impl BreakState {
     }
 }
 
-fn fatal_playlist_error(message: &str) -> bool {
-    ["401", "403", "404", "token", "Unauthorized", "login"]
-        .iter()
-        .any(|needle| message.contains(needle))
+fn is_rate_limited(err: &Error) -> bool {
+    matches!(err, Error::Status { status: 429, .. })
+}
+
+/// The playlist errors that mean the session itself is gone. Other failures
+/// are retried; three in a row is the fallback.
+fn fatal_playlist_error(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Status {
+            status: 401 | 403 | 404,
+            ..
+        }
+    )
 }
 
 fn append(shared: &Shared, source: Source, playlist: &MediaPlaylist) -> Append {

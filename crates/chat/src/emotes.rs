@@ -71,6 +71,20 @@ impl EmoteSet {
     }
 }
 
+/// Merge the three emote sources into one set. Later sets win on a name
+/// collision, so the order is FFZ, BTTV, then 7TV. The app reuses this on a
+/// live 7TV change with the stored FFZ and BTTV sets, so a set edit cannot
+/// drop the other sources.
+pub fn merge_sets(first: &EmoteSet, second: &EmoteSet, third: &EmoteSet) -> EmoteSet {
+    let mut merged = EmoteSet::default();
+    for set in [first, second, third] {
+        for emote in set.iter() {
+            merged.insert(emote.clone());
+        }
+    }
+    merged
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fragment {
     Text(String),
@@ -166,7 +180,7 @@ fn push_text(out: &mut Vec<Fragment>, text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Emote, EmoteSet, Fragment, emotes_only, resolve};
+    use super::{Emote, EmoteSet, Fragment, emotes_only, merge_sets, resolve};
     use crate::NativeEmote;
 
     fn set(emotes: &[(&str, &str)]) -> EmoteSet {
@@ -245,6 +259,28 @@ mod tests {
             &EmoteSet::default(),
             &EmoteSet::default()
         ));
+    }
+
+    #[test]
+    fn a_live_seven_tv_update_keeps_ffz_and_bttv_emotes() {
+        let ffz = set(&[("ffz-shared", "Shared"), ("ffz-only", "FfzOnly")]);
+        let bttv = set(&[("bttv-shared", "Shared"), ("bttv-only", "BttvOnly")]);
+        let seven = set(&[("seven-shared", "Shared"), ("seven-only", "SevenOnly")]);
+
+        let merged = merge_sets(&ffz, &bttv, &seven);
+        assert_eq!(merged.get("Shared").unwrap().id, "seven-shared");
+        assert!(merged.get("FfzOnly").is_some());
+        assert!(merged.get("BttvOnly").is_some());
+        assert!(merged.get("SevenOnly").is_some());
+
+        // The live update only carries the new 7TV set. The app merges it over
+        // the stored FFZ and BTTV sets, so neither source disappears.
+        let update = set(&[("seven-new", "NewSeven")]);
+        let after = merge_sets(&ffz, &bttv, &update);
+        assert!(after.get("FfzOnly").is_some());
+        assert!(after.get("BttvOnly").is_some());
+        assert!(after.get("NewSeven").is_some());
+        assert_eq!(after.get("Shared").unwrap().id, "bttv-shared");
     }
 
     #[test]
