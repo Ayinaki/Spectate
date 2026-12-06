@@ -519,6 +519,15 @@ impl RecoveryBackoff {
     }
 }
 
+/// A load proves the stream healthy only once it has played this long. A
+/// resolve that opens and drops inside the window is another failed attempt,
+/// or a stream that always dies would retry at one second forever.
+const HEALTHY_PLAYBACK: Duration = Duration::from_secs(5);
+
+fn playback_is_healthy(played: Duration) -> bool {
+    played >= HEALTHY_PLAYBACK
+}
+
 /// A playlist error that a retry cannot fix. Everything else is worth another
 /// poll.
 fn fatal_playlist_error(err: &spectate_twitch::Error) -> bool {
@@ -661,6 +670,9 @@ struct SpectateApp {
     /// A load that never produces `FileLoaded` must not leave "Tuning" up
     /// forever. mpv's own network timeout is ten seconds.
     loading_since: Option<Instant>,
+    /// When the player last reached `FileLoaded`. The recovery ladder resets
+    /// only once this is `HEALTHY_PLAYBACK` old.
+    loaded_at: Option<Instant>,
     recovering: bool,
     /// When the next automatic recovery attempt is due.
     recover_at: Option<Instant>,
@@ -1586,6 +1598,7 @@ impl SpectateApp {
             video_visible: false,
             loading: false,
             loading_since: None,
+            loaded_at: None,
             recovering: false,
             recover_at: None,
             recovery_backoff: RecoveryBackoff::default(),
@@ -2642,9 +2655,15 @@ impl SpectateApp {
                 } else {
                     match failure {
                         AuthFailure::Revoked => {
+                            // A rejection proves the token we sent is dead, not
+                            // that the file is: a saved rotated pair outranks it.
+                            let tried = self
+                                .auth
+                                .as_ref()
+                                .and_then(|auth| auth.refresh_token.clone());
                             self.auth = None;
                             self.followed.clear();
-                            StoredAuth::clear();
+                            StoredAuth::clear_rejected(tried.as_ref());
                             self.followed_error =
                                 Some(SharedString::from("Twitch session expired. Log in again."));
                             self.chat_budget.reset();
@@ -2664,6 +2683,17 @@ impl SpectateApp {
                             self.reconnect_chat(cx);
                         }
                         AuthFailure::Other(err) => {
+                            // A refresh can rotate the pair and save it, then
+                            // fail on a later step. Adopt it, or the next poll
+                            // retries a token Twitch already replaced.
+                            if let Some(stored) = StoredAuth::load()
+                                && let Some(auth) = self.auth.as_mut()
+                            {
+                                auth.token = stored.token;
+                                if stored.refresh_token.is_some() {
+                                    auth.refresh_token = stored.refresh_token;
+                                }
+                            }
                             // Keep the login already in memory so the follow
                             // poll can retry when the network returns.
                             self.followed_error = Some(SharedString::from(format!(
@@ -7073,6 +7103,21 @@ impl SpectateApp {
             notify = true;
         }
 
+        // The recovery ladder resets only after the stream has played long
+        // enough to count as a real recovery. A resolve that opens and drops
+        // inside the window is a failed attempt, not a success.
+        if self.video_ready {
+            if self
+                .loaded_at
+                .is_some_and(|at| playback_is_healthy(at.elapsed()))
+            {
+                self.loaded_at = None;
+                self.recovery_backoff.reset();
+            }
+        } else {
+            self.loaded_at = None;
+        }
+
         notify |= self.adaptive_quality(cx);
         notify |= self.close_pointer_previews(cx);
         notify |= std::mem::take(&mut self.chat_images_dirty);
@@ -7208,9 +7253,9 @@ impl SpectateApp {
                 Event::FileLoaded => {
                     self.loading = false;
                     self.loading_since = None;
-                    // A stream that actually loaded is healthy. This is the
-                    // only place the recovery ladder resets.
-                    self.recovery_backoff.reset();
+                    // A load is not a recovery yet. The ladder resets in the
+                    // background poll once the stream has actually played.
+                    self.loaded_at = Some(Instant::now());
                     self.recover_at = None;
                     let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
                     // A successful load clears the identity block's status line;
@@ -15598,6 +15643,15 @@ mod tests {
         assert_eq!(super::ACCENT_ON_DARK, super::accent_on(super::BG));
         assert_eq!(super::ACCENT_SELECTION >> 8, super::ACCENT);
         assert_eq!(super::LIVE_TEXT, super::mix(super::LIVE, 0xffffff, 30));
+    }
+
+    /// A load that dies inside the healthy window must not reset the retry
+    /// ladder, or a resolve-then-drop stream retries every second forever.
+    #[test]
+    fn a_load_that_dies_immediately_is_not_a_healthy_recovery() {
+        assert!(!super::playback_is_healthy(Duration::from_millis(400)));
+        assert!(!super::playback_is_healthy(super::HEALTHY_PLAYBACK / 2));
+        assert!(super::playback_is_healthy(super::HEALTHY_PLAYBACK));
     }
 
     /// Accent text and icons clear the normal-text floor on the graphite chrome

@@ -100,6 +100,28 @@ impl StoredAuth {
     pub fn clear() {
         let _ = fs::remove_file(auth_path());
     }
+
+    /// Remove the saved login after Twitch rejects a refresh, unless the file
+    /// already holds a rotated pair. Twitch invalidates the refresh token it
+    /// replaces, so a rejection for the older token says nothing about the
+    /// newer one.
+    pub fn clear_rejected(tried: Option<&AccessToken>) {
+        Self::clear_rejected_at(&auth_path(), tried);
+    }
+
+    fn clear_rejected_at(path: &Path, tried: Option<&AccessToken>) -> bool {
+        let rotated = match (tried, Self::load_from(path)) {
+            (Some(tried), Some(stored)) => stored
+                .refresh_token
+                .as_ref()
+                .is_some_and(|saved| saved.as_str() != tried.as_str()),
+            _ => false,
+        };
+        if !rotated {
+            let _ = fs::remove_file(path);
+        }
+        rotated
+    }
 }
 
 #[cfg(test)]
@@ -200,6 +222,36 @@ mod tests {
         assert!(
             StoredAuth::load_from(&path).is_none(),
             "a real rejection still clears the login"
+        );
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A refresh can rotate the pair and save it, then fail on a later step.
+    /// A rejection that names the replaced token must leave that pair alone.
+    #[test]
+    fn a_rejection_for_a_replaced_token_keeps_the_rotated_login() {
+        let path = temp_path("rejected-old-token");
+        stored("old-token", Some("old-refresh"))
+            .save_to(&path)
+            .unwrap();
+        stored("new-token", Some("new-refresh"))
+            .save_to(&path)
+            .unwrap();
+
+        let replaced = AccessToken::new("old-refresh");
+        assert!(
+            StoredAuth::clear_rejected_at(&path, Some(&replaced)),
+            "the newer pair stays"
+        );
+        let kept = StoredAuth::load_from(&path).expect("the rotated login must survive");
+        assert_eq!(kept.token.as_str(), "new-token");
+
+        let current = AccessToken::new("new-refresh");
+        assert!(!StoredAuth::clear_rejected_at(&path, Some(&current)));
+        assert!(
+            StoredAuth::load_from(&path).is_none(),
+            "a rejection of the current token still clears the login"
         );
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
