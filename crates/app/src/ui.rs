@@ -9782,6 +9782,36 @@ impl SpectateApp {
             } else {
                 "Signed in without follow access"
             };
+            let mut actions =
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(settings_focusable(
+                        bar_button("Log out", false)
+                            .id("settings-logout")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.logout(cx);
+                                this.close_settings(window, cx);
+                            })),
+                        &primary_focus,
+                    ));
+            if !auth.can_follow {
+                actions = actions.child(settings_focusable(
+                    bar_button("Log in again", false)
+                        .id("settings-relogin")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.logout(cx);
+                            this.close_settings(window, cx);
+                            this.open_login(window, cx);
+                        })),
+                    &relogin_focus,
+                ));
+            }
+            // Log out acts on this identity, so it rides the identity line as
+            // the row's action. Under its own rule it read as the start of the
+            // next block; the group's closing rule now ends the account block.
             rows.push(
                 div()
                     .w_full()
@@ -9812,39 +9842,6 @@ impl SpectateApp {
                                     .child(caption),
                             ),
                     )
-                    .into_any_element(),
-            );
-
-            let mut actions = div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(settings_focusable(
-                    bar_button("Log out", false)
-                        .id("settings-logout")
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.logout(cx);
-                            this.close_settings(window, cx);
-                        })),
-                    &primary_focus,
-                ));
-            if !auth.can_follow {
-                actions = actions.child(settings_focusable(
-                    bar_button("Log in again", false)
-                        .id("settings-relogin")
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.logout(cx);
-                            this.close_settings(window, cx);
-                            this.open_login(window, cx);
-                        })),
-                    &relogin_focus,
-                ));
-            }
-            rows.push(
-                div()
-                    .w_full()
-                    .px(px(8.0))
-                    .pb(px(10.0))
                     .child(actions)
                     .into_any_element(),
             );
