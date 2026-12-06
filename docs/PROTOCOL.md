@@ -65,7 +65,7 @@ client_id=<app client id>&scopes=user%3Aread%3Afollows&device_code=<device_code>
 
 Until approval Twitch answers 400 with `{"status":400,"message":"authorization_pending"}`. `slow_down` means add five seconds to the poll interval. `expired_token` and `access_denied` end the flow. Success returns `access_token`, `refresh_token`, `expires_in`, `scope`, and `token_type`.
 
-The app asks for `user:read:follows` up front, so a pairing login always has the scope the follows endpoint needs. Pasting a website token is the fallback and may lack it.
+The app asks for `user:read:follows` up front, so a pairing login always has the scope the follows endpoint needs. Pasting a website token is the fallback and may lack it; that case shows the pairing prompt instead of an error.
 
 Refresh a public client without a secret:
 
@@ -101,7 +101,7 @@ Authorization: Bearer <token>
 Client-ID: <client_id from validate>
 ```
 
-The follows endpoint needs the `user:read:follows` scope. Pairing requests it; a pasted token may not include it. The app stops after five pages of 100 and renders every fetched channel in a scrolling column. `/helix/users` supplies avatars and display names for followed broadcaster ids; the viewer's own account row uses the public GQL profile below, so login does not depend on a second Helix lookup. `/helix/streams` supplies live state, game, title, viewers, and the preview thumbnail. The thumbnail URL carries `{width}` and `{height}` placeholders; the app fills them at 320x180 for the sidebar hover card. Merge by broadcaster id, then sort live first, by viewers, then by name.
+The follows endpoint needs the `user:read:follows` scope. Pairing requests it; a pasted token may not include it, and the list then shows a pairing prompt. The app stops after five pages of 100 and renders every fetched channel in a scrolling column. `/helix/users` supplies avatars and display names for followed broadcaster ids; the viewer's own account row uses the public GQL profile below, so login does not depend on a second Helix lookup. `/helix/streams` supplies live state, game, title, viewers, and the preview thumbnail. The thumbnail URL carries `{width}` and `{height}` placeholders; the app fills them at 320x180 for the sidebar hover card. Merge by broadcaster id, then sort live first, by viewers, then by name.
 
 Public channel profiles do not come from Helix. Anonymous Helix calls with the site `Client-ID` return 401 even for `GET /helix/users?login=`. Use GQL instead:
 

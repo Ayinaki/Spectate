@@ -20,8 +20,8 @@ pub use channel::normalize_channel;
 pub use client::{Client, Resolved};
 pub use device::{
     DEVICE_URL, DeviceCode, DevicePoll, DeviceToken, LOGIN_SCOPES, OAUTH_TOKEN_URL, device_request,
-    device_token_request, has_chat_scope, parse_device_code, parse_device_poll, parse_device_token,
-    refresh_request,
+    device_token_request, has_chat_scope, has_follow_scope, parse_device_code, parse_device_poll,
+    parse_device_token, refresh_request,
 };
 pub use metadata::{StreamMetadata, metadata_request, parse_metadata};
 pub use playlist::{

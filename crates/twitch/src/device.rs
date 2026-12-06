@@ -24,6 +24,13 @@ pub fn has_chat_scope(scopes: &[String]) -> bool {
         .all(|required| scopes.iter().any(|scope| scope == required))
 }
 
+/// The follows endpoint needs `user:read:follows`. Pairing requests it up
+/// front; a pasted session token carries whatever the browser session has, so
+/// it often lacks the scope.
+pub fn has_follow_scope(scopes: &[String]) -> bool {
+    scopes.iter().any(|scope| scope == "user:read:follows")
+}
+
 pub struct DeviceCode {
     pub device_code: String,
     pub user_code: String,
@@ -204,8 +211,9 @@ pub fn parse_device_poll(text: &str) -> Result<DevicePoll, Error> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEVICE_GRANT, DevicePoll, device_request, device_token_request, has_chat_scope,
-        parse_device_code, parse_device_poll, parse_device_token, refresh_request,
+        DEVICE_GRANT, DevicePoll, LOGIN_SCOPES, device_request, device_token_request,
+        has_chat_scope, has_follow_scope, parse_device_code, parse_device_poll, parse_device_token,
+        refresh_request,
     };
     use crate::AccessToken;
 
@@ -225,6 +233,17 @@ mod tests {
         assert!(!has_chat_scope(&["chat:edit".to_string()]));
         assert!(!has_chat_scope(&["chat:read".to_string()]));
         assert!(!has_chat_scope(&["user:read:follows".to_string()]));
+    }
+
+    /// Pairing asks for the follow scope, so its logins can load followed
+    /// channels. A pasted session token only gets whatever the browser session
+    /// carries, which is usually nothing.
+    #[test]
+    fn followed_channels_need_the_follow_scope() {
+        let pairing: Vec<String> = LOGIN_SCOPES.iter().map(|scope| scope.to_string()).collect();
+        assert!(has_follow_scope(&pairing));
+        assert!(!has_follow_scope(&["chat:read".to_string()]));
+        assert!(!has_follow_scope(&[]));
     }
 
     #[test]

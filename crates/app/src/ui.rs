@@ -408,10 +408,19 @@ impl std::fmt::Display for AuthFailure {
 
 type AuthOutcome = Result<AuthSuccess, AuthFailure>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoginMethod {
     Pairing,
     Token,
+}
+
+impl LoginMethod {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pairing => "Pairing code",
+            Self::Token => "Session token",
+        }
+    }
 }
 
 struct DeviceLogin {
@@ -448,10 +457,7 @@ impl AuthState {
             // Derived from the saved scopes, not from the one validation that
             // happens at boot. A boot-time network failure must not hide the
             // followed list for the whole session.
-            can_follow: stored
-                .scopes
-                .iter()
-                .any(|scope| scope == "user:read:follows"),
+            can_follow: spectate_twitch::has_follow_scope(&stored.scopes),
             scopes: stored.scopes,
             avatar_url: stored.avatar_url,
         }
@@ -467,6 +473,16 @@ impl AuthState {
             display_name: self.display_name.clone(),
             avatar_url: self.avatar_url.clone(),
             scopes: self.scopes.clone(),
+        }
+    }
+
+    /// Pairing logins carry a rotating refresh token and a pasted website
+    /// token never does, so the mode survives a restart without a new field.
+    fn mode(&self) -> LoginMethod {
+        if self.refresh_token.is_some() {
+            LoginMethod::Pairing
+        } else {
+            LoginMethod::Token
         }
     }
 }
@@ -2491,11 +2507,7 @@ impl SpectateApp {
                         tracing::warn!(step = "viewer profile", error = %err, "Twitch login step failed");
                         AuthFailure::Other(err)
                     })?;
-                    let follows = if validation
-                        .scopes
-                        .iter()
-                        .any(|scope| scope == "user:read:follows")
-                    {
+                    let follows = if spectate_twitch::has_follow_scope(&validation.scopes) {
                         client
                             .followed_channels(&Credentials {
                                 token: token.clone(),
@@ -2504,18 +2516,17 @@ impl SpectateApp {
                             })
                             .map_err(|err| match err {
                                 spectate_twitch::Error::Unauthorized => {
-                                    "This login cannot read followed channels. Twitch may not \
-                                     include the user:read:follows scope."
+                                    "Twitch refused this login for followed channels. Sign in \
+                                     again or use a pairing code."
                                         .to_string()
                                 }
                                 other => format!("Could not load followed channels: {other}"),
                             })
                     } else {
-                        Err(
-                            "This login is missing the user:read:follows scope, so followed \
-                             channels cannot load."
-                                .to_string(),
-                        )
+                        // The login itself succeeded. The sidebar's empty
+                        // state explains the missing scope instead of a raw
+                        // error string.
+                        Ok(Vec::new())
                     };
                     let refresh_token = refresh.map(|refresh| refresh.refresh_token);
 
@@ -2560,10 +2571,7 @@ impl SpectateApp {
                     viewer,
                     follows,
                 } = success;
-                let can_follow = validation
-                    .scopes
-                    .iter()
-                    .any(|scope| scope == "user:read:follows");
+                let can_follow = spectate_twitch::has_follow_scope(&validation.scopes);
                 let can_chat = spectate_twitch::has_chat_scope(&validation.scopes);
                 let (followed, follow_error) = match follows {
                     Ok(followed) => (followed, None),
@@ -10390,18 +10398,19 @@ impl SpectateApp {
         let mut rows: Vec<AnyElement> = Vec::new();
         if let Some(auth) = self.auth.clone() {
             let image = self.images.get(&avatar_key(&auth.avatar_url)).cloned();
-            let caption = if auth.can_follow {
-                let created_at = self
-                    .settings
-                    .last_identity
-                    .as_ref()
-                    .filter(|identity| identity.login == auth.login)
-                    .map(|identity| identity.created_at.as_str())
-                    .unwrap_or_default();
-                SharedString::from(account_caption(created_at, self.followed.len()))
-            } else {
-                SharedString::from("Signed in without follow access")
-            };
+            let created_at = self
+                .settings
+                .last_identity
+                .as_ref()
+                .filter(|identity| identity.login == auth.login)
+                .map(|identity| identity.created_at.as_str())
+                .unwrap_or_default();
+            let caption = SharedString::from(account_mode_caption(
+                auth.mode(),
+                auth.can_follow,
+                created_at,
+                self.followed.len(),
+            ));
             // Both actions ride the identity line, with Log out last so it
             // keeps the right edge. Switching accounts leaves the current
             // login in place until the new one lands, so the identity and the
@@ -10555,6 +10564,15 @@ impl SpectateApp {
                     .into_any_element(),
             );
         }
+
+        rows.push(
+            div()
+                .w_full()
+                .px(px(8.0))
+                .py(px(10.0))
+                .child(login_method_choice())
+                .into_any_element(),
+        );
 
         let export_row = div()
             .w_full()
@@ -11518,7 +11536,50 @@ impl Render for SpectateApp {
         };
         let mut followed_rows = None;
         if self.auth.is_some() {
-            if self.followed.is_empty() {
+            let can_follow = self.auth.as_ref().is_some_and(|auth| auth.can_follow);
+            if !can_follow {
+                if !collapsed {
+                    sidebar_list = sidebar_list.child(
+                        div()
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(10.0))
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(TEXT))
+                                    .child("Followed channels need the full login"),
+                            )
+                            .child(div().text_size(px(10.0)).text_color(rgb(MUTED)).child(
+                                "Your current login does not carry the user:read:follows \
+                                         scope, so Twitch will not list your follows. A \
+                                         pairing-code login asks for it.",
+                            ))
+                            .child(
+                                div()
+                                    .id("follow-gate-login")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.open_login(window, cx)
+                                    }))
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(RAISED))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(TEXT))
+                                    .hover(|style| style.bg(rgb(HOVER)))
+                                    .child("Use a pairing code"),
+                            ),
+                    );
+                }
+            } else if self.followed.is_empty() {
                 if !collapsed {
                     sidebar_list = sidebar_list.child(
                         div()
@@ -11575,7 +11636,10 @@ impl Render for SpectateApp {
                     .child(rows);
                 followed_rows = Some(keys);
             }
-            if !collapsed && let Some(error) = self.followed_error.as_ref() {
+            if !collapsed
+                && can_follow
+                && let Some(error) = self.followed_error.as_ref()
+            {
                 sidebar_list = sidebar_list.child(
                     div()
                         .px(px(8.0))
@@ -11749,11 +11813,10 @@ impl Render for SpectateApp {
                                             .child(SharedString::from(auth.display_name.clone())),
                                     )
                                     .child(div().text_size(px(9.0)).text_color(rgb(DIM)).child(
-                                        if auth.can_follow {
-                                            "Twitch viewer · Settings"
-                                        } else {
-                                            "Signed in · Settings"
-                                        },
+                                        SharedString::from(format!(
+                                            "{} · Settings",
+                                            account_mode_status(auth.mode(), auth.can_follow)
+                                        )),
                                     )),
                             ),
                     )
@@ -12871,7 +12934,7 @@ impl Render for SpectateApp {
                         div()
                             .text_size(px(11.0))
                             .text_color(rgb(MUTED))
-                            .child("Use the token from a signed-in Twitch session. It is encrypted on this PC, only sent to Twitch, and also unlocks 2K (1440p) renditions. This path depends on the token already carrying user:read:follows."),
+                            .child("Use the token from a signed-in Twitch session. It is encrypted on this PC and only sent to Twitch."),
                     )
                     .child(
                         div()
@@ -13447,6 +13510,7 @@ impl Render for SpectateApp {
                         .child(pairing_tab)
                         .child(token_tab),
                 )
+                .child(login_method_choice())
                 .child(body)
                 .child(
                     div()
@@ -14031,6 +14095,59 @@ fn settings_note(note: &'static str) -> Div {
     div().text_size(px(9.5)).text_color(rgb(DIM)).child(note)
 }
 
+/// What each way in gives and what it costs, shown where the viewer picks a
+/// method: the login panel and the account settings.
+fn login_method_choice() -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(7.0))
+        .p(px(10.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(RAISED))
+        .child(
+            div()
+                .text_size(px(9.5))
+                .text_color(rgb(DIM))
+                .child("What each login gives"),
+        )
+        .child(login_method_line(
+            LoginMethod::Pairing,
+            "Followed channels and chat, with a login Spectate can refresh. Safer: no password \
+             and no browser session cookie, and Twitch can revoke it on its own. Playback stops \
+             at 1080p; 2K needs the session token.",
+        ))
+        .child(login_method_line(
+            LoginMethod::Token,
+            "2K (1440p) playback. This token is effectively your whole Twitch session, so treat \
+             it like a password. If it is invalidated, your other signed-in places can be logged \
+             out too. It often lacks user:read:follows, so followed channels may not load.",
+        ))
+}
+
+fn login_method_line(mode: LoginMethod, detail: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(1.0))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(TEXT))
+                .child(mode.label()),
+        )
+        .child(
+            div()
+                .text_size(px(10.0))
+                .text_color(rgb(MUTED))
+                .child(detail),
+        )
+}
+
 /// Give an element the sheet's focus ring: a 1px signal border that is only
 /// painted while the element holds keyboard focus.
 fn settings_focusable<E: InteractiveElement>(element: E, handle: &FocusHandle) -> E {
@@ -14249,6 +14366,37 @@ fn account_caption(created_at: &str, followed: usize) -> String {
     match profile_year(created_at) {
         Some(year) => format!("Since {year}, {count}"),
         None => count,
+    }
+}
+
+/// The mode line on the sidebar account row: the login in use, then what it
+/// cannot do.
+fn account_mode_status(mode: LoginMethod, can_follow: bool) -> &'static str {
+    match (mode, can_follow) {
+        (LoginMethod::Pairing, true) => "Pairing code · no 2K",
+        (LoginMethod::Pairing, false) => "Pairing code · no followed channels",
+        (LoginMethod::Token, true) => "Session token · 2K playback",
+        (LoginMethod::Token, false) => "Session token · no followed channels",
+    }
+}
+
+/// The account caption in settings. A pairing login also carries the join year
+/// and follow count; a session token names the playback it unlocks and the
+/// followed list it cannot load.
+fn account_mode_caption(
+    mode: LoginMethod,
+    can_follow: bool,
+    created_at: &str,
+    followed: usize,
+) -> String {
+    match (mode, can_follow) {
+        (LoginMethod::Pairing, true) => {
+            format!("Pairing code · {}", account_caption(created_at, followed))
+        }
+        (LoginMethod::Token, false) => {
+            "Session token · 2K playback · no followed channels".to_string()
+        }
+        (mode, can_follow) => account_mode_status(mode, can_follow).to_string(),
     }
 }
 
@@ -16303,6 +16451,53 @@ mod tests {
         assert_eq!(
             settings_control_slots(SettingsSection::Chat, &changed),
             [0, 3, 1, 4, 2]
+        );
+    }
+
+    fn stored_login(scopes: &[&str], refresh: Option<&str>) -> super::AuthState {
+        super::AuthState::from_stored(crate::auth::StoredAuth {
+            token: spectate_twitch::AccessToken::new("access"),
+            client_id: "abc123".to_string(),
+            user_id: "42".to_string(),
+            login: "viewer".to_string(),
+            display_name: "Viewer".to_string(),
+            avatar_url: String::new(),
+            scopes: scopes.iter().map(|scope| scope.to_string()).collect(),
+            refresh_token: refresh.map(spectate_twitch::AccessToken::new),
+        })
+    }
+
+    /// Pairing asks Twitch for the follow scope, so its logins load followed
+    /// channels. A session token only reads them when it happens to carry the
+    /// scope, and its mode is still reported as a session token.
+    #[test]
+    fn only_a_login_with_the_follow_scope_loads_followed_channels() {
+        let pairing = stored_login(spectate_twitch::LOGIN_SCOPES, Some("refresh"));
+        assert!(pairing.can_follow);
+        assert_eq!(pairing.mode(), super::LoginMethod::Pairing);
+
+        let session_token = stored_login(&["chat:read"], None);
+        assert!(!session_token.can_follow);
+        assert_eq!(session_token.mode(), super::LoginMethod::Token);
+    }
+
+    #[test]
+    fn the_account_line_names_the_mode_and_what_it_misses() {
+        assert_eq!(
+            super::account_mode_caption(super::LoginMethod::Pairing, true, "2014-09-12", 12),
+            "Pairing code · Since 2014, 12 followed"
+        );
+        assert_eq!(
+            super::account_mode_caption(super::LoginMethod::Token, false, "", 0),
+            "Session token · 2K playback · no followed channels"
+        );
+        assert_eq!(
+            super::account_mode_status(super::LoginMethod::Pairing, true),
+            "Pairing code · no 2K"
+        );
+        assert_eq!(
+            super::account_mode_status(super::LoginMethod::Token, false),
+            "Session token · no followed channels"
         );
     }
 
