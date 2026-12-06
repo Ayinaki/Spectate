@@ -28,6 +28,11 @@ pub const DEFAULT_CHAT_SCALE: f32 = 12.0;
 pub const MIN_CHAT_WIDTH: f32 = 240.0;
 pub const MAX_CHAT_WIDTH: f32 = 420.0;
 pub const DEFAULT_CHAT_WIDTH: f32 = 300.0;
+/// The two toggles the settings sheet can put back. HLS proxy is not here:
+/// its default follows the build profile, so no single value could be
+/// restored with confidence.
+pub const DEFAULT_HARDWARE_DECODE: bool = true;
+pub const DEFAULT_CHAT_TIMESTAMPS: bool = false;
 /// Saved VOD positions are one f64 each, but an account that watches for
 /// years should not make every settings write grow without bound.
 const MAX_VOD_POSITIONS: usize = 200;
@@ -184,7 +189,7 @@ impl Default for Settings {
             quality: None,
             volume: default_volume(),
             muted: false,
-            hardware_decode: true,
+            hardware_decode: DEFAULT_HARDWARE_DECODE,
             hls_proxy: !cfg!(debug_assertions),
             audio_only: false,
             twitch_client_id: String::new(),
@@ -196,7 +201,7 @@ impl Default for Settings {
             vod_chat: false,
             chat_density: DEFAULT_CHAT_SCALE,
             chat_width: DEFAULT_CHAT_WIDTH,
-            chat_timestamps: false,
+            chat_timestamps: DEFAULT_CHAT_TIMESTAMPS,
             time_remaining: false,
             channel_prefs: HashMap::new(),
             favorite_channels: BTreeSet::new(),

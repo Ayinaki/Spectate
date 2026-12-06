@@ -27,8 +27,9 @@ use spectate_player::{
 };
 use spectate_proxy::{Proxy, ProxyConfig};
 use spectate_store::{
-    DEFAULT_CHAT_SCALE, DEFAULT_CHAT_WIDTH, LastIdentity, MAX_CHAT_WIDTH, MAX_VOLUME,
-    MIN_CHAT_WIDTH, Settings, VodHistoryEntry, WindowSize,
+    DEFAULT_CHAT_SCALE, DEFAULT_CHAT_TIMESTAMPS, DEFAULT_CHAT_WIDTH, DEFAULT_HARDWARE_DECODE,
+    LastIdentity, MAX_CHAT_WIDTH, MAX_VOLUME, MIN_CHAT_WIDTH, Settings, VodHistoryEntry,
+    WindowSize,
 };
 use spectate_twitch::{
     AccessToken, ChannelHit, ChannelProfile, Client, Credentials, DevicePoll, FollowedChannel,
@@ -137,6 +138,10 @@ const SETTINGS_NAV_WIDTH: f32 = 150.0;
 const SETTINGS_HEADER_HEIGHT: f32 = 52.0;
 const SETTINGS_CONTENT_MAX: f32 = 540.0;
 const SETTINGS_CONTROL_WIDTH: f32 = 150.0;
+/// The reset column at the end of every control row. It is laid out even when
+/// a row has nothing to reset, so the control ends at the same edge on every
+/// row and a reset never moves the page as a value changes.
+const SETTINGS_RESET_SLOT: f32 = 44.0;
 /// Two 26px chip rows plus padding. Twitch lists at most a source plus eight
 /// transcodes, which fit two rows even at the narrowest window.
 const QUALITY_DRAWER_HEIGHT: f32 = 74.0;
@@ -664,25 +669,34 @@ impl SettingsSection {
 /// the primary action (Log out, or Log in as the remembered name) and the
 /// switch-account action.
 const ACCOUNT_CONTROLS: [usize; 4] = [0, 1, 2, 3];
-const PLAYBACK_CONTROLS: [usize; 2] = [0, 1];
 const DIAGNOSTICS_CONTROLS: [usize; 2] = [0, 1];
 
 fn settings_control_slots(section: SettingsSection, settings: &Settings) -> Vec<usize> {
     match section {
         SettingsSection::Account => ACCOUNT_CONTROLS.to_vec(),
-        SettingsSection::Playback => PLAYBACK_CONTROLS.to_vec(),
-        SettingsSection::Chat => {
-            // Each reset follows the slider it restores and is only a tab stop
-            // while it is on screen.
+        SettingsSection::Playback => {
+            // Each reset follows the control it restores, and a reset that
+            // would change nothing is inert and so not a tab stop.
             let mut slots = vec![0];
-            if chat_text_reset_visible(settings) {
+            if SettingReset::HardwareDecode.changes(settings) {
+                slots.push(2);
+            }
+            slots.push(1);
+            slots
+        }
+        SettingsSection::Chat => {
+            let mut slots = vec![0];
+            if SettingReset::ChatText.changes(settings) {
                 slots.push(3);
             }
             slots.push(1);
-            if chat_width_reset_visible(settings) {
+            if SettingReset::ChatWidth.changes(settings) {
                 slots.push(4);
             }
             slots.push(2);
+            if SettingReset::ChatTimestamps.changes(settings) {
+                slots.push(5);
+            }
             slots
         }
         SettingsSection::Diagnostics => DIAGNOSTICS_CONTROLS.to_vec(),
@@ -771,6 +785,9 @@ struct SpectateApp {
     vod_speed: f64,
     time_display: TimeDisplay,
     chat_density: ChatDensity,
+    /// The settings slider whose track took the press that is still held. A
+    /// pointer move only moves that slider, never one the press passed over.
+    settings_slider_drag: Option<SettingsSlider>,
     fullscreen: bool,
     /// Show the chat column in fullscreen, toggled from the player bar.
     fullscreen_chat: bool,
@@ -1684,6 +1701,7 @@ impl SpectateApp {
             vod_speed: 1.0,
             time_display,
             chat_density,
+            settings_slider_drag: None,
             fullscreen: false,
             fullscreen_chat: false,
             fill_window: false,
@@ -1713,7 +1731,7 @@ impl SpectateApp {
                 .iter()
                 .map(|_| cx.focus_handle())
                 .collect(),
-            settings_body_focus: (0..5).map(|_| cx.focus_handle()).collect(),
+            settings_body_focus: (0..6).map(|_| cx.focus_handle()).collect(),
             settings_close_focus: cx.focus_handle(),
             local_utc_offset: win32::local_utc_offset_seconds(),
             settings_scroll: ScrollHandle::new(),
@@ -3137,6 +3155,7 @@ impl SpectateApp {
         self.stats_open = false;
         self.settings_section = section;
         self.settings_open = true;
+        self.settings_slider_drag = None;
         // Reopening during the close animation carries on from where the card
         // is instead of snapping back to the start.
         self.settings_anim = Some((Instant::now(), self.settings_amount));
@@ -3156,6 +3175,7 @@ impl SpectateApp {
         }
         self.settings_open = false;
         self.settings_anim = Some((Instant::now(), self.settings_amount));
+        self.settings_slider_drag = None;
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -9409,9 +9429,19 @@ impl SpectateApp {
                         rgb(RAISED)
                     })
                 });
-            if is_selected {
-                chip = chip.child(div().w(px(4.0)).h(px(4.0)).rounded(px(2.0)).bg(rgb(ACCENT)));
-            }
+            // The dot's slot is laid out either way, so picking a rendition
+            // does not widen the chip and reflow the wrapped row.
+            chip = chip.child(
+                div()
+                    .w(px(4.0))
+                    .h(px(4.0))
+                    .rounded(px(2.0))
+                    .bg(if is_selected {
+                        rgb(ACCENT)
+                    } else {
+                        rgba(0x00000000)
+                    }),
+            );
             chips = chips.child(chip.child(label));
         }
         chips
@@ -9708,11 +9738,15 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// The live chat size and the stored one are written together, so a reset
+    /// or a drag can never leave the slider showing a size the chat does not
+    /// render. Comparing against the stored value heals a pair that drifted.
     fn set_chat_density(&mut self, density: ChatDensity, cx: &mut Context<Self>) {
-        if self.chat_density == density {
+        let changed = (self.settings.chat_density - density.scale()).abs() > f32::EPSILON;
+        self.chat_density = density;
+        if !changed {
             return;
         }
-        self.chat_density = density;
         apply_slider_edit(&mut self.settings, SliderEdit::ChatText(density.scale()));
         self.persist_settings("chat density");
         cx.notify();
@@ -9729,6 +9763,45 @@ impl SpectateApp {
         apply_slider_edit(&mut self.settings, SliderEdit::ChatWidth(width));
         self.persist_settings("chat width");
         cx.notify();
+    }
+
+    fn set_chat_timestamps(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.settings.chat_timestamps == on {
+            return;
+        }
+        self.settings.chat_timestamps = on;
+        self.persist_settings("chat timestamps");
+        cx.notify();
+    }
+
+    fn set_hardware_decode(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.settings.hardware_decode == on {
+            return;
+        }
+        self.settings.hardware_decode = on;
+        self.persist_settings("hardware decode");
+        if let Some(mpv) = self.mpv.as_mut()
+            && let Err(err) = mpv.set_hardware_decode(on)
+        {
+            tracing::warn!(error = %err, "could not change hardware decoding");
+        }
+        cx.notify();
+    }
+
+    /// Restore one setting to its documented default through the same setter
+    /// its row uses, so the live state, the stored file, and playback stay in
+    /// step. The default itself comes from the store, not from this call site.
+    fn reset_setting(&mut self, reset: SettingReset, cx: &mut Context<Self>) {
+        let mut reset_to = self.settings.clone();
+        reset.apply(&mut reset_to);
+        match reset {
+            SettingReset::ChatText => {
+                self.set_chat_density(ChatDensity::new(reset_to.chat_density), cx)
+            }
+            SettingReset::ChatWidth => self.set_chat_width(reset_to.chat_width, cx),
+            SettingReset::ChatTimestamps => self.set_chat_timestamps(reset_to.chat_timestamps, cx),
+            SettingReset::HardwareDecode => self.set_hardware_decode(reset_to.hardware_decode, cx),
+        }
     }
 
     fn cycle_vod_speed(&mut self, cx: &mut Context<Self>) {
@@ -10691,6 +10764,16 @@ impl SpectateApp {
         let hls_proxy = self.settings.hls_proxy;
         let hardware_focus = self.settings_body_focus[0].clone();
         let proxy_focus = self.settings_body_focus[1].clone();
+        let hardware_reset_focus = self.settings_body_focus[2].clone();
+
+        let hardware_reset = settings_reset(
+            "settings-reset-hardware",
+            SettingReset::HardwareDecode.changes(&self.settings),
+            &hardware_reset_focus,
+            cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.reset_setting(SettingReset::HardwareDecode, cx);
+            }),
+        );
 
         let quality: AnyElement = if self.session.is_some() {
             let mut block = div()
@@ -10731,22 +10814,14 @@ impl SpectateApp {
                         setting_row(
                             "Hardware decode",
                             Some("Ask mpv for hardware decoding. Off forces software decode."),
-                            settings_control(settings_switch(hardware)),
+                            settings_control(Some(hardware_reset), settings_switch(hardware)),
                         )
                         .id("settings-hardware-decode")
                         .cursor_pointer()
                         .hover(|style| style.bg(rgb(RAISED)))
                         .active(|style| style.bg(rgb(HOVER)))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.settings.hardware_decode = !this.settings.hardware_decode;
-                            this.persist_settings("hardware decode");
-                            if let Some(mpv) = this.mpv.as_mut()
-                                && let Err(err) =
-                                    mpv.set_hardware_decode(this.settings.hardware_decode)
-                            {
-                                tracing::warn!(error = %err, "could not change hardware decoding");
-                            }
-                            cx.notify();
+                            this.set_hardware_decode(!this.settings.hardware_decode, cx);
                         })),
                         &hardware_focus,
                     )
@@ -10757,7 +10832,7 @@ impl SpectateApp {
                             Some(
                                 "Runs live playback through the local proxy for the DVR window and clean ad splices. Changing this restarts live playback.",
                             ),
-                            settings_control(settings_switch(hls_proxy)),
+                            settings_control(None, settings_switch(hls_proxy)),
                         )
                         .id("settings-hls-proxy")
                         .cursor_pointer()
@@ -10787,27 +10862,32 @@ impl SpectateApp {
         let timestamps_focus = self.settings_body_focus[2].clone();
         let text_reset_focus = self.settings_body_focus[3].clone();
         let width_reset_focus = self.settings_body_focus[4].clone();
+        let timestamps_reset_focus = self.settings_body_focus[5].clone();
 
-        let mut text_reset = None;
-        if chat_text_reset_visible(&self.settings) {
-            text_reset = Some(
-                settings_reset_link("Reset", "settings-reset-chat-text", &text_reset_focus)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.set_chat_density(ChatDensity::default(), cx);
-                    }))
-                    .into_any_element(),
-            );
-        }
-        let mut width_reset = None;
-        if chat_width_reset_visible(&self.settings) {
-            width_reset = Some(
-                settings_reset_link("Reset", "settings-reset-chat-width", &width_reset_focus)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.set_chat_width(DEFAULT_CHAT_WIDTH, cx);
-                    }))
-                    .into_any_element(),
-            );
-        }
+        let text_reset = settings_reset(
+            "settings-reset-chat-text",
+            SettingReset::ChatText.changes(&self.settings),
+            &text_reset_focus,
+            cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.reset_setting(SettingReset::ChatText, cx);
+            }),
+        );
+        let width_reset = settings_reset(
+            "settings-reset-chat-width",
+            SettingReset::ChatWidth.changes(&self.settings),
+            &width_reset_focus,
+            cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.reset_setting(SettingReset::ChatWidth, cx);
+            }),
+        );
+        let timestamps_reset = settings_reset(
+            "settings-reset-chat-timestamps",
+            SettingReset::ChatTimestamps.changes(&self.settings),
+            &timestamps_reset_focus,
+            cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.reset_setting(SettingReset::ChatTimestamps, cx);
+            }),
+        );
 
         div()
             .flex()
@@ -10815,11 +10895,11 @@ impl SpectateApp {
             .child(settings_group(
                 "TEXT",
                 vec![
-                    setting_row_with_action(
+                    setting_row(
                         "Chat text size",
                         Some("Sets message and emote size in the chat column."),
-                        text_reset,
                         settings_control(
+                            Some(text_reset),
                             div()
                                 .flex()
                                 .items_center()
@@ -10843,11 +10923,11 @@ impl SpectateApp {
             .child(settings_group(
                 "LAYOUT",
                 vec![
-                    setting_row_with_action(
+                    setting_row(
                         "Panel width",
                         Some("The chat column's width while the window has room for it."),
-                        width_reset,
                         settings_control(
+                            Some(width_reset),
                             div()
                                 .flex()
                                 .items_center()
@@ -10875,7 +10955,7 @@ impl SpectateApp {
                         setting_row(
                             "Timestamps",
                             Some("Shows the send time in front of each live message."),
-                            settings_control(settings_switch(timestamps)),
+                            settings_control(Some(timestamps_reset), settings_switch(timestamps)),
                         )
                         .id("settings-timestamps")
                         .cursor_pointer()
@@ -10883,9 +10963,7 @@ impl SpectateApp {
                         .active(|style| style.bg(rgb(HOVER)))
                         .on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| {
-                                this.settings.chat_timestamps = !this.settings.chat_timestamps;
-                                this.persist_settings("chat timestamps");
-                                cx.notify();
+                                this.set_chat_timestamps(!this.settings.chat_timestamps, cx);
                             },
                         )),
                         &timestamps_focus,
@@ -13988,65 +14066,57 @@ fn settings_click_hits_card(position: Point<Pixels>, width: f32, height: f32, am
     settings_card_bounds(width, height, amount).contains(&position)
 }
 
-/// The label and explanation on the left of a control row.
+/// The label and explanation on the left of a control row. Nothing interactive
+/// lives in here: the row's actions belong to its control column, so a press
+/// on one can never be read as a press on the title.
 fn setting_label(label: &'static str, hint: Option<&'static str>) -> Div {
-    setting_label_with_action(label, hint, None)
-}
-
-/// The label line with a low-weight action after it, such as Reset. The action
-/// is absent at the default value, so the row never changes height when it
-/// appears.
-fn setting_label_with_action(
-    label: &'static str,
-    hint: Option<&'static str>,
-    action: Option<AnyElement>,
-) -> Div {
-    let mut line = div()
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .child(div().text_size(px(11.5)).text_color(rgb(TEXT)).child(label));
-    if let Some(action) = action {
-        line = line.child(action);
-    }
     let mut text = div()
         .flex_1()
         .min_w(px(0.0))
         .flex()
         .flex_col()
         .gap(px(2.0))
-        .child(line);
+        .child(div().text_size(px(11.5)).text_color(rgb(TEXT)).child(label));
     if let Some(hint) = hint {
         text = text.child(div().text_size(px(9.5)).text_color(rgb(MUTED)).child(hint));
     }
     text
 }
 
-/// The right column of every control row, so switches, sliders, and buttons
-/// line up down the page.
-fn settings_control(control: impl IntoElement) -> Div {
+/// The right side of every control row: the reset column, then the control.
+/// The reset column is always laid out, so the control ends at the same edge
+/// on every row whether or not the row can reset anything, and the reset sits
+/// where the user last saw it.
+fn settings_control(reset: Option<AnyElement>, control: impl IntoElement) -> Div {
     div()
-        .w(px(SETTINGS_CONTROL_WIDTH))
         .flex_none()
         .flex()
         .items_center()
-        .justify_end()
-        .child(control)
+        .gap(px(8.0))
+        .child(
+            div()
+                .w(px(SETTINGS_RESET_SLOT))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_end()
+                .children(reset),
+        )
+        .child(
+            div()
+                .w(px(SETTINGS_CONTROL_WIDTH))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_end()
+                .child(control),
+        )
 }
 
 /// One settings line: the label and its explanation on the left, the control
-/// on the right. The clear border is the focus ring's footprint, so taking
-/// focus never moves the row.
+/// and its reset on the right. The clear border is the focus ring's footprint,
+/// so taking focus never moves the row.
 fn setting_row(label: &'static str, hint: Option<&'static str>, control: impl IntoElement) -> Div {
-    setting_row_with_action(label, hint, None, control)
-}
-
-fn setting_row_with_action(
-    label: &'static str,
-    hint: Option<&'static str>,
-    action: Option<AnyElement>,
-    control: impl IntoElement,
-) -> Div {
     div()
         .w_full()
         .px(px(8.0))
@@ -14056,7 +14126,7 @@ fn setting_row_with_action(
         .gap(px(12.0))
         .border_1()
         .border_color(rgba(0x00000000))
-        .child(setting_label_with_action(label, hint, action))
+        .child(setting_label(label, hint))
         .child(control)
 }
 
@@ -14240,24 +14310,57 @@ fn settings_slider_frame(
     )
 }
 
-/// A small secondary action inside a row's label line: text only, so it does
-/// not compete with the control on the right. Focus turns it the accent
-/// instead of adding a border, which would move the label.
-fn settings_reset_link(
-    label: &'static str,
+/// The way back to a setting's default, at the end of the row's control
+/// column. It keeps the same box in both states and only dims when the value
+/// already is the default, so it never competes with the title, never moves
+/// the row, and says by itself whether pressing it would change anything.
+fn settings_reset(
     id: &'static str,
+    enabled: bool,
     handle: &FocusHandle,
-) -> Stateful<Div> {
-    div()
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let mut button = div()
         .id(id)
         .flex_none()
+        .h(px(20.0))
+        .px(px(6.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(rgba(0x00000000))
         .text_size(px(9.5))
-        .text_color(rgb(MUTED))
-        .cursor_pointer()
-        .track_focus(handle)
-        .focus(|style| style.text_color(rgb(ACCENT_ON_DARK)))
-        .hover(|style| style.text_color(rgb(TEXT)))
-        .child(label)
+        .text_color(rgb(if enabled { MUTED } else { DIM }))
+        .child("Reset");
+    if enabled {
+        button = button
+            .track_focus(handle)
+            .focus(|style| {
+                style
+                    .border_color(rgb(ACCENT_RING))
+                    .text_color(rgb(ACCENT_ON_DARK))
+            })
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+            .active(|style| style.bg(rgb(HOVER)));
+    } else {
+        button = button.opacity(0.4);
+    }
+    // The press is claimed in both states: a dimmed reset sits in a row whose
+    // whole surface toggles, and falling through would flip the very setting
+    // it cannot restore.
+    button
+        .on_click(
+            move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
+                cx.stop_propagation();
+                if enabled {
+                    on_click(event, window, cx);
+                }
+            },
+        )
+        .into_any_element()
 }
 
 /// The on/off control the sheet's toggles use, sized like the player bar's
@@ -14822,6 +14925,49 @@ enum SettingsSlider {
     ChatWidth,
 }
 
+/// A setting whose default is fixed and documented in the store, and so a row
+/// that can offer a way back to it. HLS proxy is deliberately absent: its
+/// default follows the build profile, so there is no one value a reset could
+/// restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingReset {
+    ChatText,
+    ChatWidth,
+    ChatTimestamps,
+    HardwareDecode,
+}
+
+impl SettingReset {
+    /// Whether applying this reset would change the stored settings. A reset
+    /// that would change nothing is drawn inert and stays out of the tab
+    /// order.
+    fn changes(self, settings: &Settings) -> bool {
+        match self {
+            SettingReset::ChatText => {
+                (settings.chat_density - DEFAULT_CHAT_SCALE).abs() > f32::EPSILON
+            }
+            SettingReset::ChatWidth => {
+                settings.chat_width.is_finite()
+                    && (settings.chat_width - DEFAULT_CHAT_WIDTH).abs() >= 0.5
+            }
+            SettingReset::ChatTimestamps => settings.chat_timestamps != DEFAULT_CHAT_TIMESTAMPS,
+            SettingReset::HardwareDecode => settings.hardware_decode != DEFAULT_HARDWARE_DECODE,
+        }
+    }
+
+    /// Write the documented default, touching only this field. The half-pixel
+    /// width tolerance matches the setter, so the row counts as unchanged at
+    /// the same point the setter would drop the write.
+    fn apply(self, settings: &mut Settings) {
+        match self {
+            SettingReset::ChatText => settings.chat_density = DEFAULT_CHAT_SCALE,
+            SettingReset::ChatWidth => settings.chat_width = DEFAULT_CHAT_WIDTH,
+            SettingReset::ChatTimestamps => settings.chat_timestamps = DEFAULT_CHAT_TIMESTAMPS,
+            SettingReset::HardwareDecode => settings.hardware_decode = DEFAULT_HARDWARE_DECODE,
+        }
+    }
+}
+
 /// The panel width as a slider position across the supported range.
 fn chat_width_fraction(width: f32) -> f32 {
     ((width - MIN_CHAT_WIDTH) / (MAX_CHAT_WIDTH - MIN_CHAT_WIDTH)).clamp(0.0, 1.0)
@@ -14835,17 +14981,12 @@ fn chat_width_from_fraction(fraction: f32) -> f32 {
     width.round()
 }
 
-/// Whether the text slider is away from the store's declared default, and so
-/// owes the user a way back.
-fn chat_text_reset_visible(settings: &Settings) -> bool {
-    (settings.chat_density - DEFAULT_CHAT_SCALE).abs() > f32::EPSILON
-}
-
-/// Whether the width slider is far enough from the default to need a reset.
-/// The half-pixel tolerance matches the setter, so the link disappears at the
-/// same point the value counts as unchanged.
-fn chat_width_reset_visible(settings: &Settings) -> bool {
-    settings.chat_width.is_finite() && (settings.chat_width - DEFAULT_CHAT_WIDTH).abs() >= 0.5
+/// Whether a pointer move may move this slider. The drag must have started on
+/// the same control: gpui reports a held left button for the whole window, so
+/// `dragging()` alone would let a press that began on the label or the reset
+/// write a value once the pointer passed over the track.
+fn slider_accepts_drag(drag: Option<SettingsSlider>, kind: SettingsSlider) -> bool {
+    drag == Some(kind)
 }
 
 /// The one setting a slider writes, already converted from its position. The
@@ -14859,8 +15000,11 @@ enum SliderEdit {
 
 fn slider_edit(kind: SettingsSlider, fraction: f32) -> SliderEdit {
     match kind {
+        // The row reads in whole pixels, so the slider commits whole pixels:
+        // the readout, the stored value, and the text rendered in chat are the
+        // same number, and a reset is offered only when that number differs.
         SettingsSlider::ChatText => {
-            SliderEdit::ChatText(ChatDensity::from_fraction(fraction).scale())
+            SliderEdit::ChatText(ChatDensity::from_fraction(fraction).scale().round())
         }
         SettingsSlider::ChatWidth => SliderEdit::ChatWidth(chat_width_from_fraction(fraction)),
     }
@@ -14910,6 +15054,9 @@ fn settings_slider(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                // This press owns the slider until the button comes back up,
+                // so a press that started anywhere else can never write here.
+                this.settings_slider_drag = Some(kind);
                 if let Some(bounds) = down.get() {
                     apply_settings_slider(
                         this,
@@ -14925,9 +15072,10 @@ fn settings_slider(
             }),
         )
         .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-            if event.dragging()
-                && let Some(bounds) = moved.get()
-            {
+            if !slider_accepts_drag(this.settings_slider_drag, kind) || !event.dragging() {
+                return;
+            }
+            if let Some(bounds) = moved.get() {
                 apply_settings_slider(
                     this,
                     kind,
@@ -14940,6 +15088,18 @@ fn settings_slider(
                 );
             }
         }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseUpEvent, _, _| {
+                this.settings_slider_drag = None;
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseUpEvent, _, _| {
+                this.settings_slider_drag = None;
+            }),
+        )
         .child(
             div()
                 .absolute()
@@ -16715,45 +16875,146 @@ mod tests {
         assert_ne!(settings.chat_width, width);
     }
 
-    /// Reset restores the store's declared default and leaves the other
-    /// control alone. Those constants are also what serde uses for a missing
-    /// field, so the reset and the initial value cannot drift apart.
+    /// Every reset lands on the value the store documents, changes only its
+    /// own field, and is offered only while it would change something. Those
+    /// constants are also what serde uses for a missing field, so a reset and
+    /// a fresh install cannot drift apart.
     #[test]
-    fn a_slider_reset_restores_only_its_own_default() {
-        use super::{
-            ChatDensity, SettingsSlider, SliderEdit, apply_slider_edit, chat_text_reset_visible,
-            chat_width_reset_visible, slider_edit,
-        };
+    fn each_reset_restores_its_documented_default() {
+        use super::SettingReset;
 
+        let resets = [
+            SettingReset::ChatText,
+            SettingReset::ChatWidth,
+            SettingReset::ChatTimestamps,
+            SettingReset::HardwareDecode,
+        ];
         let defaults = spectate_store::Settings::default();
-        assert_eq!(defaults.chat_width, spectate_store::DEFAULT_CHAT_WIDTH);
         assert_eq!(defaults.chat_density, spectate_store::DEFAULT_CHAT_SCALE);
-        assert!(!chat_text_reset_visible(&defaults));
-        assert!(!chat_width_reset_visible(&defaults));
+        assert_eq!(defaults.chat_width, spectate_store::DEFAULT_CHAT_WIDTH);
+        assert_eq!(
+            defaults.chat_timestamps,
+            spectate_store::DEFAULT_CHAT_TIMESTAMPS
+        );
+        assert_eq!(
+            defaults.hardware_decode,
+            spectate_store::DEFAULT_HARDWARE_DECODE
+        );
+
+        for reset in resets {
+            assert!(
+                !reset.changes(&defaults),
+                "{reset:?} is offered at its own default"
+            );
+        }
 
         let mut settings = defaults.clone();
-        apply_slider_edit(&mut settings, slider_edit(SettingsSlider::ChatText, 1.0));
-        apply_slider_edit(&mut settings, slider_edit(SettingsSlider::ChatWidth, 1.0));
-        assert!(chat_text_reset_visible(&settings));
-        assert!(chat_width_reset_visible(&settings));
+        settings.chat_density = spectate_store::MAX_CHAT_SCALE;
+        settings.chat_width = spectate_store::MAX_CHAT_WIDTH;
+        settings.chat_timestamps = true;
+        settings.hardware_decode = false;
+        // An unrelated field stays off its default, so a reset that wrote more
+        // than its own setting would show up here.
+        settings.volume = 55.0;
 
-        // The text reset writes only chat_density.
-        apply_slider_edit(
-            &mut settings,
-            SliderEdit::ChatText(ChatDensity::default().scale()),
-        );
+        for reset in resets {
+            assert!(
+                reset.changes(&settings),
+                "{reset:?} is missing while off its default"
+            );
+        }
+        for reset in resets {
+            reset.apply(&mut settings);
+        }
+
         assert_eq!(settings.chat_density, spectate_store::DEFAULT_CHAT_SCALE);
-        assert_eq!(settings.chat_width, spectate_store::MAX_CHAT_WIDTH);
-        assert!(!chat_text_reset_visible(&settings));
-
-        // The width reset writes only chat_width.
-        apply_slider_edit(
-            &mut settings,
-            SliderEdit::ChatWidth(spectate_store::DEFAULT_CHAT_WIDTH),
-        );
         assert_eq!(settings.chat_width, spectate_store::DEFAULT_CHAT_WIDTH);
-        assert_eq!(settings.chat_density, spectate_store::DEFAULT_CHAT_SCALE);
-        assert!(!chat_width_reset_visible(&settings));
+        assert_eq!(
+            settings.chat_timestamps,
+            spectate_store::DEFAULT_CHAT_TIMESTAMPS
+        );
+        assert_eq!(
+            settings.hardware_decode,
+            spectate_store::DEFAULT_HARDWARE_DECODE
+        );
+        assert_eq!(settings.volume, 55.0);
+    }
+
+    #[test]
+    fn a_reset_is_offered_only_while_it_would_change_the_value() {
+        use super::SettingReset;
+
+        let mut settings = spectate_store::Settings::default();
+        assert!(!SettingReset::ChatText.changes(&settings));
+        settings.chat_density = spectate_store::DEFAULT_CHAT_SCALE + 1.0;
+        assert!(SettingReset::ChatText.changes(&settings));
+        SettingReset::ChatText.apply(&mut settings);
+        assert!(!SettingReset::ChatText.changes(&settings));
+
+        // A width inside the setter's half-pixel tolerance is a write the
+        // setter drops, so the row must not offer a reset for it.
+        settings.chat_width = spectate_store::DEFAULT_CHAT_WIDTH + 0.4;
+        assert!(!SettingReset::ChatWidth.changes(&settings));
+        settings.chat_width = spectate_store::DEFAULT_CHAT_WIDTH + 0.5;
+        assert!(SettingReset::ChatWidth.changes(&settings));
+        SettingReset::ChatWidth.apply(&mut settings);
+        assert!(!SettingReset::ChatWidth.changes(&settings));
+
+        assert!(!SettingReset::ChatTimestamps.changes(&settings));
+        settings.chat_timestamps = true;
+        assert!(SettingReset::ChatTimestamps.changes(&settings));
+        SettingReset::ChatTimestamps.apply(&mut settings);
+        assert!(!SettingReset::ChatTimestamps.changes(&settings));
+
+        assert!(!SettingReset::HardwareDecode.changes(&settings));
+        settings.hardware_decode = false;
+        assert!(SettingReset::HardwareDecode.changes(&settings));
+        SettingReset::HardwareDecode.apply(&mut settings);
+        assert!(!SettingReset::HardwareDecode.changes(&settings));
+    }
+
+    /// The text row reads in whole pixels, so the slider commits whole pixels:
+    /// the readout, the stored value, and the rendered chat text are the same
+    /// number, and the reset is offered only when that number differs.
+    #[test]
+    fn the_text_slider_commits_whole_pixels() {
+        use super::{SettingsSlider, SliderEdit, slider_edit};
+
+        for fraction in [0.0, 0.05, 0.2, 0.5, 0.73, 1.0] {
+            let SliderEdit::ChatText(scale) = slider_edit(SettingsSlider::ChatText, fraction)
+            else {
+                panic!("the text slider must edit the text size");
+            };
+            assert_eq!(scale, scale.round(), "{fraction} produced {scale}");
+            assert!(
+                (spectate_store::MIN_CHAT_SCALE..=spectate_store::MAX_CHAT_SCALE).contains(&scale),
+                "{fraction} produced {scale}"
+            );
+        }
+    }
+
+    /// A held button only drives the slider whose track took the press. gpui
+    /// reports the left button for the whole window, so without this guard a
+    /// press that began on the label or the reset would write a value once the
+    /// pointer crossed a track.
+    #[test]
+    fn a_drag_only_moves_the_slider_it_started_on() {
+        use super::{SettingsSlider, slider_accepts_drag};
+
+        assert!(!slider_accepts_drag(None, SettingsSlider::ChatText));
+        assert!(!slider_accepts_drag(None, SettingsSlider::ChatWidth));
+        assert!(slider_accepts_drag(
+            Some(SettingsSlider::ChatText),
+            SettingsSlider::ChatText
+        ));
+        assert!(slider_accepts_drag(
+            Some(SettingsSlider::ChatWidth),
+            SettingsSlider::ChatWidth
+        ));
+        assert!(!slider_accepts_drag(
+            Some(SettingsSlider::ChatWidth),
+            SettingsSlider::ChatText
+        ));
     }
 
     #[test]
