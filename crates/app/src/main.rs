@@ -17,6 +17,8 @@ mod ui;
 mod update;
 mod win32;
 
+use std::path::Path;
+
 use spectate_store::{LoadError, Settings};
 
 const HELP: &str = "\
@@ -46,6 +48,47 @@ fn print_version() {
             "release"
         }
     );
+}
+
+/// The temp names this app can leave behind when it exits mid-write or
+/// mid-download. The sweep accepts exact names only, so nothing else in the
+/// config or temp directory is touched.
+fn is_leftover_temp_file(name: &str) -> bool {
+    if matches!(name, "auth.bin.tmp" | "last-avatar.img.tmp") {
+        return true;
+    }
+    let middle = |prefix: &str, suffix: &str| {
+        name.strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+            .is_some_and(|middle| !middle.is_empty())
+    };
+    middle("spectate-update-", ".exe") || middle("spectate-hold-", ".png")
+}
+
+/// Remove the temp files an earlier run left in the two directories this app
+/// writes. Best effort: every error is ignored, entries are never followed
+/// into, and only names the rule accepts are removed.
+fn sweep_leftovers(config_dir: &Path, temp_dir: &Path) -> usize {
+    let mut removed = 0;
+    for dir in [config_dir, temp_dir] {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !is_leftover_temp_file(name) {
+                continue;
+            }
+            let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+            if is_file && std::fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 fn main() {
@@ -79,6 +122,10 @@ fn main() {
 
     let log_path = logging::init();
     logging::install_panic_hook(log_path.as_deref());
+    let removed = sweep_leftovers(&spectate_store::config_dir(), &std::env::temp_dir());
+    if removed > 0 {
+        tracing::debug!(files = removed, "removed temp files from an earlier run");
+    }
     let settings_path = spectate_store::settings_path();
 
     let settings = match spectate_store::load(&settings_path) {
@@ -115,4 +162,92 @@ fn main() {
 
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "spectate starting");
     ui::run(settings, settings_path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_leftover_temp_file, sweep_leftovers};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("spectate-sweep-{name}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_sweep_rule_matches_only_known_leftovers() {
+        for name in [
+            "auth.bin.tmp",
+            "last-avatar.img.tmp",
+            "spectate-update-0.1.15.exe",
+            "spectate-hold-1234-0.png",
+        ] {
+            assert!(is_leftover_temp_file(name), "{name}");
+        }
+        for name in [
+            "auth.bin",
+            "auth.bin.tmp.bak",
+            "last-avatar.img",
+            "notes.txt",
+            "spectate-update-.exe",
+            "spectate-hold-x.jpg",
+            "spectate-update-0.1.15",
+            "spectate-hold-1234-0.png.part",
+        ] {
+            assert!(!is_leftover_temp_file(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_sweep_removes_only_leftovers_in_the_two_directories() {
+        let base = temp_dir("leftovers");
+        let config = base.join("config");
+        let temp = base.join("temp");
+        fs::create_dir_all(&config).unwrap();
+        fs::create_dir_all(&temp).unwrap();
+
+        let leftovers = [
+            config.join("auth.bin.tmp"),
+            config.join("last-avatar.img.tmp"),
+            temp.join("spectate-update-0.1.15.exe"),
+            temp.join("spectate-hold-1234-0.png"),
+        ];
+        for path in &leftovers {
+            fs::write(path, b"stale").unwrap();
+        }
+        let kept = [
+            config.join("auth.bin"),
+            config.join("last-avatar.img"),
+            temp.join("notes.txt"),
+            temp.join("spectate-update-.exe"),
+            temp.join("spectate-hold-x.jpg"),
+        ];
+        for path in &kept {
+            fs::write(path, b"keep").unwrap();
+        }
+        // A directory with a leftover name is not a file and is not recursed.
+        let nested = temp.join("spectate-hold-2222-0.png");
+        fs::create_dir_all(&nested).unwrap();
+        let child = nested.join("keep.txt");
+        fs::write(&child, b"keep").unwrap();
+
+        let removed = sweep_leftovers(&config, &temp);
+
+        assert_eq!(removed, leftovers.len());
+        for path in &leftovers {
+            assert!(!path.exists(), "{} should be gone", path.display());
+        }
+        for path in &kept {
+            assert!(path.exists(), "{} should stay", path.display());
+        }
+        assert!(child.exists(), "the sweep must not recurse");
+        fs::remove_dir_all(&base).unwrap();
+    }
 }

@@ -553,6 +553,20 @@ mod tests {
     }
 
     #[test]
+    fn the_position_saved_before_close_survives_a_reload() {
+        let dir = temp_dir("close-position");
+        let path = dir.join("settings.json");
+        let mut settings = Settings::default();
+        settings.set_vod_position("2943617316", 1830.0);
+
+        save(&path, &settings).unwrap();
+        let loaded = load(&path).unwrap();
+
+        assert_eq!(loaded.vod_positions.get("2943617316"), Some(&1830.0));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn loading_caps_an_oversized_position_map() {
         let dir = temp_dir("position-cap");
         let path = dir.join("settings.json");

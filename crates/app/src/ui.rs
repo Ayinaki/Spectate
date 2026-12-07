@@ -7254,6 +7254,10 @@ impl SpectateApp {
     }
 
     fn poll_background(&mut self, cx: &mut Context<Self>) {
+        // A daylight saving change while Spectate runs must not shift chat
+        // times until the next launch, so the clock offset follows the poll.
+        self.local_utc_offset = win32::local_utc_offset_seconds();
+
         // A dead proxy restarts mpv on the direct stream, so settle that before
         // reading events from the player it replaced.
         let mut notify = self.update_proxy(cx);
@@ -7946,6 +7950,7 @@ impl SpectateApp {
     }
 
     fn stop_chat(&mut self, cx: &mut Context<Self>) {
+        clear_emote_owners(&mut self.emote_owners);
         if let Some(cancel) = self.seven_tv_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -14203,6 +14208,10 @@ impl Render for SpectateApp {
 
 impl Drop for SpectateApp {
     fn drop(&mut self) {
+        // The periodic save may not have run since the last move, and mpv is
+        // still alive here, so keep the final VOD position before closing.
+        self.save_vod_position();
+
         for cancel in [
             self.playback_cancel.take(),
             self.resolve_cancel.take(),
@@ -16332,6 +16341,13 @@ fn next_reload(window: Option<(Instant, u8)>, now: Instant) -> Option<(Instant, 
     (attempts < ATTEMPTS).then(|| (started, attempts + 1))
 }
 
+/// The owner cache is keyed by emote id, so every entry belongs to the channel
+/// that fetched it. A channel switch drops the whole cache instead of carrying
+/// one channel's lookups into the next.
+fn clear_emote_owners(owners: &mut HashMap<String, Option<String>>) {
+    owners.clear();
+}
+
 /// A unique PNG in the temp folder for the held frame. The process id keeps two
 /// Spectate runs apart, the counter two reconnects in the same run.
 fn hold_frame_path() -> PathBuf {
@@ -17507,6 +17523,20 @@ mod tests {
         assert_eq!(super::chat_clock(0, 3_600), "01:00");
         assert_eq!(super::chat_clock(0, -3_600), "23:00");
         assert_eq!(super::chat_clock(1_760_000_000_000, 0), "08:53");
+        // The same instant is an hour later once the offset moves for DST.
+        assert_eq!(super::chat_clock(1_760_000_000_000, 3_600), "09:53");
+    }
+
+    #[test]
+    fn a_channel_switch_clears_the_emote_owners() {
+        let mut owners = std::collections::HashMap::from([
+            ("25".to_string(), Some("first-channel".to_string())),
+            ("1902".to_string(), None),
+        ]);
+
+        super::clear_emote_owners(&mut owners);
+
+        assert!(owners.is_empty());
     }
 
     #[test]

@@ -49,10 +49,13 @@ pub fn save_to(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     let tmp = path.with_extension("img.tmp");
     fs::write(&tmp, bytes)?;
-    if path.exists() {
-        fs::remove_file(path)?;
+    // `rename` replaces the destination, so the old avatar stays until the new
+    // one is complete. A refused rename leaves that old avatar in place.
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    fs::rename(&tmp, path)
+    Ok(())
 }
 
 /// A missing, empty, or oversized file is treated as no remembered avatar, so
@@ -97,6 +100,30 @@ mod tests {
         save_to(&path, AVATAR).unwrap();
 
         assert_eq!(load_from(&path).as_deref(), Some(AVATAR));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_old_avatar_and_no_temp_file() {
+        let dir = temp_dir("failed-save");
+        let path = dir.join("last-avatar.img");
+        save_to(&path, AVATAR).unwrap();
+
+        // A read-only destination is refused by `rename` on Windows, which is
+        // the failure the delete-then-rename order turned into a lost avatar.
+        let writable = fs::metadata(&path).unwrap().permissions();
+        let mut readonly = writable.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly).unwrap();
+
+        let result = save_to(&path, b"a different image");
+        let tmp = path.with_extension("img.tmp");
+
+        fs::set_permissions(&path, writable).unwrap();
+
+        assert!(result.is_err(), "a read-only destination must be refused");
+        assert_eq!(load_from(&path).as_deref(), Some(AVATAR));
+        assert!(!tmp.exists(), "a failed save must not leave a temp file");
         fs::remove_dir_all(&dir).unwrap();
     }
 
