@@ -482,7 +482,7 @@ fn colorref(rgb: u32) -> u32 {
 #[cfg(windows)]
 fn bgra_from_rgba(rgba: &[u8]) -> Vec<u8> {
     let mut bgra = Vec::with_capacity(rgba.len());
-    for pixel in rgba.chunks_exact(4) {
+    for pixel in rgba.as_chunks::<4>().0 {
         bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
     }
     bgra
