@@ -624,6 +624,14 @@ impl Drop for Proxy {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
 
+        // A media request waiting for its first playlist holds this condvar.
+        // Take the lock so the wake cannot land between that request's stop
+        // check and its wait, or it waits out the whole deadline first.
+        {
+            let _inner = lock_inner(&self.shared, "drop");
+            self.shared.ready.notify_all();
+        }
+
         // The accept loop wakes on its own within its poll interval, then
         // drops the listener and closes the socket, so mpv's next request
         // fails instead of hanging.
@@ -922,7 +930,10 @@ fn media(shared: &Shared) -> Response {
                 .break_timeout
                 .saturating_sub(Duration::from_secs(1))
                 .max(Duration::from_secs(1));
-        while inner.splicer.is_empty() && inner.status.fatal.is_none() {
+        while inner.splicer.is_empty()
+            && inner.status.fatal.is_none()
+            && !shared.stop.load(Ordering::Relaxed)
+        {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -1491,11 +1502,7 @@ impl BreakState {
             }
             Ok(_) => {
                 tracing::info!("the clean session caught the break; opening another");
-                self.cancel_pending();
-                self.clean = None;
-                self.no_clean_since.get_or_insert(now);
-                self.retry_at = Some(now + retry_delay(self.retry_attempt));
-                self.retry_attempt = self.retry_attempt.saturating_add(1);
+                self.drop_clean_session(shared, now);
             }
             Err(err) if is_rate_limited(&err) => {
                 tracing::warn!(error = %err, "clean playlist is rate limited");
@@ -1504,13 +1511,21 @@ impl BreakState {
             }
             Err(err) => {
                 tracing::warn!(error = %err, "clean playlist poll failed");
-                self.cancel_pending();
-                self.clean = None;
-                self.no_clean_since.get_or_insert(now);
-                self.retry_at = Some(now + retry_delay(self.retry_attempt));
-                self.retry_attempt = self.retry_attempt.saturating_add(1);
+                self.drop_clean_session(shared, now);
             }
         }
+    }
+
+    /// Drop a clean session that cannot serve clean content. The preview flag
+    /// belongs to that session, so the status must not read preview while the
+    /// buffered segments of the dropped one play out.
+    fn drop_clean_session(&mut self, shared: &Shared, now: Instant) {
+        self.cancel_pending();
+        self.clean = None;
+        self.no_clean_since.get_or_insert(now);
+        self.retry_at = Some(now + retry_delay(self.retry_attempt));
+        self.retry_attempt = self.retry_attempt.saturating_add(1);
+        set_status(shared, |status| status.preview = false);
     }
 
     fn note_progress(&mut self, now: Instant, media: &MediaPlaylist) {
@@ -1710,6 +1725,8 @@ impl BreakState {
         set_status(shared, |status| {
             status.in_break = true;
             status.preview = false;
+            // A splice time from the previous break says nothing about this one.
+            status.break_ms = None;
         });
         self.request_session(shared, ResolveKind::Break, now);
     }
@@ -1955,17 +1972,19 @@ fn sleep(duration: Duration, shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::{
-        FETCH_STALL, FetchPool, InitCache, InitKey, POLL_DEAD, POLL_STAGES, POLL_STALL,
-        PlaylistStats, Proxy, ProxyConfig, SLOW_POLL, StageClock, resolve_overdue, set_fatal, slow,
-        stalled,
+        BreakState, FETCH_STALL, FetchPool, Heartbeat, InitCache, InitKey, Inner, POLL_DEAD,
+        POLL_STAGES, POLL_STALL, PendingPlaylist, PlaylistStats, Proxy, ProxyConfig, ProxyStatus,
+        SLOW_POLL, Shared, StageClock, resolve_overdue, set_fatal, set_status, slow, stalled,
     };
     use crate::Error;
+    use crate::splice::Splicer;
     use crate::upstream::{CleanSession, Upstream};
     use spectate_twitch::{MediaPlaylist, Variant, parse_media};
+    use std::collections::HashMap;
     use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
     use std::time::{Duration, Instant};
     use url::Url;
 
@@ -2324,6 +2343,125 @@ mod tests {
         }
     }
 
+    /// A shared state with nothing playing, so the break state machine can be
+    /// driven by hand instead of through a socket and the poll's clock.
+    fn shared_for_test() -> Shared {
+        Shared {
+            token: "test".to_string(),
+            index: 1,
+            master: MASTER.to_string(),
+            channel: "test".to_string(),
+            variant: variant(),
+            normal_url: Url::parse("https://video-edge.test/live/index.m3u8").unwrap(),
+            upstream: Arc::new(TestUpstream { block: false }),
+            fetchers: FetchPool::start(1, 8).expect("a fetch worker"),
+            poll: Duration::from_millis(50),
+            break_timeout: Duration::from_secs(5),
+            #[cfg(debug_assertions)]
+            fault_after: None,
+            stop: AtomicBool::new(false),
+            init_cache: InitCache::new(4, 1024),
+            playlist: PlaylistStats::new(),
+            heartbeat: Heartbeat::new(),
+            stage: StageClock::new(),
+            fatal: Mutex::new(None),
+            poisoned: AtomicBool::new(false),
+            ready: Condvar::new(),
+            inner: Mutex::new(Inner {
+                splicer: Splicer::new("/test", Duration::from_secs(60)),
+                segments: HashMap::new(),
+                inits: HashMap::new(),
+                status: ProxyStatus::default(),
+            }),
+        }
+    }
+
+    fn status_of(shared: &Shared) -> ProxyStatus {
+        super::lock_inner(shared, "test").status.clone()
+    }
+
+    fn preview_session() -> CleanSession {
+        CleanSession {
+            variant: variant(),
+            url: Url::parse("https://video-weaver.test/hls/720p60/clean.m3u8").unwrap(),
+        }
+    }
+
+    /// A clean session's own list whose live edge is an ad, so the session is
+    /// no good and the proxy drops it.
+    fn ad_ending_playlist() -> MediaPlaylist {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.000,ad\nhttps://video-weaver.test/hls/720p60/643.ts\n";
+        let url = Url::parse("https://video-weaver.test/hls/720p60/clean.m3u8").unwrap();
+        parse_media(text, &url).expect("a recorded playlist")
+    }
+
+    fn clean_fetch(state: &BreakState, result: Result<MediaPlaylist, Error>) -> PendingPlaylist {
+        let (tx, rx) = mpsc::channel();
+        tx.send(result).expect("a queued fetch result");
+        PendingPlaylist {
+            rx,
+            generation: state.playlist_generation,
+            started: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn an_ad_ending_clean_list_clears_the_preview_status() {
+        let shared = shared_for_test();
+        set_status(&shared, |status| status.preview = true);
+        let mut state = BreakState {
+            in_break: true,
+            clean: Some(preview_session()),
+            ..Default::default()
+        };
+        state.clean_fetch = Some(clean_fetch(&state, Ok(ad_ending_playlist())));
+
+        state.apply_clean_playlist(&shared, Instant::now());
+
+        assert!(
+            state.clean.is_none(),
+            "the ad-ending list must drop the clean session"
+        );
+        assert!(
+            !status_of(&shared).preview,
+            "the preview flag outlived the session it described"
+        );
+    }
+
+    #[test]
+    fn a_failed_clean_poll_clears_the_preview_status() {
+        let shared = shared_for_test();
+        set_status(&shared, |status| status.preview = true);
+        let mut state = BreakState {
+            in_break: true,
+            clean: Some(preview_session()),
+            ..Default::default()
+        };
+        let failed: Result<MediaPlaylist, Error> =
+            Err(Error::Upstream("the clean list is gone".to_string()));
+        state.clean_fetch = Some(clean_fetch(&state, failed));
+
+        state.apply_clean_playlist(&shared, Instant::now());
+
+        assert!(state.clean.is_none());
+        assert!(!status_of(&shared).preview);
+    }
+
+    #[test]
+    fn a_new_break_forgets_the_last_break_time() {
+        let shared = shared_for_test();
+        set_status(&shared, |status| status.break_ms = Some(420));
+
+        BreakState::default().begin_break(&shared, Instant::now());
+
+        let status = status_of(&shared);
+        assert!(status.in_break);
+        assert_eq!(
+            status.break_ms, None,
+            "the previous break's splice time survived the new break"
+        );
+    }
+
     /// Freezes the poll loop until it drops, and releases it even when a test
     /// fails.
     struct Brake;
@@ -2410,5 +2548,39 @@ mod tests {
         // Nothing was rendered, so the media endpoint never answers 200.
         let media = media_url(&proxy);
         assert_ne!(get(&media).map(|(status, _)| status), Some(200));
+    }
+
+    #[test]
+    fn dropping_a_proxy_releases_a_request_waiting_for_the_first_playlist() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // This upstream never produces a segment, so the media request waits on
+        // the first-playlist condvar until the drop or its four second deadline.
+        let proxy = proxy(TestUpstream { block: true });
+        let media = media_url(&proxy);
+        let (done_tx, done_rx) = mpsc::channel();
+        let request = std::thread::spawn(move || {
+            let result = get(&media);
+            let _ = done_tx.send(result.clone());
+            result
+        });
+
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "the request returned before the drop"
+        );
+
+        let started = Instant::now();
+        drop(proxy);
+        let result = request.join().expect("the request thread");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the request waited out its deadline: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(result.map(|(status, _)| status), Some(503));
     }
 }

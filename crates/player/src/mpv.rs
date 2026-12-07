@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,10 @@ const DISABLE_REQUEST_ID: u64 = 0;
 
 /// mpv log lines the player keeps in memory for a failure report.
 const LOG_RING: usize = 50;
+
+/// The event queue's capacity. A stalled poll would otherwise buffer every
+/// `time-pos` tick and log line for as long as the stall lasts.
+const EVENT_QUEUE: usize = 256;
 
 /// How long `time-pos` may stand still before playback counts as lost. Live
 /// segments arrive every couple of seconds and mpv reports `time-pos` several
@@ -357,7 +361,7 @@ impl Mpv {
             return Err(Error::Io(err));
         }
 
-        let (tx, events) = mpsc::channel();
+        let (tx, events) = mpsc::sync_channel(EVENT_QUEUE);
         let stats = Arc::new(Mutex::new(BackendStats::default()));
         let log = Arc::new(Mutex::new(VecDeque::with_capacity(LOG_RING)));
         let health = Arc::new(Health::new());
@@ -406,22 +410,11 @@ impl Mpv {
         })
     }
 
-    /// Wait for mpv's first `file-loaded`. Other events stay in the queue's past.
-    pub fn wait_for_file_loaded(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-
-        while Instant::now() < deadline {
-            match self
-                .events
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            {
-                Ok(Event::FileLoaded) => return true,
-                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return false,
-            }
-        }
-
-        false
+    /// Wait for mpv's first `file-loaded`. The events that arrived before it
+    /// come back too, so a probe keeps the `end-file` that explains a load
+    /// that never happened.
+    pub fn wait_for_file_loaded(&self, timeout: Duration) -> (Vec<Event>, bool) {
+        wait_for_loaded(&self.events, timeout)
     }
 
     pub fn try_event(&self) -> Option<Event> {
@@ -565,12 +558,35 @@ fn stop_child(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Wait for the first `file-loaded` on a player's event queue. Everything
+/// drained on the way is returned with the flag, in the order mpv sent it.
+fn wait_for_loaded(events: &Receiver<Event>, timeout: Duration) -> (Vec<Event>, bool) {
+    let deadline = Instant::now() + timeout;
+    let mut drained = Vec::new();
+
+    while Instant::now() < deadline {
+        match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(event) => {
+                let loaded = matches!(event, Event::FileLoaded);
+                drained.push(event);
+                if loaded {
+                    return (drained, true);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return (drained, false),
+        }
+    }
+
+    (drained, false)
+}
+
 /// The observer pump: one line at a time into the event queue. Every event
 /// stamps the health clock and `time-pos` stamps progress. Any end of the pipe
 /// clears the alive flag, so the app can tell a quiet player from a dead one.
 fn observe<R: BufRead>(
     reader: R,
-    tx: &Sender<Event>,
+    tx: &SyncSender<Event>,
     stats: &Mutex<BackendStats>,
     log: &Mutex<VecDeque<String>>,
     health: &Health,
@@ -584,11 +600,24 @@ fn observe<R: BufRead>(
         };
         record(stats, log, &event);
         health.on_event(&event);
-        if tx.send(event).is_err() {
+        if !send_event(tx, event) {
             break;
         }
     }
     health.observer_alive.store(false, Ordering::Relaxed);
+}
+
+/// Push one mpv event. Property changes and log lines are the bulk of a stalled
+/// queue and the next poll replaces them, so a full queue drops them. Every
+/// other event waits for room, because `file-loaded` and `end-file` are what
+/// tell a load probe what happened. False means the receiver is gone.
+fn send_event(tx: &SyncSender<Event>, event: Event) -> bool {
+    match event {
+        Event::PropertyChange { .. } | Event::LogMessage { .. } => {
+            !matches!(tx.try_send(event), Err(TrySendError::Disconnected(_)))
+        }
+        event => tx.send(event).is_ok(),
+    }
 }
 
 /// The control connection is one pipe that both takes commands and answers
@@ -812,6 +841,8 @@ pub enum Error {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use serde_json::json;
 
     use super::{MpvOptions, apply_event, as_u32};
@@ -1161,7 +1192,7 @@ mod tests {
     /// Run the observer pump over a synthetic pipe. The control flag starts
     /// alive, so the probe can only fail on what the observer reports.
     fn run_observer(lines: &[u8]) -> (super::Health, std::sync::mpsc::Receiver<Event>) {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(super::EVENT_QUEUE);
         let stats = std::sync::Mutex::new(BackendStats::default());
         let ring = std::sync::Mutex::new(std::collections::VecDeque::new());
         let health = super::Health::new();
@@ -1174,6 +1205,52 @@ mod tests {
             &health,
         );
         (health, rx)
+    }
+
+    #[test]
+    fn a_load_probe_returns_the_events_before_file_loaded() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(super::EVENT_QUEUE);
+        tx.send(Event::EndFile {
+            reason: "error".to_string(),
+        })
+        .expect("queued");
+        tx.send(Event::FileLoaded).expect("queued");
+        drop(tx);
+
+        let (drained, loaded) = super::wait_for_loaded(&rx, Duration::from_secs(1));
+
+        assert!(loaded);
+        assert!(
+            matches!(drained.as_slice(), [Event::EndFile { reason }, Event::FileLoaded] if reason == "error"),
+            "the probe must return the end-file before the load: {drained:?}"
+        );
+    }
+
+    #[test]
+    fn a_full_queue_drops_a_property_change_but_keeps_the_end_of_file() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let property = || Event::PropertyChange {
+            name: "time-pos".to_string(),
+            value: json!(1.0),
+        };
+        assert!(super::send_event(&tx, property()), "the first event fits");
+        assert!(
+            super::send_event(&tx, property()),
+            "a dropped event is not a dead queue"
+        );
+
+        // The end of the file waits for room instead of being dropped with it.
+        let sender = std::thread::spawn(move || {
+            super::send_event(
+                &tx,
+                Event::EndFile {
+                    reason: "eof".to_string(),
+                },
+            )
+        });
+        assert!(matches!(rx.recv(), Ok(Event::PropertyChange { .. })));
+        assert!(sender.join().expect("sender thread"));
+        assert!(matches!(rx.recv(), Ok(Event::EndFile { .. })));
     }
 
     #[test]

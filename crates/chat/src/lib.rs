@@ -32,8 +32,8 @@ pub use irc::{
 pub use limit::SendBudget;
 pub use replay::{ChatReplay, ReplayMessage, ReplayPage, next_page_offset, probe_page_offset};
 pub use seven_tv::{
-    ChannelSet, EmoteLookup, MAX_DOWNLOAD_BYTES, SevenTv, download, download_limited,
-    parse_emote_owner, parse_global, parse_set, parse_user_response,
+    ChannelSet, EmoteLookup, MAX_DOWNLOAD_BYTES, SevenTv, download_limited, parse_emote_owner,
+    parse_global, parse_set, parse_user_response,
 };
 pub use seven_tv_events::SevenTvEvents;
 

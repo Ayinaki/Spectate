@@ -190,10 +190,6 @@ impl Default for SevenTv {
     }
 }
 
-pub fn download(url: &str) -> Result<Vec<u8>, Error> {
-    SevenTv::new().download(url)
-}
-
 /// Chat image downloads share one client, so a burst of emotes reuses the
 /// CDN connections instead of paying a fresh TLS handshake for every image.
 static IMAGE_CLIENT: OnceLock<SevenTv> = OnceLock::new();
@@ -278,27 +274,37 @@ fn to_set(response: SetResponse, global: bool) -> EmoteSet {
 }
 
 fn to_emote(raw: RawEmote, global: bool) -> Option<Emote> {
-    let file = pick_file(&raw.data)?;
-    let base = if raw.data.host.url.is_empty() {
+    // 7TV can carry one broken entry in a set. The id keys the image cache
+    // and the name is what chat matches, so an item missing either is dropped
+    // here instead of failing the whole set.
+    if raw.id.trim().is_empty() || raw.name.trim().is_empty() {
+        return None;
+    }
+    let data = raw.data?;
+    let file = pick_file(&data)?;
+    // A file entry with no name has no URL to build, so the item is dropped.
+    if file.name.trim().is_empty() {
+        return None;
+    }
+    let base = if data.host.url.is_empty() {
         format!("https://cdn.7tv.app/emote/{}", raw.id)
     } else {
-        normalize_host(&raw.data.host.url)
+        normalize_host(&data.host.url)
     };
     let owner = raw.owner.and_then(owner_name);
-    let card_file = pick_card_file(&raw.data);
-    let preview_url = card_file.map(|preview| card_file_url(&base, preview, raw.data.animated));
+    let card_file = pick_card_file(&data);
+    let preview_url = card_file.map(|preview| card_file_url(&base, preview, data.animated));
     let mut preview_fallbacks = Vec::new();
-    if raw.data.animated
-        && card_file.is_some_and(|preview| preview.format.eq_ignore_ascii_case("GIF"))
+    if data.animated && card_file.is_some_and(|preview| preview.format.eq_ignore_ascii_case("GIF"))
     {
-        if let Some(preview) = pick_1x_card_file(&raw.data) {
-            let url = card_file_url(&base, preview, raw.data.animated);
+        if let Some(preview) = pick_1x_card_file(&data) {
+            let url = card_file_url(&base, preview, data.animated);
             if Some(&url) != preview_url.as_ref() {
                 preview_fallbacks.push(url);
             }
         }
-        if let Some(preview) = pick_static_card_file(&raw.data) {
-            let url = card_file_url(&base, preview, raw.data.animated);
+        if let Some(preview) = pick_static_card_file(&data) {
+            let url = card_file_url(&base, preview, data.animated);
             if Some(&url) != preview_url.as_ref() && !preview_fallbacks.contains(&url) {
                 preview_fallbacks.push(url);
             }
@@ -485,15 +491,18 @@ struct GlobalResponse {
     emotes: Vec<RawEmote>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct RawEmote {
+    #[serde(default)]
     id: String,
+    #[serde(default)]
     name: String,
     #[serde(default)]
     flags: i64,
     #[serde(default)]
     owner: Option<RawOwner>,
-    data: RawData,
+    #[serde(default)]
+    data: Option<RawData>,
 }
 
 #[derive(Deserialize)]
@@ -504,14 +513,15 @@ struct RawOwner {
     display_name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct RawData {
     #[serde(default)]
     animated: bool,
+    #[serde(default)]
     host: RawHost,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct RawHost {
     #[serde(default)]
     url: String,
@@ -521,9 +531,11 @@ struct RawHost {
 
 #[derive(Deserialize)]
 struct RawFile {
+    #[serde(default)]
     name: String,
     #[serde(default)]
     static_name: Option<String>,
+    #[serde(default)]
     format: String,
     #[serde(default)]
     width: u32,
@@ -772,6 +784,28 @@ mod tests {
 
         let text = r#"{"id":"01GHJYX4W80005FXX6VG1VP8QT","name":"HUH","owner":null}"#;
         assert_eq!(parse_emote_owner(text).unwrap(), None);
+    }
+
+    #[test]
+    fn one_bad_emote_does_not_drop_the_set() {
+        let set = parse_set(
+            r#"{
+                "emotes": [
+                    {"id": "01ABC", "name": "catJAM", "flags": 0, "data": {"animated": false, "host": {"url": "//cdn.7tv.app/emote/01ABC", "files": [{"name": "2x.webp", "format": "WEBP", "width": 64, "height": 64}]}}},
+                    {"name": "NoId", "flags": 0, "data": {"animated": false, "host": {"url": "//cdn.7tv.app/emote/02DEF", "files": [{"name": "2x.webp", "format": "WEBP", "width": 64, "height": 64}]}}},
+                    {"id": "03GHI", "flags": 0, "data": {"animated": false, "host": {"url": "//cdn.7tv.app/emote/03GHI", "files": [{"name": "2x.webp", "format": "WEBP", "width": 64, "height": 64}]}}},
+                    {"id": "04JKL", "name": "NoHost", "flags": 0},
+                    {"id": "06PQR", "name": "NullData", "flags": 0, "data": null},
+                    {"id": "07STU", "name": "NoFileName", "flags": 0, "data": {"animated": false, "host": {"url": "//cdn.7tv.app/emote/07STU", "files": [{}]}}},
+                    {"id": "05MNO", "name": "Pepe", "flags": 0, "data": {"animated": false, "host": {"url": "//cdn.7tv.app/emote/05MNO", "files": [{"name": "2x.webp", "format": "WEBP", "width": 64, "height": 64}]}}}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(set.len(), 2);
+        assert!(set.get("catJAM").is_some());
+        assert!(set.get("Pepe").is_some());
     }
 
     #[test]

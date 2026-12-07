@@ -1120,6 +1120,9 @@ struct EmoteCardView {
     image: Option<Arc<RenderImage>>,
     total: Option<Duration>,
     started: Instant,
+    /// When this window next needs a paint for the GIF's next frame. A wake is
+    /// already scheduled for it.
+    frame_due: Option<Instant>,
     global: bool,
 }
 
@@ -1164,21 +1167,31 @@ struct VodReplay {
 }
 
 impl Render for EmoteCardView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let image = self.image.clone();
+        let mut due = None;
         let frame_index = image.as_ref().and_then(|image| {
             if image.frame_count() <= 1 {
                 return None;
             }
             let total = self.total.unwrap_or_else(|| frame_delays(image));
             self.total = Some(total);
-            Some(animated_frame(
-                self.started.elapsed(),
-                image.frame_count(),
-                total,
-                |index| Duration::from(image.delay(index)),
-            ))
+            let elapsed = self.started.elapsed();
+            let frame = animated_frame(elapsed, image.frame_count(), total, |index| {
+                Duration::from(image.delay(index))
+            });
+            if let Some(remaining) =
+                next_frame_delay(elapsed, image.frame_count(), total, frame, |index| {
+                    Duration::from(image.delay(index))
+                })
+            {
+                due = Some(self.started + elapsed + remaining);
+            }
+            Some(frame)
         });
+        if let Some(due) = due {
+            self.schedule_frame(due, cx);
+        }
         emote_card(
             &self.name,
             self.owner.as_deref(),
@@ -1186,6 +1199,35 @@ impl Render for EmoteCardView {
             frame_index,
             self.global,
         )
+    }
+}
+
+impl EmoteCardView {
+    /// Wake this window when the card's next frame is due. A paint that asked
+    /// for the display's next frame kept the card at the monitor's rate.
+    fn schedule_frame(&mut self, due: Instant, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if let Some(pending) = self.frame_due
+            && pending > now
+            && pending <= due
+        {
+            return;
+        }
+        self.frame_due = Some(due);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(due.saturating_duration_since(Instant::now()))
+                .await;
+            this.update(cx, |this, cx| {
+                if this.frame_due != Some(due) {
+                    return;
+                }
+                this.frame_due = None;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 }
 
@@ -1228,7 +1270,6 @@ fn emote_card(
                                 frame,
                                 false,
                             );
-                            window.request_animation_frame();
                         },
                     )
                     .w_full()
@@ -2154,7 +2195,16 @@ impl SpectateApp {
                 .await;
             this.update(cx, |this, cx| match result {
                 Ok(path) => {
-                    // The installer replaces mpv too, so stop the child first.
+                    // The installer replaces mpv.exe, and it starts while this
+                    // process is still exiting, so the player has to be gone
+                    // before the launch. Retiring it to the background pool can
+                    // leave it holding the file, so kill it here and wait for
+                    // the kill to finish. The playhead is read first, because
+                    // only the live player knows it.
+                    this.save_vod_position();
+                    if let Some(mpv) = this.mpv.take() {
+                        drop(mpv);
+                    }
                     this.stop_playback(cx);
                     this.stop_chat(cx);
                     this.fit_video();
@@ -6179,6 +6229,7 @@ impl SpectateApp {
                 image,
                 total: None,
                 started: Instant::now(),
+                frame_due: None,
                 global: emote.global,
             })
         });
@@ -7327,6 +7378,20 @@ impl SpectateApp {
     }
 
     fn poll_background(&mut self, cx: &mut Context<Self>) {
+        // Debug hook for the quit path: start a channel with SPECTATE_AUTOPLAY
+        // and set SPECTATE_DEBUG_QUIT_MS to quit mid-playback, then check that
+        // no mpv child outlived the process.
+        #[cfg(debug_assertions)]
+        if let Some(ms) = std::env::var("SPECTATE_DEBUG_QUIT_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            && self.boot_at.elapsed() >= Duration::from_millis(ms)
+        {
+            tracing::info!(ms, "debug quit hook fired");
+            cx.quit();
+            return;
+        }
+
         // A daylight saving change while Spectate runs must not shift chat
         // times until the next launch, so the clock offset follows the poll.
         self.local_utc_offset = win32::local_utc_offset_seconds();
