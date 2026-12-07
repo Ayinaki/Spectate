@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -148,6 +148,8 @@ struct Shared {
     playlist: PlaylistStats,
     /// Stamped by the poll loop, read by the watchdog.
     heartbeat: Heartbeat,
+    /// The last poll stage the loop finished, read by the watchdog.
+    stage: StageClock,
     inner: Mutex<Inner>,
     /// Wakes the media endpoint once the first playlist has segments.
     ready: Condvar,
@@ -404,6 +406,61 @@ fn stalled(since: Duration) -> bool {
     since >= POLL_STALL
 }
 
+/// The stages of one poll, in the order `BreakState::poll` runs them.
+const POLL_STAGES: [&str; 7] = [
+    "apply_pending",
+    "abandon_overdue",
+    "apply_normal_playlist",
+    "apply_clean_playlist",
+    "check_progress",
+    "poll_normal",
+    "poll_break",
+];
+
+/// Where the poll loop last was. The loop records a stage as it finishes it,
+/// so a loop that stops inside the next one names the stage it finished and
+/// how long ago, which points at the one holding it.
+struct StageClock {
+    index: AtomicU8,
+    done: Mutex<Instant>,
+}
+
+impl StageClock {
+    fn new() -> Self {
+        Self {
+            index: AtomicU8::new(0),
+            done: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn note(&self, index: u8) {
+        self.index.store(index, Ordering::Relaxed);
+        if let Ok(mut done) = self.done.lock() {
+            *done = Instant::now();
+        }
+    }
+
+    fn last(&self) -> (&'static str, Duration) {
+        let index = usize::from(self.index.load(Ordering::Relaxed));
+        let name = POLL_STAGES.get(index).copied().unwrap_or("unknown");
+        let since = self
+            .done
+            .lock()
+            .map(|done| done.elapsed())
+            .unwrap_or_default();
+
+        (name, since)
+    }
+}
+
+/// The index of a stage name in `POLL_STAGES`.
+fn stage_index(name: &str) -> Option<u8> {
+    POLL_STAGES
+        .iter()
+        .position(|candidate| *candidate == name)
+        .and_then(|index| u8::try_from(index).ok())
+}
+
 /// One running proxy. Dropping it stops the server: the listener closes at
 /// once and the poll thread exits after its current request.
 pub struct Proxy {
@@ -446,6 +503,7 @@ impl Proxy {
             init_cache: InitCache::new(INIT_CACHE_ENTRIES, INIT_CACHE_BYTES),
             playlist: PlaylistStats::new(),
             heartbeat: Heartbeat::new(),
+            stage: StageClock::new(),
             ready: Condvar::new(),
             inner: Mutex::new(Inner {
                 splicer: Splicer::new(base, window),
@@ -578,7 +636,19 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
             {
                 continue;
             }
-            Err(_) => break,
+            // No accept error ends the listener. This arm used to break out of
+            // the loop, and a dead listener looks exactly like a live stream
+            // dying: the poll loop and the watchdog keep reporting normally
+            // while nothing is served again. One bad accept must not stop
+            // playback for good.
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    kind = ?err.kind(),
+                    "proxy accept failed"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 }
@@ -587,8 +657,16 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
 
-    let Ok(Some(request)) = Request::read(&mut stream) else {
-        return;
+    let request = match Request::read(&mut stream) {
+        Ok(Some(request)) => request,
+        Ok(None) => {
+            tracing::debug!("proxy request ended before a full request line");
+            return;
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "proxy request could not be read");
+            return;
+        }
     };
     let head_only = request.method == "HEAD";
     let started = Instant::now();
@@ -1134,8 +1212,11 @@ fn watchdog(shared: Arc<Shared>) {
         let since = shared.heartbeat.since();
         if stalled(since) {
             if !reported {
+                let (stage, stage_ms) = shared.stage.last();
                 tracing::warn!(
                     since_ms = since.as_millis(),
+                    stage,
+                    stage_ms = stage_ms.as_millis(),
                     "the playlist poll loop has not completed an iteration"
                 );
                 reported = true;
@@ -1151,8 +1232,9 @@ fn watchdog(shared: Arc<Shared>) {
 }
 
 /// A stage that takes too long names itself, so a slow poll says which part
-/// held it instead of only that it was slow.
-fn stage(name: &'static str, mark: &mut Instant) {
+/// held it instead of only that it was slow. Every finished stage is recorded
+/// for the watchdog, which cannot ask a stuck loop where it is.
+fn stage(shared: &Shared, name: &'static str, mark: &mut Instant) {
     let now = Instant::now();
     let took = now.saturating_duration_since(*mark);
     if slow(took) {
@@ -1161,6 +1243,9 @@ fn stage(name: &'static str, mark: &mut Instant) {
             ms = took.as_millis(),
             "a playlist poll stage was slow"
         );
+    }
+    if let Some(index) = stage_index(name) {
+        shared.stage.note(index);
     }
     *mark = now;
 }
@@ -1175,21 +1260,21 @@ impl BreakState {
         let mut mark = now;
 
         self.apply_pending(shared, now);
-        stage("apply_pending", &mut mark);
+        stage(shared, "apply_pending", &mut mark);
         self.abandon_overdue(now);
-        stage("abandon_overdue", &mut mark);
+        stage(shared, "abandon_overdue", &mut mark);
         self.apply_normal_playlist(shared, now);
-        stage("apply_normal_playlist", &mut mark);
+        stage(shared, "apply_normal_playlist", &mut mark);
         self.apply_clean_playlist(shared, now);
-        stage("apply_clean_playlist", &mut mark);
+        stage(shared, "apply_clean_playlist", &mut mark);
         self.check_progress(shared, now);
-        stage("check_progress", &mut mark);
+        stage(shared, "check_progress", &mut mark);
         self.poll_normal(shared, now);
-        stage("poll_normal", &mut mark);
+        stage(shared, "poll_normal", &mut mark);
 
         if self.in_break {
             self.poll_break(shared, now);
-            stage("poll_break", &mut mark);
+            stage(shared, "poll_break", &mut mark);
         }
     }
 
@@ -1741,8 +1826,8 @@ fn sleep(duration: Duration, shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::{
-        FetchPool, InitCache, InitKey, POLL_STALL, PlaylistStats, SLOW_POLL, resolve_overdue, slow,
-        stalled,
+        FetchPool, InitCache, InitKey, POLL_STAGES, POLL_STALL, PlaylistStats, SLOW_POLL,
+        StageClock, resolve_overdue, slow, stalled,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1951,5 +2036,17 @@ mod tests {
         assert!(stalled(POLL_STALL));
         assert!(!slow(SLOW_POLL - Duration::from_millis(1)));
         assert!(slow(SLOW_POLL));
+    }
+
+    #[test]
+    fn the_stage_table_names_the_stages_the_loop_records() {
+        assert_eq!(POLL_STAGES.len(), 7);
+        assert_eq!(POLL_STAGES[6], "poll_break");
+
+        let clock = StageClock::new();
+        assert_eq!(clock.last().0, "apply_pending");
+
+        clock.note(super::stage_index("poll_break").expect("a known stage"));
+        assert_eq!(clock.last().0, "poll_break");
     }
 }

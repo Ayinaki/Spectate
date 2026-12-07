@@ -113,6 +113,9 @@ impl MpvOptions {
             "--cache=yes".to_string(),
             format!("--demuxer-max-bytes={}", self.demuxer_max_bytes),
             "--network-timeout=10".to_string(),
+            // One dropped connection from the local proxy must not end the
+            // session, so libavformat retries it instead of failing the open.
+            "--stream-lavf-o=reconnect=1,reconnect_streamed=1".to_string(),
             format!("--msg-level={}", self.msg_level),
             "--osd-level=1".to_string(),
             "--osd-align-x=right".to_string(),
@@ -688,6 +691,18 @@ mod tests {
         let args = options.args();
         assert!(args.contains(&"--keep-open=no".to_string()));
         assert!(!args.contains(&"--keep-open-pause=yes".to_string()));
+    }
+
+    #[test]
+    fn a_dropped_connection_is_retried_not_fatal() {
+        let options = MpvOptions::new("mpv.exe");
+        let args = options.args();
+
+        assert!(
+            args.contains(&"--stream-lavf-o=reconnect=1,reconnect_streamed=1".to_string()),
+            "one reset must be retried by libavformat"
+        );
+        assert!(args.contains(&"--network-timeout=10".to_string()));
     }
 
     #[test]

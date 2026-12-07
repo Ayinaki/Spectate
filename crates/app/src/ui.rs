@@ -760,6 +760,9 @@ struct SpectateApp {
     recovering: bool,
     /// When the next automatic recovery attempt is due.
     recover_at: Option<Instant>,
+    /// In-place reloads of the same proxy playlist, with the moment the count
+    /// started. Two inside the window then the full recovery takes over.
+    reload_window: Option<(Instant, u8)>,
     /// The retry ladder for recovery and mpv restarts.
     recovery_backoff: RecoveryBackoff,
     playing_channel: Option<String>,
@@ -1691,6 +1694,7 @@ impl SpectateApp {
             loaded_at: None,
             recovering: false,
             recover_at: None,
+            reload_window: None,
             recovery_backoff: RecoveryBackoff::default(),
             playing_channel: None,
             stream_info: None,
@@ -6963,6 +6967,7 @@ impl SpectateApp {
         if let Some(video) = self.video_hwnd {
             win32::clear_video_frame(video);
         }
+        self.reload_window = None;
         if self.vod_replay.take().is_some() {
             self.clear_chat_rows(cx);
             self.chat_status = SharedString::from("Chat offline");
@@ -7096,6 +7101,37 @@ impl SpectateApp {
             let _ = std::fs::remove_file(&path);
             tracing::warn!("mpv wrote no frame to hold");
         });
+    }
+
+    /// Reload the same proxy playlist after a live end of file. A local read
+    /// failure is not the stream ending, and the proxy still holds its window,
+    /// so asking it again is cheaper than resolving the channel and starting a
+    /// new proxy. The full recovery is the fallback after two failures in
+    /// thirty seconds, which also covers a proxy session that really is dead.
+    fn reload_in_place(&mut self) -> bool {
+        let Some(proxy) = self.proxy.as_ref() else {
+            return false;
+        };
+        if proxy.status().fatal.is_some() {
+            return false;
+        }
+
+        let Some(next) = next_reload(self.reload_window, Instant::now()) else {
+            return false;
+        };
+
+        let url = proxy.playlist_url().clone();
+        let Some(mpv) = self.mpv.as_mut() else {
+            return false;
+        };
+        if let Err(err) = mpv.load(&url, false) {
+            tracing::warn!(error = %err, "could not reload the proxy playlist");
+            return false;
+        }
+
+        self.reload_window = Some(next);
+        tracing::info!(attempt = next.1, "reloading the same proxy playlist");
+        true
     }
 
     fn log_mpv_tail(&self, reason: &str) {
@@ -7423,10 +7459,11 @@ impl SpectateApp {
                     );
 
                     // The new session has its first frame, so the held picture
-                    // has done its job.
+                    // has done its job and the reload allowance resets.
                     if let Some(video) = self.video_hwnd {
                         win32::clear_video_frame(video);
                     }
+                    self.reload_window = None;
                     self.video_ready = true;
                     self.last_vod_save = Instant::now();
                     self.fit_video();
@@ -7487,6 +7524,12 @@ impl SpectateApp {
                             // up, not only eof: a decode error clears the same
                             // way.
                             self.capture_hold_frame();
+                            if self.reload_in_place() {
+                                self.status = SharedString::from("Reloading...");
+                                self.status_is_error = false;
+                                notify = true;
+                                continue;
+                            }
                             self.status = if reason == "eof" {
                                 SharedString::from("Reconnecting...")
                             } else {
@@ -16186,6 +16229,20 @@ fn badge_label(name: &str) -> Option<&'static str> {
     }
 }
 
+/// The next in-place reload, or none when the allowance is spent: two inside
+/// thirty seconds, then the full recovery takes over.
+fn next_reload(window: Option<(Instant, u8)>, now: Instant) -> Option<(Instant, u8)> {
+    const WINDOW: Duration = Duration::from_secs(30);
+    const ATTEMPTS: u8 = 2;
+
+    let (started, attempts) = match window {
+        Some((started, attempts)) if now.duration_since(started) <= WINDOW => (started, attempts),
+        _ => (now, 0),
+    };
+
+    (attempts < ATTEMPTS).then(|| (started, attempts + 1))
+}
+
 /// A unique PNG in the temp folder for the held frame. The process id keeps two
 /// Spectate runs apart, the counter two reconnects in the same run.
 fn hold_frame_path() -> PathBuf {
@@ -17699,6 +17756,26 @@ mod tests {
         assert_eq!(super::muted_range_at(&merged, 36.0), Some((10.0, 40.0)));
         assert_eq!(super::muted_range_at(&merged, 105.0), Some((100.0, 110.0)));
         assert_eq!(super::muted_range_at(&merged, 50.0), None);
+    }
+
+    #[test]
+    fn the_reload_allowance_is_two_per_window() {
+        let now = Instant::now();
+
+        assert_eq!(super::next_reload(None, now), Some((now, 1)));
+        assert_eq!(super::next_reload(Some((now, 1)), now), Some((now, 2)));
+        assert_eq!(
+            super::next_reload(Some((now, 2)), now),
+            None,
+            "a third reload falls back to the full recovery"
+        );
+
+        let later = now + Duration::from_secs(31);
+        assert_eq!(
+            super::next_reload(Some((now, 2)), later),
+            Some((later, 1)),
+            "a spent allowance refills after the window"
+        );
     }
 
     #[test]
