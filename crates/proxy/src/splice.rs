@@ -769,6 +769,73 @@ mod tests {
         assert!(has(&rendered, "clean-92.ts"));
     }
 
+    /// The playlist mpv holds advances by sequence number. A sequence that
+    /// goes backwards, or a sequence that names a different segment than it
+    /// did on the previous render, is the classic way an HLS client ends a
+    /// live stream with `eof`. The break rejoin and the clean upgrade are the
+    /// two paths that could do it, so both run here.
+    #[test]
+    fn a_rejoin_or_an_upgrade_never_rewinds_a_sequence() {
+        let mut splicer = splicer(60);
+        let mut last_start = 0;
+        let mut last_end = 0;
+
+        let mut check = |splicer: &Splicer| {
+            let window = splicer.window_info();
+            let rendered = splicer.render();
+            let start = window
+                .start_sequence
+                .expect("a rendered window has a sequence");
+            let end = window
+                .end_sequence
+                .expect("a rendered window has a sequence");
+            assert!(start >= last_start, "the start sequence went backwards");
+            assert!(end >= last_end, "the end sequence went backwards");
+            assert!(
+                rendered
+                    .body
+                    .contains(&format!("#EXT-X-MEDIA-SEQUENCE:{start}\n")),
+                "the body names the start sequence the window reports"
+            );
+            // The render numbers segments by id, and ids advance with
+            // sequences, so the first URI has to carry the start sequence.
+            let first = rendered
+                .segments
+                .first()
+                .map(|(id, _)| *id)
+                .unwrap_or(start);
+            assert_eq!(first, start);
+            let ordered = rendered
+                .segments
+                .windows(2)
+                .all(|pair| pair[0].0 < pair[1].0);
+            assert!(ordered, "segment ids render in order");
+            last_start = start;
+            last_end = end;
+        };
+
+        splicer.append(Source::Normal, &media(NORMAL_CONTENT));
+        check(&splicer);
+
+        // The break: the normal list goes to ads and the clean session splices
+        // in behind a discontinuity.
+        splicer.observe(Source::Normal, &media(NORMAL_ADS));
+        splicer.append(Source::Clean, &media(CLEAN));
+        check(&splicer);
+
+        splicer.append(Source::Clean, &media(CLEAN_NEXT));
+        check(&splicer);
+
+        // The rejoin, after the normal cursor has moved through the break.
+        splicer.append(Source::Normal, &media(NORMAL_AFTER_BREAK));
+        check(&splicer);
+
+        // The clean upgrade: a new session replaces the active one in place.
+        splicer.restart(Source::Clean);
+        splicer.append(Source::Clean, &media(CLEAN_AGAIN));
+        check(&splicer);
+    }
+
     #[test]
     fn jumps_over_missing_segments_with_a_discontinuity() {
         let mut splicer = splicer(60);

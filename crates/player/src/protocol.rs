@@ -71,6 +71,13 @@ pub enum Event {
     EndFile {
         reason: String,
     },
+    /// One mpv log line. The player keeps the recent ones so a failure can
+    /// report what mpv's own libraries said about the stream.
+    LogMessage {
+        prefix: String,
+        level: String,
+        text: String,
+    },
     PropertyChange {
         name: String,
         value: Value,
@@ -97,6 +104,11 @@ pub fn parse_line(line: &str) -> Option<Event> {
                     .unwrap_or_default()
                     .to_string(),
             },
+            "log-message" => Event::LogMessage {
+                prefix: text_field(&value, "prefix"),
+                level: text_field(&value, "level"),
+                text: text_field(&value, "text"),
+            },
             "property-change" => Event::PropertyChange {
                 name: value
                     .get("name")
@@ -118,6 +130,14 @@ pub fn parse_line(line: &str) -> Option<Event> {
     }
 
     None
+}
+
+fn text_field(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -200,6 +220,28 @@ mod tests {
             Some(Event::PropertyChange {
                 name: "width".to_string(),
                 value: json!(1920)
+            })
+        );
+    }
+
+    #[test]
+    fn parses_a_log_message_event() {
+        assert_eq!(
+            parse_line(
+                r#"{"event":"log-message","prefix":"ffmpeg/demuxer","level":"warn","text":"hls: Failed to reload playlist"}"#
+            ),
+            Some(Event::LogMessage {
+                prefix: "ffmpeg/demuxer".to_string(),
+                level: "warn".to_string(),
+                text: "hls: Failed to reload playlist".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_line(r#"{"event":"log-message"}"#),
+            Some(Event::LogMessage {
+                prefix: String::new(),
+                level: String::new(),
+                text: String::new(),
             })
         );
     }

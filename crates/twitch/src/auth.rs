@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::Error;
 
@@ -293,8 +293,8 @@ struct Cursor {
 
 #[derive(Deserialize)]
 struct FollowedResponse {
-    #[serde(default)]
-    data: Vec<FollowedData>,
+    #[serde(default, deserialize_with = "null_list")]
+    data: Vec<Option<FollowedData>>,
     #[serde(default)]
     pagination: Option<Cursor>,
 }
@@ -302,11 +302,20 @@ struct FollowedResponse {
 #[derive(Deserialize)]
 struct FollowedData {
     #[serde(default)]
-    broadcaster_id: String,
+    broadcaster_id: Option<String>,
     #[serde(default)]
-    broadcaster_login: String,
+    broadcaster_login: Option<String>,
     #[serde(default)]
-    broadcaster_name: String,
+    broadcaster_name: Option<String>,
+}
+
+/// Helix sometimes answers with a null list, and sometimes with a null or
+/// partly null entry inside it. None of that is a reason to drop the page.
+fn null_list<'de, D>(deserializer: D) -> Result<Vec<Option<FollowedData>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<Vec<Option<FollowedData>>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Returns the page and the cursor for the next page.
@@ -319,11 +328,18 @@ pub fn parse_followed(text: &str) -> Result<(Vec<Followed>, Option<String>), Err
     let followed = response
         .data
         .into_iter()
-        .filter(|entry| !entry.broadcaster_id.is_empty() && !entry.broadcaster_login.is_empty())
-        .map(|entry| Followed {
-            id: entry.broadcaster_id,
-            login: entry.broadcaster_login,
-            name: entry.broadcaster_name,
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry.broadcaster_id.unwrap_or_default();
+            let login = entry.broadcaster_login.unwrap_or_default();
+            if id.is_empty() || login.is_empty() {
+                return None;
+            }
+            Some(Followed {
+                id,
+                login,
+                name: entry.broadcaster_name.unwrap_or_default(),
+            })
         })
         .collect();
 
@@ -513,6 +529,35 @@ mod tests {
         assert_eq!(followed[0].login, "pge4");
         assert_eq!(followed[1].name, "ZackRawrr");
         assert_eq!(cursor.as_deref(), Some("next-page"));
+    }
+
+    #[test]
+    fn tolerates_a_null_followed_page() {
+        let text = r#"{
+            "total": 0,
+            "data": null,
+            "pagination": {"cursor": "next-page"}
+        }"#;
+
+        let (followed, cursor) = parse_followed(text).unwrap();
+        assert!(followed.is_empty());
+        assert_eq!(cursor.as_deref(), Some("next-page"));
+
+        let text = r#"{
+            "total": 3,
+            "data": [
+                null,
+                {"broadcaster_id":"1","broadcaster_login":"pge4","broadcaster_name":"pge4"},
+                {"broadcaster_id":"2","broadcaster_login":null,"broadcaster_name":null}
+            ],
+            "pagination": {}
+        }"#;
+
+        let (followed, cursor) = parse_followed(text).unwrap();
+        assert_eq!(followed.len(), 1);
+        assert_eq!(followed[0].login, "pge4");
+        assert_eq!(followed[0].name, "pge4");
+        assert_eq!(cursor, None);
     }
 
     #[test]

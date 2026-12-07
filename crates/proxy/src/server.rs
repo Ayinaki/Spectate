@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,9 @@ const SEGMENT_GRACE: u64 = 300;
 const INIT_CACHE_ENTRIES: usize = 8;
 /// Keep init bodies well under a segment's size, even for a long VOD.
 const INIT_CACHE_BYTES: usize = 4 * 1024 * 1024;
+/// A wait this long for the playlist lock can hold up a segment request, so
+/// it gets a log line.
+const LOCK_WAIT: Duration = Duration::from_millis(50);
 
 pub struct ProxyConfig {
     pub channel: String,
@@ -130,6 +133,8 @@ struct Shared {
     fault_after: Option<Duration>,
     stop: AtomicBool,
     init_cache: InitCache,
+    /// Media playlist request counts, reported once a second.
+    playlist: PlaylistStats,
     inner: Mutex<Inner>,
     /// Wakes the media endpoint once the first playlist has segments.
     ready: Condvar,
@@ -244,6 +249,57 @@ impl InitCache {
     }
 }
 
+/// Media playlist requests, counted by clock second. One line a second shows a
+/// request that never came back without a line per request.
+struct PlaylistStats {
+    origin: Instant,
+    state: Mutex<PlaylistSecond>,
+}
+
+#[derive(Default)]
+struct PlaylistSecond {
+    second: Option<u64>,
+    requests: u32,
+    last_us: u128,
+    max_us: u128,
+}
+
+impl PlaylistStats {
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            state: Mutex::new(PlaylistSecond::default()),
+        }
+    }
+
+    fn note(&self, elapsed: Duration) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let second = self.origin.elapsed().as_secs();
+        let us = elapsed.as_micros();
+
+        if state.second == Some(second) {
+            state.requests += 1;
+            state.last_us = us;
+            state.max_us = state.max_us.max(us);
+            return;
+        }
+        if state.second.is_some() {
+            tracing::info!(
+                requests = state.requests,
+                last_ms = state.last_us / 1000,
+                max_ms = state.max_us / 1000,
+                "media playlist requests in a second"
+            );
+        }
+        state.second = Some(second);
+        state.requests = 1;
+        state.last_us = us;
+        state.max_us = us;
+    }
+}
+
 /// One running proxy. Dropping it stops the server: the listener closes at
 /// once and the poll thread exits after its current request.
 pub struct Proxy {
@@ -283,6 +339,7 @@ impl Proxy {
             fault_after: config.fault_after,
             stop: AtomicBool::new(false),
             init_cache: InitCache::new(INIT_CACHE_ENTRIES, INIT_CACHE_BYTES),
+            playlist: PlaylistStats::new(),
             ready: Condvar::new(),
             inner: Mutex::new(Inner {
                 splicer: Splicer::new(base, window),
@@ -410,7 +467,20 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
         return;
     };
     let head_only = request.method == "HEAD";
+    let started = Instant::now();
     let response = route(shared, &request);
+    let (kind, id) = describe(&request.path);
+    if kind == "media" {
+        shared.playlist.note(started.elapsed());
+    }
+    if response.status != 200 {
+        tracing::info!(
+            status = response.status,
+            kind,
+            id = id.unwrap_or("-"),
+            "proxy response not ok"
+        );
+    }
 
     let _ = response.write_to(&mut stream, head_only);
 }
@@ -509,6 +579,25 @@ impl Response {
     }
 }
 
+/// The request's class and its local id, for a log line. The path carries the
+/// proxy token, so nothing else from it is logged.
+fn describe(path: &str) -> (&'static str, Option<&str>) {
+    let path = path.split('?').next().unwrap_or_default();
+    let rest = path
+        .strip_prefix('/')
+        .and_then(|path| path.split_once('/'))
+        .map_or("", |(_, rest)| rest);
+    let (head, tail) = rest.split_once('/').unwrap_or((rest, ""));
+
+    match head {
+        "master.m3u8" => ("master", None),
+        "v" => ("media", None),
+        "seg" => ("seg", Some(tail)),
+        "init" => ("init", Some(tail)),
+        _ => ("unknown", None),
+    }
+}
+
 fn route(shared: &Shared, request: &Request) -> Response {
     if request.method != "GET" && request.method != "HEAD" {
         return Response::text(405, "method not allowed");
@@ -541,8 +630,25 @@ fn route(shared: &Shared, request: &Request) -> Response {
     }
 }
 
+/// The synthetic playlist lock, timed. A segment request waits on the same
+/// lock as a playlist render, so a long hold is worth a line.
+fn lock_inner<'a>(shared: &'a Shared, path: &'static str) -> Option<MutexGuard<'a, Inner>> {
+    let started = Instant::now();
+    let guard = shared.inner.lock().ok()?;
+    let waited = started.elapsed();
+    if waited >= LOCK_WAIT {
+        tracing::info!(
+            path,
+            waited_ms = waited.as_millis(),
+            "waited for the inner playlist lock"
+        );
+    }
+
+    Some(guard)
+}
+
 fn media(shared: &Shared) -> Response {
-    let Ok(mut inner) = shared.inner.lock() else {
+    let Some(mut inner) = lock_inner(shared, "media") else {
         return Response::text(503, "busy");
     };
 
@@ -551,6 +657,7 @@ fn media(shared: &Shared) -> Response {
     // there is something to play. A break with no clean session ends in a
     // fatal status, which also stops the wait.
     if inner.splicer.is_empty() {
+        let waiting = Instant::now();
         // mpv gives up at ten seconds. Answer one second before that so the
         // first load fails inside the proxy, not after a second resolve. A
         // deliberately short timeout (tests) still gets a moment to reach its
@@ -570,6 +677,12 @@ fn media(shared: &Shared) -> Response {
                 Err(err) => inner = err.into_inner().0,
             }
         }
+        tracing::info!(
+            waited_ms = waiting.elapsed().as_millis(),
+            status = if inner.splicer.is_empty() { 503 } else { 200 },
+            fatal = inner.status.fatal.is_some(),
+            "media playlist waited for the first segments"
+        );
     }
     if inner.splicer.is_empty() {
         // Never hand mpv an empty live playlist; the app restarts the direct
@@ -597,6 +710,13 @@ fn media(shared: &Shared) -> Response {
     let segments = inner.splicer.len();
     inner.status.segments = segments;
     inner.status.window = inner.splicer.window_info();
+    let window = inner.status.window;
+    tracing::info!(
+        start_sequence = ?window.start_sequence,
+        end_sequence = ?window.end_sequence,
+        segments,
+        "media playlist rendered"
+    );
 
     Response::playlist(rendered.body)
 }
@@ -607,7 +727,7 @@ fn segment(shared: &Shared, id: &str) -> Response {
     };
 
     let url = {
-        let Ok(inner) = shared.inner.lock() else {
+        let Some(inner) = lock_inner(shared, "segment") else {
             return Response::text(503, "busy");
         };
         inner.segments.get(&id).cloned()
@@ -631,7 +751,7 @@ fn init(shared: &Shared, id: &str) -> Response {
     };
 
     let entry = {
-        let Ok(inner) = shared.inner.lock() else {
+        let Some(inner) = lock_inner(shared, "init") else {
             return Response::text(503, "busy");
         };
         inner.inits.get(&id).cloned()
@@ -1367,7 +1487,7 @@ fn fatal_playlist_error(err: &Error) -> bool {
 
 fn append(shared: &Shared, source: Source, playlist: &MediaPlaylist) -> Append {
     let outcome = {
-        let Ok(mut inner) = shared.inner.lock() else {
+        let Some(mut inner) = lock_inner(shared, "append") else {
             return Append::default();
         };
 
