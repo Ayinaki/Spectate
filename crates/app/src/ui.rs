@@ -6960,6 +6960,9 @@ impl SpectateApp {
             self.retire_mpv(mpv, cx);
             tracing::info!("playback stopped");
         }
+        if let Some(video) = self.video_hwnd {
+            win32::clear_video_frame(video);
+        }
         if self.vod_replay.take().is_some() {
             self.clear_chat_rows(cx);
             self.chat_status = SharedString::from("Chat offline");
@@ -7058,6 +7061,43 @@ impl SpectateApp {
     /// mpv keeps its last fifty messages in memory. When a live file ends on
     /// its own, that tail is the only record of why ffmpeg stopped: a failed
     /// playlist reload, an upstream status, or a real end of stream.
+    /// Take a copy of the last frame mpv is showing before the player is
+    /// replaced. mpv holds its own last frame after an `end-file` (keep-open),
+    /// so there is a picture to take; the host window paints it from the kill
+    /// until the next session's first frame.
+    fn capture_hold_frame(&mut self) {
+        let (Some(mpv), Some(video)) = (self.mpv.as_mut(), self.video_hwnd) else {
+            return;
+        };
+        let path = hold_frame_path();
+        if let Err(err) = mpv.screenshot_to_file(&path) {
+            tracing::warn!(error = %err, "could not ask mpv for the last frame");
+            return;
+        }
+
+        // mpv writes the file and then replies, but that reply is drained on
+        // the control thread, so watch the file instead of waiting there. A
+        // slow decode must not block the event loop.
+        std::thread::spawn(move || {
+            for _ in 0..40 {
+                if let Ok(frame) = image::open(&path) {
+                    let frame = frame.to_rgba8();
+                    win32::hold_video_frame(video, frame.as_raw(), frame.width(), frame.height());
+                    tracing::info!(
+                        width = frame.width(),
+                        height = frame.height(),
+                        "holding the last frame through the reconnect"
+                    );
+                    let _ = std::fs::remove_file(&path);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let _ = std::fs::remove_file(&path);
+            tracing::warn!("mpv wrote no frame to hold");
+        });
+    }
+
     fn log_mpv_tail(&self, reason: &str) {
         let Some(mpv) = self.mpv.as_ref() else {
             return;
@@ -7382,6 +7422,11 @@ impl SpectateApp {
                         "playback started"
                     );
 
+                    // The new session has its first frame, so the held picture
+                    // has done its job.
+                    if let Some(video) = self.video_hwnd {
+                        win32::clear_video_frame(video);
+                    }
                     self.video_ready = true;
                     self.last_vod_save = Instant::now();
                     self.fit_video();
@@ -7438,6 +7483,10 @@ impl SpectateApp {
                             if reason == "eof" {
                                 self.log_mpv_tail(&reason);
                             }
+                            // Capture for any live end that keeps the window
+                            // up, not only eof: a decode error clears the same
+                            // way.
+                            self.capture_hold_frame();
                             self.status = if reason == "eof" {
                                 SharedString::from("Reconnecting...")
                             } else {
@@ -16137,6 +16186,14 @@ fn badge_label(name: &str) -> Option<&'static str> {
     }
 }
 
+/// A unique PNG in the temp folder for the held frame. The process id keeps two
+/// Spectate runs apart, the counter two reconnects in the same run.
+fn hold_frame_path() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("spectate-hold-{}-{next}.png", std::process::id()))
+}
+
 /// The local HLS proxy runs by default in release builds. A debug build keeps
 /// it off unless `SPECTATE_HLS_PROXY=1` or the setting is on. The direct
 /// stream is always the fallback.
@@ -17642,5 +17699,20 @@ mod tests {
         assert_eq!(super::muted_range_at(&merged, 36.0), Some((10.0, 40.0)));
         assert_eq!(super::muted_range_at(&merged, 105.0), Some((100.0, 110.0)));
         assert_eq!(super::muted_range_at(&merged, 50.0), None);
+    }
+
+    #[test]
+    fn hold_frame_paths_are_unique_pngs() {
+        let first = super::hold_frame_path();
+        let second = super::hold_frame_path();
+
+        assert_ne!(first, second, "two reconnects must not share a file");
+        assert_eq!(first.extension().and_then(|ext| ext.to_str()), Some("png"));
+        assert!(
+            first
+                .to_string_lossy()
+                .contains(&std::process::id().to_string()),
+            "two runs must not share a file"
+        );
     }
 }

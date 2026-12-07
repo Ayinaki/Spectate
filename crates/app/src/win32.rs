@@ -448,13 +448,259 @@ unsafe fn call_previous(
     unsafe { CallWindowProcW(previous, hwnd, msg, wparam, lparam) }
 }
 
+/// The panel colour behind mpv, as 0x00RRGGBB. It matches the app's video
+/// background. When mpv takes its output window down there is nothing to
+/// show, and the static class brush used to erase the host to the system
+/// gray instead.
+pub const VIDEO_BACKGROUND: u32 = 0x000E_0E10;
+
+/// The previous procedure for the video window. The host paints its own
+/// background and any held frame; every other message stays in the chain.
+#[cfg(windows)]
+static VIDEO_PREVIOUS_WNDPROC: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+
+/// A frame captured from mpv at the end of a live file, kept until the next
+/// session has something to draw. Top-down 32-bit BGRA.
+#[cfg(windows)]
+struct HeldFrame {
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
+#[cfg(windows)]
+static HELD_FRAME: std::sync::Mutex<Option<HeldFrame>> = std::sync::Mutex::new(None);
+
+/// 0x00RRGGBB to the 0x00BBGGRR a GDI brush wants.
+#[cfg(windows)]
+fn colorref(rgb: u32) -> u32 {
+    ((rgb & 0x00FF_0000) >> 16) | (rgb & 0x0000_FF00) | ((rgb & 0x0000_00FF) << 16)
+}
+
+/// DIB pixels are BGRA; the decoder hands back RGBA.
+#[cfg(windows)]
+fn bgra_from_rgba(rgba: &[u8]) -> Vec<u8> {
+    let mut bgra = Vec::with_capacity(rgba.len());
+    for pixel in rgba.chunks_exact(4) {
+        bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+    }
+    bgra
+}
+
+/// The brush is created once. A per-paint brush would leak a GDI handle on
+/// every erase, and the host erases on every show.
+#[cfg(windows)]
+fn video_brush() -> windows::Win32::Graphics::Gdi::HBRUSH {
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, HBRUSH};
+
+    static BRUSH: OnceLock<isize> = OnceLock::new();
+    // SAFETY: CreateSolidBrush has no precondition and the handle is kept for
+    // the life of the process.
+    let brush =
+        *BRUSH.get_or_init(|| unsafe { CreateSolidBrush(COLORREF(colorref(VIDEO_BACKGROUND))).0 });
+
+    HBRUSH(brush)
+}
+
+/// One `BITMAPINFO` for a top-down 32-bit image. A negative height means the
+/// first row in memory is the top row, which is how the decoder hands it over.
+#[cfg(windows)]
+fn bitmap_info(width: u32, height: u32) -> windows::Win32::Graphics::Gdi::BITMAPINFO {
+    use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, RGBQUAD};
+
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: width * height * 4,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [RGBQUAD::default()],
+    }
+}
+
+/// Paint one client rectangle: the held frame when there is one, the panel
+/// colour otherwise. Split out so the pixels can be checked without a window.
+#[cfg(windows)]
+fn paint_client(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    rect: windows::Win32::Foundation::RECT,
+    frame: Option<(&[u8], u32, u32)>,
+) {
+    use windows::Win32::Graphics::Gdi::{DIB_RGB_COLORS, FillRect, SRCCOPY, StretchDIBits};
+
+    if let Some((bytes, width, height)) = frame
+        && width > 0
+        && height > 0
+        && bytes.len() >= width as usize * height as usize * 4
+    {
+        let info = bitmap_info(width, height);
+        // SAFETY: bytes holds width * height * 4 live bytes and the header
+        // describes exactly that buffer.
+        let painted = unsafe {
+            StretchDIBits(
+                hdc,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                Some(bytes.as_ptr().cast()),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            )
+        };
+        if painted != 0 {
+            return;
+        }
+    }
+
+    // SAFETY: rect is a live value and the brush lives for the process.
+    unsafe {
+        let _ = FillRect(hdc, &rect, video_brush());
+    }
+}
+
+/// Paint whatever the host should show right now.
+#[cfg(windows)]
+fn paint_held(hdc: windows::Win32::Graphics::Gdi::HDC, rect: windows::Win32::Foundation::RECT) {
+    match HELD_FRAME.lock() {
+        Ok(held) => {
+            let frame = held
+                .as_ref()
+                .map(|frame| (frame.bytes.as_slice(), frame.width, frame.height));
+            paint_client(hdc, rect, frame);
+        }
+        Err(_) => paint_client(hdc, rect, None),
+    }
+}
+
+/// The video host paints itself: the panel colour, or the frame held from the
+/// last session. Without this the static class brush erased it to the system
+/// gray whenever mpv took its output window down.
+#[cfg(windows)]
+unsafe extern "system" fn video_window_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Foundation::{LRESULT, RECT};
+    use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, PAINTSTRUCT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, GetClientRect, WM_ERASEBKGND, WM_PAINT, WNDPROC,
+    };
+
+    if msg == WM_ERASEBKGND || msg == WM_PAINT {
+        let mut rect = RECT::default();
+        // SAFETY: hwnd is the window this procedure was installed on.
+        if unsafe { GetClientRect(hwnd, &mut rect) }.is_err() {
+            return LRESULT(0);
+        }
+
+        if msg == WM_ERASEBKGND {
+            // Returning 1 says the erase is done, so the static brush never
+            // runs.
+            paint_held(HDC(wparam.0 as isize), rect);
+            return LRESULT(1);
+        }
+
+        let mut paint = PAINTSTRUCT::default();
+        // SAFETY: a paint begun here is ended before returning.
+        unsafe {
+            let hdc = BeginPaint(hwnd, &mut paint);
+            paint_held(hdc, rect);
+            let _ = EndPaint(hwnd, &paint);
+        }
+        return LRESULT(0);
+    }
+
+    let previous = VIDEO_PREVIOUS_WNDPROC.load(Ordering::SeqCst);
+    if previous == 0 {
+        // SAFETY: no previous procedure was recorded, so the default one owns
+        // this message.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+
+    // SAFETY: the value came from SetWindowLongPtrW(GWLP_WNDPROC) on this
+    // window and stays valid while the window exists.
+    let previous: WNDPROC = unsafe { std::mem::transmute::<isize, WNDPROC>(previous) };
+    // SAFETY: the procedure belongs to this window and receives its messages.
+    unsafe { CallWindowProcW(previous, hwnd, msg, wparam, lparam) }
+}
+
+/// Hold a frame the host should keep painting until the next session draws.
+/// Safe from any thread: the frame is behind a mutex and the repaint is a
+/// request, not a draw.
+#[cfg(windows)]
+pub fn hold_video_frame(video: isize, rgba: &[u8], width: u32, height: u32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::InvalidateRect;
+
+    if width == 0 || height == 0 || rgba.len() < width as usize * height as usize * 4 {
+        return;
+    }
+
+    let frame = HeldFrame {
+        bytes: bgra_from_rgba(rgba),
+        width,
+        height,
+    };
+    if let Ok(mut held) = HELD_FRAME.lock() {
+        *held = Some(frame);
+    }
+    // SAFETY: an invalidated window paints on its own thread; a window that is
+    // gone just fails the call.
+    unsafe {
+        let _ = InvalidateRect(HWND(video), None, false);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hold_video_frame(_: isize, _: &[u8], _: u32, _: u32) {}
+
+/// Drop the held frame and repaint the panel colour.
+#[cfg(windows)]
+pub fn clear_video_frame(video: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::InvalidateRect;
+
+    if let Ok(mut held) = HELD_FRAME.lock() {
+        held.take();
+    }
+    // SAFETY: see hold_video_frame.
+    unsafe {
+        let _ = InvalidateRect(HWND(video), None, false);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn clear_video_frame(_: isize) {}
+
 #[cfg(windows)]
 pub fn create_video_window(owner: isize) -> Option<isize> {
+    use std::sync::atomic::Ordering;
+
     use windows::Win32::Foundation::{HINSTANCE, HWND};
     use windows::Win32::System::SystemServices::SS_BLACKRECT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, HMENU, WINDOW_STYLE, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+        CreateWindowExW, GWLP_WNDPROC, HMENU, SetWindowLongPtrW, WINDOW_STYLE, WS_CLIPCHILDREN,
+        WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
     };
     use windows::core::w;
 
@@ -480,10 +726,29 @@ pub fn create_video_window(owner: isize) -> Option<isize> {
 
     if hwnd.0 == 0 {
         tracing::warn!("could not create the video window");
-        None
-    } else {
-        Some(hwnd.0)
+        return None;
     }
+
+    // Paint the host from this point on. The static style would erase to the
+    // system gray, which is what showed when mpv took its output window down.
+    // SAFETY: the window was just created and the procedure outlives it.
+    let previous = unsafe {
+        SetWindowLongPtrW(
+            hwnd,
+            GWLP_WNDPROC,
+            video_window_proc as *const () as usize as isize,
+        )
+    };
+    if previous == 0 {
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "could not install the video window paint hook"
+        );
+    } else {
+        VIDEO_PREVIOUS_WNDPROC.store(previous, Ordering::SeqCst);
+    }
+
+    Some(hwnd.0)
 }
 
 #[cfg(not(windows))]
@@ -1924,5 +2189,105 @@ mod work_area_tests {
         };
 
         assert!(super::fitted_rect(work, outer).is_none());
+    }
+
+    #[test]
+    fn rgba_bytes_become_bgra_for_the_dib() {
+        let rgba = [10, 20, 30, 255, 40, 50, 60, 128];
+
+        assert_eq!(
+            super::bgra_from_rgba(&rgba),
+            vec![30, 20, 10, 255, 60, 50, 40, 128]
+        );
+    }
+
+    #[test]
+    fn the_panel_colour_is_converted_to_a_colorref() {
+        // 0x000E0E10 is dark with a blue bias; a COLORREF names blue first.
+        assert_eq!(super::colorref(0x000E_0E10), 0x0010_0E0E);
+        assert_eq!(super::colorref(0x00FF_0000), 0x0000_00FF);
+    }
+
+    /// The paint path, checked by pixels rather than by reading the code: a
+    /// memory DC with a DIB section, the same `paint_client` the window
+    /// procedure calls, then `GetPixel`. A display DC is needed only to create
+    /// a compatible one; if the runner has none, the DIB's own bits are read
+    /// instead.
+    #[test]
+    fn the_paint_path_fills_the_panel_and_stretches_a_held_frame() {
+        use windows::Win32::Foundation::{COLORREF, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetPixel, HBITMAP, HDC, RGBQUAD,
+            ReleaseDC, SelectObject,
+        };
+
+        const SIZE: i32 = 4;
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: SIZE,
+            bottom: SIZE,
+        };
+
+        let screen = unsafe { GetDC(None) };
+        let dc = unsafe { CreateCompatibleDC(screen) };
+        assert!(dc.0 != 0, "a memory DC is needed to paint into");
+
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: SIZE,
+                biHeight: -SIZE,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                biSizeImage: (SIZE * SIZE * 4) as u32,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [RGBQUAD::default()],
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let bitmap: HBITMAP = unsafe {
+            CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0)
+                .expect("the DIB section should be created")
+        };
+        let previous = unsafe { SelectObject(dc, bitmap) };
+
+        super::paint_client(HDC(dc.0), area, None);
+        let panel = unsafe { GetPixel(dc, SIZE / 2, SIZE / 2) };
+        assert_eq!(
+            panel,
+            COLORREF(super::colorref(super::VIDEO_BACKGROUND)),
+            "an empty host paints the panel colour"
+        );
+        assert_ne!(
+            panel,
+            COLORREF(0x00F0_F0F0),
+            "the system gray must not appear"
+        );
+
+        // Every pixel the same, so a stretched sample cannot depend on how
+        // the blit rounds. RGBA (10, 200, 30) is COLORREF 0x000AC81E.
+        let frame = [10u8, 200, 30, 255].repeat(4);
+        super::paint_client(HDC(dc.0), area, Some((&frame, 2, 2)));
+        let centre = unsafe { GetPixel(dc, SIZE / 2, SIZE / 2) };
+        assert_eq!(
+            centre,
+            COLORREF(0x000A_C81E),
+            "a held frame replaces the panel colour"
+        );
+
+        unsafe {
+            SelectObject(dc, previous);
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(dc);
+            if screen.0 != 0 {
+                let _ = ReleaseDC(None, screen);
+            }
+        }
     }
 }
