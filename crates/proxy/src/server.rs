@@ -47,6 +47,17 @@ const INIT_CACHE_BYTES: usize = 4 * 1024 * 1024;
 /// A wait this long for the playlist lock can hold up a segment request, so
 /// it gets a log line.
 const LOCK_WAIT: Duration = Duration::from_millis(50);
+/// A poll stage or iteration this long is worth a line: mpv reloads the media
+/// playlist every couple of seconds, so a slow poll is half of a stall.
+const SLOW_POLL: Duration = Duration::from_millis(100);
+/// A poll loop that has not finished an iteration for this long is stuck.
+const POLL_STALL: Duration = Duration::from_secs(2);
+/// How often the watchdog reads the poll loop's heartbeat.
+const WATCHDOG_TICK: Duration = Duration::from_millis(250);
+/// A media playlist request this overdue names itself. mpv reloads every
+/// couple of seconds, so a normal gap never reaches this; the silence that
+/// preceded the end of file was four seconds.
+const MEDIA_QUIET: Duration = Duration::from_secs(4);
 
 pub struct ProxyConfig {
     pub channel: String,
@@ -135,6 +146,8 @@ struct Shared {
     init_cache: InitCache,
     /// Media playlist request counts, reported once a second.
     playlist: PlaylistStats,
+    /// Stamped by the poll loop, read by the watchdog.
+    heartbeat: Heartbeat,
     inner: Mutex<Inner>,
     /// Wakes the media endpoint once the first playlist has segments.
     ready: Condvar,
@@ -250,7 +263,9 @@ impl InitCache {
 }
 
 /// Media playlist requests, counted by clock second. One line a second shows a
-/// request that never came back without a line per request.
+/// request that never came back without a line per request. The poll loop sweeps
+/// it, so the last second before a silence is written even when no later
+/// request arrives to close it.
 struct PlaylistStats {
     origin: Instant,
     state: Mutex<PlaylistSecond>,
@@ -262,6 +277,11 @@ struct PlaylistSecond {
     requests: u32,
     last_us: u128,
     max_us: u128,
+    /// The last second that saw a request, so a silence is measured from the
+    /// request rather than from the last sweep.
+    last_request: Option<u64>,
+    /// Set once after the requests stop, so a long silence is one line.
+    idle_reported: bool,
 }
 
 impl PlaylistStats {
@@ -273,11 +293,17 @@ impl PlaylistStats {
     }
 
     fn note(&self, elapsed: Duration) {
+        let second = self.origin.elapsed().as_secs();
+        self.note_at(second, elapsed);
+    }
+
+    fn note_at(&self, second: u64, elapsed: Duration) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        let second = self.origin.elapsed().as_secs();
         let us = elapsed.as_micros();
+        state.last_request = Some(second);
+        state.idle_reported = false;
 
         if state.second == Some(second) {
             state.requests += 1;
@@ -285,19 +311,97 @@ impl PlaylistStats {
             state.max_us = state.max_us.max(us);
             return;
         }
-        if state.second.is_some() {
-            tracing::info!(
-                requests = state.requests,
-                last_ms = state.last_us / 1000,
-                max_ms = state.max_us / 1000,
-                "media playlist requests in a second"
-            );
-        }
+        close(&mut state, second);
         state.second = Some(second);
         state.requests = 1;
         state.last_us = us;
         state.max_us = us;
     }
+
+    /// Close a second in which no media request arrived. The poll loop calls
+    /// this every iteration, so a proxy that stops being asked says so instead
+    /// of leaving its last line looking healthy.
+    fn sweep(&self) {
+        let second = self.origin.elapsed().as_secs();
+        self.sweep_at(second);
+    }
+
+    fn sweep_at(&self, second: u64) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let Some(at) = state.second else {
+            return;
+        };
+        if second <= at {
+            return;
+        }
+
+        close(&mut state, second);
+        state.second = Some(second);
+
+        let Some(last) = state.last_request else {
+            return;
+        };
+        let quiet = second.saturating_sub(last);
+        if quiet >= MEDIA_QUIET.as_secs() && !state.idle_reported {
+            tracing::warn!(since_ms = quiet * 1000, "no media playlist request arrived");
+            state.idle_reported = true;
+        }
+    }
+}
+
+/// Write the second that just ended and reset the counters. `gap_ms` is how far
+/// behind the new request is, so a four second silence and a one second tick
+/// look different in the same line.
+fn close(state: &mut PlaylistSecond, second: u64) {
+    let Some(at) = state.second else {
+        return;
+    };
+    if state.requests == 0 {
+        return;
+    }
+    tracing::info!(
+        requests = state.requests,
+        last_ms = state.last_us / 1000,
+        max_ms = state.max_us / 1000,
+        gap_ms = second.saturating_sub(at + 1) * 1000,
+        "media playlist requests in a second"
+    );
+    state.requests = 0;
+    state.last_us = 0;
+    state.max_us = 0;
+}
+
+/// Stamped by the poll loop, read by the watchdog. The loop writes once poll
+/// ticks and the watchdog reads four times that, so the lock is not a concern.
+struct Heartbeat {
+    last: Mutex<Instant>,
+}
+
+impl Heartbeat {
+    fn new() -> Self {
+        Self {
+            last: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn beat(&self) {
+        if let Ok(mut last) = self.last.lock() {
+            *last = Instant::now();
+        }
+    }
+
+    fn since(&self) -> Duration {
+        self.last
+            .lock()
+            .map(|last| last.elapsed())
+            .unwrap_or_default()
+    }
+}
+
+fn stalled(since: Duration) -> bool {
+    since >= POLL_STALL
 }
 
 /// One running proxy. Dropping it stops the server: the listener closes at
@@ -307,6 +411,7 @@ pub struct Proxy {
     shared: Arc<Shared>,
     listener: Option<JoinHandle<()>>,
     poller: Option<JoinHandle<()>>,
+    watchdog: Option<JoinHandle<()>>,
 }
 
 impl Proxy {
@@ -340,6 +445,7 @@ impl Proxy {
             stop: AtomicBool::new(false),
             init_cache: InitCache::new(INIT_CACHE_ENTRIES, INIT_CACHE_BYTES),
             playlist: PlaylistStats::new(),
+            heartbeat: Heartbeat::new(),
             ready: Condvar::new(),
             inner: Mutex::new(Inner {
                 splicer: Splicer::new(base, window),
@@ -371,6 +477,21 @@ impl Proxy {
                 }
             }
         };
+        let watchdog = {
+            let shared = Arc::clone(&shared);
+            match thread::Builder::new()
+                .name("spectate-proxy-watchdog".to_string())
+                .spawn(move || watchdog(shared))
+            {
+                Ok(watchdog) => watchdog,
+                Err(err) => {
+                    stop_on_failure.stop.store(true, Ordering::Relaxed);
+                    let _ = poll.join();
+                    let _ = accept.join();
+                    return Err(Error::Spawn(err));
+                }
+            }
+        };
 
         tracing::info!(
             window_seconds = window.as_secs(),
@@ -383,6 +504,7 @@ impl Proxy {
             shared,
             listener: Some(accept),
             poller: Some(poll),
+            watchdog: Some(watchdog),
         })
     }
 
@@ -414,6 +536,8 @@ impl Drop for Proxy {
         // The poll thread may be inside a request with a timeout. Let it
         // finish on its own rather than blocking whoever stopped playback.
         drop(self.poller.take());
+        // The watchdog checks the stop flag every tick and exits on its own.
+        drop(self.watchdog.take());
     }
 }
 
@@ -648,6 +772,11 @@ fn lock_inner<'a>(shared: &'a Shared, path: &'static str) -> Option<MutexGuard<'
 }
 
 fn media(shared: &Shared) -> Response {
+    let arrived = Instant::now();
+    // mpv reloads this every couple of seconds. An arrival line with no render
+    // after it names a request that hung in the lock or the first-segment
+    // wait; no arrival line at all names mpv that stopped asking.
+    tracing::info!("media playlist request arrived");
     let Some(mut inner) = lock_inner(shared, "media") else {
         return Response::text(503, "busy");
     };
@@ -715,6 +844,7 @@ fn media(shared: &Shared) -> Response {
         start_sequence = ?window.start_sequence,
         end_sequence = ?window.end_sequence,
         segments,
+        served_ms = arrived.elapsed().as_millis(),
         "media playlist rendered"
     );
 
@@ -965,6 +1095,13 @@ fn poll_loop(shared: Arc<Shared>) {
     while !shared.stop.load(Ordering::Relaxed) {
         let started = Instant::now();
         state.poll(&shared);
+        shared.heartbeat.beat();
+        shared.playlist.sweep();
+
+        let took = started.elapsed();
+        if slow(took) {
+            tracing::warn!(ms = took.as_millis(), "a playlist poll iteration was slow");
+        }
 
         #[cfg(debug_assertions)]
         if let Some(after) = shared.fault_after
@@ -986,19 +1123,73 @@ fn poll_loop(shared: Arc<Shared>) {
     state.cancel_pending();
 }
 
+/// The poll loop stamps its heartbeat every iteration. A frozen loop cannot
+/// report itself, so this thread watches from outside and says how long it has
+/// been since the last completed iteration, then when the loop came back.
+fn watchdog(shared: Arc<Shared>) {
+    let mut reported = false;
+
+    while !shared.stop.load(Ordering::Relaxed) {
+        thread::sleep(WATCHDOG_TICK);
+        let since = shared.heartbeat.since();
+        if stalled(since) {
+            if !reported {
+                tracing::warn!(
+                    since_ms = since.as_millis(),
+                    "the playlist poll loop has not completed an iteration"
+                );
+                reported = true;
+            }
+        } else if reported {
+            tracing::info!(
+                after_ms = since.as_millis(),
+                "the playlist poll loop is running again"
+            );
+            reported = false;
+        }
+    }
+}
+
+/// A stage that takes too long names itself, so a slow poll says which part
+/// held it instead of only that it was slow.
+fn stage(name: &'static str, mark: &mut Instant) {
+    let now = Instant::now();
+    let took = now.saturating_duration_since(*mark);
+    if slow(took) {
+        tracing::warn!(
+            stage = name,
+            ms = took.as_millis(),
+            "a playlist poll stage was slow"
+        );
+    }
+    *mark = now;
+}
+
+fn slow(took: Duration) -> bool {
+    took >= SLOW_POLL
+}
+
 impl BreakState {
     fn poll(&mut self, shared: &Shared) {
         let now = Instant::now();
+        let mut mark = now;
 
         self.apply_pending(shared, now);
+        stage("apply_pending", &mut mark);
         self.abandon_overdue(now);
+        stage("abandon_overdue", &mut mark);
         self.apply_normal_playlist(shared, now);
+        stage("apply_normal_playlist", &mut mark);
         self.apply_clean_playlist(shared, now);
+        stage("apply_clean_playlist", &mut mark);
         self.check_progress(shared, now);
+        stage("check_progress", &mut mark);
         self.poll_normal(shared, now);
+        stage("poll_normal", &mut mark);
 
         if self.in_break {
             self.poll_break(shared, now);
+            stage("poll_break", &mut mark);
         }
     }
 
@@ -1549,7 +1740,10 @@ fn sleep(duration: Duration, shared: &Shared) {
 
 #[cfg(test)]
 mod tests {
-    use super::{FetchPool, InitCache, InitKey, resolve_overdue};
+    use super::{
+        FetchPool, InitCache, InitKey, POLL_STALL, PlaylistStats, SLOW_POLL, resolve_overdue, slow,
+        stalled,
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -1689,5 +1883,73 @@ mod tests {
             peak.load(Ordering::SeqCst) <= 2,
             "the pool over-ran its workers"
         );
+    }
+
+    #[test]
+    fn the_last_second_before_a_silence_is_still_reported() {
+        let stats = PlaylistStats::new();
+        stats.note_at(10, Duration::from_millis(2));
+        stats.note_at(10, Duration::from_millis(4));
+        assert_eq!(stats.state.lock().unwrap().requests, 2);
+
+        stats.sweep_at(11);
+
+        let state = stats.state.lock().unwrap();
+        assert_eq!(
+            state.requests, 0,
+            "the second was closed without a later request"
+        );
+        assert_eq!(state.second, Some(11));
+        assert_eq!(state.max_us, 0);
+    }
+
+    #[test]
+    fn a_silent_proxy_is_reported_once() {
+        let stats = PlaylistStats::new();
+        stats.note_at(10, Duration::from_millis(1));
+
+        stats.sweep_at(11);
+        assert!(
+            !stats.state.lock().unwrap().idle_reported,
+            "one second between reloads is normal"
+        );
+        stats.sweep_at(13);
+        assert!(!stats.state.lock().unwrap().idle_reported);
+
+        stats.sweep_at(14);
+        assert!(
+            stats.state.lock().unwrap().idle_reported,
+            "four seconds without a request names itself"
+        );
+
+        stats.sweep_at(40);
+        assert!(stats.state.lock().unwrap().idle_reported);
+
+        stats.note_at(41, Duration::from_millis(1));
+        assert!(
+            !stats.state.lock().unwrap().idle_reported,
+            "a request clears the silence flag"
+        );
+    }
+
+    #[test]
+    fn a_skipped_second_is_visible_in_the_gap() {
+        let stats = PlaylistStats::new();
+        stats.note_at(10, Duration::from_millis(1));
+        stats.sweep_at(11);
+        stats.sweep_at(15);
+        stats.note_at(16, Duration::from_millis(1));
+
+        let state = stats.state.lock().unwrap();
+        assert_eq!(state.second, Some(16));
+        assert_eq!(state.requests, 1);
+    }
+
+    #[test]
+    fn a_stall_is_two_seconds_and_a_slow_poll_is_a_hundred_milliseconds() {
+        assert!(!stalled(POLL_STALL - Duration::from_millis(1)));
+        assert!(stalled(POLL_STALL));
+        assert!(!slow(SLOW_POLL - Duration::from_millis(1)));
+        assert!(slow(SLOW_POLL));
     }
 }

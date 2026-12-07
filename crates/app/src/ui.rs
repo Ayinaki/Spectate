@@ -7046,8 +7046,12 @@ impl SpectateApp {
         self.video_visible = show;
 
         if let (Some(owner), Some(video)) = (self.hwnd, self.video_hwnd) {
+            // A hide with no end of file is either the owner minimized or a
+            // sheet or audio-only switch. Naming the minimize case keeps the
+            // two apart in the log.
+            let minimized = win32::is_window_minimized(owner);
             win32::show_video_window(owner, video, show);
-            tracing::info!(show, "video window visibility");
+            tracing::info!(show, minimized, "video window visibility");
         }
     }
 
