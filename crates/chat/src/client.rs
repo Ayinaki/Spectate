@@ -1,5 +1,5 @@
 use std::io;
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -13,6 +13,10 @@ use tungstenite::stream::MaybeTlsStream;
 use crate::{ChatMessage, Error, ParsedLine, RoomModes, parse_line};
 
 const IRC_URL: &str = "wss://irc-ws.chat.twitch.tv:443";
+/// The bound on one TCP connect. `tungstenite::connect` resolves and connects
+/// with no timeout, so a blackholed network would leave the reader in
+/// `Connecting` until the OS gave up, if it ever did.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
 /// A write into a half-open peer can block until the OS gives up. Bound it, and
 /// treat a timeout as a dead link rather than a message to retry: half a line
@@ -293,7 +297,7 @@ fn connect_once(
     link: LinkState<'_>,
 ) -> Result<(), Error> {
     link.joined.store(false, Ordering::Relaxed);
-    let (mut socket, _) = tungstenite::connect(url)?;
+    let mut socket = connect_websocket(url)?;
     set_read_timeout(socket.get_mut())?;
     set_write_timeout(socket.get_mut())?;
     let connected_at = Instant::now();
@@ -448,6 +452,47 @@ fn validate_message(message: &str) -> Option<&str> {
         && message.chars().count() <= MESSAGE_MAX_CHARS
         && !message.chars().any(char::is_control))
     .then_some(message)
+}
+
+/// Connect a websocket with a bounded TCP connect. DNS and the HTTP upgrade
+/// keep tungstenite's own handling; only the TCP connect gets a deadline, and
+/// each resolved address gets the same one.
+pub(crate) fn connect_websocket(
+    url: &str,
+) -> Result<tungstenite::WebSocket<MaybeTlsStream<TcpStream>>, Error> {
+    let parsed = url::Url::parse(url).map_err(|err| Error::Http(err.to_string()))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| Error::Http("the websocket url has no host".to_string()))?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| Error::Http("the websocket url has no port".to_string()))?;
+    let mut last = None;
+
+    for address in (host, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                // Bound the upgrade too: a peer that accepts the socket and then
+                // says nothing would otherwise hold the thread forever. Both
+                // callers set their own read and write timeouts after this.
+                stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+                stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+                let (socket, _) =
+                    tungstenite::client_tls(url, stream).map_err(|err| match err {
+                        tungstenite::HandshakeError::Failure(err) => err,
+                        tungstenite::HandshakeError::Interrupted(_) => {
+                            tungstenite::Error::Io(io::Error::from(io::ErrorKind::WouldBlock))
+                        }
+                    })?;
+                return Ok(socket);
+            }
+            Err(err) => last = Some(err),
+        }
+    }
+
+    Err(Error::Io(last.unwrap_or_else(|| {
+        io::Error::other("the websocket host has no address")
+    })))
 }
 
 pub(crate) fn set_read_timeout(stream: &mut MaybeTlsStream<TcpStream>) -> io::Result<()> {
@@ -638,6 +683,19 @@ mod tests {
         );
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_blackholed_connect_returns_within_the_bound() {
+        let started = Instant::now();
+        let result = super::connect_websocket("ws://192.0.2.1:81");
+        let waited = started.elapsed();
+
+        assert!(result.is_err(), "a blackholed address connected");
+        assert!(
+            waited < super::CONNECT_TIMEOUT + Duration::from_secs(2),
+            "a connect outlived its bound: {waited:?}"
+        );
     }
 
     #[test]

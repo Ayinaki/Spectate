@@ -35,6 +35,11 @@ pub enum Error {
     /// URI, so the proxy declines the master and the app streams directly.
     #[error("the master playlist has a separate rendition URI")]
     SeparateRendition,
+    /// Any other tag that names an upstream URI. Declining the master keeps
+    /// mpv from ever reading that address. The payload is the tag name, never
+    /// the URI.
+    #[error("the master playlist has an unrewritten URI tag: {0}")]
+    UnproxiedTag(String),
     /// An upstream failure. The message names the step and the status code;
     /// it never contains a URL, a token, or a segment address.
     #[error("upstream: {0}")]

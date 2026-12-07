@@ -22,7 +22,10 @@ const MUTED_ICON: &str = r#"{\an9\p1\c&HFF4691&\bord2\3c&H000000&\shad0}m 2 12 l
 /// this, every global event mpv broadcasts (file-loaded, end-file, ...) queues
 /// a line nobody reads and the pipe eventually fills. Events keep arriving on
 /// the observer connection.
-const DISABLE_EVENTS: &str = "{\"command\":[\"disable_event\",\"all\"]}\n";
+const DISABLE_EVENTS: &str = "{\"command\":[\"disable_event\",\"all\"],\"request_id\":0}\n";
+
+/// The reply id the startup `disable_event` used, before any command.
+const DISABLE_REQUEST_ID: u64 = 0;
 
 /// mpv log lines the player keeps in memory for a failure report.
 const LOG_RING: usize = 50;
@@ -610,21 +613,91 @@ impl<T: Read + Write> ControlPipe for BufReader<T> {
 /// time stays stamped until the reply line arrives, so a read that never
 /// returns shows up as an outstanding command in the health probe.
 fn control<P: ControlPipe>(pipe: &mut P, commands: &Receiver<Command>, health: &Health) {
+    // The startup `disable_event` is already on the pipe. Its reply arrives
+    // first, so consuming it here keeps every later reply matched to the
+    // command that asked for it.
+    match read_reply(pipe, DISABLE_REQUEST_ID) {
+        Some(reply) => report_reply("disable_event", DISABLE_REQUEST_ID, reply),
+        None => {
+            health.control_alive.store(false, Ordering::Relaxed);
+            return;
+        }
+    }
+
+    let mut request_id = DISABLE_REQUEST_ID;
     for command in commands {
-        if pipe.send_line(&command.to_line()).is_err() || pipe.flush_commands().is_err() {
+        request_id = request_id.wrapping_add(1);
+        if pipe
+            .send_line(&command.to_line_with_id(request_id))
+            .is_err()
+            || pipe.flush_commands().is_err()
+        {
             break;
         }
         health.command_sent();
-        // Drain one line per command so mpv's reply buffer stays empty. mpv
-        // may interleave a global event here; it is already delivered on the
-        // observer connection.
-        let mut line = String::new();
-        match pipe.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => health.reply_read(),
+        match read_reply(pipe, request_id) {
+            Some(reply) => {
+                health.reply_read();
+                report_reply(command.name(), request_id, reply);
+            }
+            None => break,
         }
     }
     health.control_alive.store(false, Ordering::Relaxed);
+}
+
+/// Read lines until the reply to `request_id`. mpv may interleave a global
+/// event here; the observer connection already delivers those. `None` means
+/// the pipe ended.
+fn read_reply<P: ControlPipe>(
+    pipe: &mut P,
+    request_id: u64,
+) -> Option<std::result::Result<(), String>> {
+    loop {
+        let mut line = String::new();
+        match pipe.read_line(&mut line) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
+        if let Some(reply) = reply_for(&line, request_id) {
+            return Some(reply);
+        }
+    }
+}
+
+/// Whether one line answers `request_id`, and whether mpv accepted it. A reply
+/// without an id still answers the only command in flight.
+fn reply_for(line: &str, request_id: u64) -> Option<std::result::Result<(), String>> {
+    let Event::Reply {
+        request_id: id,
+        error,
+        ..
+    } = parse_line(line)?
+    else {
+        return None;
+    };
+    if id.is_some_and(|id| id != request_id) {
+        return None;
+    }
+
+    Some(if error == "success" {
+        Ok(())
+    } else {
+        Err(error)
+    })
+}
+
+/// A rejected command used to look successful. The reply text and the command
+/// that caused it belong in the log.
+fn report_reply(command: &str, request_id: u64, reply: std::result::Result<(), String>) {
+    if let Err(error) = reply {
+        tracing::warn!(
+            command,
+            request_id,
+            error = %error,
+            "mpv rejected a command"
+        );
+    }
 }
 
 /// The `--msg-level` value the environment asks for. Only the variable's
@@ -834,6 +907,7 @@ mod tests {
             serde_json::from_str(super::DISABLE_EVENTS.trim()).expect("valid mpv command");
         assert_eq!(line["command"][0], "disable_event");
         assert_eq!(line["command"][1], "all");
+        assert_eq!(line["request_id"], super::DISABLE_REQUEST_ID);
     }
 
     #[test]
@@ -1179,5 +1253,87 @@ mod tests {
         assert_eq!(pipe.sent, 1, "one write landed before the pipe failed");
         assert!(!health.report().control_alive);
         assert!(!health.is_live());
+    }
+
+    /// A control pipe with scripted replies that records what was written.
+    struct ScriptedPipe {
+        written: Vec<String>,
+        replies: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl ScriptedPipe {
+        fn new(replies: &[u8]) -> Self {
+            Self {
+                written: Vec::new(),
+                replies: std::io::Cursor::new(replies.to_vec()),
+            }
+        }
+    }
+
+    impl std::io::Read for ScriptedPipe {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.replies.read(buf)
+        }
+    }
+
+    impl std::io::BufRead for ScriptedPipe {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            self.replies.fill_buf()
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.replies.consume(amount);
+        }
+    }
+
+    impl super::ControlPipe for ScriptedPipe {
+        fn send_line(&mut self, line: &str) -> std::io::Result<()> {
+            self.written.push(line.to_string());
+            Ok(())
+        }
+
+        fn flush_commands(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_rejected_reply_is_matched_to_its_command() {
+        assert_eq!(
+            super::reply_for(r#"{"request_id":7,"error":"invalid parameter"}"#, 7),
+            Some(Err("invalid parameter".to_string()))
+        );
+        assert_eq!(
+            super::reply_for(r#"{"request_id":7,"error":"invalid parameter"}"#, 8),
+            None,
+            "another command's reply is not ours"
+        );
+        assert_eq!(
+            super::reply_for(r#"{"request_id":7,"error":"success"}"#, 7),
+            Some(Ok(()))
+        );
+    }
+
+    #[test]
+    fn the_disable_reply_is_consumed_before_the_first_command_reply() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(crate::Command::SetPaused(true)).expect("queued");
+        drop(tx);
+        let mut pipe = ScriptedPipe::new(
+            b"{\"request_id\":0,\"error\":\"success\"}\n{\"request_id\":1,\"error\":\"invalid parameter\"}\n",
+        );
+        let health = super::Health::new();
+
+        super::control(&mut pipe, &rx, &health);
+
+        assert_eq!(pipe.written.len(), 1, "one command was queued");
+        let written: serde_json::Value =
+            serde_json::from_str(pipe.written[0].trim()).expect("a command line");
+        assert_eq!(
+            written["request_id"], 1,
+            "the command id must follow the disable reply"
+        );
+        assert_eq!(written["command"][0], "set_property");
+        assert!(!health.report().control_alive);
     }
 }

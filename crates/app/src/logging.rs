@@ -150,6 +150,11 @@ impl RotatingFile {
                 // The cap is best effort when the rename is refused.
                 self.rotation_failed = true;
                 eprintln!("spectate: could not rotate the log ({err})");
+                // `rotate` closes the live handle before the rename. Reopen it
+                // so a refused rename does not end logging for the session.
+                if let Err(err) = self.open_live() {
+                    eprintln!("spectate: could not reopen the log ({err})");
+                }
             }
         }
     }
@@ -274,5 +279,25 @@ mod tests {
         let previous = path.with_file_name(PREVIOUS_LOG);
         assert_eq!(fs::metadata(&previous).unwrap().len(), MAX_LOG_BYTES);
         assert_eq!(fs::read_to_string(&path).unwrap(), "after rotation\n");
+    }
+
+    #[test]
+    fn a_refused_rotation_keeps_appending() {
+        let path = temp_log("rotation-refused");
+        // A directory where the rotated file goes makes the rename fail, the
+        // way a locked target file can on a real machine.
+        fs::create_dir(path.with_file_name(PREVIOUS_LOG)).unwrap();
+        let mut log = RotatingFile::open(&path).unwrap();
+
+        log.write_all(&vec![b'x'; MAX_LOG_BYTES as usize]).unwrap();
+        log.write_all(b"after the refused rotation\n")
+            .expect("the log was closed by the refused rotation");
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.ends_with("after the refused rotation\n"),
+            "the record after the refused rotation is missing"
+        );
+        assert!(text.len() > MAX_LOG_BYTES as usize);
     }
 }
