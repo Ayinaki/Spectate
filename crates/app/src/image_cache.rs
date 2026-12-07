@@ -112,22 +112,27 @@ impl<T> ImageCache<T> {
     /// Store a completed download without charging the byte budget.
     #[cfg(test)]
     pub fn finish_load(&mut self, key: String, value: T) {
-        self.finish_load_weighted(key, value, 0);
+        let _ = self.finish_load_weighted(key, value, 0);
     }
 
     /// Store a completed download and charge its decoded size to the budget.
     /// A completion for a key removed while it was in flight is dropped.
-    pub fn finish_load_weighted(&mut self, key: String, value: T, bytes: usize) {
+    /// Returns every value the insert displaced, including a replaced old
+    /// entry and each LRU victim, so the caller can release its GPU tile.
+    #[must_use = "the removed images must be released to App::drop_image"]
+    pub fn finish_load_weighted(&mut self, key: String, value: T, bytes: usize) -> Vec<T> {
+        let mut removed = Vec::new();
         if self.loading.remove(&key).is_none() {
-            return;
+            return removed;
         }
         if bytes > self.max_bytes {
             self.failed.insert(key, Instant::now());
-            return;
+            return removed;
         }
 
         if let Some(old) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            removed.push(old.value);
         }
 
         while self.entries.len() >= self.limit
@@ -138,17 +143,19 @@ impl<T> ImageCache<T> {
                 // keeps the visible set stable instead of evicting one visible
                 // frame so the row can request it again in a cycle.
                 self.failed.insert(key, Instant::now());
-                return;
+                return removed;
             };
             self.protected.borrow_mut().remove(&oldest);
             if let Some(old) = self.entries.remove(&oldest) {
                 self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+                removed.push(old.value);
             }
         }
 
         let used = self.tick();
         self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.entries.insert(key, Entry { value, used, bytes });
+        removed
     }
 
     /// Prefer an offscreen entry. A protected entry is a last resort only when
@@ -177,15 +184,17 @@ impl<T> ImageCache<T> {
             .map(|(key, _)| key.clone())
     }
 
-    /// Drop a cached image and any pending work for it. A decode that is
-    /// already running finishes without an entry and is discarded.
-    pub fn remove(&mut self, key: &str) {
+    /// Drop a cached image and any pending work for it, returning the image
+    /// so its GPU tile can be released. A decode that is already running
+    /// finishes without an entry and is discarded.
+    #[must_use = "the removed image must be released to App::drop_image"]
+    pub fn remove(&mut self, key: &str) -> Option<T> {
         self.loading.remove(key);
         self.failed.remove(key);
         self.protected.borrow_mut().remove(key);
-        if let Some(entry) = self.entries.remove(key) {
-            self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
-        }
+        let entry = self.entries.remove(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+        Some(entry.value)
     }
 
     pub fn fail_load(&mut self, key: String) {
@@ -213,16 +222,19 @@ impl<T> ImageCache<T> {
         self.loading.contains_key(key)
     }
 
-    pub fn remove_prefix(&mut self, prefix: &str) {
+    #[must_use = "the removed images must be released to App::drop_image"]
+    pub fn remove_prefix(&mut self, prefix: &str) -> Vec<T> {
         let removed: Vec<String> = self
             .entries
             .keys()
             .filter(|key| key.starts_with(prefix))
             .cloned()
             .collect();
+        let mut values = Vec::with_capacity(removed.len());
         for key in removed {
             if let Some(entry) = self.entries.remove(&key) {
                 self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+                values.push(entry.value);
             }
         }
         self.loading.retain(|key, _| !key.starts_with(prefix));
@@ -230,6 +242,7 @@ impl<T> ImageCache<T> {
         self.protected
             .borrow_mut()
             .retain(|key| !key.starts_with(prefix));
+        values
     }
 
     #[cfg(test)]
@@ -251,7 +264,7 @@ impl<T> ImageCache<T> {
 #[cfg(test)]
 mod tests {
     use super::ImageCache;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn cache() -> ImageCache<u32> {
         ImageCache::new(2, Duration::ZERO)
@@ -264,7 +277,7 @@ mod tests {
 
     fn load_bytes(cache: &mut ImageCache<u32>, key: &str, value: u32, bytes: usize) {
         assert!(cache.begin_load(key.to_string()));
-        cache.finish_load_weighted(key.to_string(), value, bytes);
+        let _ = cache.finish_load_weighted(key.to_string(), value, bytes);
     }
 
     #[test]
@@ -273,7 +286,7 @@ mod tests {
         load_bytes(&mut cache, "visible", 1, 6);
         cache.protect("visible");
         assert!(cache.begin_load("next".to_string()));
-        cache.finish_load_weighted("next".to_string(), 2, 6);
+        let _ = cache.finish_load_weighted("next".to_string(), 2, 6);
 
         assert_eq!(cache.get("visible"), Some(&1));
         assert_eq!(cache.get("next"), None);
@@ -351,7 +364,7 @@ mod tests {
         let mut cache = ImageCache::new_with_budget(10, 10, Duration::ZERO);
         load_bytes(&mut cache, "emote:a", 1, 4);
         load_bytes(&mut cache, "emote:b", 2, 4);
-        cache.remove_prefix("emote:");
+        let _ = cache.remove_prefix("emote:");
 
         assert_eq!(cache.total_bytes(), 0);
         load_bytes(&mut cache, "avatar:c", 3, 10);
@@ -362,7 +375,7 @@ mod tests {
     fn a_stale_completion_is_dropped_after_removal() {
         let mut cache = cache();
         assert!(cache.begin_load("emote:1".to_string()));
-        cache.remove_prefix("emote:");
+        let _ = cache.remove_prefix("emote:");
 
         cache.finish_load("emote:1".to_string(), 1);
 
@@ -376,14 +389,65 @@ mod tests {
         load_bytes(&mut cache, "a", 1, 6);
         assert!(cache.begin_load("b".to_string()));
 
-        cache.remove("a");
-        cache.remove("b");
+        let _ = cache.remove("a");
+        let _ = cache.remove("b");
 
         assert_eq!(cache.get("a"), None);
         assert_eq!(cache.total_bytes(), 0);
         assert_eq!(cache.loading_count(), 0);
         cache.finish_load("b".to_string(), 2);
         assert_eq!(cache.get("b"), None);
+    }
+
+    #[test]
+    fn a_replaced_image_is_returned_for_release() {
+        let mut cache = cache();
+        load(&mut cache, "avatar:a", 1);
+        // begin_load refuses a key that is already cached, so seed the
+        // in-flight token that the defensive replacement branch handles.
+        cache.loading.insert("avatar:a".to_string(), Instant::now());
+
+        let replaced = cache.finish_load_weighted("avatar:a".to_string(), 2, 0);
+
+        assert_eq!(replaced, vec![1]);
+        assert_eq!(cache.get("avatar:a"), Some(&2));
+    }
+
+    #[test]
+    fn an_evicted_image_is_returned_for_release() {
+        let mut cache = cache();
+        load(&mut cache, "a", 1);
+        load(&mut cache, "b", 2);
+        assert!(cache.begin_load("c".to_string()));
+
+        let evicted = cache.finish_load_weighted("c".to_string(), 3, 0);
+
+        assert_eq!(evicted, vec![1]);
+        assert_eq!(cache.get("b"), Some(&2));
+        assert_eq!(cache.get("c"), Some(&3));
+    }
+
+    #[test]
+    fn a_removed_image_is_returned_for_release() {
+        let mut cache = cache();
+        load(&mut cache, "a", 1);
+
+        assert_eq!(cache.remove("a"), Some(1));
+        assert_eq!(cache.remove("a"), None);
+    }
+
+    #[test]
+    fn a_prefixed_removal_returns_every_image_for_release() {
+        let mut cache = ImageCache::new_with_budget(10, 10, Duration::ZERO);
+        load(&mut cache, "emote:a", 1);
+        load(&mut cache, "emote:b", 2);
+        load(&mut cache, "avatar:c", 3);
+
+        let mut removed = cache.remove_prefix("emote:");
+        removed.sort_unstable();
+
+        assert_eq!(removed, vec![1, 2]);
+        assert_eq!(cache.get("avatar:c"), Some(&3));
     }
 
     #[test]

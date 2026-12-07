@@ -33,8 +33,8 @@ use spectate_store::{
 };
 use spectate_twitch::{
     AccessToken, ChannelHit, ChannelProfile, Client, Credentials, DevicePoll, FollowedChannel,
-    MasterPlaylist, MediaPlaylist, MutedSegment, Resolved, Storyboard, StoryboardTile,
-    StreamMetadata, TokenValidation, Variant, Vod, merge_muted,
+    MasterPlaylist, MediaPlaylist, MutedSegment, NormalFailure, Resolved, Storyboard,
+    StoryboardTile, StreamMetadata, TokenValidation, Variant, Vod, merge_muted, normal_failure,
 };
 
 use crate::adaptive;
@@ -336,6 +336,14 @@ pub fn run(settings: Settings, settings_path: PathBuf) {
             };
 
             let opened = cx.open_window(options, |window, cx| {
+                // Closing the shell must end the app even when a helper popup
+                // (the channel search or the follow menu) still owns a handle
+                // to SpectateApp. GPUI would otherwise wait for the last
+                // window, leaving mpv and its audio running with no shell.
+                window.on_window_should_close(cx, |_, cx| {
+                    cx.quit();
+                    true
+                });
                 cx.new(|cx| SpectateApp::new(settings, settings_path, mode, window, cx))
             });
 
@@ -1002,6 +1010,10 @@ struct SpectateApp {
     /// The shipped titlebar art, decoded once at startup.
     brand_mark: Option<Arc<RenderImage>>,
     brand_wordmark: Option<Arc<RenderImage>>,
+    /// Images the cache removed during this update. `App::drop_image` needs
+    /// the current window, which is off `App.windows` while an update runs, so
+    /// the next paint releases these with the window in hand.
+    dropped_images: Vec<Arc<RenderImage>>,
     auth: Option<AuthState>,
     auth_generation: u64,
     login_open: bool,
@@ -1840,6 +1852,7 @@ impl SpectateApp {
             deferred_images: VecDeque::new(),
             brand_mark,
             brand_wordmark,
+            dropped_images: Vec::new(),
             auth: None,
             auth_generation: 0,
             login_open: false,
@@ -2413,6 +2426,12 @@ impl SpectateApp {
         self.authenticate(auth.token, refresh, false, cx);
     }
 
+    /// Queue images the cache dropped for the next paint, where the current
+    /// window is available to release its atlas tile too.
+    fn release_images(&mut self, images: impl IntoIterator<Item = Arc<RenderImage>>) {
+        self.dropped_images.extend(images);
+    }
+
     /// Draw the remembered account's avatar on a signed-out boot. The bytes
     /// were written at login, so this reads the config folder and never asks
     /// Twitch for an image the viewer is no longer signed in to.
@@ -2438,8 +2457,10 @@ impl SpectateApp {
             return;
         };
         if self.images.begin_load(key.clone()) {
-            self.images
+            let removed = self
+                .images
                 .finish_load_weighted(key, decoded.image, decoded.bytes);
+            self.release_images(removed);
         }
     }
 
@@ -2484,7 +2505,8 @@ impl SpectateApp {
             return;
         };
         if self.auth.is_none() && !identity.avatar_url.is_empty() {
-            self.images.remove(&avatar_key(&identity.avatar_url));
+            let removed = self.images.remove(&avatar_key(&identity.avatar_url));
+            self.release_images(removed);
         }
         crate::last_avatar::clear();
         self.persist_settings("last account");
@@ -6525,7 +6547,8 @@ impl SpectateApp {
             self.persist_settings("watch history");
         }
         self.close_scrub_preview(cx);
-        self.images.remove_prefix("storyboard:");
+        let removed = self.images.remove_prefix("storyboard:");
+        self.release_images(removed);
         self.deferred_images
             .retain(|(key, _)| !key.starts_with("storyboard:"));
         self.storyboard = None;
@@ -6791,6 +6814,13 @@ impl SpectateApp {
         true
     }
 
+    /// Arm the watchdog that recovers a load which never reaches FileLoaded.
+    /// Every load path calls this, so a new load cannot drift.
+    fn arm_load_watchdog(&mut self) {
+        self.loading = true;
+        self.loading_since = Some(Instant::now());
+    }
+
     fn start_playback(&mut self, url: &Url, channel: &str, cx: &mut Context<Self>) {
         self.playing_channel = Some(channel.to_string());
         self.status = if self.current_vod.is_some() {
@@ -6800,8 +6830,7 @@ impl SpectateApp {
         };
         self.status_is_error = false;
         self.video_ready = false;
-        self.loading = true;
-        self.loading_since = Some(Instant::now());
+        self.arm_load_watchdog();
         self.muted_skip_at = None;
         self.live_behind = None;
         self.adaptive.reset();
@@ -6983,7 +7012,8 @@ impl SpectateApp {
         self.storyboard = None;
         self.scrub_hover = None;
         self.scrub_hwnd = None;
-        self.images.remove_prefix("storyboard:");
+        let removed = self.images.remove_prefix("storyboard:");
+        self.release_images(removed);
         self.deferred_images
             .retain(|(key, _)| !key.starts_with("storyboard:"));
         self.video_fitted = false;
@@ -7004,8 +7034,7 @@ impl SpectateApp {
         if let Some(mpv) = self.mpv.as_mut() {
             match mpv.load(url, start_paused) {
                 Ok(()) => {
-                    self.loading = true;
-                    self.loading_since = Some(Instant::now());
+                    self.arm_load_watchdog();
                     self.status = SharedString::from(label.to_string());
                     self.status_is_error = false;
                     cx.notify();
@@ -7129,6 +7158,7 @@ impl SpectateApp {
             return false;
         }
 
+        self.arm_load_watchdog();
         self.reload_window = Some(next);
         tracing::info!(attempt = next.1, "reloading the same proxy playlist");
         true
@@ -7250,6 +7280,38 @@ impl SpectateApp {
                 self.stop_playback(cx);
                 self.stop_chat(cx);
             } else {
+                self.status = SharedString::from("The player stopped.");
+                self.status_is_error = true;
+                self.schedule_recovery(cx);
+            }
+            notify = true;
+        }
+
+        // mpv can outlive its pipes. With --keep-open it holds the last frame
+        // and sends nothing: no end-file arrives, the stats freeze, and this
+        // probe is the only thing that notices. Take the frame for the host
+        // first, the way an end of file does, so the reconnect is a freeze
+        // rather than a black gap. The stale player stays until the resolve
+        // replaces it, which is also what keeps that frame up.
+        if self.video_ready && self.mpv.as_ref().is_some_and(|mpv| !mpv.is_healthy()) {
+            tracing::warn!("the player stopped reporting; recovering");
+            self.loading = false;
+            self.loading_since = None;
+            self.video_ready = false;
+
+            if self.session.as_ref().is_some_and(|session| session.vod) {
+                if let Some(mpv) = self.mpv.take() {
+                    self.retire_mpv(mpv, cx);
+                }
+                self.show_video(false);
+                self.status = SharedString::from("The VOD player stopped.");
+                self.status_is_error = true;
+                self.session = None;
+                self.stop_playback(cx);
+                self.stop_chat(cx);
+            } else {
+                self.log_mpv_tail("player stopped reporting");
+                self.capture_hold_frame();
                 self.status = SharedString::from("The player stopped.");
                 self.status_is_error = true;
                 self.schedule_recovery(cx);
@@ -7877,7 +7939,8 @@ impl SpectateApp {
         self.image_requests
             .borrow_mut()
             .retain(|(key, _)| !key.starts_with("emote:"));
-        self.images.remove_prefix("emote:");
+        let removed = self.images.remove_prefix("emote:");
+        self.release_images(removed);
         self.deferred_images
             .retain(|(key, _)| !key.starts_with("emote:"));
     }
@@ -8436,7 +8499,8 @@ impl SpectateApp {
                     .retain(|(requested, _)| requested != &key);
                 self.deferred_images
                     .retain(|(deferred, _)| deferred != &key);
-                self.images.remove(&key);
+                let removed = self.images.remove(&key);
+                self.release_images(removed);
             }
         }
     }
@@ -8600,7 +8664,8 @@ impl SpectateApp {
     /// A set change invalidates every resolved row. Drop the old images and
     /// resolve the retained rows once, not on every following paint.
     fn queue_all_emote_images(&mut self, cx: &mut Context<Self>) {
-        self.images.remove_prefix("emote:");
+        let removed = self.images.remove_prefix("emote:");
+        self.release_images(removed);
         self.image_requests
             .borrow_mut()
             .retain(|(key, _)| !key.starts_with("emote:"));
@@ -8890,7 +8955,8 @@ impl SpectateApp {
             return;
         };
         tracing::debug!(card = card_id, url = %fallback, "retrying the emote card with a smaller image");
-        self.images.remove(&key);
+        let removed = self.images.remove(&key);
+        self.release_images(removed);
         self.ensure_image(key, fallback, cx);
     }
 
@@ -9011,8 +9077,10 @@ impl SpectateApp {
                                 .insert(key.clone(), frame_delays(&decoded.image));
                         }
                         let card_key = key.clone();
-                        this.images
-                            .finish_load_weighted(key, decoded.image, decoded.bytes);
+                        let removed =
+                            this.images
+                                .finish_load_weighted(key, decoded.image, decoded.bytes);
+                        this.release_images(removed);
                         if let Some(card_id) = card_id.as_ref() {
                             // The cache can still reject the decoded image
                             // when every cached frame is visible. In that
@@ -9241,18 +9309,33 @@ impl SpectateApp {
                 tracing::warn!(error = %message, "ad playlist poll failed");
 
                 let fatal = fatal_playlist_error(&err);
-                let errors = self
+                let clean_backup = self
                     .session
-                    .as_mut()
-                    .map(|session| {
-                        session.ad_errors += 1;
-                        session.ad_errors
-                    })
-                    .unwrap_or(0);
+                    .as_ref()
+                    .is_some_and(|session| session.clean_backup);
+                // A clean backup has its own token, so a normal-list failure
+                // does not count against the ladder that decides recovery.
+                let errors = if clean_backup {
+                    self.session
+                        .as_ref()
+                        .map(|session| session.ad_errors)
+                        .unwrap_or(0)
+                } else {
+                    self.session
+                        .as_mut()
+                        .map(|session| {
+                            session.ad_errors += 1;
+                            session.ad_errors
+                        })
+                        .unwrap_or(0)
+                };
 
-                if fatal || errors >= 3 {
+                if normal_failure(clean_backup, fatal, errors) == NormalFailure::Recover {
                     self.recover(cx);
                     return false;
+                }
+                if clean_backup {
+                    tracing::info!("keeping the clean backup through the normal-list failure");
                 }
                 true
             }
@@ -11302,6 +11385,12 @@ impl SpectateApp {
 
 impl Render for SpectateApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Removed images are released here so the current window, which is
+        // absent from `App.windows` during an update, releases its atlas tile
+        // along with the helper windows.
+        for image in std::mem::take(&mut self.dropped_images) {
+            cx.drop_image(image, Some(&mut *window));
+        }
         // Every panel transition advances on the painted frame clock. This is
         // the same clock GPUI's own animation elements use, so the sidebar,
         // right column, drawer, chrome, and mpv child move together.
