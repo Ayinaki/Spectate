@@ -65,6 +65,26 @@ pub fn is_ad_title(title: &str) -> bool {
     !title.is_empty() && title != "live"
 }
 
+/// What a normal-list poll failure should do to the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NormalFailure {
+    Keep,
+    Recover,
+}
+
+/// A clean session has its own playback token and keeps playing while the
+/// normal list fails. Without one, a fatal error or three failures in a row
+/// means the session is gone.
+pub fn normal_failure(clean_backup: bool, fatal: bool, errors: u32) -> NormalFailure {
+    if clean_backup {
+        NormalFailure::Keep
+    } else if fatal || errors >= 3 {
+        NormalFailure::Recover
+    } else {
+        NormalFailure::Keep
+    }
+}
+
 pub fn parse_master(text: &str, base: &Url) -> Result<MasterPlaylist, Error> {
     let mut pending: Option<StreamInf> = None;
     let mut variants = Vec::new();
@@ -352,7 +372,7 @@ fn parse_attributes(input: &str) -> std::collections::HashMap<String, String> {
 mod tests {
     use url::Url;
 
-    use super::{is_ad_title, parse_master, parse_media};
+    use super::{NormalFailure, is_ad_title, normal_failure, parse_master, parse_media};
 
     const MASTER: &str = r#"#EXTM3U
 #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="1080p60 (source)",AUTOSELECT=YES,DEFAULT=YES
@@ -469,6 +489,19 @@ https://video-edge.example/2.ts
         assert!(!is_ad_title(""));
         assert!(!is_ad_title("live"));
         assert!(is_ad_title("1234567890"));
+    }
+
+    #[test]
+    fn a_clean_backup_keeps_playing_through_any_normal_failure() {
+        assert_eq!(normal_failure(true, false, 0), NormalFailure::Keep);
+        assert_eq!(normal_failure(true, true, 0), NormalFailure::Keep);
+        assert_eq!(normal_failure(true, false, 3), NormalFailure::Keep);
+        assert_eq!(normal_failure(true, true, 3), NormalFailure::Keep);
+        assert_eq!(normal_failure(false, false, 0), NormalFailure::Keep);
+        assert_eq!(normal_failure(false, false, 2), NormalFailure::Keep);
+        assert_eq!(normal_failure(false, true, 0), NormalFailure::Recover);
+        assert_eq!(normal_failure(false, true, 3), NormalFailure::Recover);
+        assert_eq!(normal_failure(false, false, 3), NormalFailure::Recover);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,6 +26,22 @@ const DISABLE_EVENTS: &str = "{\"command\":[\"disable_event\",\"all\"]}\n";
 
 /// mpv log lines the player keeps in memory for a failure report.
 const LOG_RING: usize = 50;
+
+/// How long `time-pos` may stand still before playback counts as lost. Live
+/// segments arrive every couple of seconds and mpv reports `time-pos` several
+/// times a second while it plays, so ten seconds of silence is a stalled
+/// decoder or a dead pipe, not a slow one. It matches mpv's
+/// `--network-timeout`: a shorter limit would race libavformat's own retry of
+/// a dropped connection and churn the session on a transient stall.
+const STALL_LIMIT_MS: u64 = 10_000;
+
+/// How long a sent command may wait for its reply before the control pipe
+/// counts as wedged. Property sets and `loadfile` answer at once; this is
+/// slack for a screenshot on a busy decoder, not a normal reply time.
+const REPLY_LIMIT_MS: u64 = 2_000;
+
+/// The health clock's value when a pump has not reported that moment.
+const NEVER: u64 = u64::MAX;
 
 const OBSERVED: [(u64, &str); 15] = [
     (1, "pause"),
@@ -165,6 +181,122 @@ pub struct Mpv {
     events: Receiver<Event>,
     stats: Arc<Mutex<BackendStats>>,
     log: Arc<Mutex<VecDeque<String>>>,
+    health: Arc<Health>,
+}
+
+/// Liveness of the two mpv pipes, written by their threads and read by the app
+/// poll. Every field is atomic, so neither side waits on the other.
+struct Health {
+    /// The player's start. Stamps are milliseconds from here, so the probe
+    /// compares plain integers.
+    origin: Instant,
+    observer_alive: AtomicBool,
+    control_alive: AtomicBool,
+    /// Last event of any kind.
+    event_ms: AtomicU64,
+    /// Last `time-pos` change.
+    progress_ms: AtomicU64,
+    /// Send time of a command still waiting for its reply.
+    pending_ms: AtomicU64,
+    paused: AtomicBool,
+}
+
+impl Health {
+    /// Both pumps start alive: the pipes are connected before the app can see
+    /// the player, and each pump clears its flag on the way out.
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            observer_alive: AtomicBool::new(true),
+            control_alive: AtomicBool::new(true),
+            event_ms: AtomicU64::new(NEVER),
+            progress_ms: AtomicU64::new(NEVER),
+            pending_ms: AtomicU64::new(NEVER),
+            paused: AtomicBool::new(false),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis() as u64
+    }
+
+    fn on_event(&self, event: &Event) {
+        let now = self.now_ms();
+        self.event_ms.store(now, Ordering::Relaxed);
+        let Event::PropertyChange { name, value } = event else {
+            return;
+        };
+        match name.as_str() {
+            "time-pos" => self.progress_ms.store(now, Ordering::Relaxed),
+            "pause" => self
+                .paused
+                .store(value.as_bool() == Some(true), Ordering::Relaxed),
+            _ => {}
+        }
+    }
+
+    fn command_sent(&self) {
+        self.pending_ms.store(self.now_ms(), Ordering::Relaxed);
+    }
+
+    fn reply_read(&self) {
+        self.pending_ms.store(NEVER, Ordering::Relaxed);
+    }
+
+    fn report(&self) -> Report {
+        Report {
+            observer_alive: self.observer_alive.load(Ordering::Relaxed),
+            control_alive: self.control_alive.load(Ordering::Relaxed),
+            paused: self.paused.load(Ordering::Relaxed),
+            event_ms: self.event_ms.load(Ordering::Relaxed),
+            progress_ms: self.progress_ms.load(Ordering::Relaxed),
+            pending_ms: self.pending_ms.load(Ordering::Relaxed),
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        report_is_live(self.report(), self.now_ms())
+    }
+}
+
+/// One reading of the health state, so the rule below is a plain function of
+/// its inputs and a test can drive it with a synthetic clock.
+#[derive(Debug, Clone, Copy)]
+struct Report {
+    observer_alive: bool,
+    control_alive: bool,
+    paused: bool,
+    event_ms: u64,
+    progress_ms: u64,
+    pending_ms: u64,
+}
+
+/// Whether a reported moment is older than its allowance. `NEVER` is not
+/// stale: the pump has not had anything to report yet.
+fn stale(at_ms: u64, now_ms: u64, limit_ms: u64) -> bool {
+    at_ms != NEVER && now_ms.saturating_sub(at_ms) > limit_ms
+}
+
+/// Whether both pumps are alive and the picture is moving. A paused player
+/// stops `time-pos` on purpose, so only its pipes have to answer. Before the
+/// first `time-pos`, an event is the proof the pipe is moving; a load that
+/// never finishes belongs to the app's load watchdog.
+fn report_is_live(report: Report, now_ms: u64) -> bool {
+    if !report.observer_alive || !report.control_alive {
+        return false;
+    }
+    if stale(report.pending_ms, now_ms, REPLY_LIMIT_MS) {
+        return false;
+    }
+    if report.paused {
+        return true;
+    }
+    let last = if report.progress_ms == NEVER {
+        report.event_ms
+    } else {
+        report.progress_ms
+    };
+    !stale(last, now_ms, STALL_LIMIT_MS)
 }
 
 impl Mpv {
@@ -225,22 +357,13 @@ impl Mpv {
         let (tx, events) = mpsc::channel();
         let stats = Arc::new(Mutex::new(BackendStats::default()));
         let log = Arc::new(Mutex::new(VecDeque::with_capacity(LOG_RING)));
+        let health = Arc::new(Health::new());
 
         let thread_stats = stats.clone();
         let thread_log = Arc::clone(&log);
+        let thread_health = Arc::clone(&health);
         std::thread::spawn(move || {
-            for line in observer.lines() {
-                let Ok(line) = line else {
-                    break;
-                };
-                let Some(event) = parse_line(&line) else {
-                    continue;
-                };
-                record(&thread_stats, &thread_log, &event);
-                if tx.send(event).is_err() {
-                    break;
-                }
-            }
+            observe(observer, &tx, &thread_stats, &thread_log, &thread_health);
         });
 
         let mut command_pipe = match connect(&pipe_path, Duration::from_secs(5), &cancel) {
@@ -258,28 +381,12 @@ impl Mpv {
             return Err(Error::Io(err));
         }
         let (command_tx, command_rx) = mpsc::channel::<Command>();
+        let control_health = Arc::clone(&health);
         if let Err(err) = std::thread::Builder::new()
             .name("mpv-control".to_string())
             .spawn(move || {
                 let mut pipe = BufReader::new(command_pipe);
-                for command in command_rx {
-                    if pipe
-                        .get_mut()
-                        .write_all(command.to_line().as_bytes())
-                        .is_err()
-                        || pipe.get_mut().flush().is_err()
-                    {
-                        break;
-                    }
-                    // Drain one line per command so mpv's reply buffer stays
-                    // empty. mpv may interleave a global event here; it is
-                    // already delivered on the observer connection.
-                    let mut line = String::new();
-                    match pipe.read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {}
-                    }
-                }
+                control(&mut pipe, &command_rx, &control_health);
             })
         {
             stop_child(&mut child);
@@ -292,6 +399,7 @@ impl Mpv {
             events,
             stats,
             log,
+            health,
         })
     }
 
@@ -331,6 +439,14 @@ impl Mpv {
     /// `end-file`, so the app polls this instead of waiting for an event.
     pub fn is_running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Whether both mpv pipes are moving and the picture is advancing. A live
+    /// process can outlive its pipes: with `--keep-open` mpv holds the last
+    /// frame and sends nothing, so without this probe the app would keep
+    /// reporting Live over a frozen stream.
+    pub fn is_healthy(&self) -> bool {
+        self.health.is_live()
     }
 
     /// Write the frame mpv is showing to a PNG. mpv captures and writes the
@@ -444,6 +560,71 @@ fn connect(path: &str, timeout: Duration, cancel: &AtomicBool) -> Result<File> {
 fn stop_child(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// The observer pump: one line at a time into the event queue. Every event
+/// stamps the health clock and `time-pos` stamps progress. Any end of the pipe
+/// clears the alive flag, so the app can tell a quiet player from a dead one.
+fn observe<R: BufRead>(
+    reader: R,
+    tx: &Sender<Event>,
+    stats: &Mutex<BackendStats>,
+    log: &Mutex<VecDeque<String>>,
+    health: &Health,
+) {
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        let Some(event) = parse_line(&line) else {
+            continue;
+        };
+        record(stats, log, &event);
+        health.on_event(&event);
+        if tx.send(event).is_err() {
+            break;
+        }
+    }
+    health.observer_alive.store(false, Ordering::Relaxed);
+}
+
+/// The control connection is one pipe that both takes commands and answers
+/// them. `BufReader<File>` reads lines but does not write, so the pump works
+/// over this pair of operations instead.
+trait ControlPipe: BufRead {
+    fn send_line(&mut self, line: &str) -> std::io::Result<()>;
+    fn flush_commands(&mut self) -> std::io::Result<()>;
+}
+
+impl<T: Read + Write> ControlPipe for BufReader<T> {
+    fn send_line(&mut self, line: &str) -> std::io::Result<()> {
+        self.get_mut().write_all(line.as_bytes())
+    }
+
+    fn flush_commands(&mut self) -> std::io::Result<()> {
+        self.get_mut().flush()
+    }
+}
+
+/// The control pump: write one command, wait for its reply, repeat. The send
+/// time stays stamped until the reply line arrives, so a read that never
+/// returns shows up as an outstanding command in the health probe.
+fn control<P: ControlPipe>(pipe: &mut P, commands: &Receiver<Command>, health: &Health) {
+    for command in commands {
+        if pipe.send_line(&command.to_line()).is_err() || pipe.flush_commands().is_err() {
+            break;
+        }
+        health.command_sent();
+        // Drain one line per command so mpv's reply buffer stays empty. mpv
+        // may interleave a global event here; it is already delivered on the
+        // observer connection.
+        let mut line = String::new();
+        match pipe.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => health.reply_read(),
+        }
+    }
+    health.control_alive.store(false, Ordering::Relaxed);
 }
 
 /// The `--msg-level` value the environment asks for. Only the variable's
@@ -845,5 +1026,158 @@ mod tests {
 
         let result = handle.join().expect("connect thread should finish");
         assert!(matches!(result, Err(super::Error::Cancelled)));
+    }
+
+    /// A health reading with the picture moving and no command in flight.
+    fn live_report(now_ms: u64) -> super::Report {
+        super::Report {
+            observer_alive: true,
+            control_alive: true,
+            paused: false,
+            event_ms: now_ms,
+            progress_ms: now_ms,
+            pending_ms: super::NEVER,
+        }
+    }
+
+    /// One poll tick is a quarter second, so a picture that last reported on
+    /// the previous tick is still live; one millisecond past the limit is not.
+    #[test]
+    fn a_picture_that_stops_moving_goes_stale_after_ten_seconds() {
+        let report = live_report(1_000);
+
+        assert!(super::report_is_live(report, 1_000), "fresh");
+        assert!(super::report_is_live(report, 1_250), "one tick old");
+        assert!(super::report_is_live(report, 1_000 + super::STALL_LIMIT_MS));
+        assert!(!super::report_is_live(
+            report,
+            1_001 + super::STALL_LIMIT_MS
+        ));
+    }
+
+    #[test]
+    fn a_paused_player_is_live_without_moving() {
+        let mut report = live_report(1_000);
+        report.paused = true;
+        report.progress_ms = 0;
+
+        assert!(super::report_is_live(report, 60_000));
+    }
+
+    #[test]
+    fn a_command_with_no_reply_for_two_seconds_means_a_wedged_pipe() {
+        let mut report = live_report(1_000);
+        report.pending_ms = 1_000;
+
+        assert!(super::report_is_live(report, 3_000));
+        assert!(!super::report_is_live(report, 3_001));
+    }
+
+    #[test]
+    fn a_dead_pump_is_never_live() {
+        let mut report = live_report(1_000);
+        report.observer_alive = false;
+        assert!(!super::report_is_live(report, 1_000));
+
+        let mut report = live_report(1_000);
+        report.control_alive = false;
+        assert!(!super::report_is_live(report, 1_000));
+    }
+
+    /// Run the observer pump over a synthetic pipe. The control flag starts
+    /// alive, so the probe can only fail on what the observer reports.
+    fn run_observer(lines: &[u8]) -> (super::Health, std::sync::mpsc::Receiver<Event>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stats = std::sync::Mutex::new(BackendStats::default());
+        let ring = std::sync::Mutex::new(std::collections::VecDeque::new());
+        let health = super::Health::new();
+
+        super::observe(
+            std::io::Cursor::new(lines.to_vec()),
+            &tx,
+            &stats,
+            &ring,
+            &health,
+        );
+        (health, rx)
+    }
+
+    #[test]
+    fn an_observer_that_reaches_eof_stops_reporting_live() {
+        let (health, events) = run_observer(b"{\"event\":\"file-loaded\"}\n");
+
+        assert!(matches!(events.try_recv(), Ok(Event::FileLoaded)));
+        assert!(!health.report().observer_alive);
+        assert!(!health.is_live());
+    }
+
+    #[test]
+    fn an_observer_that_cannot_read_a_line_stops_reporting_live() {
+        let (health, events) = run_observer(b"{\"event\":\"file-loaded\"}\n\xff\xfe\n");
+
+        assert!(matches!(events.try_recv(), Ok(Event::FileLoaded)));
+        assert!(
+            !health.report().observer_alive,
+            "a line that is not UTF-8 ends the pump"
+        );
+        assert!(!health.is_live());
+    }
+
+    /// One control pipe: it answers the first command, then refuses the next
+    /// write. That is the shape of a pipe that closed between two commands.
+    struct OneShotPipe {
+        sent: usize,
+        reply: std::io::Cursor<&'static [u8]>,
+    }
+
+    impl std::io::Read for OneShotPipe {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reply.read(buf)
+        }
+    }
+
+    impl std::io::BufRead for OneShotPipe {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            self.reply.fill_buf()
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.reply.consume(amount);
+        }
+    }
+
+    impl super::ControlPipe for OneShotPipe {
+        fn send_line(&mut self, _line: &str) -> std::io::Result<()> {
+            if self.sent == 1 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "the pipe closed",
+                ));
+            }
+            self.sent += 1;
+            Ok(())
+        }
+
+        fn flush_commands(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_control_pipe_that_refuses_a_write_stops_reporting_live() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(crate::Command::SetPaused(true)).expect("queued");
+        tx.send(crate::Command::SetPaused(false)).expect("queued");
+        let mut pipe = OneShotPipe {
+            sent: 0,
+            reply: std::io::Cursor::new(b"{\"error\":\"success\"}\n".as_slice()),
+        };
+        let health = super::Health::new();
+
+        super::control(&mut pipe, &rx, &health);
+
+        assert_eq!(pipe.sent, 1, "one write landed before the pipe failed");
+        assert!(!health.report().control_alive);
+        assert!(!health.is_live());
     }
 }

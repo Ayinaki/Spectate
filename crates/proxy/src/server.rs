@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rand::Rng;
-use spectate_twitch::{AccessToken, MediaPlaylist, Variant};
+use spectate_twitch::{AccessToken, MediaPlaylist, NormalFailure, Variant, normal_failure};
 use url::Url;
 
 use crate::Error;
@@ -1735,7 +1735,12 @@ impl BreakState {
             failures = self.failures,
             "normal playlist poll failed"
         );
-        if fatal_playlist_error(&err) || self.failures >= 3 {
+        if normal_failure(
+            self.clean.is_some(),
+            fatal_playlist_error(&err),
+            self.failures,
+        ) == NormalFailure::Recover
+        {
             tracing::warn!("giving up on the normal session");
             set_status(shared, |status| status.fatal = Some(message));
             // Stop the server so the app's fallback sees a dead proxy. The
