@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -73,6 +73,8 @@ pub struct MpvOptions {
     /// requested explicitly: mpv's default is `no`, which is why the ring was
     /// empty at the first end of file.
     pub log_request: &'static str,
+    /// Hold the last frame at the end of a file instead of unloading it.
+    pub keep_open: bool,
 }
 
 impl MpvOptions {
@@ -87,6 +89,7 @@ impl MpvOptions {
             demuxer_max_bytes: 64 * 1024 * 1024,
             msg_level: msg_level_from_env(),
             log_request: log_request_from_env(),
+            keep_open: true,
         }
     }
 
@@ -126,6 +129,18 @@ impl MpvOptions {
             ),
             format!("--input-ipc-server={}", self.pipe_path()),
         ];
+
+        // A file that ends should leave its last frame on screen. With the
+        // default keep-open=no mpv unloads at eof, tears down its video output,
+        // and the host shows its own background until the next session paints,
+        // which is the gray flash on a live reconnect.
+        args.push(format!(
+            "--keep-open={}",
+            if self.keep_open { "yes" } else { "no" }
+        ));
+        if self.keep_open {
+            args.push("--keep-open-pause=yes".to_string());
+        }
 
         if let Some(wid) = self.wid {
             args.push(format!("--wid={wid}"));
@@ -313,6 +328,15 @@ impl Mpv {
     /// `end-file`, so the app polls this instead of waiting for an event.
     pub fn is_running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Write the frame mpv is showing to a PNG. mpv captures and writes the
+    /// file before it answers, so the file is complete once this returns; the
+    /// app paints it to hold the picture across a reconnect that replaces mpv.
+    pub fn screenshot_to_file(&mut self, path: &Path) -> Result<()> {
+        self.send(&Command::ScreenshotToFile(
+            path.to_string_lossy().into_owned(),
+        ))
     }
 
     /// Show or clear the brand-purple muted speaker icon in the video's top right.
@@ -651,6 +675,30 @@ mod tests {
         options.hardware_decode = false;
 
         assert!(options.args().contains(&"--hwdec=no".to_string()));
+    }
+
+    #[test]
+    fn a_session_keeps_its_last_frame() {
+        let mut options = MpvOptions::new("mpv.exe");
+        let args = options.args();
+        assert!(args.contains(&"--keep-open=yes".to_string()));
+        assert!(args.contains(&"--keep-open-pause=yes".to_string()));
+
+        options.keep_open = false;
+        let args = options.args();
+        assert!(args.contains(&"--keep-open=no".to_string()));
+        assert!(!args.contains(&"--keep-open-pause=yes".to_string()));
+    }
+
+    #[test]
+    fn the_screenshot_command_names_the_file_and_the_video_frame() {
+        let command = crate::protocol::Command::ScreenshotToFile("hold.png".to_string());
+        let line: serde_json::Value =
+            serde_json::from_str(command.to_line().trim()).expect("valid mpv command");
+
+        assert_eq!(line["command"][0], "screenshot-to-file");
+        assert_eq!(line["command"][1], "hold.png");
+        assert_eq!(line["command"][2], "video");
     }
 
     #[test]
