@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -22,6 +23,9 @@ const MUTED_ICON: &str = r#"{\an9\p1\c&HFF4691&\bord2\3c&H000000&\shad0}m 2 12 l
 /// a line nobody reads and the pipe eventually fills. Events keep arriving on
 /// the observer connection.
 const DISABLE_EVENTS: &str = "{\"command\":[\"disable_event\",\"all\"]}\n";
+
+/// mpv log lines the player keeps in memory for a failure report.
+const LOG_RING: usize = 50;
 
 const OBSERVED: [(u64, &str); 15] = [
     (1, "pause"),
@@ -59,6 +63,12 @@ pub struct MpvOptions {
     /// Forward buffer for the demuxer. The local proxy probe shrinks it so a
     /// seek back has to come from the proxy's window, not mpv's cache.
     pub demuxer_max_bytes: u64,
+    /// mpv's `--msg-level`. `all=warn` is the default: quiet enough for a long
+    /// stream, wide enough that ffmpeg's playlist reload and HTTP failures
+    /// still arrive as `log-message` events. The `SPECTATE_MPV_LOG`
+    /// environment variable widens it to `all=info` or `all=v` for a
+    /// diagnostic run; any other value keeps the default.
+    pub msg_level: String,
 }
 
 impl MpvOptions {
@@ -71,6 +81,7 @@ impl MpvOptions {
             video: true,
             hardware_decode: true,
             demuxer_max_bytes: 64 * 1024 * 1024,
+            msg_level: msg_level_from_env(),
         }
     }
 
@@ -94,6 +105,7 @@ impl MpvOptions {
             "--cache=yes".to_string(),
             format!("--demuxer-max-bytes={}", self.demuxer_max_bytes),
             "--network-timeout=10".to_string(),
+            format!("--msg-level={}", self.msg_level),
             "--osd-level=1".to_string(),
             "--osd-align-x=right".to_string(),
             "--osd-align-y=top".to_string(),
@@ -129,6 +141,7 @@ pub struct Mpv {
     commands: Sender<Command>,
     events: Receiver<Event>,
     stats: Arc<Mutex<BackendStats>>,
+    log: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl Mpv {
@@ -187,8 +200,10 @@ impl Mpv {
 
         let (tx, events) = mpsc::channel();
         let stats = Arc::new(Mutex::new(BackendStats::default()));
+        let log = Arc::new(Mutex::new(VecDeque::with_capacity(LOG_RING)));
 
         let thread_stats = stats.clone();
+        let thread_log = Arc::clone(&log);
         std::thread::spawn(move || {
             for line in observer.lines() {
                 let Ok(line) = line else {
@@ -198,6 +213,14 @@ impl Mpv {
                     continue;
                 };
                 apply_event(&thread_stats, &event);
+                if let Event::LogMessage {
+                    prefix,
+                    level,
+                    text,
+                } = &event
+                {
+                    push_log(&thread_log, format!("{level} {prefix}: {text}"));
+                }
                 if tx.send(event).is_err() {
                     break;
                 }
@@ -252,6 +275,7 @@ impl Mpv {
             commands: command_tx,
             events,
             stats,
+            log,
         })
     }
 
@@ -275,6 +299,16 @@ impl Mpv {
 
     pub fn try_event(&self) -> Option<Event> {
         self.events.try_recv().ok()
+    }
+
+    /// The mpv log lines the player kept, oldest first, at most `LOG_RING`.
+    /// The app writes these when a live session ends where mpv reported eof
+    /// but the proxy was still serving segments.
+    pub fn recent_log(&self) -> Vec<String> {
+        self.log
+            .lock()
+            .map(|ring| ring.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Whether the mpv process is still alive. A crashed player never sends
@@ -387,6 +421,33 @@ fn stop_child(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// The `--msg-level` value the environment asks for. Only the variable's
+/// value matters; anything unrecognised keeps the quiet default.
+fn msg_level_from_env() -> String {
+    msg_level_for(std::env::var("SPECTATE_MPV_LOG").ok().as_deref())
+}
+
+fn msg_level_for(value: Option<&str>) -> String {
+    match value.map(str::trim) {
+        Some("info") => "all=info".to_string(),
+        Some("v" | "verbose") => "all=v".to_string(),
+        _ => "all=warn".to_string(),
+    }
+}
+
+/// Keep the newest log line in a fixed-size ring. The event reader must never
+/// stall on this buffer, so a contended lock drops the line instead of
+/// waiting; the pipe is the only thing that has to keep moving.
+fn push_log(ring: &Mutex<VecDeque<String>>, line: String) {
+    let Ok(mut ring) = ring.try_lock() else {
+        return;
+    };
+    if ring.len() == LOG_RING {
+        ring.pop_front();
+    }
+    ring.push_back(line);
+}
+
 fn apply_event(stats: &Mutex<BackendStats>, event: &Event) {
     let Event::PropertyChange { name, value } = event else {
         return;
@@ -442,6 +503,39 @@ mod tests {
     use super::{MpvOptions, apply_event, as_u32};
     use crate::BackendStats;
     use crate::protocol::Event;
+
+    #[test]
+    fn the_default_message_level_is_a_warning_filter() {
+        assert_eq!(super::msg_level_for(None), "all=warn");
+        assert_eq!(super::msg_level_for(Some("")), "all=warn");
+        assert_eq!(super::msg_level_for(Some(" info ")), "all=info");
+        assert_eq!(super::msg_level_for(Some("v")), "all=v");
+        assert_eq!(super::msg_level_for(Some("verbose")), "all=v");
+        assert_eq!(super::msg_level_for(Some("debug")), "all=warn");
+    }
+
+    #[test]
+    fn the_message_level_reaches_the_command_line() {
+        let mut options = MpvOptions::new("mpv.exe");
+        options.msg_level = "all=warn".to_string();
+        assert!(options.args().contains(&"--msg-level=all=warn".to_string()));
+
+        options.msg_level = "all=v".to_string();
+        assert!(options.args().contains(&"--msg-level=all=v".to_string()));
+    }
+
+    #[test]
+    fn the_log_ring_keeps_the_newest_lines() {
+        let ring = std::sync::Mutex::new(std::collections::VecDeque::new());
+        for index in 0..(super::LOG_RING + 10) {
+            super::push_log(&ring, format!("line {index}"));
+        }
+
+        let ring = ring.lock().unwrap();
+        assert_eq!(ring.len(), super::LOG_RING);
+        assert_eq!(ring.front().unwrap(), "line 10");
+        assert_eq!(ring.back().unwrap(), "line 59");
+    }
 
     #[test]
     fn the_muted_icon_uses_the_brand_purple() {

@@ -36,7 +36,7 @@ The build is unsigned, so Windows may show a SmartScreen warning.
 
 ## Status
 
-Current release: 0.1.10. Most of the v1 feature set is in and has run against live Twitch. Playback, metadata, quality switching, F11 and Esc, chat delivery, both 7TV sets, a mid-break switch to a clean 720p60 session, invalid-token handling, and the public profile query have all been checked live. VODs, seek previews, VOD chat replay, pairing login, followed channels, settings, chat sending, its local echo, the 20-per-30-second send budget, the chat text-scale slider, per-channel audio, VOD playback speed, the clickable elapsed/remaining label, local author highlights, and the keyboard shortcuts are implemented; chat sending and the newer chat surfaces have not been checked live.
+Current release: 0.1.11. Most of the v1 feature set is in and has run against live Twitch. Playback, metadata, quality switching, F11 and Esc, chat delivery, both 7TV sets, a mid-break switch to a clean 720p60 session, invalid-token handling, and the public profile query have all been checked live. VODs, seek previews, VOD chat replay, pairing login, followed channels, settings, chat sending, its local echo, the 20-per-30-second send budget, the chat text-scale slider, per-channel audio, VOD playback speed, the clickable elapsed/remaining label, local author highlights, and the keyboard shortcuts are implemented; chat sending and the newer chat surfaces have not been checked live.
 
 Still open: one real chat send with a chat-scoped login, completing the pairing login with a real Twitch account, a full player-bar pass, long-duration runs, monitor-to-monitor DPI movement, a measured busy animated-emote pass, and refresh recovery. `docs/PLAN.md` tracks the rest.
 
@@ -93,7 +93,7 @@ cargo run -p spectate-app
 
 `scripts/fetch-mpv.sh` downloads the pinned mpv build into `tools/mpv`. Set `SEVEN_ZIP` if 7-Zip is not on `PATH`, or point `SPECTATE_MPV` at another `mpv.exe`. `scripts/run.sh` builds and opens the dev window on the bottom half of the secondary display.
 
-Settings and `spectate.log` live in `%APPDATA%\Spectate` (with `portable.txt` beside `spectate.exe`, they live in `config` there instead), and `RUST_LOG=spectate=debug` sets the log filter for a source run. Debug builds use the secondary-display placement and move the console to the app display's top; set `SPECTATE_WINDOW_PLACEMENT=saved` for a normal window, or `secondary-bottom` in a release build. `SPECTATE_AUTOPLAY=1` starts the saved channel on launch. Debug builds can point the updater at a test feed with `SPECTATE_UPDATE_FEED=http://127.0.0.1:8000/latest.json`. `SPECTATE_WINDOW_SIZE=900x600` starts a debug window at that size for the three-size shell pass, still bottom-anchored. Debug builds can play through the local HLS proxy instead of the direct stream with `SPECTATE_HLS_PROXY=1`. `SPECTATE_HLS_PROXY_CHECK=1` with it runs its self check (loopback playback, a quality switch, a stop, and an injected proxy fault) and quits the app when the check ends.
+Settings and `spectate.log` live in `%APPDATA%\Spectate` (with `portable.txt` beside `spectate.exe`, they live in `config` there instead), and `RUST_LOG=spectate=debug` sets the log filter for a source run. Debug builds use the secondary-display placement and move the console to the app display's top; set `SPECTATE_WINDOW_PLACEMENT=saved` for a normal window, or `secondary-bottom` in a release build. `SPECTATE_AUTOPLAY=1` starts the saved channel on launch. Debug builds can point the updater at a test feed with `SPECTATE_UPDATE_FEED=http://127.0.0.1:8000/latest.json`. `SPECTATE_WINDOW_SIZE=900x600` starts a debug window at that size for the three-size shell pass, still bottom-anchored. Debug builds can play through the local HLS proxy instead of the direct stream with `SPECTATE_HLS_PROXY=1`. `SPECTATE_HLS_PROXY_CHECK=1` with it runs its self check (loopback playback, a quality switch, a stop, and an injected proxy fault) and quits the app when the check ends. `SPECTATE_MPV_LOG=info` (or `v`) widens mpv's own message capture for a diagnostic run; the default keeps warnings, which are the last fifty lines written to the log when a live file ends on its own.
 
 To measure playback against a real channel without opening a window, run `cargo run -p spectate-proxy --example live-probe -- <channel>`. It prints launch to the first decoded frame, ad detection to clean playback, a 60 second seek back, and the longest playback stall inside a break the run actually saw, all headless, so the numbers cover decoding rather than rendering; `SPECTATE_PROBE_SECS` sets its duration.
 
@@ -102,7 +102,7 @@ To measure playback against a real channel without opening a window, run `cargo 
 Install Inno Setup 6.3 or newer and 7-Zip, then build the installer and its checksum:
 
 ```
-VERSION=0.1.10 bash scripts/package-windows.sh
+VERSION=0.1.11 bash scripts/package-windows.sh
 ```
 
 The version must match `crates/app/Cargo.toml`, and the output lands in `dist/`. Set `ISCC` if Inno Setup is not in a default location. The Installer workflow runs the same script on Windows and uploads the files as an artifact without creating a release; the Release workflow attaches them to a tagged release.

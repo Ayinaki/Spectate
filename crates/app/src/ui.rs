@@ -7051,6 +7051,20 @@ impl SpectateApp {
         }
     }
 
+    /// mpv keeps its last fifty messages in memory. When a live file ends on
+    /// its own, that tail is the only record of why ffmpeg stopped: a failed
+    /// playlist reload, an upstream status, or a real end of stream.
+    fn log_mpv_tail(&self, reason: &str) {
+        let Some(mpv) = self.mpv.as_ref() else {
+            return;
+        };
+        let lines = mpv.recent_log();
+        tracing::warn!(reason = %reason, lines = lines.len(), "mpv log at end of file");
+        for line in lines {
+            tracing::warn!(mpv = %line, "mpv log");
+        }
+    }
+
     fn fit_video(&mut self) {
         let (Some(owner), Some(video)) = (self.hwnd, self.video_hwnd) else {
             return;
@@ -7393,11 +7407,11 @@ impl SpectateApp {
                     self.loading = false;
                     self.loading_since = None;
                     self.video_ready = false;
-                    self.show_video(false);
 
                     if reason != "stop" && reason != "quit" {
                         tracing::warn!(reason = %reason, "mpv ended the file");
                         if self.session.as_ref().is_some_and(|session| session.vod) {
+                            self.show_video(false);
                             if reason == "eof"
                                 && let Some(vod) = self.current_vod.as_ref()
                                 && self.settings.vod_positions.remove(&vod.id).is_some()
@@ -7410,14 +7424,26 @@ impl SpectateApp {
                             self.status = SharedString::from("VOD ended.");
                             self.status_is_error = false;
                         } else {
+                            // A live file that ends on its own is a dropped
+                            // stream, not the end of the broadcast; the resolve
+                            // that follows is what discovers an offline
+                            // channel. The video window stays up with its last
+                            // frame, so a reconnect is a freeze rather than a
+                            // black gap. Every other live end is a real stop
+                            // and hides it as before.
+                            if reason == "eof" {
+                                self.log_mpv_tail(&reason);
+                            }
                             self.status = if reason == "eof" {
-                                SharedString::from("Stream ended.")
+                                SharedString::from("Reconnecting...")
                             } else {
-                                SharedString::from(format!("Playback stopped: {reason}."))
+                                SharedString::from(format!("Reconnecting after {reason}..."))
                             };
-                            self.status_is_error = reason != "eof";
+                            self.status_is_error = false;
                             self.schedule_recovery(cx);
                         }
+                    } else {
+                        self.show_video(false);
                     }
                     notify = true;
                 }
@@ -7436,6 +7462,9 @@ impl SpectateApp {
                         tracing::debug!(error = %error, "mpv reply");
                     }
                 }
+                // The player keeps the ring buffer these events fill, so the
+                // last fifty lines are already in hand when a file ends.
+                Event::LogMessage { .. } => {}
                 Event::Other(name) => {
                     tracing::debug!(event = %name, "mpv event");
                 }
@@ -9102,6 +9131,13 @@ impl SpectateApp {
                     return true;
                 }
 
+                true
+            }
+            // A cancelled poll was replaced on purpose, usually by a break or
+            // a session change. It is not a failure, and counting it would walk
+            // the error budget into a recovery that nobody asked for.
+            Err(spectate_twitch::Error::Cancelled) => {
+                tracing::debug!("ad playlist poll cancelled");
                 true
             }
             Err(err) => {
