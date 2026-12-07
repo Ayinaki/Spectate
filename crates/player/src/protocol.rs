@@ -25,6 +25,9 @@ pub enum Command {
         id: u64,
         name: &'static str,
     },
+    /// mpv sends no `log-message` events until a client asks for a level, and
+    /// the default is `no`. Without this the failure ring stays empty.
+    RequestLogMessages(&'static str),
 }
 
 impl Command {
@@ -59,6 +62,7 @@ impl Command {
                 json!(["osd-overlay", id, format, data])
             }
             Self::ObserveProperty { id, name } => json!(["observe_property", id, name]),
+            Self::RequestLogMessages(level) => json!(["request_log_messages", level]),
         };
 
         format!("{}\n", json!({ "command": command }))

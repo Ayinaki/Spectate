@@ -63,12 +63,16 @@ pub struct MpvOptions {
     /// Forward buffer for the demuxer. The local proxy probe shrinks it so a
     /// seek back has to come from the proxy's window, not mpv's cache.
     pub demuxer_max_bytes: u64,
-    /// mpv's `--msg-level`. `all=warn` is the default: quiet enough for a long
-    /// stream, wide enough that ffmpeg's playlist reload and HTTP failures
-    /// still arrive as `log-message` events. The `SPECTATE_MPV_LOG`
-    /// environment variable widens it to `all=info` or `all=v` for a
-    /// diagnostic run; any other value keeps the default.
+    /// mpv's `--msg-level`. `all=warn,ffmpeg=info` is the default: quiet
+    /// enough for a long stream, while ffmpeg's own reload and HTTP lines
+    /// still reach the failure ring. The `SPECTATE_MPV_LOG` environment
+    /// variable widens it to `all=info` or `all=v` for a diagnostic run; any
+    /// other value keeps the default.
     pub msg_level: String,
+    /// The level mpv is asked to deliver as `log-message` events. It has to be
+    /// requested explicitly: mpv's default is `no`, which is why the ring was
+    /// empty at the first end of file.
+    pub log_request: &'static str,
 }
 
 impl MpvOptions {
@@ -82,6 +86,7 @@ impl MpvOptions {
             hardware_decode: true,
             demuxer_max_bytes: 64 * 1024 * 1024,
             msg_level: msg_level_from_env(),
+            log_request: log_request_from_env(),
         }
     }
 
@@ -189,6 +194,7 @@ impl Mpv {
         for (id, name) in OBSERVED {
             observes.push_str(&Command::ObserveProperty { id, name }.to_line());
         }
+        observes.push_str(&Command::RequestLogMessages(options.log_request).to_line());
         if let Err(err) = observer
             .get_mut()
             .write_all(observes.as_bytes())
@@ -212,15 +218,7 @@ impl Mpv {
                 let Some(event) = parse_line(&line) else {
                     continue;
                 };
-                apply_event(&thread_stats, &event);
-                if let Event::LogMessage {
-                    prefix,
-                    level,
-                    text,
-                } = &event
-                {
-                    push_log(&thread_log, format!("{level} {prefix}: {text}"));
-                }
+                record(&thread_stats, &thread_log, &event);
                 if tx.send(event).is_err() {
                     break;
                 }
@@ -431,8 +429,43 @@ fn msg_level_for(value: Option<&str>) -> String {
     match value.map(str::trim) {
         Some("info") => "all=info".to_string(),
         Some("v" | "verbose") => "all=v".to_string(),
-        _ => "all=warn".to_string(),
+        _ => "all=warn,ffmpeg=info".to_string(),
     }
+}
+
+/// The level to request from mpv. `info` covers the default message level and
+/// the widened one; a verbose run needs `v` or its own lines are filtered out
+/// of the events even though mpv generated them.
+fn log_request_from_env() -> &'static str {
+    log_request_for(std::env::var("SPECTATE_MPV_LOG").ok().as_deref())
+}
+
+fn log_request_for(value: Option<&str>) -> &'static str {
+    match value.map(str::trim) {
+        Some("v" | "verbose") => "v",
+        _ => "info",
+    }
+}
+
+/// One observer line: property changes update the stats, mpv's own messages go
+/// to the failure ring, and the app gets the event either way.
+fn record(stats: &Mutex<BackendStats>, log: &Mutex<VecDeque<String>>, event: &Event) {
+    apply_event(stats, event);
+    if let Event::LogMessage {
+        prefix,
+        level,
+        text,
+    } = event
+    {
+        push_log(log, format!("{level} {prefix}: {}", one_line(text)));
+    }
+}
+
+/// mpv's message text ends with a newline and can hold several lines. The log
+/// writes one line per entry, so a break inside a message would split it and
+/// the lines after it would lose their fields.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Keep the newest log line in a fixed-size ring. The event reader must never
@@ -506,12 +539,57 @@ mod tests {
 
     #[test]
     fn the_default_message_level_is_a_warning_filter() {
-        assert_eq!(super::msg_level_for(None), "all=warn");
-        assert_eq!(super::msg_level_for(Some("")), "all=warn");
+        assert_eq!(super::msg_level_for(None), "all=warn,ffmpeg=info");
+        assert_eq!(super::msg_level_for(Some("")), "all=warn,ffmpeg=info");
         assert_eq!(super::msg_level_for(Some(" info ")), "all=info");
         assert_eq!(super::msg_level_for(Some("v")), "all=v");
         assert_eq!(super::msg_level_for(Some("verbose")), "all=v");
-        assert_eq!(super::msg_level_for(Some("debug")), "all=warn");
+        assert_eq!(super::msg_level_for(Some("debug")), "all=warn,ffmpeg=info");
+    }
+
+    #[test]
+    fn mpv_is_asked_for_the_log_events_it_does_not_send_by_default() {
+        assert_eq!(super::log_request_for(None), "info");
+        assert_eq!(super::log_request_for(Some("info")), "info");
+        assert_eq!(super::log_request_for(Some("v")), "v");
+        assert_eq!(super::log_request_for(Some("verbose")), "v");
+
+        let mut options = MpvOptions::new("mpv.exe");
+        options.log_request = "info";
+        let request: serde_json::Value = serde_json::from_str(
+            &crate::protocol::Command::RequestLogMessages(options.log_request).to_line(),
+        )
+        .expect("valid mpv command");
+        assert_eq!(request["command"][0], "request_log_messages");
+        assert_eq!(request["command"][1], "info");
+    }
+
+    #[test]
+    fn log_events_reach_the_ring_before_the_file_ends() {
+        let stats = std::sync::Mutex::new(crate::BackendStats::default());
+        let ring = std::sync::Mutex::new(std::collections::VecDeque::new());
+        let lines = [
+            r#"{"event":"log-message","prefix":"ffmpeg/demuxer","level":"warn","text":"hls: Failed to reload playlist 0\n"}"#,
+            r#"{"event":"log-message","prefix":"ffmpeg","level":"error","text":"http: HTTP error 404 Not Found\nsecond line\n"}"#,
+        ];
+        for line in lines {
+            let event = crate::protocol::parse_line(line).expect("a log event");
+            super::record(&stats, &ring, &event);
+        }
+        let end = crate::protocol::parse_line(r#"{"event":"end-file","reason":"eof"}"#)
+            .expect("an end-file event");
+        super::record(&stats, &ring, &end);
+
+        let ring = ring.lock().unwrap();
+        assert_eq!(ring.len(), 2, "the ring kept what mpv said before the end");
+        assert_eq!(
+            ring.front().unwrap(),
+            "warn ffmpeg/demuxer: hls: Failed to reload playlist 0"
+        );
+        assert!(
+            ring.back().unwrap().ends_with("404 Not Found second line"),
+            "a multi-line message stays on one log line"
+        );
     }
 
     #[test]
