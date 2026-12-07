@@ -363,8 +363,8 @@ pub fn backup(path: &Path) -> io::Result<Option<PathBuf>> {
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
-    // The debounced writer and the synchronous channel save can overlap. They
-    // both use one temp path, so serialize the whole write and rename.
+    // The debounced writer, the shutdown flush, and an import or export can
+    // overlap. They all use one temp path, so serialize the write and rename.
     let _guard = SAVE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
