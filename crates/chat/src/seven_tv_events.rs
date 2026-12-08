@@ -8,13 +8,16 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tungstenite::Message;
 
 use crate::Error;
-use crate::client::{is_timeout, reconnect_delay, set_read_timeout, sleep_unless_stopped};
+use crate::client::{
+    connect_websocket, is_timeout, reconnect_delay, set_read_timeout, sleep_unless_stopped,
+};
 use crate::emotes::EmoteSet;
 use crate::seven_tv::{SevenTv, valid_set_id};
 
@@ -29,32 +32,61 @@ const REFRESH_RETRY: Duration = Duration::from_secs(5);
 const OP_DISPATCH: u64 = 0;
 const OP_HELLO: u64 = 1;
 const OP_RECONNECT: u64 = 4;
+/// The server rejected the subscription. The socket stays open but sends no
+/// more dispatches, so a watcher that ignores this looks subscribed forever.
+const OP_ERROR: u64 = 6;
 const OP_END_OF_STREAM: u64 = 7;
 const OP_SUBSCRIBE: u32 = 35;
+
+/// Watcher threads that are still running. Test-only, so a switch test can
+/// prove the old one left.
+#[cfg(test)]
+static LIVE_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// One watched emote set. The socket thread owns the subscription and the
 /// refetch, and the app takes the newest set on its next poll.
 pub struct SevenTvEvents {
     latest: Arc<Mutex<Option<EmoteSet>>>,
     stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl SevenTvEvents {
     /// Watch `set_id`. An id that is not a 7TV object id returns `None` rather
     /// than opening a socket that cannot subscribe.
     pub fn watch(set_id: &str) -> Option<Self> {
+        Self::watch_url(EVENTS_URL, set_id)
+    }
+
+    /// Watch `set_id` on `url`. Every connect is bounded, so a channel switch
+    /// never waits on a dead network to replace the watcher.
+    fn watch_url(url: &str, set_id: &str) -> Option<Self> {
         if !valid_set_id(set_id) {
             return None;
         }
 
+        let url = url.to_string();
         let set_id = set_id.to_string();
         let latest = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
-        let thread_latest = latest.clone();
-        let thread_stop = stop.clone();
-        std::thread::spawn(move || run(&set_id, &thread_latest, &thread_stop));
+        let thread_latest = Arc::clone(&latest);
+        let thread_stop = Arc::clone(&stop);
+        let worker = std::thread::Builder::new()
+            .name("spectate-7tv-events".to_string())
+            .spawn(move || {
+                #[cfg(test)]
+                LIVE_THREADS.fetch_add(1, Ordering::SeqCst);
+                run(&url, &set_id, &thread_latest, &thread_stop);
+                #[cfg(test)]
+                LIVE_THREADS.fetch_sub(1, Ordering::SeqCst);
+            })
+            .ok()?;
 
-        Some(Self { latest, stop })
+        Some(Self {
+            latest,
+            stop,
+            worker: Some(worker),
+        })
     }
 
     /// The newest set since the last call, when 7TV reported a change.
@@ -66,16 +98,27 @@ impl SevenTvEvents {
 impl Drop for SevenTvEvents {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+
+        // A channel switch drops the old watcher while its thread may be in a
+        // connect or a backoff sleep. Join it on a reaper, like the chat
+        // reader, so the old socket cannot outlive the channel.
+        if let Some(worker) = self.worker.take() {
+            let _ = std::thread::Builder::new()
+                .name("spectate-7tv-reaper".to_string())
+                .spawn(move || {
+                    let _ = worker.join();
+                });
+        }
     }
 }
 
-fn run(set_id: &str, latest: &Mutex<Option<EmoteSet>>, stop: &Arc<AtomicBool>) {
+fn run(url: &str, set_id: &str, latest: &Mutex<Option<EmoteSet>>, stop: &Arc<AtomicBool>) {
     let mut attempt = 0u32;
 
     while !stop.load(Ordering::Relaxed) {
         // A failed socket is retried rather than reported: the set fetched at
         // join stays in place, and the next dispatch arrives after a reconnect.
-        let heard = watch_once(set_id, latest, stop).unwrap_or(false);
+        let heard = watch_once(url, set_id, latest, stop).unwrap_or(false);
         if heard {
             attempt = 0;
         }
@@ -88,11 +131,12 @@ fn run(set_id: &str, latest: &Mutex<Option<EmoteSet>>, stop: &Arc<AtomicBool>) {
 }
 
 fn watch_once(
+    url: &str,
     set_id: &str,
     latest: &Mutex<Option<EmoteSet>>,
     stop: &Arc<AtomicBool>,
 ) -> Result<bool, Error> {
-    let (mut socket, _) = tungstenite::connect(EVENTS_URL)?;
+    let mut socket = connect_websocket(url)?;
     set_read_timeout(socket.get_mut())?;
     let mut stale = false;
     let mut last_refresh: Option<Instant> = None;
@@ -134,6 +178,12 @@ fn watch_once(
                 }
                 SetEvent::Changed(changed) if changed == set_id => stale = true,
                 SetEvent::Changed(_) | SetEvent::Ignore => {}
+                // A rejected subscription sends nothing more, so the socket is
+                // dead to this watcher even though it stayed open.
+                SetEvent::Error(message) => {
+                    tracing::warn!(error = %message, "7TV rejected the subscription");
+                    return Err(Error::Twitch(message));
+                }
                 // A server-requested reconnect or a clean close is not a
                 // healthy session; let the reconnect ladder back off.
                 SetEvent::Reconnect => return Ok(false),
@@ -176,6 +226,8 @@ enum SetEvent {
     Hello(Option<Duration>),
     /// A change to the set with this id.
     Changed(String),
+    /// The server rejected the subscription, with its message.
+    Error(String),
     /// The server asked for a reconnect.
     Reconnect,
     /// Anything this client does not act on.
@@ -197,6 +249,14 @@ fn parse_event(text: &str) -> SetEvent {
                 .map(Duration::from_millis),
         ),
         Some(OP_RECONNECT) | Some(OP_END_OF_STREAM) => SetEvent::Reconnect,
+        Some(OP_ERROR) => SetEvent::Error(
+            value
+                .get("d")
+                .and_then(|data| data.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("the server rejected the subscription")
+                .to_string(),
+        ),
         Some(OP_DISPATCH) => {
             let Some(payload) = value.get("d") else {
                 return SetEvent::Ignore;
@@ -225,10 +285,16 @@ fn subscribe_frame(set_id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
 
     use super::{SetEvent, close_delay, parse_event, subscribe_frame};
     use crate::seven_tv::valid_set_id;
+
+    /// The two watcher tests share a loopback listener and the live-thread
+    /// counter, so they run one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
 
     const SET_ID: &str = "01HKFR1QNG000DQX3MV0V8XFFP";
 
@@ -286,7 +352,11 @@ mod tests {
         assert_eq!(parse_event(r#"{"op":5,"d":{}}"#), SetEvent::Ignore);
         assert_eq!(
             parse_event(r#"{"op":6,"d":{"message":"bad"}}"#),
-            SetEvent::Ignore
+            SetEvent::Error("bad".to_string())
+        );
+        assert_eq!(
+            parse_event(r#"{"op":6,"d":{}}"#),
+            SetEvent::Error("the server rejected the subscription".to_string())
         );
         assert_eq!(parse_event("not json"), SetEvent::Ignore);
     }
@@ -306,5 +376,91 @@ mod tests {
         assert!(!valid_set_id(""));
         assert!(!valid_set_id("01HKF\""));
         assert!(!valid_set_id(&"A".repeat(41)));
+    }
+
+    /// A subscription error frame leaves the socket open but silent, so the
+    /// watcher must treat it as a failed session and connect again.
+    #[test]
+    fn an_error_frame_reopens_the_socket() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted, accepted_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for attempt in 0..2u32 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut socket = tungstenite::accept(stream).unwrap();
+                accepted.send(attempt).unwrap();
+                socket
+                    .send(tungstenite::Message::text(r#"{"op":1,"d":{}}"#))
+                    .unwrap();
+                socket
+                    .send(tungstenite::Message::text(
+                        r#"{"op":6,"d":{"message":"bad subscription"}}"#,
+                    ))
+                    .unwrap();
+                let _ = socket.read();
+            }
+        });
+
+        let watcher = super::SevenTvEvents::watch_url(&format!("ws://127.0.0.1:{port}"), SET_ID)
+            .expect("a valid set opens a watcher");
+
+        assert_eq!(
+            accepted_rx.recv_timeout(Duration::from_secs(5)).ok(),
+            Some(0)
+        );
+        assert_eq!(
+            accepted_rx.recv_timeout(Duration::from_secs(5)).ok(),
+            Some(1),
+            "the client did not reconnect after the error frame"
+        );
+
+        drop(watcher);
+        server.join().unwrap();
+    }
+
+    /// A channel switch drops the old watcher while its thread is between
+    /// connects. The thread must be gone once the switch is done.
+    #[test]
+    fn a_switch_during_a_refused_connect_leaves_no_thread() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A bound then closed port refuses every connect at once.
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("ws://127.0.0.1:{port}");
+
+        let watcher = super::SevenTvEvents::watch_url(&url, SET_ID).expect("a watcher");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while super::LIVE_THREADS.load(Ordering::SeqCst) != 1 {
+            assert!(
+                Instant::now() < deadline,
+                "the watcher thread never started"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        drop(watcher);
+
+        // A connect that is refused at the TCP layer can wait out its own
+        // bound before the loop sees the stop flag, so allow that and the
+        // backoff tick on top.
+        let switched = Instant::now();
+        let deadline = switched + crate::client::CONNECT_TIMEOUT + Duration::from_secs(3);
+        while super::LIVE_THREADS.load(Ordering::SeqCst) != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the old watcher thread outlived the switch by {:?}",
+                switched.elapsed()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

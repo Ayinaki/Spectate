@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,10 +22,17 @@ const MUTED_ICON: &str = r#"{\an9\p1\c&HFF4691&\bord2\3c&H000000&\shad0}m 2 12 l
 /// this, every global event mpv broadcasts (file-loaded, end-file, ...) queues
 /// a line nobody reads and the pipe eventually fills. Events keep arriving on
 /// the observer connection.
-const DISABLE_EVENTS: &str = "{\"command\":[\"disable_event\",\"all\"]}\n";
+const DISABLE_EVENTS: &str = "{\"command\":[\"disable_event\",\"all\"],\"request_id\":0}\n";
+
+/// The reply id the startup `disable_event` used, before any command.
+const DISABLE_REQUEST_ID: u64 = 0;
 
 /// mpv log lines the player keeps in memory for a failure report.
 const LOG_RING: usize = 50;
+
+/// The event queue's capacity. A stalled poll would otherwise buffer every
+/// `time-pos` tick and log line for as long as the stall lasts.
+const EVENT_QUEUE: usize = 256;
 
 /// How long `time-pos` may stand still before playback counts as lost. Live
 /// segments arrive every couple of seconds and mpv reports `time-pos` several
@@ -354,7 +361,7 @@ impl Mpv {
             return Err(Error::Io(err));
         }
 
-        let (tx, events) = mpsc::channel();
+        let (tx, events) = mpsc::sync_channel(EVENT_QUEUE);
         let stats = Arc::new(Mutex::new(BackendStats::default()));
         let log = Arc::new(Mutex::new(VecDeque::with_capacity(LOG_RING)));
         let health = Arc::new(Health::new());
@@ -403,22 +410,11 @@ impl Mpv {
         })
     }
 
-    /// Wait for mpv's first `file-loaded`. Other events stay in the queue's past.
-    pub fn wait_for_file_loaded(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-
-        while Instant::now() < deadline {
-            match self
-                .events
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            {
-                Ok(Event::FileLoaded) => return true,
-                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return false,
-            }
-        }
-
-        false
+    /// Wait for mpv's first `file-loaded`. The events that arrived before it
+    /// come back too, so a probe keeps the `end-file` that explains a load
+    /// that never happened.
+    pub fn wait_for_file_loaded(&self, timeout: Duration) -> (Vec<Event>, bool) {
+        wait_for_loaded(&self.events, timeout)
     }
 
     pub fn try_event(&self) -> Option<Event> {
@@ -562,12 +558,35 @@ fn stop_child(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Wait for the first `file-loaded` on a player's event queue. Everything
+/// drained on the way is returned with the flag, in the order mpv sent it.
+fn wait_for_loaded(events: &Receiver<Event>, timeout: Duration) -> (Vec<Event>, bool) {
+    let deadline = Instant::now() + timeout;
+    let mut drained = Vec::new();
+
+    while Instant::now() < deadline {
+        match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(event) => {
+                let loaded = matches!(event, Event::FileLoaded);
+                drained.push(event);
+                if loaded {
+                    return (drained, true);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return (drained, false),
+        }
+    }
+
+    (drained, false)
+}
+
 /// The observer pump: one line at a time into the event queue. Every event
 /// stamps the health clock and `time-pos` stamps progress. Any end of the pipe
 /// clears the alive flag, so the app can tell a quiet player from a dead one.
 fn observe<R: BufRead>(
     reader: R,
-    tx: &Sender<Event>,
+    tx: &SyncSender<Event>,
     stats: &Mutex<BackendStats>,
     log: &Mutex<VecDeque<String>>,
     health: &Health,
@@ -581,11 +600,24 @@ fn observe<R: BufRead>(
         };
         record(stats, log, &event);
         health.on_event(&event);
-        if tx.send(event).is_err() {
+        if !send_event(tx, event) {
             break;
         }
     }
     health.observer_alive.store(false, Ordering::Relaxed);
+}
+
+/// Push one mpv event. Property changes and log lines are the bulk of a stalled
+/// queue and the next poll replaces them, so a full queue drops them. Every
+/// other event waits for room, because `file-loaded` and `end-file` are what
+/// tell a load probe what happened. False means the receiver is gone.
+fn send_event(tx: &SyncSender<Event>, event: Event) -> bool {
+    match event {
+        Event::PropertyChange { .. } | Event::LogMessage { .. } => {
+            !matches!(tx.try_send(event), Err(TrySendError::Disconnected(_)))
+        }
+        event => tx.send(event).is_ok(),
+    }
 }
 
 /// The control connection is one pipe that both takes commands and answers
@@ -610,21 +642,91 @@ impl<T: Read + Write> ControlPipe for BufReader<T> {
 /// time stays stamped until the reply line arrives, so a read that never
 /// returns shows up as an outstanding command in the health probe.
 fn control<P: ControlPipe>(pipe: &mut P, commands: &Receiver<Command>, health: &Health) {
+    // The startup `disable_event` is already on the pipe. Its reply arrives
+    // first, so consuming it here keeps every later reply matched to the
+    // command that asked for it.
+    match read_reply(pipe, DISABLE_REQUEST_ID) {
+        Some(reply) => report_reply("disable_event", DISABLE_REQUEST_ID, reply),
+        None => {
+            health.control_alive.store(false, Ordering::Relaxed);
+            return;
+        }
+    }
+
+    let mut request_id = DISABLE_REQUEST_ID;
     for command in commands {
-        if pipe.send_line(&command.to_line()).is_err() || pipe.flush_commands().is_err() {
+        request_id = request_id.wrapping_add(1);
+        if pipe
+            .send_line(&command.to_line_with_id(request_id))
+            .is_err()
+            || pipe.flush_commands().is_err()
+        {
             break;
         }
         health.command_sent();
-        // Drain one line per command so mpv's reply buffer stays empty. mpv
-        // may interleave a global event here; it is already delivered on the
-        // observer connection.
-        let mut line = String::new();
-        match pipe.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => health.reply_read(),
+        match read_reply(pipe, request_id) {
+            Some(reply) => {
+                health.reply_read();
+                report_reply(command.name(), request_id, reply);
+            }
+            None => break,
         }
     }
     health.control_alive.store(false, Ordering::Relaxed);
+}
+
+/// Read lines until the reply to `request_id`. mpv may interleave a global
+/// event here; the observer connection already delivers those. `None` means
+/// the pipe ended.
+fn read_reply<P: ControlPipe>(
+    pipe: &mut P,
+    request_id: u64,
+) -> Option<std::result::Result<(), String>> {
+    loop {
+        let mut line = String::new();
+        match pipe.read_line(&mut line) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
+        if let Some(reply) = reply_for(&line, request_id) {
+            return Some(reply);
+        }
+    }
+}
+
+/// Whether one line answers `request_id`, and whether mpv accepted it. A reply
+/// without an id still answers the only command in flight.
+fn reply_for(line: &str, request_id: u64) -> Option<std::result::Result<(), String>> {
+    let Event::Reply {
+        request_id: id,
+        error,
+        ..
+    } = parse_line(line)?
+    else {
+        return None;
+    };
+    if id.is_some_and(|id| id != request_id) {
+        return None;
+    }
+
+    Some(if error == "success" {
+        Ok(())
+    } else {
+        Err(error)
+    })
+}
+
+/// A rejected command used to look successful. The reply text and the command
+/// that caused it belong in the log.
+fn report_reply(command: &str, request_id: u64, reply: std::result::Result<(), String>) {
+    if let Err(error) = reply {
+        tracing::warn!(
+            command,
+            request_id,
+            error = %error,
+            "mpv rejected a command"
+        );
+    }
 }
 
 /// The `--msg-level` value the environment asks for. Only the variable's
@@ -739,6 +841,8 @@ pub enum Error {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use serde_json::json;
 
     use super::{MpvOptions, apply_event, as_u32};
@@ -834,6 +938,7 @@ mod tests {
             serde_json::from_str(super::DISABLE_EVENTS.trim()).expect("valid mpv command");
         assert_eq!(line["command"][0], "disable_event");
         assert_eq!(line["command"][1], "all");
+        assert_eq!(line["request_id"], super::DISABLE_REQUEST_ID);
     }
 
     #[test]
@@ -1087,7 +1192,7 @@ mod tests {
     /// Run the observer pump over a synthetic pipe. The control flag starts
     /// alive, so the probe can only fail on what the observer reports.
     fn run_observer(lines: &[u8]) -> (super::Health, std::sync::mpsc::Receiver<Event>) {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(super::EVENT_QUEUE);
         let stats = std::sync::Mutex::new(BackendStats::default());
         let ring = std::sync::Mutex::new(std::collections::VecDeque::new());
         let health = super::Health::new();
@@ -1100,6 +1205,52 @@ mod tests {
             &health,
         );
         (health, rx)
+    }
+
+    #[test]
+    fn a_load_probe_returns_the_events_before_file_loaded() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(super::EVENT_QUEUE);
+        tx.send(Event::EndFile {
+            reason: "error".to_string(),
+        })
+        .expect("queued");
+        tx.send(Event::FileLoaded).expect("queued");
+        drop(tx);
+
+        let (drained, loaded) = super::wait_for_loaded(&rx, Duration::from_secs(1));
+
+        assert!(loaded);
+        assert!(
+            matches!(drained.as_slice(), [Event::EndFile { reason }, Event::FileLoaded] if reason == "error"),
+            "the probe must return the end-file before the load: {drained:?}"
+        );
+    }
+
+    #[test]
+    fn a_full_queue_drops_a_property_change_but_keeps_the_end_of_file() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let property = || Event::PropertyChange {
+            name: "time-pos".to_string(),
+            value: json!(1.0),
+        };
+        assert!(super::send_event(&tx, property()), "the first event fits");
+        assert!(
+            super::send_event(&tx, property()),
+            "a dropped event is not a dead queue"
+        );
+
+        // The end of the file waits for room instead of being dropped with it.
+        let sender = std::thread::spawn(move || {
+            super::send_event(
+                &tx,
+                Event::EndFile {
+                    reason: "eof".to_string(),
+                },
+            )
+        });
+        assert!(matches!(rx.recv(), Ok(Event::PropertyChange { .. })));
+        assert!(sender.join().expect("sender thread"));
+        assert!(matches!(rx.recv(), Ok(Event::EndFile { .. })));
     }
 
     #[test]
@@ -1179,5 +1330,87 @@ mod tests {
         assert_eq!(pipe.sent, 1, "one write landed before the pipe failed");
         assert!(!health.report().control_alive);
         assert!(!health.is_live());
+    }
+
+    /// A control pipe with scripted replies that records what was written.
+    struct ScriptedPipe {
+        written: Vec<String>,
+        replies: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl ScriptedPipe {
+        fn new(replies: &[u8]) -> Self {
+            Self {
+                written: Vec::new(),
+                replies: std::io::Cursor::new(replies.to_vec()),
+            }
+        }
+    }
+
+    impl std::io::Read for ScriptedPipe {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.replies.read(buf)
+        }
+    }
+
+    impl std::io::BufRead for ScriptedPipe {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            self.replies.fill_buf()
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.replies.consume(amount);
+        }
+    }
+
+    impl super::ControlPipe for ScriptedPipe {
+        fn send_line(&mut self, line: &str) -> std::io::Result<()> {
+            self.written.push(line.to_string());
+            Ok(())
+        }
+
+        fn flush_commands(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_rejected_reply_is_matched_to_its_command() {
+        assert_eq!(
+            super::reply_for(r#"{"request_id":7,"error":"invalid parameter"}"#, 7),
+            Some(Err("invalid parameter".to_string()))
+        );
+        assert_eq!(
+            super::reply_for(r#"{"request_id":7,"error":"invalid parameter"}"#, 8),
+            None,
+            "another command's reply is not ours"
+        );
+        assert_eq!(
+            super::reply_for(r#"{"request_id":7,"error":"success"}"#, 7),
+            Some(Ok(()))
+        );
+    }
+
+    #[test]
+    fn the_disable_reply_is_consumed_before_the_first_command_reply() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(crate::Command::SetPaused(true)).expect("queued");
+        drop(tx);
+        let mut pipe = ScriptedPipe::new(
+            b"{\"request_id\":0,\"error\":\"success\"}\n{\"request_id\":1,\"error\":\"invalid parameter\"}\n",
+        );
+        let health = super::Health::new();
+
+        super::control(&mut pipe, &rx, &health);
+
+        assert_eq!(pipe.written.len(), 1, "one command was queued");
+        let written: serde_json::Value =
+            serde_json::from_str(pipe.written[0].trim()).expect("a command line");
+        assert_eq!(
+            written["request_id"], 1,
+            "the command id must follow the disable reply"
+        );
+        assert_eq!(written["command"][0], "set_property");
+        assert!(!health.report().control_alive);
     }
 }

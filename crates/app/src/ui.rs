@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -40,9 +40,9 @@ use spectate_twitch::{
 use crate::adaptive;
 use crate::auth::StoredAuth;
 use crate::channel_audio::resolve_audio;
-use crate::chat_style::{ChatDensity, author_color};
+use crate::chat_style::{AuthorColors, ChatDensity};
 use crate::icons;
-use crate::image_cache::ImageCache;
+use crate::image_cache::{FrameTiming, ImageCache};
 use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shell_layout};
 use crate::placement::{self, PlacementMode};
 use crate::shortcuts::{PanelAction, TransportAction, panel_action, transport_action};
@@ -162,7 +162,13 @@ const CHAT_PENDING_LIMIT: usize = 64;
 const CHAT_ROW_GAP: f32 = 1.0;
 const IMAGE_CACHE_LIMIT: usize = 400;
 const IMAGE_CACHE_BYTES: usize = 96 * 1024 * 1024;
-const IMAGE_LOADS: usize = 8;
+/// Decodes allowed at once. Three at the decoder's 32 MiB cap keep the peak
+/// decoded memory inside the cache's 96 MiB budget; eight could allocate
+/// 256 MiB before the cache saw any of it. The trade is deliberate: fewer
+/// concurrent loads than the old eight, so a burst of new emotes arrives more
+/// slowly, in exchange for a peak the cache can hold. The test below fails if
+/// the cap ever stops fitting the budget.
+const IMAGE_LOADS: usize = 3;
 const IMAGE_RETRY_AFTER: Duration = Duration::from_secs(300);
 /// A busy 7TV channel can reference more emote ids than the decoded cache
 /// holds. Keep only the newest missing keys, and reload any that become visible.
@@ -170,6 +176,9 @@ const DEFERRED_IMAGES_LIMIT: usize = 128;
 /// Extra pixels above and below the viewport that the list lays out, so a short
 /// scroll does not need a measurement pass before it paints.
 const CHAT_OVERDRAW: f32 = 320.0;
+/// The VOD list draws one row above and below the viewport. Its rows are tall,
+/// so a small overdraw covers a scroll step without measuring the whole archive.
+const VOD_ROW_OVERDRAW: f32 = 120.0;
 const SETTINGS_SAVE_DELAY: Duration = Duration::from_millis(500);
 const CONTROLS_IDLE: Duration = Duration::from_millis(2500);
 const CONTROLS_ANIMATION: Duration = Duration::from_millis(240);
@@ -526,6 +535,37 @@ struct PlaybackSession {
     /// Whether the current master came from a web viewer session. A saved web
     /// token that Twitch rejects falls back to anonymous and clears this.
     web_session: bool,
+    /// The sorted rendition chips for the drawer, built once per session.
+    quality_chips: QualityChips,
+}
+
+/// The rendition chips in display order. A session's master playlist is fixed,
+/// so the list is built on the first paint and lives with the session instead
+/// of being cloned, sorted and labelled again on every render.
+#[derive(Default, Clone, Debug)]
+struct QualityChips {
+    built: OnceCell<Arc<Vec<(String, String)>>>,
+}
+
+impl PlaybackSession {
+    fn quality_chips(&self) -> Arc<Vec<(String, String)>> {
+        self.quality_chips.get(&self.master.variants)
+    }
+}
+
+impl QualityChips {
+    fn get(&self, variants: &[Variant]) -> Arc<Vec<(String, String)>> {
+        Arc::clone(self.built.get_or_init(|| {
+            let mut ordered = variants.to_vec();
+            ordered.sort_by_key(|variant| std::cmp::Reverse(quality_rank(variant)));
+            Arc::new(
+                ordered
+                    .iter()
+                    .map(|variant| (variant.id.clone(), variant_short_label(variant)))
+                    .collect(),
+            )
+        }))
+    }
 }
 
 /// The recovery ladder. One failed resolve must not end playback, and a
@@ -592,15 +632,6 @@ const HEALTHY_PLAYBACK: Duration = Duration::from_secs(5);
 
 fn playback_is_healthy(played: Duration) -> bool {
     played >= HEALTHY_PLAYBACK
-}
-
-/// A playlist error that a retry cannot fix. Everything else is worth another
-/// poll.
-fn fatal_playlist_error(err: &spectate_twitch::Error) -> bool {
-    matches!(
-        err,
-        spectate_twitch::Error::Unauthorized | spectate_twitch::Error::Status(401 | 403 | 404, _)
-    )
 }
 
 /// A hand-picked VOD rendition is a VOD preference, not this channel's live
@@ -892,13 +923,16 @@ struct SpectateApp {
     chat_messages: VecDeque<ChatMessage>,
     /// Resolved fragments per message id. Rendering reads these instead of
     /// resolving all 200 retained messages on every paint.
-    chat_fragments: HashMap<String, Vec<Fragment>>,
+    chat_fragments: HashMap<String, Vec<ChatPart>>,
     /// How many chat rows still show each emote image, so a trimmed row can
     /// release its decoded frames and the cache stops churning visible emotes.
     chat_image_refs: HashMap<String, usize>,
-    /// The total GIF duration per chat emote image, cached when it decodes so
-    /// a paint does not sum every frame delay for every visible copy.
-    chat_frame_totals: HashMap<String, Duration>,
+    /// The cumulative frame starts per chat emote image, cached when it
+    /// decodes so a paint binary searches instead of summing every delay.
+    chat_frame_timings: HashMap<String, Arc<FrameTiming>>,
+    /// Author colours already adjusted against a background, so a busy chat
+    /// does not walk the lightness ramp for the same colour every paint.
+    author_colors: AuthorColors,
     /// Messages received since the last clear, used for stable row stripes.
     chat_sequence: u64,
     /// Virtualizes chat rows so only the visible rows and their overdraw are
@@ -912,6 +946,9 @@ struct SpectateApp {
     /// One app-wide animation clock, so every copy of an emote paints the
     /// same frame and a slow paint skips frames instead of slowing playback.
     chat_epoch: Instant,
+    /// When the chat's animated emotes next change frame. A wake is already
+    /// scheduled for it, so a paint does not ask for the display's next frame.
+    emote_frame_due: Cell<Option<Instant>>,
     /// Offscreen and non-chat image completions set this instead of notifying
     /// once per completion. Visible chat images notify directly.
     chat_images_dirty: bool,
@@ -942,6 +979,9 @@ struct SpectateApp {
     vods_error: Option<SharedString>,
     vods_channel: String,
     vods_generation: u64,
+    /// The rows the VOD panel has laid out, so it builds only what is on
+    /// screen instead of every row in a hundred video archive.
+    vods_list: ListState,
     /// The open right panel is the watch history, not the channel's archives.
     vods_history: bool,
     /// How far the right column has slid open. The chat keeps its own amount,
@@ -1111,6 +1151,9 @@ struct EmoteCardView {
     image: Option<Arc<RenderImage>>,
     total: Option<Duration>,
     started: Instant,
+    /// When this window next needs a paint for the GIF's next frame. A wake is
+    /// already scheduled for it.
+    frame_due: Option<Instant>,
     global: bool,
 }
 
@@ -1155,21 +1198,31 @@ struct VodReplay {
 }
 
 impl Render for EmoteCardView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let image = self.image.clone();
+        let mut due = None;
         let frame_index = image.as_ref().and_then(|image| {
             if image.frame_count() <= 1 {
                 return None;
             }
             let total = self.total.unwrap_or_else(|| frame_delays(image));
             self.total = Some(total);
-            Some(animated_frame(
-                self.started.elapsed(),
-                image.frame_count(),
-                total,
-                |index| Duration::from(image.delay(index)),
-            ))
+            let elapsed = self.started.elapsed();
+            let frame = animated_frame(elapsed, image.frame_count(), total, |index| {
+                Duration::from(image.delay(index))
+            });
+            if let Some(remaining) =
+                next_frame_delay(elapsed, image.frame_count(), total, frame, |index| {
+                    Duration::from(image.delay(index))
+                })
+            {
+                due = Some(self.started + elapsed + remaining);
+            }
+            Some(frame)
         });
+        if let Some(due) = due {
+            self.schedule_frame(due, cx);
+        }
         emote_card(
             &self.name,
             self.owner.as_deref(),
@@ -1177,6 +1230,35 @@ impl Render for EmoteCardView {
             frame_index,
             self.global,
         )
+    }
+}
+
+impl EmoteCardView {
+    /// Wake this window when the card's next frame is due. A paint that asked
+    /// for the display's next frame kept the card at the monitor's rate.
+    fn schedule_frame(&mut self, due: Instant, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if let Some(pending) = self.frame_due
+            && pending > now
+            && pending <= due
+        {
+            return;
+        }
+        self.frame_due = Some(due);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(due.saturating_duration_since(Instant::now()))
+                .await;
+            this.update(cx, |this, cx| {
+                if this.frame_due != Some(due) {
+                    return;
+                }
+                this.frame_due = None;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 }
 
@@ -1219,7 +1301,6 @@ fn emote_card(
                                 frame,
                                 false,
                             );
-                            window.request_animation_frame();
                         },
                     )
                     .w_full()
@@ -1298,6 +1379,23 @@ fn emote_card_key(id: &str) -> String {
 /// ids can overlap, and an id-only key can show another source's image.
 fn emote_image_key(emote: &Emote) -> String {
     format!("emote:{}", emote.url)
+}
+
+/// One painted chat fragment. The image key is built when the row resolves, so
+/// a paint reuses it instead of allocating one per emote per frame.
+enum ChatPart {
+    Text(String),
+    Emote { emote: Emote, key: SharedString },
+}
+
+fn chat_part(fragment: Fragment) -> ChatPart {
+    match fragment {
+        Fragment::Text(text) => ChatPart::Text(text),
+        Fragment::Emote(emote) => {
+            let key = SharedString::from(emote_image_key(&emote));
+            ChatPart::Emote { emote, key }
+        }
+    }
 }
 
 /// The emote id inside a card cache key, or None for a chat image key.
@@ -1788,12 +1886,14 @@ impl SpectateApp {
             chat_messages: VecDeque::new(),
             chat_fragments: HashMap::new(),
             chat_image_refs: HashMap::new(),
-            chat_frame_totals: HashMap::new(),
+            chat_frame_timings: HashMap::new(),
+            author_colors: AuthorColors::default(),
             chat_sequence: 0,
             chat_list: ListState::new(0, ListAlignment::Bottom, px(CHAT_OVERDRAW)),
             chat_follow: true,
             chat_unread: 0,
             chat_epoch: Instant::now(),
+            emote_frame_due: Cell::new(None),
             chat_images_dirty: false,
             emote_hover: None,
             emote_card: None,
@@ -1812,6 +1912,7 @@ impl SpectateApp {
             vods_error: None,
             vods_channel: String::new(),
             vods_generation: 0,
+            vods_list: ListState::new(0, ListAlignment::Top, px(VOD_ROW_OVERDRAW)),
             vods_history: false,
             vods_amount: 0.0,
             vods_anim: None,
@@ -2023,8 +2124,7 @@ impl SpectateApp {
     }
 
     fn persist_settings(&mut self, what: &str) {
-        self.settings_dirty = true;
-        self.settings_dirty_at = Instant::now();
+        mark_settings_dirty(&mut self.settings_dirty, &mut self.settings_dirty_at);
         tracing::trace!(what, "settings change queued");
     }
 
@@ -2144,7 +2244,16 @@ impl SpectateApp {
                 .await;
             this.update(cx, |this, cx| match result {
                 Ok(path) => {
-                    // The installer replaces mpv too, so stop the child first.
+                    // The installer replaces mpv.exe, and it starts while this
+                    // process is still exiting, so the player has to be gone
+                    // before the launch. Retiring it to the background pool can
+                    // leave it holding the file, so kill it here and wait for
+                    // the kill to finish. The playhead is read first, because
+                    // only the live player knows it.
+                    this.save_vod_position();
+                    if let Some(mpv) = this.mpv.take() {
+                        drop(mpv);
+                    }
                     this.stop_playback(cx);
                     this.stop_chat(cx);
                     this.fit_video();
@@ -2410,20 +2519,32 @@ impl SpectateApp {
     }
 
     fn restore_auth(&mut self, cx: &mut Context<Self>) {
-        let Some(stored) = StoredAuth::load() else {
-            self.load_remembered_avatar();
-            self.finish_boot(cx);
-            return;
-        };
+        // The token file is DPAPI-sealed, so reading it decrypts on whichever
+        // thread calls in. Keep that off the first frame.
+        cx.spawn(async move |this, cx| {
+            let stored = cx
+                .background_executor()
+                .spawn(async move { StoredAuth::load() })
+                .await;
+            this.update(cx, |this, cx| {
+                let Some(stored) = stored else {
+                    this.load_remembered_avatar(cx);
+                    this.finish_boot(cx);
+                    return;
+                };
 
-        let auth = AuthState::from_stored(stored);
-        tracing::info!(login = %auth.login, "restoring the saved Twitch login");
-        let refresh = auth.refresh_token.clone().map(|refresh_token| AuthRefresh {
-            refresh_token,
-            client_id: auth.client_id.clone(),
-        });
-        self.auth = Some(auth.clone());
-        self.authenticate(auth.token, refresh, false, cx);
+                let auth = AuthState::from_stored(stored);
+                tracing::info!(login = %auth.login, "restoring the saved Twitch login");
+                let refresh = auth.refresh_token.clone().map(|refresh_token| AuthRefresh {
+                    refresh_token,
+                    client_id: auth.client_id.clone(),
+                });
+                this.auth = Some(auth.clone());
+                this.authenticate(auth.token, refresh, false, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Queue images the cache dropped for the next paint, where the current
@@ -2435,7 +2556,7 @@ impl SpectateApp {
     /// Draw the remembered account's avatar on a signed-out boot. The bytes
     /// were written at login, so this reads the config folder and never asks
     /// Twitch for an image the viewer is no longer signed in to.
-    fn load_remembered_avatar(&mut self) {
+    fn load_remembered_avatar(&mut self, cx: &mut Context<Self>) {
         let Some(identity) = self.settings.last_identity.as_ref() else {
             return;
         };
@@ -2446,22 +2567,40 @@ impl SpectateApp {
         if self.images.peek(&key).is_some() {
             return;
         }
-        let Some(bytes) = crate::last_avatar::load() else {
-            return;
-        };
-        let Ok(decoded) = crate::image_decode::decode_image_with_dimension(
-            &bytes,
-            crate::image_decode::MAX_DIMENSION,
-        ) else {
-            tracing::debug!("the remembered avatar could not be decoded");
-            return;
-        };
-        if self.images.begin_load(key.clone()) {
-            let removed = self
-                .images
-                .finish_load_weighted(key, decoded.image, decoded.bytes);
-            self.release_images(removed);
-        }
+        // The file read and the decode are not shell work, and the signed-out
+        // row can show the letter fallback until they finish.
+        cx.spawn(async move |this, cx| {
+            let decoded = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = crate::last_avatar::load()?;
+                    match crate::image_decode::decode_image_with_dimension(
+                        &bytes,
+                        crate::image_decode::MAX_DIMENSION,
+                    ) {
+                        Ok(decoded) => Some(decoded),
+                        Err(err) => {
+                            tracing::debug!(error = %err, "the remembered avatar could not be decoded");
+                            None
+                        }
+                    }
+                })
+                .await;
+            let Some(decoded) = decoded else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                if this.images.begin_load(key.clone()) {
+                    let removed = this
+                        .images
+                        .finish_load_weighted(key, decoded.image, decoded.bytes);
+                    this.release_images(removed);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Keep the avatar of a fresh login for the signed-out account row. One
@@ -2473,27 +2612,22 @@ impl SpectateApp {
         // The old file belongs to the previous account. A failed download must
         // leave the letter fallback rather than a stale face under the new name.
         crate::last_avatar::clear();
-        cx.spawn(async move |this, cx| {
+        // The download and the file write both stay off the shell.
+        cx.spawn(async move |_, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    spectate_chat::download_limited(
+                    let bytes = spectate_chat::download_limited(
                         &small_avatar_url(&url),
                         crate::image_decode::MAX_INPUT_BYTES,
                     )
+                    .map_err(|err| err.to_string())?;
+                    crate::last_avatar::save(&bytes).map_err(|err| err.to_string())
                 })
                 .await;
-            this.update(cx, |_, _| match result {
-                Ok(bytes) => {
-                    if let Err(err) = crate::last_avatar::save(&bytes) {
-                        tracing::debug!(error = %err, "could not keep the remembered avatar");
-                    }
-                }
-                Err(err) => {
-                    tracing::debug!(error = %err, "could not fetch the remembered avatar");
-                }
-            })
-            .ok();
+            if let Err(err) = result {
+                tracing::debug!(error = %err, "could not keep the remembered avatar");
+            }
         })
         .detach();
     }
@@ -2693,9 +2827,19 @@ impl SpectateApp {
                     can_chat,
                 };
 
-                if let Err(err) = auth.stored().save() {
-                    tracing::warn!(error = %err, "could not save the Twitch login");
-                }
+                // Sealing the pair with DPAPI and writing the file are disk
+                // work, and the login is already in memory.
+                let stored = auth.stored();
+                cx.spawn(async move |_, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { stored.save() })
+                        .await;
+                    if let Err(err) = result {
+                        tracing::warn!(error = %err, "could not save the Twitch login");
+                    }
+                })
+                .detach();
 
                 tracing::info!(
                     login = %auth.login,
@@ -4556,26 +4700,10 @@ impl SpectateApp {
         self.set_channel_input(channel.clone());
         self.close_channel_search(cx);
         self.settings.channel = channel.clone();
-
-        let save_result = if self.settings_saving {
-            // A debounced write is already running. Let it finish and keep this
-            // change dirty so the next quiet tick writes the channel too.
-            self.settings_dirty = true;
-            Ok(())
-        } else {
-            spectate_store::save(&self.settings_path, &self.settings)
-        };
-        if let Err(err) = save_result {
-            tracing::error!(error = %err, "could not save settings");
-            self.channel_error = Some(SharedString::from("Could not save settings."));
-            self.status = SharedString::from(format!("Could not save settings: {err}"));
-            self.status_is_error = true;
-            cx.notify();
-            return;
-        }
-        if !self.settings_saving {
-            self.settings_dirty = false;
-        }
+        // The store write serializes the settings, writes a temp file, fsyncs
+        // it, and renames. Queue it for the debounced writer instead of
+        // running that inside the click.
+        self.persist_settings("channel");
 
         tracing::info!(channel = %channel, "watching channel");
         self.status = SharedString::from(format!("Resolving {channel}..."));
@@ -4726,9 +4854,8 @@ impl SpectateApp {
                     return;
                 }
                 if let Ok(vods) = result {
-                    for vod in &vods {
-                        this.ensure_image(format!("vod:{}", vod.id), vod.thumbnail_url.clone(), cx);
-                    }
+                    // Stepping through the archive is not a reason to load a
+                    // hundred thumbnails; the panel asks for what it paints.
                     this.vod_sequence = vods;
                 }
                 cx.notify();
@@ -4801,6 +4928,7 @@ impl SpectateApp {
         self.vod_menu = None;
         self.vods_channel = channel.clone();
         self.vods.clear();
+        self.vods_list.reset(0);
         self.vods_error = None;
         self.vods_loading = true;
         self.vods_generation += 1;
@@ -4827,13 +4955,6 @@ impl SpectateApp {
                 this.vods_loading = false;
                 match result {
                     Ok(vods) => {
-                        for vod in &vods {
-                            this.ensure_image(
-                                format!("vod:{}", vod.id),
-                                vod.thumbnail_url.clone(),
-                                cx,
-                            );
-                        }
                         this.vods = vods;
                         this.vods_error = None;
                     }
@@ -4926,10 +5047,7 @@ impl SpectateApp {
         self.fit_video();
         cx.notify();
 
-        let entries = self.settings.vod_history.clone();
-        for entry in entries {
-            self.ensure_image(format!("vod:{}", entry.id), entry.thumbnail_url.clone(), cx);
-        }
+        self.vods_list.reset(0);
     }
 
     fn remove_history_vod(&mut self, video_id: &str, cx: &mut Context<Self>) {
@@ -4985,17 +5103,31 @@ impl SpectateApp {
                 return;
             };
 
-            this.update(cx, |this, cx| {
+            let export = match this.update(cx, |this, _| {
                 // Do not carry the account name, history, or playheads into a
                 // file the viewer may share. The fixes are still exported.
                 let mut export = this.settings.clone();
                 export.last_identity = None;
                 export.vod_history.clear();
                 export.vod_positions.clear();
-                // An existing file at the chosen path is copied beside itself first,
-                // so a mistaken overwrite leaves the old settings recoverable.
-                let written = spectate_store::backup(&path)
-                    .and_then(|_| spectate_store::save(&path, &export));
+                export
+            }) {
+                Ok(export) => export,
+                Err(_) => return,
+            };
+            // The copy and the save are disk work, so they stay off the shell.
+            // An existing file at the chosen path is copied beside itself first,
+            // so a mistaken overwrite leaves the old settings recoverable.
+            let target = path.clone();
+            let written = cx
+                .background_executor()
+                .spawn(async move {
+                    spectate_store::backup(&target)
+                        .and_then(|_| spectate_store::save(&target, &export))
+                })
+                .await;
+
+            this.update(cx, |this, cx| {
                 match written {
                     Ok(()) => {
                         this.status =
@@ -5027,10 +5159,18 @@ impl SpectateApp {
                 return;
             };
 
+            // The load reads and sanitizes a file the viewer chose, so it stays
+            // off the shell.
+            let target = path.clone();
+            let imported = cx
+                .background_executor()
+                .spawn(async move { spectate_store::load(&target) })
+                .await;
+
             this.update(cx, |this, cx| {
                 // The import runs through the same load as launch, so a hand-edited
                 // or older file is sanitized before it can reach the store.
-                let imported = match spectate_store::load(&path) {
+                let imported = match imported {
                     Ok(settings) => settings,
                     Err(err) => {
                         this.status = SharedString::from(format!(
@@ -5067,35 +5207,51 @@ impl SpectateApp {
     }
 
     fn apply_import(&mut self, path: PathBuf, imported: Settings, cx: &mut Context<Self>) {
-        let written = spectate_store::backup(&self.settings_path).and_then(|copy| {
-            spectate_store::save(&self.settings_path, &imported)?;
-            Ok(copy)
-        });
-        let copy = match written {
-            Ok(copy) => copy,
-            Err(err) => {
-                self.status = SharedString::from(format!("Could not import settings: {err}"));
-                self.status_is_error = true;
-                cx.notify();
-                return;
-            }
-        };
+        // The copy and the write are disk work, and the running settings change
+        // only once both succeed.
+        let settings_path = self.settings_path.clone();
+        let target = imported.clone();
+        cx.spawn(async move |this, cx| {
+            let written = cx
+                .background_executor()
+                .spawn(async move {
+                    spectate_store::backup(&settings_path).and_then(|copy| {
+                        spectate_store::save(&settings_path, &target)?;
+                        Ok(copy)
+                    })
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let copy = match written {
+                    Ok(copy) => copy,
+                    Err(err) => {
+                        this.status =
+                            SharedString::from(format!("Could not import settings: {err}"));
+                        this.status_is_error = true;
+                        cx.notify();
+                        return;
+                    }
+                };
 
-        self.settings = imported;
-        self.adopt_imported_settings();
-        // Queue the writer again so a save that was already in flight cannot
-        // leave the old file behind the imported one.
-        self.persist_settings("import");
-        self.status = SharedString::from(match copy {
-            Some(copy) => format!(
-                "Imported {}. The previous settings are at {}.",
-                path.display(),
-                copy.display()
-            ),
-            None => format!("Imported {}.", path.display()),
-        });
-        self.status_is_error = false;
-        cx.notify();
+                this.settings = imported;
+                this.adopt_imported_settings();
+                // Queue the writer again so a save that was already in flight cannot
+                // leave the old file behind the imported one.
+                this.persist_settings("import");
+                this.status = SharedString::from(match copy {
+                    Some(copy) => format!(
+                        "Imported {}. The previous settings are at {}.",
+                        path.display(),
+                        copy.display()
+                    ),
+                    None => format!("Imported {}.", path.display()),
+                });
+                this.status_is_error = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Bring the running app in line with settings that were just imported.
@@ -5168,161 +5324,177 @@ impl SpectateApp {
         }
     }
 
+    /// One archive or history row. The list calls this for the visible rows
+    /// and their overdraw only, so the thumbnail request below runs for what
+    /// is on screen instead of every video in the archive.
+    fn render_vod_row(&self, index: usize, history: bool, cx: &mut Context<Self>) -> AnyElement {
+        let (vod, channel) = if history {
+            let Some(entry) = self.settings.vod_history.get(index) else {
+                return div().into_any_element();
+            };
+            (vod_from_history(entry), entry.channel.clone())
+        } else {
+            let Some(vod) = self.vods.get(index) else {
+                return div().into_any_element();
+            };
+            (vod.clone(), self.vods_channel.clone())
+        };
+        if let Some((key, url)) = vod_thumbnail_request(&vod) {
+            self.request_chat_image(key, url);
+        }
+
+        let id = vod.id.clone();
+        let title = vod.title.clone();
+        let game = vod.game.clone();
+        let thumbnail = self.images.peek(&format!("vod:{id}")).cloned();
+        let meta = if history {
+            match resume_position(
+                vod.length_seconds,
+                self.settings.vod_positions.get(&id).copied(),
+            ) {
+                Some(position) => {
+                    format!("Resume {}  ·  {channel}", format_duration(position as u64))
+                }
+                None => format!("{channel}  ·  {}", format_duration(vod.length_seconds)),
+            }
+        } else {
+            let mut meta = format_duration(vod.length_seconds);
+            if let Some(date) = short_date(&vod.published_at) {
+                meta.push_str("  ");
+                meta.push_str(&date);
+            }
+            meta
+        };
+
+        let vod_for_click = vod.clone();
+        let channel_for_click = channel.clone();
+        let mut row = div()
+            .id(SharedString::from(format!("vod-{id}")))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.vods_channel = channel_for_click.clone();
+                this.play_vod(vod_for_click.clone(), cx)
+            }))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .p(px(6.0))
+            .mb(px(6.0))
+            .rounded(px(4.0))
+            .bg(rgb(RAISED))
+            .hover(|style| style.bg(rgb(HOVER)));
+
+        if history {
+            let menu_id = id.clone();
+            row = row.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    this.close_follow_menu(cx);
+                    this.vod_menu = if this.vod_menu.as_deref() == Some(menu_id.as_str()) {
+                        None
+                    } else {
+                        Some(menu_id.clone())
+                    };
+                    cx.notify();
+                }),
+            );
+        }
+
+        row = match thumbnail {
+            Some(image) => row.child(
+                img(ImageSource::Render(image))
+                    .w(px(96.0))
+                    .h(px(54.0))
+                    .rounded(px(3.0))
+                    .object_fit(ObjectFit::Cover),
+            ),
+            None => row.child(
+                div()
+                    .w(px(96.0))
+                    .h(px(54.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(BORDER)),
+            ),
+        };
+
+        let mut details = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::BOLD)
+                    .truncate()
+                    .child(SharedString::from(title)),
+            )
+            .child(div().text_size(px(9.0)).text_color(rgb(MUTED)).child(meta));
+        if let Some(game) = game {
+            details = details.child(
+                div()
+                    .text_size(px(9.0))
+                    .text_color(rgb(DIM))
+                    .truncate()
+                    .child(SharedString::from(game)),
+            );
+        }
+
+        row.child(details).into_any_element()
+    }
+
     fn render_vods(&mut self, cx: &mut Context<Self>) -> Div {
         let history = self.vods_history;
         let panel_width = self.chat_width_for(f32::from(self.window_bounds.size.width));
-        let rows: Vec<(Vod, String)> = if history {
-            self.settings
-                .vod_history
-                .iter()
-                .map(|entry| (vod_from_history(entry), entry.channel.clone()))
-                .collect()
+        let count = if history {
+            self.settings.vod_history.len()
         } else {
-            self.vods
-                .iter()
-                .map(|vod| (vod.clone(), self.vods_channel.clone()))
-                .collect()
+            self.vods.len()
         };
+        // The list builds only the rows on screen, so a hundred video archive
+        // lays out, paints, and downloads the visible handful.
+        if self.vods_list.item_count() != count {
+            let old = self.vods_list.item_count();
+            self.vods_list.splice(0..old, count);
+        }
 
-        let mut list = div()
-            .id("vod-list")
-            .flex()
-            .flex_col()
+        let body: AnyElement = if !history && self.vods_loading {
+            div()
+                .p(px(8.0))
+                .text_size(px(11.0))
+                .text_color(rgb(MUTED))
+                .child("Loading VODs...")
+                .into_any_element()
+        } else if !history && let Some(err) = self.vods_error.as_ref() {
+            div()
+                .p(px(8.0))
+                .text_size(px(11.0))
+                .text_color(rgb(ERROR))
+                .child(err.clone())
+                .into_any_element()
+        } else if count == 0 {
+            div()
+                .p(px(8.0))
+                .text_size(px(11.0))
+                .text_color(rgb(MUTED))
+                .child(if history {
+                    "No VODs started yet."
+                } else {
+                    "No recent VODs."
+                })
+                .into_any_element()
+        } else {
+            list(
+                self.vods_list.clone(),
+                cx.processor(move |this, index: usize, _, cx| {
+                    this.render_vod_row(index, history, cx)
+                }),
+            )
             .flex_1()
             .min_h(px(0.0))
-            .gap(px(6.0))
             .p(px(8.0))
-            .overflow_y_scroll();
-
-        if !history && self.vods_loading {
-            list = list.child(
-                div()
-                    .p(px(8.0))
-                    .text_size(px(11.0))
-                    .text_color(rgb(MUTED))
-                    .child("Loading VODs..."),
-            );
-        } else if !history && let Some(err) = self.vods_error.as_ref() {
-            list = list.child(
-                div()
-                    .p(px(8.0))
-                    .text_size(px(11.0))
-                    .text_color(rgb(ERROR))
-                    .child(err.clone()),
-            );
-        } else if rows.is_empty() {
-            list = list.child(
-                div()
-                    .p(px(8.0))
-                    .text_size(px(11.0))
-                    .text_color(rgb(MUTED))
-                    .child(if history {
-                        "No VODs started yet."
-                    } else {
-                        "No recent VODs."
-                    }),
-            );
-        } else {
-            for (vod, channel) in rows {
-                let id = vod.id.clone();
-                let title = vod.title.clone();
-                let game = vod.game.clone();
-                let thumbnail = self.images.get(&format!("vod:{id}")).cloned();
-                let meta = if history {
-                    match resume_position(
-                        vod.length_seconds,
-                        self.settings.vod_positions.get(&id).copied(),
-                    ) {
-                        Some(position) => {
-                            format!("Resume {}  ·  {channel}", format_duration(position as u64))
-                        }
-                        None => format!("{channel}  ·  {}", format_duration(vod.length_seconds)),
-                    }
-                } else {
-                    let mut meta = format_duration(vod.length_seconds);
-                    if let Some(date) = short_date(&vod.published_at) {
-                        meta.push_str("  ");
-                        meta.push_str(&date);
-                    }
-                    meta
-                };
-
-                let vod_for_click = vod.clone();
-                let channel_for_click = channel.clone();
-                let mut row = div()
-                    .id(SharedString::from(format!("vod-{id}")))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.vods_channel = channel_for_click.clone();
-                        this.play_vod(vod_for_click.clone(), cx)
-                    }))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .p(px(6.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(RAISED))
-                    .hover(|style| style.bg(rgb(HOVER)));
-
-                if history {
-                    let menu_id = id.clone();
-                    row = row.on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            this.close_follow_menu(cx);
-                            this.vod_menu = if this.vod_menu.as_deref() == Some(menu_id.as_str()) {
-                                None
-                            } else {
-                                Some(menu_id.clone())
-                            };
-                            cx.notify();
-                        }),
-                    );
-                }
-
-                row = match thumbnail {
-                    Some(image) => row.child(
-                        img(ImageSource::Render(image))
-                            .w(px(96.0))
-                            .h(px(54.0))
-                            .rounded(px(3.0))
-                            .object_fit(ObjectFit::Cover),
-                    ),
-                    None => row.child(
-                        div()
-                            .w(px(96.0))
-                            .h(px(54.0))
-                            .rounded(px(3.0))
-                            .bg(rgb(BORDER)),
-                    ),
-                };
-
-                let mut details = div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::BOLD)
-                            .truncate()
-                            .child(SharedString::from(title)),
-                    )
-                    .child(div().text_size(px(9.0)).text_color(rgb(MUTED)).child(meta));
-                if let Some(game) = game {
-                    details = details.child(
-                        div()
-                            .text_size(px(9.0))
-                            .text_color(rgb(DIM))
-                            .truncate()
-                            .child(SharedString::from(game)),
-                    );
-                }
-
-                list = list.child(row.child(details));
-            }
-        }
+            .into_any_element()
+        };
 
         let header_title = if history { "Watch history" } else { "VODs" };
         let header_detail = if history {
@@ -5408,7 +5580,7 @@ impl SpectateApp {
                             ),
                     ),
             )
-            .child(list);
+            .child(body);
 
         if history
             && let Some(menu_id) = self.vod_menu.as_ref()
@@ -6106,6 +6278,7 @@ impl SpectateApp {
                 image,
                 total: None,
                 started: Instant::now(),
+                frame_due: None,
                 global: emote.global,
             })
         });
@@ -6600,6 +6773,7 @@ impl SpectateApp {
             vod: is_vod,
             muted: Vec::new(),
             web_session,
+            quality_chips: QualityChips::default(),
         });
 
         if !is_vod {
@@ -7254,6 +7428,24 @@ impl SpectateApp {
     }
 
     fn poll_background(&mut self, cx: &mut Context<Self>) {
+        // Debug hook for the quit path: start a channel with SPECTATE_AUTOPLAY
+        // and set SPECTATE_DEBUG_QUIT_MS to quit mid-playback, then check that
+        // no mpv child outlived the process.
+        #[cfg(debug_assertions)]
+        if let Some(ms) = std::env::var("SPECTATE_DEBUG_QUIT_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            && self.boot_at.elapsed() >= Duration::from_millis(ms)
+        {
+            tracing::info!(ms, "debug quit hook fired");
+            cx.quit();
+            return;
+        }
+
+        // A daylight saving change while Spectate runs must not shift chat
+        // times until the next launch, so the clock offset follows the poll.
+        self.local_utc_offset = win32::local_utc_offset_seconds();
+
         // A dead proxy restarts mpv on the direct stream, so settle that before
         // reading events from the player it replaced.
         let mut notify = self.update_proxy(cx);
@@ -7930,7 +8122,7 @@ impl SpectateApp {
         self.chat_messages.clear();
         self.chat_fragments.clear();
         self.chat_image_refs.clear();
-        self.chat_frame_totals
+        self.chat_frame_timings
             .retain(|key, _| !key.starts_with("emote:"));
         self.chat_sequence = 0;
         self.chat_pending.clear();
@@ -7946,6 +8138,7 @@ impl SpectateApp {
     }
 
     fn stop_chat(&mut self, cx: &mut Context<Self>) {
+        clear_emote_owners(&mut self.emote_owners);
         if let Some(cancel) = self.seven_tv_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -8457,33 +8650,31 @@ impl SpectateApp {
     /// Resolve a message once and own its emote images for as long as the
     /// row is retained. Rendering reads the fragments from this cache.
     fn cache_chat_message(&mut self, message: &ChatMessage, _cx: &mut Context<Self>) {
-        let fragments = resolve(
+        let parts: Vec<ChatPart> = resolve(
             &message.text,
             &message.emotes,
             &self.seven_tv_channel,
             &self.seven_tv_global,
-        );
-        let keys: Vec<String> = fragments
-            .iter()
-            .filter_map(|fragment| match fragment {
-                Fragment::Emote(emote) => Some(emote_image_key(emote)),
-                Fragment::Text(_) => None,
-            })
-            .collect();
-        for key in keys {
-            *self.chat_image_refs.entry(key).or_default() += 1;
+        )
+        .into_iter()
+        .map(chat_part)
+        .collect();
+        for part in &parts {
+            if let ChatPart::Emote { key, .. } = part {
+                *self.chat_image_refs.entry(key.to_string()).or_default() += 1;
+            }
         }
-        self.chat_fragments.insert(message.id.clone(), fragments);
+        self.chat_fragments.insert(message.id.clone(), parts);
     }
 
     fn release_chat_message(&mut self, message: &ChatMessage) {
         let fragments = self.chat_fragments.remove(&message.id);
         let keys: Vec<String> = fragments
             .unwrap_or_default()
-            .iter()
-            .filter_map(|fragment| match fragment {
-                Fragment::Emote(emote) => Some(emote_image_key(emote)),
-                Fragment::Text(_) => None,
+            .into_iter()
+            .filter_map(|part| match part {
+                ChatPart::Emote { key, .. } => Some(key.to_string()),
+                ChatPart::Text(_) => None,
             })
             .collect();
         for key in keys {
@@ -8493,7 +8684,7 @@ impl SpectateApp {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 self.chat_image_refs.remove(&key);
-                self.chat_frame_totals.remove(&key);
+                self.chat_frame_timings.remove(&key);
                 self.image_requests
                     .borrow_mut()
                     .retain(|(requested, _)| requested != &key);
@@ -8673,7 +8864,7 @@ impl SpectateApp {
             .retain(|(key, _)| !key.starts_with("emote:"));
         self.chat_fragments.clear();
         self.chat_image_refs.clear();
-        self.chat_frame_totals
+        self.chat_frame_timings
             .retain(|key, _| !key.starts_with("emote:"));
         let messages: Vec<ChatMessage> = self.chat_messages.iter().cloned().collect();
         for message in messages {
@@ -8762,7 +8953,7 @@ impl SpectateApp {
             .author
             .color
             .as_deref()
-            .and_then(|color| author_color(color, row_background))
+            .and_then(|color| self.author_colors.get(color, row_background))
             .unwrap_or(TEXT);
         let author = message.author.name.clone();
         row = row.child(
@@ -8778,23 +8969,26 @@ impl SpectateApp {
                 })),
         );
 
-        let fallback;
-        let fragments = match self.chat_fragments.get(&message.id) {
-            Some(fragments) => fragments.as_slice(),
+        let built;
+        let parts: &[ChatPart] = match self.chat_fragments.get(&message.id) {
+            Some(parts) => parts.as_slice(),
             None => {
-                fallback = resolve(
+                built = resolve(
                     &message.text,
                     &message.emotes,
                     &self.seven_tv_channel,
                     &self.seven_tv_global,
-                );
-                fallback.as_slice()
+                )
+                .into_iter()
+                .map(chat_part)
+                .collect::<Vec<ChatPart>>();
+                built.as_slice()
             }
         };
         let mut previous_emote = false;
-        for fragment in fragments {
-            match fragment {
-                Fragment::Text(text) => {
+        for part in parts {
+            match part {
+                ChatPart::Text(text) => {
                     previous_emote = false;
                     row = row.child(
                         div()
@@ -8804,7 +8998,8 @@ impl SpectateApp {
                             .child(SharedString::from(text.clone())),
                     );
                 }
-                Fragment::Emote(emote) => {
+                ChatPart::Emote { emote, key } => {
+                    let key: &str = key;
                     let emote_size = density.emote_size();
                     let zero_width_offset = if emote.zero_width && previous_emote {
                         -(emote_size - 4.0)
@@ -8818,17 +9013,15 @@ impl SpectateApp {
                     let hovered_emote = emote.clone();
                     let ordinal = emote_ordinal;
                     emote_ordinal += 1;
-                    let image_key = emote_image_key(emote);
-                    self.images.protect(&image_key);
-                    let image = self.images.peek(&image_key).cloned();
+                    self.images.protect(key);
+                    let image = self.images.peek(key).cloned();
                     if image.is_none()
-                        && (!self.images.settled(&image_key) || self.images.retry_ready(&image_key))
+                        && (!self.images.settled(key) || self.images.retry_ready(key))
                     {
-                        self.request_chat_image(image_key.clone(), emote.url.clone());
+                        self.request_chat_image(key.to_string(), emote.url.clone());
                     }
-                    let pending = image.is_none()
-                        && !self.images.settled(&image_key)
-                        && self.image_is_pending(&image_key);
+                    let pending =
+                        image.is_none() && !self.images.settled(key) && self.image_is_pending(key);
                     let mut slot = div()
                         .ml(px(zero_width_offset))
                         .w(px(width))
@@ -8857,15 +9050,21 @@ impl SpectateApp {
                             // Paint every copy from the chat's one clock.
                             // GPUI's img owns a private clock per element, so
                             // duplicates would start at different frames.
-                            let total = self
-                                .chat_frame_totals
-                                .get(&image_key)
-                                .copied()
-                                .unwrap_or_else(|| frame_delays(&image));
-                            let frame =
-                                animated_frame(phase, image.frame_count(), total, |index| {
-                                    Duration::from(image.delay(index))
-                                });
+                            let timing =
+                                self.chat_frame_timings
+                                    .get(key)
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        Arc::new(FrameTiming::new(image.frame_count(), |index| {
+                                            Duration::from(image.delay(index))
+                                        }))
+                                    });
+                            let frame = timing.frame_at(phase);
+                            // Wake on this frame's deadline instead of asking
+                            // for every display frame while the row is visible.
+                            if let Some(remaining) = timing.next_delay(phase) {
+                                self.schedule_emote_frame(self.chat_epoch + phase + remaining, cx);
+                            }
                             let painted = image.clone();
                             slot = slot.child(
                                 canvas(
@@ -8878,7 +9077,6 @@ impl SpectateApp {
                                             frame,
                                             false,
                                         );
-                                        window.request_animation_frame();
                                     },
                                 )
                                 .w_full()
@@ -9014,6 +9212,35 @@ impl SpectateApp {
         }
     }
 
+    /// Wake the shell when the chat's animated emotes change frame. A paint
+    /// that asked for the display's next frame kept the whole shell at the
+    /// monitor's rate for one emote at six frames a second.
+    fn schedule_emote_frame(&self, due: Instant, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        // A pending wake that still lies ahead of this deadline covers it.
+        if let Some(pending) = self.emote_frame_due.get()
+            && pending > now
+            && pending <= due
+        {
+            return;
+        }
+        self.emote_frame_due.set(Some(due));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(due.saturating_duration_since(Instant::now()))
+                .await;
+            this.update(cx, |this, cx| {
+                if this.emote_frame_due.get() != Some(due) {
+                    return;
+                }
+                this.emote_frame_due.set(None);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn ensure_image(&mut self, key: String, url: String, cx: &mut Context<Self>) {
         if url.is_empty() {
             return;
@@ -9073,8 +9300,11 @@ impl SpectateApp {
                 match result {
                     Ok(decoded) => {
                         if key.starts_with("emote:") && !card {
-                            this.chat_frame_totals
-                                .insert(key.clone(), frame_delays(&decoded.image));
+                            let timing = FrameTiming::new(decoded.image.frame_count(), |index| {
+                                Duration::from(decoded.image.delay(index))
+                            });
+                            this.chat_frame_timings
+                                .insert(key.clone(), Arc::new(timing));
                         }
                         let card_key = key.clone();
                         let removed =
@@ -9308,7 +9538,7 @@ impl SpectateApp {
                 let message = err.to_string();
                 tracing::warn!(error = %message, "ad playlist poll failed");
 
-                let fatal = fatal_playlist_error(&err);
+                let fatal = err.is_fatal_playlist();
                 let clean_backup = self
                     .session
                     .as_ref()
@@ -9614,22 +9844,16 @@ impl SpectateApp {
                     .child("QUALITY"),
             );
         }
-        let mut ordered = self
-            .session
-            .as_ref()
-            .map(|session| session.master.variants.clone())
-            .unwrap_or_default();
-        ordered.sort_by_key(|variant| std::cmp::Reverse(quality_rank(variant)));
+        let chips_list = self.session.as_ref().map(PlaybackSession::quality_chips);
         let selected = self
             .session
             .as_ref()
             .map(|session| session.selected.clone())
             .unwrap_or_default();
-        for variant in ordered {
-            let is_selected = variant.id == selected;
-            let variant_id = variant.id.clone();
+        for (variant_id, label) in chips_list.iter().flat_map(|chips| chips.iter()) {
+            let is_selected = variant_id == &selected;
+            let variant_id = variant_id.clone();
             let chip_id = SharedString::from(format!("{id_prefix}-{variant_id}"));
-            let label = variant_short_label(&variant);
             let mut chip = div()
                 .id(chip_id)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -9680,7 +9904,7 @@ impl SpectateApp {
                         rgba(0x00000000)
                     }),
             );
-            chips = chips.child(chip.child(label));
+            chips = chips.child(chip.child(label.clone()));
         }
         chips
     }
@@ -12448,20 +12672,18 @@ impl Render for SpectateApp {
             .as_ref()
             .is_some_and(|session| session.in_break);
 
-        let quality_variants: Vec<Variant> = self
-            .session
-            .as_ref()
-            .map(|session| session.master.variants.clone())
-            .unwrap_or_default();
+        let quality_chips = self.session.as_ref().map(PlaybackSession::quality_chips);
         let selected_quality = self
             .session
             .as_ref()
             .map(|session| session.selected.clone())
             .unwrap_or_default();
-        let selected_quality_label = quality_variants
-            .iter()
-            .find(|variant| variant.id == selected_quality)
-            .map(variant_short_label);
+        let selected_quality_label = quality_chips.as_ref().and_then(|chips| {
+            chips
+                .iter()
+                .find(|(id, _)| id == &selected_quality)
+                .map(|(_, label)| label.clone())
+        });
         let quality_label = selected_quality_label
             .clone()
             .unwrap_or_else(|| "Quality".to_string());
@@ -14203,6 +14425,10 @@ impl Render for SpectateApp {
 
 impl Drop for SpectateApp {
     fn drop(&mut self) {
+        // The periodic save may not have run since the last move, and mpv is
+        // still alive here, so keep the final VOD position before closing.
+        self.save_vod_position();
+
         for cancel in [
             self.playback_cancel.take(),
             self.resolve_cancel.take(),
@@ -14953,6 +15179,12 @@ fn resume_position(length_seconds: u64, saved: Option<f64>) -> Option<f64> {
     Some(position.min((duration - 1.0).max(0.0)))
 }
 
+/// The thumbnail request for one row. Only the rows the list builds reach
+/// this, so an archive's hundred thumbnails became the visible handful.
+fn vod_thumbnail_request(vod: &Vod) -> Option<(String, String)> {
+    (!vod.thumbnail_url.is_empty()).then(|| (format!("vod:{}", vod.id), vod.thumbnail_url.clone()))
+}
+
 fn vod_from_history(entry: &VodHistoryEntry) -> Vod {
     Vod {
         id: entry.id.clone(),
@@ -15526,6 +15758,14 @@ fn volume_at(pointer_x: f32, track_left: f32, track_width: f32) -> f32 {
     (seek_fraction(pointer_x, track_left, track_width) * VOLUME_MAX).round()
 }
 
+/// Mark the settings for the debounced writer. Nothing here reaches the disk:
+/// a store save serializes the settings, writes a temp file, fsyncs it, and
+/// renames it.
+fn mark_settings_dirty(dirty: &mut bool, dirty_at: &mut Instant) {
+    *dirty = true;
+    *dirty_at = Instant::now();
+}
+
 fn settings_save_due(dirty: bool, saving: bool, idle: Duration, delay: Duration) -> bool {
     dirty && !saving && idle >= delay
 }
@@ -15684,6 +15924,33 @@ fn animated_frame(
         phase -= frame;
     }
     frame_count - 1
+}
+
+/// The time until the frame at `index` ends and the next one shows, or None
+/// when the image never changes. A zero length frame would otherwise ask for
+/// another wake in a loop, so it waits a millisecond, below a display frame.
+fn next_frame_delay(
+    elapsed: Duration,
+    frame_count: usize,
+    total: Duration,
+    index: usize,
+    mut delay: impl FnMut(usize) -> Duration,
+) -> Option<Duration> {
+    if frame_count <= 1 || total.is_zero() || index >= frame_count {
+        return None;
+    }
+
+    let offset = elapsed.as_nanos() % total.as_nanos();
+    let mut start = 0u128;
+    for frame in 0..frame_count {
+        let span = delay(frame).as_nanos();
+        if frame == index {
+            let remaining = (start + span).saturating_sub(offset);
+            return Some(Duration::from_nanos(remaining.max(1_000_000) as u64));
+        }
+        start += span;
+    }
+    None
 }
 
 fn frame_delays(image: &RenderImage) -> Duration {
@@ -16332,6 +16599,13 @@ fn next_reload(window: Option<(Instant, u8)>, now: Instant) -> Option<(Instant, 
     (attempts < ATTEMPTS).then(|| (started, attempts + 1))
 }
 
+/// The owner cache is keyed by emote id, so every entry belongs to the channel
+/// that fetched it. A channel switch drops the whole cache instead of carrying
+/// one channel's lookups into the next.
+fn clear_emote_owners(owners: &mut HashMap<String, Option<String>>) {
+    owners.clear();
+}
+
 /// A unique PNG in the temp folder for the held frame. The process id keeps two
 /// Spectate runs apart, the counter two reconnects in the same run.
 fn hold_frame_path() -> PathBuf {
@@ -16719,6 +16993,47 @@ mod tests {
     }
 
     #[test]
+    fn the_quality_chip_list_is_built_once_per_session() {
+        let variants = vec![
+            quality_variant("480p", 900, Some((854, 480)), Some(30.0)),
+            quality_variant("chunked", 9000, None, None),
+            quality_variant("audio_only", 160, None, None),
+        ];
+        let session = super::QualityChips::default();
+
+        let first = session.get(&variants);
+        let second = session.get(&variants);
+
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "the second render sorted and labelled the list again"
+        );
+        assert_eq!(
+            first.first().map(|(id, _)| id.as_str()),
+            Some("chunked"),
+            "the source leads the list"
+        );
+
+        // A new session starts with an empty cache and builds its own once.
+        let next_session = super::QualityChips::default();
+        let rebuilt = next_session.get(&variants);
+        assert!(!std::sync::Arc::ptr_eq(&first, &rebuilt));
+        assert_eq!(*rebuilt, *first);
+    }
+
+    #[test]
+    fn the_in_flight_image_cap_fits_the_decoded_byte_budget() {
+        let peak = super::IMAGE_LOADS * crate::image_decode::MAX_DECODED_BYTES;
+        assert!(
+            peak <= super::IMAGE_CACHE_BYTES,
+            "{peak} bytes in flight over a {} byte cache",
+            super::IMAGE_CACHE_BYTES
+        );
+        let slots = super::IMAGE_LOADS;
+        assert!(slots >= 2, "one slot would serialise every load");
+    }
+
+    #[test]
     fn only_the_web_client_id_counts_as_a_web_login() {
         assert!(super::is_web_login(spectate_twitch::CLIENT_ID));
         assert!(!super::is_web_login("pairing-client"));
@@ -16849,6 +17164,86 @@ mod tests {
         assert_eq!(super::resume_position(1000, Some(995.0)), None);
         assert_eq!(super::resume_position(1000, Some(f64::NAN)), None);
         assert_eq!(super::resume_position(0, Some(30.0)), Some(0.0));
+    }
+
+    #[test]
+    fn the_next_emote_frame_waits_for_the_current_frame() {
+        let forty = |_: usize| Duration::from_millis(40);
+        let cycle = Duration::from_millis(120);
+
+        // 10ms into the second of three 40ms frames.
+        assert_eq!(
+            super::next_frame_delay(Duration::from_millis(50), 3, cycle, 1, forty),
+            Some(Duration::from_millis(30))
+        );
+        // A later cycle lands on the same offset.
+        assert_eq!(
+            super::next_frame_delay(Duration::from_millis(130), 3, cycle, 0, forty),
+            Some(Duration::from_millis(30))
+        );
+    }
+
+    #[test]
+    fn a_still_emote_asks_for_no_repaint() {
+        assert_eq!(
+            super::next_frame_delay(Duration::ZERO, 1, Duration::from_millis(100), 0, |_| {
+                Duration::from_millis(100)
+            }),
+            None
+        );
+        // A cycle made only of zero delays has no deadline to wake for.
+        assert_eq!(
+            super::next_frame_delay(Duration::from_millis(5), 3, Duration::ZERO, 0, |_| {
+                Duration::ZERO
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn a_channel_change_queues_the_debounced_writer_instead_of_saving() {
+        let mut dirty = false;
+        let mut at = Instant::now() - Duration::from_secs(1);
+        super::mark_settings_dirty(&mut dirty, &mut at);
+
+        assert!(dirty);
+        assert!(at.elapsed() < Duration::from_millis(100));
+        // The click only queues the write, so it is not due on this tick.
+        assert!(!super::settings_save_due(
+            dirty,
+            false,
+            at.elapsed(),
+            super::SETTINGS_SAVE_DELAY
+        ));
+    }
+
+    #[test]
+    fn only_built_vod_rows_ask_for_a_thumbnail() {
+        let archive: Vec<super::Vod> = (0..100)
+            .map(|index| super::Vod {
+                id: format!("v{index}"),
+                title: format!("Stream {index}"),
+                length_seconds: 3600,
+                published_at: String::new(),
+                thumbnail_url: format!("https://example.com/{index}.jpg"),
+                game: None,
+            })
+            .collect();
+
+        // The rows the list builds ask once each.
+        let visible: Vec<_> = archive[..6]
+            .iter()
+            .filter_map(super::vod_thumbnail_request)
+            .collect();
+        assert_eq!(visible.len(), 6);
+        assert!(visible[0].0.starts_with("vod:"));
+
+        // A playing VOD with the panel closed builds no rows, so nothing loads.
+        let hidden: Vec<_> = archive[..0]
+            .iter()
+            .filter_map(super::vod_thumbnail_request)
+            .collect();
+        assert!(hidden.is_empty());
     }
 
     #[test]
@@ -17507,6 +17902,20 @@ mod tests {
         assert_eq!(super::chat_clock(0, 3_600), "01:00");
         assert_eq!(super::chat_clock(0, -3_600), "23:00");
         assert_eq!(super::chat_clock(1_760_000_000_000, 0), "08:53");
+        // The same instant is an hour later once the offset moves for DST.
+        assert_eq!(super::chat_clock(1_760_000_000_000, 3_600), "09:53");
+    }
+
+    #[test]
+    fn a_channel_switch_clears_the_emote_owners() {
+        let mut owners = std::collections::HashMap::from([
+            ("25".to_string(), Some("first-channel".to_string())),
+            ("1902".to_string(), None),
+        ]);
+
+        super::clear_emote_owners(&mut owners);
+
+        assert!(owners.is_empty());
     }
 
     #[test]

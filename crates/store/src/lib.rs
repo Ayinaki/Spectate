@@ -363,8 +363,8 @@ pub fn backup(path: &Path) -> io::Result<Option<PathBuf>> {
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
-    // The debounced writer and the synchronous channel save can overlap. They
-    // both use one temp path, so serialize the whole write and rename.
+    // The debounced writer, the shutdown flush, and an import or export can
+    // overlap. They all use one temp path, so serialize the write and rename.
     let _guard = SAVE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -550,6 +550,20 @@ mod tests {
 
         assert_eq!(settings.vod_positions.len(), MAX_VOD_POSITIONS);
         assert_eq!(settings.vod_positions.get("current"), Some(&42.0));
+    }
+
+    #[test]
+    fn the_position_saved_before_close_survives_a_reload() {
+        let dir = temp_dir("close-position");
+        let path = dir.join("settings.json");
+        let mut settings = Settings::default();
+        settings.set_vod_position("2943617316", 1830.0);
+
+        save(&path, &settings).unwrap();
+        let loaded = load(&path).unwrap();
+
+        assert_eq!(loaded.vod_positions.get("2943617316"), Some(&1830.0));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

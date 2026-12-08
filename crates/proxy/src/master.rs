@@ -14,7 +14,9 @@ pub struct RewrittenMaster {
 /// attributes are copied verbatim, so audio groups and renditions survive the
 /// rewrite. `#EXT-X-I-FRAME-STREAM-INF` (trick play) is dropped: the proxy
 /// does not serve iframe playlists, and passing the upstream URI through would
-/// hand mpv a Twitch address.
+/// hand mpv a Twitch address. Any other tag that names a URI and is not
+/// rewritten is declined, except session metadata, which is dropped: mpv must
+/// never receive an upstream address.
 pub fn rewrite_master(
     text: &str,
     only: Option<usize>,
@@ -50,6 +52,16 @@ pub fn rewrite_master(
             // the rest instead of leaking an address to mpv.
             if line.starts_with("#EXT-X-MEDIA:") && line.contains("URI=") {
                 return Err(Error::SeparateRendition);
+            }
+            // Every other tag that names a URI would hand mpv an upstream
+            // address too. Session metadata carries no media, so it is the
+            // one such tag that can be dropped; the rest are declined.
+            if line.contains("URI=") {
+                if line.starts_with("#EXT-X-SESSION-DATA:") {
+                    continue;
+                }
+                let tag = line.split(':').next().unwrap_or(line);
+                return Err(Error::UnproxiedTag(tag.to_string()));
             }
             body.push_str(line);
             body.push('\n');
@@ -139,6 +151,37 @@ mod tests {
             rewrite_master(text, None, |_| "/t/v/0/live.m3u8".to_string()),
             Err(crate::Error::SeparateRendition)
         ));
+    }
+
+    #[test]
+    fn drops_session_metadata_that_names_a_uri() {
+        let text = "#EXTM3U\n#EXT-X-SESSION-DATA:DATA-ID=\"com.example\",URI=\"https://video-edge.test/meta.json\"\n#EXT-X-STREAM-INF:BANDWIDTH=2000\nhttps://video-edge.test/v.m3u8\n";
+        let rewritten = rewrite_master(text, None, |_| "/t/v/0/live.m3u8".to_string()).unwrap();
+
+        assert!(!rewritten.body.contains("SESSION-DATA"));
+        assert!(!rewritten.body.contains("https://"));
+        assert!(!rewritten.body.contains("video-edge"));
+        assert!(rewritten.body.contains("/t/v/0/live.m3u8"));
+    }
+
+    #[test]
+    fn declines_a_session_key_that_names_a_uri() {
+        let text = "#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"https://video-edge.test/key\"\n#EXT-X-STREAM-INF:BANDWIDTH=2000\nhttps://video-edge.test/v.m3u8\n";
+
+        match rewrite_master(text, None, |_| "/t/v/0/live.m3u8".to_string()) {
+            Err(crate::Error::UnproxiedTag(tag)) => assert_eq!(tag, "#EXT-X-SESSION-KEY"),
+            other => panic!("expected the session key to be declined, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn declines_a_key_that_names_a_uri() {
+        let text = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://video-edge.test/key\"\n#EXT-X-STREAM-INF:BANDWIDTH=2000\nhttps://video-edge.test/v.m3u8\n";
+
+        match rewrite_master(text, None, |_| "/t/v/0/live.m3u8".to_string()) {
+            Err(crate::Error::UnproxiedTag(tag)) => assert_eq!(tag, "#EXT-X-KEY"),
+            other => panic!("expected the key to be declined, got {other:?}"),
+        }
     }
 
     #[test]

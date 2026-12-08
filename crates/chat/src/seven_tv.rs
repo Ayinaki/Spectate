@@ -1,18 +1,15 @@
-use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use rand::Rng;
 use serde::Deserialize;
 
+use crate::Error;
 use crate::emotes::{Emote, EmoteSet};
-use crate::{Error, USER_AGENT};
+use crate::http;
 
 const API_BASE: &str = "https://7tv.io/v3";
 const ZERO_WIDTH_FLAG: i64 = 256;
-/// Emote downloads are bounded; a broken body must not grow without limit.
-pub const MAX_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
 /// A set or user response is small. The split-set fetch used to read without
 /// a cap, unlike FFZ and BTTV.
 const MAX_SET_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -99,81 +96,28 @@ impl SevenTv {
         parse_emote_owner(&text)
     }
 
-    pub fn download(&self, url: &str) -> Result<Vec<u8>, Error> {
-        self.download_limited(url, MAX_DOWNLOAD_BYTES)
-    }
-
     /// Download at most `limit` bytes. A declared `Content-Length` above the
     /// limit is rejected before reading, and an underestimated body is cut off
     /// by a bounded reader.
     pub fn download_limited(&self, url: &str, limit: usize) -> Result<Vec<u8>, Error> {
-        let mut retried = false;
-        self.check_cancel()?;
-
-        loop {
-            self.check_cancel()?;
-            match self.agent.get(url).header("User-Agent", USER_AGENT).call() {
-                Ok(mut response) => {
-                    if let Some(length) = response
-                        .headers()
-                        .get("content-length")
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(|value| value.parse::<usize>().ok())
-                        && length > limit
-                    {
-                        return Err(Error::DownloadTooLarge(limit));
-                    }
-                    let bytes = read_limited(response.body_mut().as_reader(), limit)?;
-                    self.check_cancel()?;
-                    return Ok(bytes);
-                }
-                Err(err) if !retried && retryable(&err) => {
-                    retried = true;
-                    self.backoff()?;
-                }
-                Err(err) => return Err(err.into()),
+        http::get(&self.agent, self.cancel.as_ref(), url, |response| {
+            if let Some(length) = response
+                .headers()
+                .get("content-length")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<usize>().ok())
+                && length > limit
+            {
+                return Err(Error::DownloadTooLarge(limit));
             }
-        }
+            http::read_download(response.body_mut().as_reader(), limit)
+        })
     }
 
     fn get_text(&self, url: &str) -> Result<String, Error> {
-        let mut retried = false;
-        self.check_cancel()?;
-
-        loop {
-            self.check_cancel()?;
-            match self.agent.get(url).header("User-Agent", USER_AGENT).call() {
-                Ok(mut response) => {
-                    return read_text_limited(response.body_mut().as_reader(), MAX_SET_BODY_BYTES);
-                }
-                Err(err) if !retried && retryable(&err) => {
-                    retried = true;
-                    self.backoff()?;
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
-    }
-
-    fn check_cancel(&self) -> Result<(), Error> {
-        if self
-            .cancel
-            .as_ref()
-            .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
-        {
-            return Err(Error::Cancelled);
-        }
-        Ok(())
-    }
-
-    fn backoff(&self) -> Result<(), Error> {
-        let millis = 250 + rand::rng().random_range(0..250u64);
-        let deadline = std::time::Instant::now() + Duration::from_millis(millis);
-        while std::time::Instant::now() < deadline {
-            self.check_cancel()?;
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        self.check_cancel()
+        http::get(&self.agent, self.cancel.as_ref(), url, |response| {
+            http::read_text_limited(response.body_mut().as_reader(), MAX_SET_BODY_BYTES)
+        })
     }
 }
 
@@ -190,10 +134,6 @@ impl Default for SevenTv {
     }
 }
 
-pub fn download(url: &str) -> Result<Vec<u8>, Error> {
-    SevenTv::new().download(url)
-}
-
 /// Chat image downloads share one client, so a burst of emotes reuses the
 /// CDN connections instead of paying a fresh TLS handshake for every image.
 static IMAGE_CLIENT: OnceLock<SevenTv> = OnceLock::new();
@@ -202,22 +142,6 @@ pub fn download_limited(url: &str, limit: usize) -> Result<Vec<u8>, Error> {
     IMAGE_CLIENT
         .get_or_init(SevenTv::new)
         .download_limited(url, limit)
-}
-
-fn read_limited(mut reader: impl Read, limit: usize) -> Result<Vec<u8>, Error> {
-    let mut bytes = Vec::new();
-    reader
-        .by_ref()
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(Error::DownloadTooLarge(limit));
-    }
-    Ok(bytes)
-}
-
-fn read_text_limited(reader: impl Read, limit: usize) -> Result<String, Error> {
-    String::from_utf8(read_limited(reader, limit)?).map_err(|err| Error::Http(err.to_string()))
 }
 
 pub struct EmoteLookup {
@@ -278,27 +202,37 @@ fn to_set(response: SetResponse, global: bool) -> EmoteSet {
 }
 
 fn to_emote(raw: RawEmote, global: bool) -> Option<Emote> {
-    let file = pick_file(&raw.data)?;
-    let base = if raw.data.host.url.is_empty() {
+    // 7TV can carry one broken entry in a set. The id keys the image cache
+    // and the name is what chat matches, so an item missing either is dropped
+    // here instead of failing the whole set.
+    if raw.id.trim().is_empty() || raw.name.trim().is_empty() {
+        return None;
+    }
+    let data = raw.data?;
+    let file = pick_file(&data)?;
+    // A file entry with no name has no URL to build, so the item is dropped.
+    if file.name.trim().is_empty() {
+        return None;
+    }
+    let base = if data.host.url.is_empty() {
         format!("https://cdn.7tv.app/emote/{}", raw.id)
     } else {
-        normalize_host(&raw.data.host.url)
+        normalize_host(&data.host.url)
     };
     let owner = raw.owner.and_then(owner_name);
-    let card_file = pick_card_file(&raw.data);
-    let preview_url = card_file.map(|preview| card_file_url(&base, preview, raw.data.animated));
+    let card_file = pick_card_file(&data);
+    let preview_url = card_file.map(|preview| card_file_url(&base, preview, data.animated));
     let mut preview_fallbacks = Vec::new();
-    if raw.data.animated
-        && card_file.is_some_and(|preview| preview.format.eq_ignore_ascii_case("GIF"))
+    if data.animated && card_file.is_some_and(|preview| preview.format.eq_ignore_ascii_case("GIF"))
     {
-        if let Some(preview) = pick_1x_card_file(&raw.data) {
-            let url = card_file_url(&base, preview, raw.data.animated);
+        if let Some(preview) = pick_1x_card_file(&data) {
+            let url = card_file_url(&base, preview, data.animated);
             if Some(&url) != preview_url.as_ref() {
                 preview_fallbacks.push(url);
             }
         }
-        if let Some(preview) = pick_static_card_file(&raw.data) {
-            let url = card_file_url(&base, preview, raw.data.animated);
+        if let Some(preview) = pick_static_card_file(&data) {
+            let url = card_file_url(&base, preview, data.animated);
             if Some(&url) != preview_url.as_ref() && !preview_fallbacks.contains(&url) {
                 preview_fallbacks.push(url);
             }
@@ -449,14 +383,6 @@ fn normalize_host(url: &str) -> String {
     }
 }
 
-fn retryable(err: &ureq::Error) -> bool {
-    match err {
-        ureq::Error::Timeout(_) | ureq::Error::Io(_) => true,
-        ureq::Error::StatusCode(status) => *status >= 500,
-        _ => false,
-    }
-}
-
 #[derive(Deserialize)]
 struct UserResponse {
     #[serde(default)]
@@ -485,15 +411,18 @@ struct GlobalResponse {
     emotes: Vec<RawEmote>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct RawEmote {
+    #[serde(default)]
     id: String,
+    #[serde(default)]
     name: String,
     #[serde(default)]
     flags: i64,
     #[serde(default)]
     owner: Option<RawOwner>,
-    data: RawData,
+    #[serde(default)]
+    data: Option<RawData>,
 }
 
 #[derive(Deserialize)]
@@ -504,14 +433,15 @@ struct RawOwner {
     display_name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct RawData {
     #[serde(default)]
     animated: bool,
+    #[serde(default)]
     host: RawHost,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct RawHost {
     #[serde(default)]
     url: String,
@@ -521,9 +451,11 @@ struct RawHost {
 
 #[derive(Deserialize)]
 struct RawFile {
+    #[serde(default)]
     name: String,
     #[serde(default)]
     static_name: Option<String>,
+    #[serde(default)]
     format: String,
     #[serde(default)]
     width: u32,
@@ -533,14 +465,10 @@ struct RawFile {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    use super::{
-        Error, SevenTv, parse_emote_owner, parse_global, parse_set, parse_user_response,
-        read_limited, read_text_limited,
-    };
+    use super::{Error, SevenTv, parse_emote_owner, parse_global, parse_set, parse_user_response};
 
     const SET: &str = r#"{
         "emotes": [
@@ -698,31 +626,6 @@ mod tests {
     }
 
     #[test]
-    fn the_download_reader_stops_at_the_limit() {
-        let exact = read_limited(Cursor::new(vec![7u8; 16]), 16).unwrap();
-        assert_eq!(exact.len(), 16);
-
-        let oversized = read_limited(Cursor::new(vec![7u8; 17]), 16);
-        assert!(matches!(oversized, Err(Error::DownloadTooLarge(16))));
-    }
-
-    #[test]
-    fn a_set_body_is_capped_and_must_be_utf8() {
-        assert_eq!(
-            read_text_limited(Cursor::new(b"{\"emotes\":[]}".to_vec()), 64).unwrap(),
-            "{\"emotes\":[]}"
-        );
-        assert!(matches!(
-            read_text_limited(Cursor::new(vec![7u8; 17]), 16),
-            Err(Error::DownloadTooLarge(16))
-        ));
-        assert!(matches!(
-            read_text_limited(Cursor::new(vec![0xff, 0xfe]), 16),
-            Err(Error::Http(_))
-        ));
-    }
-
-    #[test]
     fn parses_the_owner_display_name_and_falls_back_to_the_username() {
         let set = parse_set(r#"{
             "emotes": [
@@ -772,6 +675,28 @@ mod tests {
 
         let text = r#"{"id":"01GHJYX4W80005FXX6VG1VP8QT","name":"HUH","owner":null}"#;
         assert_eq!(parse_emote_owner(text).unwrap(), None);
+    }
+
+    #[test]
+    fn one_bad_emote_does_not_drop_the_set() {
+        let set = parse_set(
+            r#"{
+                "emotes": [
+                    {"id": "01ABC", "name": "catJAM", "flags": 0, "data": {"animated": false, "host": {"url": "//cdn.7tv.app/emote/01ABC", "files": [{"name": "2x.webp", "format": "WEBP", "width": 64, "height": 64}]}}},
+                    {"name": "NoId", "flags": 0, "data": {"animated": false, "host": {"url": "//cdn.7tv.app/emote/02DEF", "files": [{"name": "2x.webp", "format": "WEBP", "width": 64, "height": 64}]}}},
+                    {"id": "03GHI", "flags": 0, "data": {"animated": false, "host": {"url": "//cdn.7tv.app/emote/03GHI", "files": [{"name": "2x.webp", "format": "WEBP", "width": 64, "height": 64}]}}},
+                    {"id": "04JKL", "name": "NoHost", "flags": 0},
+                    {"id": "06PQR", "name": "NullData", "flags": 0, "data": null},
+                    {"id": "07STU", "name": "NoFileName", "flags": 0, "data": {"animated": false, "host": {"url": "//cdn.7tv.app/emote/07STU", "files": [{}]}}},
+                    {"id": "05MNO", "name": "Pepe", "flags": 0, "data": {"animated": false, "host": {"url": "//cdn.7tv.app/emote/05MNO", "files": [{"name": "2x.webp", "format": "WEBP", "width": 64, "height": 64}]}}}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(set.len(), 2);
+        assert!(set.get("catJAM").is_some());
+        assert!(set.get("Pepe").is_some());
     }
 
     #[test]

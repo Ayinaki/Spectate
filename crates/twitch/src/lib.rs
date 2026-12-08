@@ -83,3 +83,46 @@ impl From<ureq::Error> for Error {
         }
     }
 }
+
+/// Statuses that end a playlist for good: the token is dead or the rendition is
+/// gone, so a retry or a step down cannot recover it. Every other status stays
+/// recoverable, and a rate limit especially so.
+pub fn fatal_playlist_status(status: u16) -> bool {
+    matches!(status, 401 | 403 | 404)
+}
+
+impl Error {
+    /// Whether this error ends a playlist. `Unauthorized` is the app's stricter
+    /// case, where the login is gone before any status is read; the proxy has
+    /// no such state, so it asks only about the shared status rule.
+    pub fn is_fatal_playlist(&self) -> bool {
+        match self {
+            Error::Unauthorized => true,
+            Error::Status(status, _) => fatal_playlist_status(*status),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, fatal_playlist_status};
+
+    #[test]
+    fn only_a_dead_session_status_ends_a_playlist() {
+        assert!(fatal_playlist_status(401));
+        assert!(fatal_playlist_status(403));
+        assert!(fatal_playlist_status(404));
+        assert!(!fatal_playlist_status(429));
+        assert!(!fatal_playlist_status(500));
+        assert!(!fatal_playlist_status(200));
+    }
+
+    #[test]
+    fn the_login_error_is_fatal_without_a_status() {
+        assert!(Error::Unauthorized.is_fatal_playlist());
+        assert!(Error::Status(403, String::new()).is_fatal_playlist());
+        assert!(!Error::Status(429, String::new()).is_fatal_playlist());
+        assert!(!Error::Cancelled.is_fatal_playlist());
+    }
+}

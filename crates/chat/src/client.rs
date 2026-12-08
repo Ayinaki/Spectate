@@ -1,5 +1,5 @@
 use std::io;
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -13,6 +13,10 @@ use tungstenite::stream::MaybeTlsStream;
 use crate::{ChatMessage, Error, ParsedLine, RoomModes, parse_line};
 
 const IRC_URL: &str = "wss://irc-ws.chat.twitch.tv:443";
+/// The bound on one TCP connect. `tungstenite::connect` resolves and connects
+/// with no timeout, so a blackholed network would leave the reader in
+/// `Connecting` until the OS gave up, if it ever did.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
 /// A write into a half-open peer can block until the OS gives up. Bound it, and
 /// treat a timeout as a dead link rather than a message to retry: half a line
@@ -293,7 +297,7 @@ fn connect_once(
     link: LinkState<'_>,
 ) -> Result<(), Error> {
     link.joined.store(false, Ordering::Relaxed);
-    let (mut socket, _) = tungstenite::connect(url)?;
+    let mut socket = connect_websocket(url)?;
     set_read_timeout(socket.get_mut())?;
     set_write_timeout(socket.get_mut())?;
     let connected_at = Instant::now();
@@ -302,7 +306,6 @@ fn connect_once(
     for line in registration_lines(channel, credentials, guest) {
         socket.send(Message::text(line.to_string()))?;
     }
-    link.joined.store(true, Ordering::Relaxed);
 
     if !send_event(tx, ChatEvent::Connected) {
         return Ok(());
@@ -335,7 +338,16 @@ fn connect_once(
 
         let message = match socket.read() {
             Ok(message) => message,
-            Err(err) if is_timeout(&err) => continue,
+            Err(err) if is_timeout(&err) => {
+                // A read timeout only means no line arrived, not that the link
+                // failed. A silent link that outlives the stable window has
+                // proved the reconnect works, so reset the ladder here too;
+                // otherwise the next drop waits through the grown backoff.
+                if stable_link(connected_at.elapsed()) {
+                    *link.attempt = 0;
+                }
+                continue;
+            }
             Err(err) => return Err(err.into()),
         };
 
@@ -356,6 +368,11 @@ fn connect_once(
                         }
                         ParsedLine::Reconnect => return Ok(()),
                         ParsedLine::RoomState(update) => {
+                            // Twitch answers a JOIN with ROOMSTATE, so this is
+                            // the first proof the room exists and accepts
+                            // messages. Until then a send would be queued into
+                            // a room that may have rejected the join.
+                            link.joined.store(true, Ordering::Relaxed);
                             if let Some(id) = update.room_id.clone()
                                 && !sent_room
                             {
@@ -448,6 +465,47 @@ fn validate_message(message: &str) -> Option<&str> {
         && message.chars().count() <= MESSAGE_MAX_CHARS
         && !message.chars().any(char::is_control))
     .then_some(message)
+}
+
+/// Connect a websocket with a bounded TCP connect. DNS and the HTTP upgrade
+/// keep tungstenite's own handling; only the TCP connect gets a deadline, and
+/// each resolved address gets the same one.
+pub(crate) fn connect_websocket(
+    url: &str,
+) -> Result<tungstenite::WebSocket<MaybeTlsStream<TcpStream>>, Error> {
+    let parsed = url::Url::parse(url).map_err(|err| Error::Http(err.to_string()))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| Error::Http("the websocket url has no host".to_string()))?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| Error::Http("the websocket url has no port".to_string()))?;
+    let mut last = None;
+
+    for address in (host, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                // Bound the upgrade too: a peer that accepts the socket and then
+                // says nothing would otherwise hold the thread forever. Both
+                // callers set their own read and write timeouts after this.
+                stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+                stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+                let (socket, _) =
+                    tungstenite::client_tls(url, stream).map_err(|err| match err {
+                        tungstenite::HandshakeError::Failure(err) => err,
+                        tungstenite::HandshakeError::Interrupted(_) => {
+                            tungstenite::Error::Io(io::Error::from(io::ErrorKind::WouldBlock))
+                        }
+                    })?;
+                return Ok(socket);
+            }
+            Err(err) => last = Some(err),
+        }
+    }
+
+    Err(Error::Io(last.unwrap_or_else(|| {
+        io::Error::other("the websocket host has no address")
+    })))
 }
 
 pub(crate) fn set_read_timeout(stream: &mut MaybeTlsStream<TcpStream>) -> io::Result<()> {
@@ -638,6 +696,118 @@ mod tests {
         );
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_send_waits_for_the_room_state() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (registered, registered_rx) = mpsc::channel();
+        let (confirm, confirm_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            for _ in 0..4 {
+                socket.read().unwrap();
+            }
+            registered.send(()).unwrap();
+            // Wait until the test has checked that a send is refused, so the
+            // assertion cannot race the confirmation it is about.
+            confirm_rx.recv().unwrap();
+            socket
+                .send(tungstenite::Message::text(
+                    "@room-id=1 :tmi.twitch.tv ROOMSTATE #somebody\r\n",
+                ))
+                .unwrap();
+            while socket.read().is_ok() {}
+        });
+
+        let url = format!("ws://127.0.0.1:{port}");
+        let chat = ChatConnection::connect_url(&url, "somebody", Some(credentials())).unwrap();
+        registered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the test server saw the registration");
+
+        assert!(
+            !chat.send("too soon"),
+            "a send was accepted before Twitch confirmed the join"
+        );
+        confirm.send(()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !chat.send("hello") {
+            assert!(
+                Instant::now() < deadline,
+                "ROOMSTATE never opened the connection for sends"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        drop(chat);
+        server.join().unwrap();
+    }
+
+    /// A link that stays silent past the stable window is healthy, so the read
+    /// timeout must reset the ladder. Without that reset the reconnect after
+    /// the close waits eight seconds instead of one. Intentionally slow: the
+    /// window is a real thirty seconds.
+    #[test]
+    fn a_silent_stable_link_resets_the_reconnect_ladder() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (closed, closed_rx) = mpsc::channel();
+        let (reconnected, reconnected_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for connection in 0..5 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut socket = tungstenite::accept(stream).unwrap();
+                if connection < 3 {
+                    continue;
+                }
+                if connection == 3 {
+                    std::thread::sleep(super::STABLE_LINK + Duration::from_secs(2));
+                    closed.send(Instant::now()).unwrap();
+                    continue;
+                }
+                reconnected.send(Instant::now()).unwrap();
+                while socket.read().is_ok() {}
+            }
+        });
+
+        let url = format!("ws://127.0.0.1:{port}");
+        let chat = ChatConnection::connect_url(&url, "somebody", None).unwrap();
+        let closed_at = closed_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the silent connection never closed");
+        let accepted_at = reconnected_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the client never reconnected after the silent link");
+
+        let waited = accepted_at.duration_since(closed_at);
+        assert!(
+            waited < Duration::from_secs(4),
+            "a stable silent link kept its attempt count: {waited:?}"
+        );
+
+        drop(chat);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_blackholed_connect_returns_within_the_bound() {
+        let started = Instant::now();
+        let result = super::connect_websocket("ws://192.0.2.1:81");
+        let waited = started.elapsed();
+
+        assert!(result.is_err(), "a blackholed address connected");
+        assert!(
+            waited < super::CONNECT_TIMEOUT + Duration::from_secs(2),
+            "a connect outlived its bound: {waited:?}"
+        );
     }
 
     #[test]

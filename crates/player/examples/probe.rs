@@ -23,7 +23,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut mpv = Mpv::spawn(options)?;
     mpv.load(&resolved.selected.url, false)?;
 
-    if !mpv.wait_for_file_loaded(Duration::from_secs(20)) {
+    let (events, loaded) = mpv.wait_for_file_loaded(Duration::from_secs(20));
+    if !loaded {
+        println!("events before the load failed: {events:?}");
         return Err("mpv did not report file-loaded".into());
     }
 

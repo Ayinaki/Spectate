@@ -34,7 +34,38 @@ pub enum Command {
 
 impl Command {
     pub fn to_line(&self) -> String {
-        let command = match self {
+        format!("{}\n", json!({ "command": self.command_json() }))
+    }
+
+    /// The same command with a request id, so its reply can be matched to it.
+    pub fn to_line_with_id(&self, request_id: u64) -> String {
+        format!(
+            "{}\n",
+            json!({ "command": self.command_json(), "request_id": request_id })
+        )
+    }
+
+    /// The mpv command word, for a log line.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::LoadFile(_) => "loadfile",
+            Self::SetPaused(_)
+            | Self::SetVolume(_)
+            | Self::SetSpeed(_)
+            | Self::SetHardwareDecode(_)
+            | Self::SetAudioOnly(_) => "set_property",
+            Self::Seek(_) | Self::SeekRelative(_) => "seek",
+            Self::Stop => "stop",
+            Self::Quit => "quit",
+            Self::OsdOverlay { .. } => "osd-overlay",
+            Self::ObserveProperty { .. } => "observe_property",
+            Self::RequestLogMessages(_) => "request_log_messages",
+            Self::ScreenshotToFile(_) => "screenshot-to-file",
+        }
+    }
+
+    fn command_json(&self) -> Value {
+        match self {
             Self::LoadFile(url) => json!(["loadfile", url, "replace"]),
             Self::SetPaused(paused) => json!(["set_property", "pause", paused]),
             Self::SetVolume(volume) => json!(["set_property", "volume", volume]),
@@ -66,9 +97,7 @@ impl Command {
             Self::ObserveProperty { id, name } => json!(["observe_property", id, name]),
             Self::RequestLogMessages(level) => json!(["request_log_messages", level]),
             Self::ScreenshotToFile(path) => json!(["screenshot-to-file", path, "video"]),
-        };
-
-        format!("{}\n", json!({ "command": command }))
+        }
     }
 }
 

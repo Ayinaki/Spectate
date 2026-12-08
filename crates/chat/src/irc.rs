@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
@@ -233,7 +235,7 @@ fn message_from_tags(tags: &HashMap<String, String>, raw_text: &str) -> ChatMess
     }
 
     ChatMessage {
-        id: tags.get("id").cloned().unwrap_or_default(),
+        id: message_id(tags, &name, &text),
         author: Author {
             name,
             color: tags.get("color").filter(|color| !color.is_empty()).cloned(),
@@ -243,6 +245,22 @@ fn message_from_tags(tags: &HashMap<String, String>, raw_text: &str) -> ChatMess
         text,
         sent_at: tags.get("tmi-sent-ts").and_then(|value| value.parse().ok()),
     }
+}
+
+/// Twitch normally sends an `id` tag. A line without one still needs a key:
+/// the chat list drops any message whose id it has already shown, so an empty
+/// id would hide every later id-less line. Derive one from the message itself
+/// so the parser stays deterministic and needs no shared counter.
+fn message_id(tags: &HashMap<String, String>, name: &str, text: &str) -> String {
+    if let Some(id) = tags.get("id").filter(|id| !id.is_empty()) {
+        return id.clone();
+    }
+
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    tags.get("tmi-sent-ts").hash(&mut hasher);
+    text.hash(&mut hasher);
+    format!("local-{:016x}", hasher.finish())
 }
 
 fn strip_action(text: &str) -> String {
@@ -492,6 +510,25 @@ tmi-sent-ts=1760000000000 :theuser!theuser@theuser.tmi.twitch.tv PRIVMSG #monste
             parse_line(":x!x@x PRIVMSG #chan :missing tags"),
             ParsedLine::Ignore
         );
+    }
+
+    #[test]
+    fn id_less_messages_get_distinct_local_ids() {
+        let first = "@display-name=A;room-id=1;tmi-sent-ts=1 :a!a@a PRIVMSG #c :first";
+        let second = "@display-name=A;room-id=1;tmi-sent-ts=1 :a!a@a PRIVMSG #c :second";
+        let ParsedLine::Message { message: first, .. } = parse_line(first) else {
+            panic!("expected a message");
+        };
+        let ParsedLine::Message {
+            message: second, ..
+        } = parse_line(second)
+        else {
+            panic!("expected a message");
+        };
+
+        assert!(first.id.starts_with("local-"));
+        assert!(second.id.starts_with("local-"));
+        assert_ne!(first.id, second.id);
     }
 
     #[test]

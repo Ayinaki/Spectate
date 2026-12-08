@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -52,12 +52,32 @@ const LOCK_WAIT: Duration = Duration::from_millis(50);
 const SLOW_POLL: Duration = Duration::from_millis(100);
 /// A poll loop that has not finished an iteration for this long is stuck.
 const POLL_STALL: Duration = Duration::from_secs(2);
+/// A poll loop stuck this long is dead. The watchdog records a fatal and stops
+/// the proxy, so the app's direct-stream fallback runs instead of waiting for
+/// mpv to give up on a playlist that will not advance.
+const POLL_DEAD: Duration = Duration::from_secs(6);
+/// A playlist fetch pending this long has stopped making progress. It keeps
+/// the poll loop's progress check disabled, so it is a stall of its own.
+const FETCH_STALL: Duration = Duration::from_secs(8);
 /// How often the watchdog reads the poll loop's heartbeat.
 const WATCHDOG_TICK: Duration = Duration::from_millis(250);
 /// A media playlist request this overdue names itself. mpv reloads every
 /// couple of seconds, so a normal gap never reaches this; the silence that
 /// preceded the end of file was four seconds.
 const MEDIA_QUIET: Duration = Duration::from_secs(4);
+/// Concurrent HTTP connections. mpv holds a media playlist, a few segment
+/// fetches, and one init request at once, so eight leaves room without letting
+/// a local client start threads without limit.
+const MAX_CONNECTIONS: usize = 8;
+/// The longest one read may wait. It is only the upper bound: each read gets
+/// the smaller of this and the request's remaining time.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// One request's whole head must arrive within this, however slowly the client
+/// sends it, so a byte every few seconds cannot hold a thread. Tests use a
+/// short deadline so a partial request does not add ten seconds to the suite;
+/// shortcut: no test covers the production value, raise the test deadline if
+/// the read loop changes.
+const REQUEST_DEADLINE: Duration = Duration::from_millis(if cfg!(test) { 800 } else { 10_000 });
 
 pub struct ProxyConfig {
     pub channel: String,
@@ -143,6 +163,8 @@ struct Shared {
     #[cfg(debug_assertions)]
     fault_after: Option<Duration>,
     stop: AtomicBool,
+    /// Connections being served, capped by `MAX_CONNECTIONS`.
+    connections: AtomicUsize,
     init_cache: InitCache,
     /// Media playlist request counts, reported once a second.
     playlist: PlaylistStats,
@@ -150,6 +172,12 @@ struct Shared {
     heartbeat: Heartbeat,
     /// The last poll stage the loop finished, read by the watchdog.
     stage: StageClock,
+    /// The fatal reason, kept outside `inner` so a poisoned playlist lock
+    /// cannot hide it from `status()`.
+    fatal: Mutex<Option<String>>,
+    /// Set the first time a poisoned lock is recovered, so the warning is one
+    /// line rather than one per request.
+    poisoned: AtomicBool,
     inner: Mutex<Inner>,
     /// Wakes the media endpoint once the first playlist has segments.
     ready: Condvar,
@@ -157,10 +185,7 @@ struct Shared {
 
 impl Shared {
     fn has_segments(&self) -> bool {
-        self.inner
-            .lock()
-            .map(|inner| !inner.splicer.is_empty())
-            .unwrap_or(false)
+        !lock_inner(self, "has_segments").splicer.is_empty()
     }
 }
 
@@ -406,6 +431,30 @@ fn stalled(since: Duration) -> bool {
     since >= POLL_STALL
 }
 
+/// The panic payload, named once for the log. The unwind consumes it, so this
+/// is the only place the message survives.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "a panic without a message".to_string()
+    }
+}
+
+/// A test-only brake on the poll loop, so a test can freeze an iteration and
+/// watch the watchdog escalate.
+#[cfg(test)]
+static FREEZE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+fn freeze_hook() {
+    while FREEZE.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// The stages of one poll, in the order `BreakState::poll` runs them.
 const POLL_STAGES: [&str; 7] = [
     "apply_pending",
@@ -480,6 +529,10 @@ impl Proxy {
         })?
         .body;
 
+        // A fetch pool that cannot progress would stall the proxy with no way
+        // to recover, so a start with no worker fails here.
+        let fetchers = FetchPool::start(FETCH_WORKERS, FETCH_BACKLOG).map_err(Error::Spawn)?;
+
         let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(Error::Bind)?;
         listener.set_nonblocking(true).map_err(Error::Bind)?;
         let addr = listener.local_addr().map_err(Error::Bind)?;
@@ -494,16 +547,19 @@ impl Proxy {
             variant: config.variant,
             normal_url: config.normal_url,
             upstream: config.upstream,
-            fetchers: FetchPool::start(FETCH_WORKERS, FETCH_BACKLOG),
+            fetchers,
             poll: config.poll.max(Duration::from_millis(20)),
             break_timeout: config.break_timeout,
             #[cfg(debug_assertions)]
             fault_after: config.fault_after,
             stop: AtomicBool::new(false),
+            connections: AtomicUsize::new(0),
             init_cache: InitCache::new(INIT_CACHE_ENTRIES, INIT_CACHE_BYTES),
             playlist: PlaylistStats::new(),
             heartbeat: Heartbeat::new(),
             stage: StageClock::new(),
+            fatal: Mutex::new(None),
+            poisoned: AtomicBool::new(false),
             ready: Condvar::new(),
             inner: Mutex::new(Inner {
                 splicer: Splicer::new(base, window),
@@ -572,17 +628,25 @@ impl Proxy {
     }
 
     pub fn status(&self) -> ProxyStatus {
-        self.shared
-            .inner
-            .lock()
-            .map(|inner| inner.status.clone())
-            .unwrap_or_default()
+        let mut status = lock_inner(&self.shared, "status").status.clone();
+        if let Some(reason) = fatal_reason(&self.shared) {
+            status.fatal = Some(reason);
+        }
+        status
     }
 }
 
 impl Drop for Proxy {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
+
+        // A media request waiting for its first playlist holds this condvar.
+        // Take the lock so the wake cannot land between that request's stop
+        // check and its wait, or it waits out the whole deadline first.
+        {
+            let _inner = lock_inner(&self.shared, "drop");
+            self.shared.ready.notify_all();
+        }
 
         // The accept loop wakes on its own within its poll interval, then
         // drops the listener and closes the socket, so mpv's next request
@@ -612,11 +676,21 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     while !shared.stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
-                let shared = shared.clone();
+                if shared.connections.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
+                    shared.connections.fetch_sub(1, Ordering::Relaxed);
+                    refuse(stream);
+                    continue;
+                }
+                let served = shared.clone();
                 let spawned = thread::Builder::new()
                     .name("spectate-proxy-http".to_string())
-                    .spawn(move || serve(stream, &shared));
+                    .spawn(move || {
+                        let _slot = Connection(&served.connections);
+                        serve(stream, &served);
+                    });
                 if spawned.is_err() {
+                    // The failed spawn never ran the slot guard.
+                    shared.connections.fetch_sub(1, Ordering::Relaxed);
                     tracing::warn!("could not serve a proxy request");
                 }
             }
@@ -653,14 +727,59 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     }
 }
 
+/// One in-flight connection slot, released when the request ends. A panic in
+/// the request path still drops this, so the count cannot leak.
+struct Connection<'a>(&'a AtomicUsize);
+
+impl Drop for Connection<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Answer a connection over the cap and close it. mpv treats the 503 as a
+/// failed request, exactly like a proxy that has stopped.
+fn refuse(mut stream: TcpStream) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+    // Read the request before closing: a close with data still queued resets
+    // the connection, and the client would lose the 503 with it.
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let mut sink = Vec::new();
+    let mut chunk = [0u8; 512];
+    while sink.len() < 8192
+        && Instant::now() < deadline
+        && !sink.windows(4).any(|window| window == b"\r\n\r\n")
+    {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => sink.extend_from_slice(&chunk[..read]),
+        }
+    }
+
+    let _ = Response::text(503, "too many proxy connections").write_to(&mut stream, false);
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
 fn serve(mut stream: TcpStream, shared: &Shared) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    // An accepted socket can inherit the listener's non-blocking mode, and a
+    // read that returns at once would let a partial request end early instead
+    // of waiting under the deadline.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
 
-    let request = match Request::read(&mut stream) {
-        Ok(Some(request)) => request,
-        Ok(None) => {
+    let deadline = Instant::now() + REQUEST_DEADLINE;
+    let request = match Request::read(&mut stream, deadline) {
+        Ok(RequestRead::Request(request)) => request,
+        Ok(RequestRead::Empty) => {
             tracing::debug!("proxy request ended before a full request line");
+            return;
+        }
+        Ok(RequestRead::TimedOut) => {
+            tracing::debug!("proxy request missed its deadline");
+            let _ = Response::text(408, "request timed out").write_to(&mut stream, false);
             return;
         }
         Err(err) => {
@@ -692,20 +811,46 @@ struct Request {
     path: String,
 }
 
+/// What one request read produced.
+enum RequestRead {
+    Request(Request),
+    /// The peer closed, or the head was too large to be a request.
+    Empty,
+    /// The head did not arrive inside the deadline.
+    TimedOut,
+}
+
 impl Request {
-    fn read(stream: &mut TcpStream) -> std::io::Result<Option<Self>> {
+    /// Read one request head before `deadline`. Each read waits for the smaller
+    /// of the per-read timeout and the time left, so a client trickling bytes
+    /// cannot extend the total.
+    fn read(stream: &mut TcpStream, deadline: Instant) -> std::io::Result<RequestRead> {
         let mut buffer = Vec::with_capacity(1024);
         let mut chunk = [0u8; 1024];
 
         while !buffer.windows(4).any(|window| window == b"\r\n\r\n") {
             if buffer.len() > 8192 {
-                return Ok(None);
+                return Ok(RequestRead::Empty);
             }
-            let read = stream.read(&mut chunk)?;
-            if read == 0 {
-                return Ok(None);
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(RequestRead::TimedOut);
             }
-            buffer.extend_from_slice(&chunk[..read]);
+            // A zero timeout means no timeout, so never round down to one.
+            stream.set_read_timeout(Some(left.min(READ_TIMEOUT).max(Duration::from_millis(1))))?;
+            match stream.read(&mut chunk) {
+                Ok(0) => return Ok(RequestRead::Empty),
+                Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Ok(RequestRead::TimedOut);
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         let text = String::from_utf8_lossy(&buffer);
@@ -714,7 +859,7 @@ impl Request {
         let method = parts.next().unwrap_or_default().to_string();
         let path = parts.next().unwrap_or("/").to_string();
 
-        Ok(Some(Self { method, path }))
+        Ok(RequestRead::Request(Self { method, path }))
     }
 }
 
@@ -759,6 +904,7 @@ impl Response {
             403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
+            408 => "Request Timeout",
             502 => "Bad Gateway",
             503 => "Service Unavailable",
             _ => "Error",
@@ -833,10 +979,20 @@ fn route(shared: &Shared, request: &Request) -> Response {
 }
 
 /// The synthetic playlist lock, timed. A segment request waits on the same
-/// lock as a playlist render, so a long hold is worth a line.
-fn lock_inner<'a>(shared: &'a Shared, path: &'static str) -> Option<MutexGuard<'a, Inner>> {
+/// lock as a playlist render, so a long hold is worth a line. A poisoned lock
+/// still holds its data, so recovering it keeps one panicking stage from
+/// turning every later request into a permanent 503.
+fn lock_inner<'a>(shared: &'a Shared, path: &'static str) -> MutexGuard<'a, Inner> {
     let started = Instant::now();
-    let guard = shared.inner.lock().ok()?;
+    let guard = match shared.inner.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            if !shared.poisoned.swap(true, Ordering::Relaxed) {
+                tracing::warn!(path, "the inner playlist lock was poisoned; recovering");
+            }
+            poisoned.into_inner()
+        }
+    };
     let waited = started.elapsed();
     if waited >= LOCK_WAIT {
         tracing::info!(
@@ -846,7 +1002,7 @@ fn lock_inner<'a>(shared: &'a Shared, path: &'static str) -> Option<MutexGuard<'
         );
     }
 
-    Some(guard)
+    guard
 }
 
 fn media(shared: &Shared) -> Response {
@@ -855,9 +1011,7 @@ fn media(shared: &Shared) -> Response {
     // after it names a request that hung in the lock or the first-segment
     // wait; no arrival line at all names mpv that stopped asking.
     tracing::info!("media playlist request arrived");
-    let Some(mut inner) = lock_inner(shared, "media") else {
-        return Response::text(503, "busy");
-    };
+    let mut inner = lock_inner(shared, "media");
 
     // mpv asks for the media playlist as soon as it reads the master. The
     // first upstream poll runs at the same time, so hold this request until
@@ -874,7 +1028,10 @@ fn media(shared: &Shared) -> Response {
                 .break_timeout
                 .saturating_sub(Duration::from_secs(1))
                 .max(Duration::from_secs(1));
-        while inner.splicer.is_empty() && inner.status.fatal.is_none() {
+        while inner.splicer.is_empty()
+            && inner.status.fatal.is_none()
+            && !shared.stop.load(Ordering::Relaxed)
+        {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -934,12 +1091,7 @@ fn segment(shared: &Shared, id: &str) -> Response {
         return Response::not_found();
     };
 
-    let url = {
-        let Some(inner) = lock_inner(shared, "segment") else {
-            return Response::text(503, "busy");
-        };
-        inner.segments.get(&id).cloned()
-    };
+    let url = lock_inner(shared, "segment").segments.get(&id).cloned();
     let Some(url) = url else {
         return Response::not_found();
     };
@@ -958,12 +1110,7 @@ fn init(shared: &Shared, id: &str) -> Response {
         return Response::not_found();
     };
 
-    let entry = {
-        let Some(inner) = lock_inner(shared, "init") else {
-            return Response::text(503, "busy");
-        };
-        inner.inits.get(&id).cloned()
-    };
+    let entry = lock_inner(shared, "init").inits.get(&id).cloned();
     let Some((url, range)) = entry else {
         return Response::not_found();
     };
@@ -1026,6 +1173,9 @@ struct PendingPlaylist {
     /// Invalidates a charted clean URL after a break ends or the session
     /// changes.
     generation: u64,
+    /// When the fetch was queued. A pending fetch disables the progress check,
+    /// so its own age is watched instead.
+    started: Instant,
 }
 
 struct BreakState {
@@ -1097,9 +1247,13 @@ struct FetchPool {
 }
 
 impl FetchPool {
-    fn start(workers: usize, backlog: usize) -> Self {
+    /// A pool with no worker can never finish a job, so a start that spawns
+    /// nothing is an error instead of a pool that looks alive.
+    fn start(workers: usize, backlog: usize) -> Result<Self, std::io::Error> {
         let (jobs, rx) = mpsc::sync_channel::<Job>(backlog.max(1));
         let rx = Arc::new(Mutex::new(rx));
+        let mut started = 0;
+        let mut last = None;
 
         for index in 0..workers.max(1) {
             let rx = Arc::clone(&rx);
@@ -1117,12 +1271,22 @@ impl FetchPool {
                         job();
                     }
                 });
-            if let Err(err) = spawned {
-                tracing::warn!(error = %err, "could not start a playlist fetch worker");
+            match spawned {
+                Ok(_) => started += 1,
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not start a playlist fetch worker");
+                    last = Some(err);
+                }
             }
         }
 
-        Self { jobs }
+        if started == 0 {
+            return Err(
+                last.unwrap_or_else(|| std::io::Error::other("no playlist fetch worker started"))
+            );
+        }
+
+        Ok(Self { jobs })
     }
 
     /// A full queue is a local backoff, not a lost poll: the caller retries on
@@ -1140,7 +1304,12 @@ fn resolve_overdue(started: Instant, now: Instant, budget: Duration) -> bool {
 
 /// Queue one playlist fetch on the shared pool. The poll loop only ever polls
 /// the receiver, so a slow upstream cannot block the media endpoint.
-fn spawn_playlist(shared: &Shared, url: Url, generation: u64) -> Option<PendingPlaylist> {
+fn spawn_playlist(
+    shared: &Shared,
+    url: Url,
+    generation: u64,
+    now: Instant,
+) -> Option<PendingPlaylist> {
     let (tx, rx) = mpsc::channel();
     let upstream = Arc::clone(&shared.upstream);
     let submitted = shared.fetchers.submit(move || {
@@ -1149,7 +1318,11 @@ fn spawn_playlist(shared: &Shared, url: Url, generation: u64) -> Option<PendingP
     });
 
     if submitted {
-        Some(PendingPlaylist { rx, generation })
+        Some(PendingPlaylist {
+            rx,
+            generation,
+            started: now,
+        })
     } else {
         None
     }
@@ -1172,9 +1345,24 @@ fn poll_loop(shared: Arc<Shared>) {
 
     while !shared.stop.load(Ordering::Relaxed) {
         let started = Instant::now();
-        state.poll(&shared);
+        #[cfg(test)]
+        freeze_hook();
+
+        // A panic in one poll must not leave a loop that still looks alive.
+        // The payload names the failure in the log, and the fatal reason is
+        // what the app falls back on.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state.poll(&shared);
+        }));
         shared.heartbeat.beat();
         shared.playlist.sweep();
+
+        if let Err(payload) = outcome {
+            let message = panic_message(payload.as_ref());
+            tracing::error!(panic = %message, "the playlist poll loop panicked");
+            stop_with_fatal(&shared, "the playlist poll loop panicked");
+            break;
+        }
 
         let took = started.elapsed();
         if slow(took) {
@@ -1186,10 +1374,7 @@ fn poll_loop(shared: Arc<Shared>) {
             && entered.elapsed() >= after
         {
             tracing::warn!("debug fault injection stopped the local HLS proxy");
-            set_status(&shared, |status| {
-                status.fatal = Some("debug fault injection".to_string());
-            });
-            shared.stop.store(true, Ordering::Relaxed);
+            stop_with_fatal(&shared, "debug fault injection");
             break;
         }
 
@@ -1210,9 +1395,20 @@ fn watchdog(shared: Arc<Shared>) {
     while !shared.stop.load(Ordering::Relaxed) {
         thread::sleep(WATCHDOG_TICK);
         let since = shared.heartbeat.since();
-        if stalled(since) {
+        if !stalled(since) {
+            if reported {
+                tracing::info!(
+                    after_ms = since.as_millis(),
+                    "the playlist poll loop is running again"
+                );
+                reported = false;
+            }
+            continue;
+        }
+
+        let (stage, stage_ms) = shared.stage.last();
+        if since < POLL_DEAD {
             if !reported {
-                let (stage, stage_ms) = shared.stage.last();
                 tracing::warn!(
                     since_ms = since.as_millis(),
                     stage,
@@ -1221,13 +1417,19 @@ fn watchdog(shared: Arc<Shared>) {
                 );
                 reported = true;
             }
-        } else if reported {
-            tracing::info!(
-                after_ms = since.as_millis(),
-                "the playlist poll loop is running again"
-            );
-            reported = false;
+            continue;
         }
+
+        // The loop is not slow, it is gone. Record the reason and stop, so the
+        // app's fallback runs now instead of after mpv's own timeout.
+        tracing::error!(
+            since_ms = since.as_millis(),
+            stage,
+            stage_ms = stage_ms.as_millis(),
+            "the playlist poll loop is dead"
+        );
+        stop_with_fatal(&shared, "the playlist poll loop stopped");
+        break;
     }
 }
 
@@ -1308,7 +1510,7 @@ impl BreakState {
         }
         self.normal_retry_at = None;
 
-        match spawn_playlist(shared, shared.normal_url.clone(), 0) {
+        match spawn_playlist(shared, shared.normal_url.clone(), 0, now) {
             Some(fetch) => self.normal_fetch = Some(fetch),
             None => {
                 self.normal_retry_at = Some(now + retry_delay(self.retry_attempt));
@@ -1398,11 +1600,7 @@ impl BreakState {
             }
             Ok(_) => {
                 tracing::info!("the clean session caught the break; opening another");
-                self.cancel_pending();
-                self.clean = None;
-                self.no_clean_since.get_or_insert(now);
-                self.retry_at = Some(now + retry_delay(self.retry_attempt));
-                self.retry_attempt = self.retry_attempt.saturating_add(1);
+                self.drop_clean_session(shared, now);
             }
             Err(err) if is_rate_limited(&err) => {
                 tracing::warn!(error = %err, "clean playlist is rate limited");
@@ -1411,13 +1609,21 @@ impl BreakState {
             }
             Err(err) => {
                 tracing::warn!(error = %err, "clean playlist poll failed");
-                self.cancel_pending();
-                self.clean = None;
-                self.no_clean_since.get_or_insert(now);
-                self.retry_at = Some(now + retry_delay(self.retry_attempt));
-                self.retry_attempt = self.retry_attempt.saturating_add(1);
+                self.drop_clean_session(shared, now);
             }
         }
+    }
+
+    /// Drop a clean session that cannot serve clean content. The preview flag
+    /// belongs to that session, so the status must not read preview while the
+    /// buffered segments of the dropped one play out.
+    fn drop_clean_session(&mut self, shared: &Shared, now: Instant) {
+        self.cancel_pending();
+        self.clean = None;
+        self.no_clean_since.get_or_insert(now);
+        self.retry_at = Some(now + retry_delay(self.retry_attempt));
+        self.retry_attempt = self.retry_attempt.saturating_add(1);
+        set_status(shared, |status| status.preview = false);
     }
 
     fn note_progress(&mut self, now: Instant, media: &MediaPlaylist) {
@@ -1429,6 +1635,23 @@ impl BreakState {
     /// mpv has played out the synthetic window it waits forever, so the proxy
     /// gives up and the app restarts the direct stream instead.
     fn check_progress(&mut self, shared: &Shared, now: Instant) {
+        // A fetch that never returns keeps `normal_fetch` or `clean_fetch` set,
+        // which skips every check below. The fetch client has its own timeout,
+        // so a request this old is stuck, not slow.
+        let fetch_stalled = self
+            .normal_fetch
+            .as_ref()
+            .or(self.clean_fetch.as_ref())
+            .is_some_and(|fetch| now.saturating_duration_since(fetch.started) >= FETCH_STALL);
+        if fetch_stalled {
+            tracing::warn!(
+                limit_ms = FETCH_STALL.as_millis(),
+                "a playlist fetch has not returned"
+            );
+            stop_with_fatal(shared, "a playlist fetch stopped making progress");
+            return;
+        }
+
         if self.normal_fetch.is_some()
             || self.clean_fetch.is_some()
             || self.normal_retry_at.is_some()
@@ -1450,10 +1673,7 @@ impl BreakState {
         }
 
         tracing::warn!("the upstream playlist stopped advancing");
-        set_status(shared, |status| {
-            status.fatal = Some("the upstream playlist stopped advancing".to_string());
-        });
-        shared.stop.store(true, Ordering::Relaxed);
+        stop_with_fatal(shared, "the upstream playlist stopped advancing");
     }
 
     fn apply_pending(&mut self, shared: &Shared, now: Instant) {
@@ -1603,6 +1823,8 @@ impl BreakState {
         set_status(shared, |status| {
             status.in_break = true;
             status.preview = false;
+            // A splice time from the previous break says nothing about this one.
+            status.break_ms = None;
         });
         self.request_session(shared, ResolveKind::Break, now);
     }
@@ -1650,7 +1872,7 @@ impl BreakState {
             return;
         };
 
-        match spawn_playlist(shared, clean.url, self.playlist_generation) {
+        match spawn_playlist(shared, clean.url, self.playlist_generation, now) {
             Some(fetch) => self.clean_fetch = Some(fetch),
             None => {
                 self.retry_at = Some(now + retry_delay(self.retry_attempt));
@@ -1662,10 +1884,7 @@ impl BreakState {
     fn give_up(&mut self, shared: &Shared) {
         tracing::warn!("no clean session during the ad break; falling back to the direct stream");
         self.cancel_pending();
-        set_status(shared, |status| {
-            status.fatal = Some("no clean stream during the ad break".to_string());
-        });
-        shared.stop.store(true, Ordering::Relaxed);
+        stop_with_fatal(shared, "no clean stream during the ad break");
     }
 
     fn end_break(&mut self, shared: &Shared) {
@@ -1742,10 +1961,9 @@ impl BreakState {
         ) == NormalFailure::Recover
         {
             tracing::warn!("giving up on the normal session");
-            set_status(shared, |status| status.fatal = Some(message));
             // Stop the server so the app's fallback sees a dead proxy. The
             // app then restarts playback on the direct stream.
-            shared.stop.store(true, Ordering::Relaxed);
+            stop_with_fatal(shared, &message);
         }
     }
 }
@@ -1757,20 +1975,17 @@ fn is_rate_limited(err: &Error) -> bool {
 /// The playlist errors that mean the session itself is gone. Other failures
 /// are retried; three in a row is the fallback.
 fn fatal_playlist_error(err: &Error) -> bool {
+    // The status list is the rule shared with the app; this side has no login
+    // state, so it does not treat anything else as fatal.
     matches!(
         err,
-        Error::Status {
-            status: 401 | 403 | 404,
-            ..
-        }
+        Error::Status { status, .. } if spectate_twitch::fatal_playlist_status(*status)
     )
 }
 
 fn append(shared: &Shared, source: Source, playlist: &MediaPlaylist) -> Append {
     let outcome = {
-        let Some(mut inner) = lock_inner(shared, "append") else {
-            return Append::default();
-        };
+        let mut inner = lock_inner(shared, "append");
 
         let outcome = inner.splicer.append(source, playlist);
         inner.status.segments = inner.splicer.len();
@@ -1797,23 +2012,46 @@ fn append(shared: &Shared, source: Source, playlist: &MediaPlaylist) -> Append {
 }
 
 fn observe(shared: &Shared, source: Source, playlist: &MediaPlaylist) {
-    if let Ok(mut inner) = shared.inner.lock() {
-        inner.splicer.observe(source, playlist);
-    }
+    lock_inner(shared, "observe")
+        .splicer
+        .observe(source, playlist);
 }
 
 fn restart_splice(shared: &Shared, source: Source) {
-    if let Ok(mut inner) = shared.inner.lock() {
-        inner.splicer.restart(source);
-    }
+    lock_inner(shared, "restart_splice").splicer.restart(source);
 }
 
 fn set_status(shared: &Shared, update: impl FnOnce(&mut ProxyStatus)) {
-    if let Ok(mut inner) = shared.inner.lock() {
-        update(&mut inner.status);
-    }
+    update(&mut lock_inner(shared, "status").status);
     // A request may be waiting for the first segments or for a fatal break.
     shared.ready.notify_all();
+}
+
+/// The fatal reason, readable even while `inner` is poisoned.
+fn fatal_reason(shared: &Shared) -> Option<String> {
+    shared
+        .fatal
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Record the reason the app falls back on. `inner` may be poisoned, so the
+/// reason lives outside it and is mirrored into the status it holds.
+fn set_fatal(shared: &Shared, reason: &str) {
+    let reason = reason.to_string();
+    *shared
+        .fatal
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reason.clone());
+    set_status(shared, |status| status.fatal = Some(reason));
+}
+
+/// The exit every fatal path takes: record why, then stop the server so the
+/// app restarts playback on the direct stream.
+fn stop_with_fatal(shared: &Shared, reason: &str) {
+    set_fatal(shared, reason);
+    shared.stop.store(true, Ordering::Relaxed);
 }
 
 fn sleep(duration: Duration, shared: &Shared) {
@@ -1831,12 +2069,21 @@ fn sleep(duration: Duration, shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::{
-        FetchPool, InitCache, InitKey, POLL_STAGES, POLL_STALL, PlaylistStats, SLOW_POLL,
-        StageClock, resolve_overdue, slow, stalled,
+        BreakState, FETCH_STALL, FetchPool, Heartbeat, InitCache, InitKey, Inner, POLL_DEAD,
+        POLL_STAGES, POLL_STALL, PendingPlaylist, PlaylistStats, Proxy, ProxyConfig, ProxyStatus,
+        SLOW_POLL, Shared, StageClock, resolve_overdue, set_fatal, set_status, slow, stalled,
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use crate::Error;
+    use crate::splice::Splicer;
+    use crate::upstream::{CleanSession, Upstream};
+    use spectate_twitch::{MediaPlaylist, Variant, parse_media};
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
     use std::time::{Duration, Instant};
+    use url::Url;
 
     fn key(name: &str) -> InitKey {
         (name.to_string(), None)
@@ -1930,7 +2177,7 @@ mod tests {
 
     #[test]
     fn a_fixed_pool_bounds_playlist_fetches() {
-        let pool = FetchPool::start(2, 64);
+        let pool = FetchPool::start(2, 64).unwrap();
         let workers = Arc::new(Mutex::new(Vec::new()));
         let running = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
@@ -2053,5 +2300,464 @@ mod tests {
 
         clock.note(super::stage_index("poll_break").expect("a known stage"));
         assert_eq!(clock.last().0, "poll_break");
+    }
+
+    const MASTER: &str = include_str!("../tests/fixtures/master.m3u8");
+    const PLAYLIST: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.000,live\nhttps://video-edge.test/live/641.ts\n#EXTINF:2.000,live\nhttps://video-edge.test/live/642.ts\n";
+
+    /// Proxy tests share the process-wide freeze hook, so they run one at a
+    /// time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// A recorded upstream that answers instantly, or never answers.
+    struct TestUpstream {
+        block: bool,
+    }
+
+    impl Upstream for TestUpstream {
+        fn media_playlist(&self, url: &Url) -> Result<MediaPlaylist, Error> {
+            if self.block {
+                // Past FETCH_STALL, and detached so the test does not wait.
+                std::thread::sleep(Duration::from_secs(20));
+            }
+            parse_media(PLAYLIST, url).map_err(|err| Error::Upstream(err.to_string()))
+        }
+
+        fn bytes(&self, _url: &Url) -> Result<Vec<u8>, Error> {
+            Err(Error::Upstream("no bodies in this test".to_string()))
+        }
+
+        fn clean_session(
+            &self,
+            _channel: &str,
+            _wanted: &Variant,
+            _cancel: &Arc<AtomicBool>,
+        ) -> Result<CleanSession, Error> {
+            Err(Error::Upstream("no clean session in this test".to_string()))
+        }
+
+        fn preview_session(
+            &self,
+            _channel: &str,
+            _wanted: &Variant,
+            _cancel: &Arc<AtomicBool>,
+        ) -> Result<CleanSession, Error> {
+            Err(Error::Upstream("no preview in this test".to_string()))
+        }
+    }
+
+    fn variant() -> Variant {
+        Variant {
+            id: "720p60".to_string(),
+            bitrate_kbps: 3000,
+            codecs: "avc1.4d401f,mp4a.40.2".to_string(),
+            resolution: Some((1280, 720)),
+            frame_rate: Some(60.0),
+            url: Url::parse("https://video-weaver.test/hls/720p60/index-dvr.m3u8").unwrap(),
+        }
+    }
+
+    fn proxy(fake: TestUpstream) -> Proxy {
+        Proxy::start(ProxyConfig {
+            channel: "test".to_string(),
+            index: 1,
+            variant: variant(),
+            normal_url: Url::parse("https://video-edge.test/live/index.m3u8").unwrap(),
+            master_text: MASTER.to_string(),
+            upstream: Arc::new(fake),
+            window: Duration::from_secs(60),
+            poll: Duration::from_millis(50),
+            break_timeout: Duration::from_secs(5),
+            #[cfg(debug_assertions)]
+            fault_after: None,
+        })
+        .unwrap()
+    }
+
+    fn media_url(proxy: &Proxy) -> Url {
+        let token = proxy
+            .playlist_url()
+            .path()
+            .split('/')
+            .nth(1)
+            .expect("a run token")
+            .to_string();
+        proxy
+            .playlist_url()
+            .join(&format!("/{token}/v/1/live.m3u8"))
+            .unwrap()
+    }
+
+    fn get(url: &Url) -> Option<(u16, String)> {
+        let host = url.host_str()?;
+        let port = url.port()?;
+        let mut stream = TcpStream::connect((host, port)).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        write!(
+            stream,
+            "GET {} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n",
+            url.path()
+        )
+        .ok()?;
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).ok()?;
+        let split = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")?;
+        let head = String::from_utf8_lossy(&response[..split]);
+        let status = head.split(' ').nth(1)?.parse().ok()?;
+        Some((
+            status,
+            String::from_utf8_lossy(&response[split + 4..]).to_string(),
+        ))
+    }
+
+    fn wait_for_playlist(proxy: &Proxy) -> String {
+        let media = media_url(proxy);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some((200, body)) = get(&media)
+                && body.contains("#EXTINF")
+            {
+                return body;
+            }
+            assert!(Instant::now() < deadline, "the proxy served no playlist");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn wait_for_fatal(proxy: &Proxy, limit: Duration) -> String {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(fatal) = proxy.status().fatal {
+                return fatal;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the proxy never recorded a fatal"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// A shared state with nothing playing, so the break state machine can be
+    /// driven by hand instead of through a socket and the poll's clock.
+    fn shared_for_test() -> Shared {
+        Shared {
+            token: "test".to_string(),
+            index: 1,
+            master: MASTER.to_string(),
+            channel: "test".to_string(),
+            variant: variant(),
+            normal_url: Url::parse("https://video-edge.test/live/index.m3u8").unwrap(),
+            upstream: Arc::new(TestUpstream { block: false }),
+            fetchers: FetchPool::start(1, 8).expect("a fetch worker"),
+            poll: Duration::from_millis(50),
+            break_timeout: Duration::from_secs(5),
+            #[cfg(debug_assertions)]
+            fault_after: None,
+            stop: AtomicBool::new(false),
+            connections: AtomicUsize::new(0),
+            init_cache: InitCache::new(4, 1024),
+            playlist: PlaylistStats::new(),
+            heartbeat: Heartbeat::new(),
+            stage: StageClock::new(),
+            fatal: Mutex::new(None),
+            poisoned: AtomicBool::new(false),
+            ready: Condvar::new(),
+            inner: Mutex::new(Inner {
+                splicer: Splicer::new("/test", Duration::from_secs(60)),
+                segments: HashMap::new(),
+                inits: HashMap::new(),
+                status: ProxyStatus::default(),
+            }),
+        }
+    }
+
+    fn status_of(shared: &Shared) -> ProxyStatus {
+        super::lock_inner(shared, "test").status.clone()
+    }
+
+    fn preview_session() -> CleanSession {
+        CleanSession {
+            variant: variant(),
+            url: Url::parse("https://video-weaver.test/hls/720p60/clean.m3u8").unwrap(),
+        }
+    }
+
+    /// A clean session's own list whose live edge is an ad, so the session is
+    /// no good and the proxy drops it.
+    fn ad_ending_playlist() -> MediaPlaylist {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.000,ad\nhttps://video-weaver.test/hls/720p60/643.ts\n";
+        let url = Url::parse("https://video-weaver.test/hls/720p60/clean.m3u8").unwrap();
+        parse_media(text, &url).expect("a recorded playlist")
+    }
+
+    fn clean_fetch(state: &BreakState, result: Result<MediaPlaylist, Error>) -> PendingPlaylist {
+        let (tx, rx) = mpsc::channel();
+        tx.send(result).expect("a queued fetch result");
+        PendingPlaylist {
+            rx,
+            generation: state.playlist_generation,
+            started: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn an_ad_ending_clean_list_clears_the_preview_status() {
+        let shared = shared_for_test();
+        set_status(&shared, |status| status.preview = true);
+        let mut state = BreakState {
+            in_break: true,
+            clean: Some(preview_session()),
+            ..Default::default()
+        };
+        state.clean_fetch = Some(clean_fetch(&state, Ok(ad_ending_playlist())));
+
+        state.apply_clean_playlist(&shared, Instant::now());
+
+        assert!(
+            state.clean.is_none(),
+            "the ad-ending list must drop the clean session"
+        );
+        assert!(
+            !status_of(&shared).preview,
+            "the preview flag outlived the session it described"
+        );
+    }
+
+    #[test]
+    fn a_failed_clean_poll_clears_the_preview_status() {
+        let shared = shared_for_test();
+        set_status(&shared, |status| status.preview = true);
+        let mut state = BreakState {
+            in_break: true,
+            clean: Some(preview_session()),
+            ..Default::default()
+        };
+        let failed: Result<MediaPlaylist, Error> =
+            Err(Error::Upstream("the clean list is gone".to_string()));
+        state.clean_fetch = Some(clean_fetch(&state, failed));
+
+        state.apply_clean_playlist(&shared, Instant::now());
+
+        assert!(state.clean.is_none());
+        assert!(!status_of(&shared).preview);
+    }
+
+    #[test]
+    fn a_new_break_forgets_the_last_break_time() {
+        let shared = shared_for_test();
+        set_status(&shared, |status| status.break_ms = Some(420));
+
+        BreakState::default().begin_break(&shared, Instant::now());
+
+        let status = status_of(&shared);
+        assert!(status.in_break);
+        assert_eq!(
+            status.break_ms, None,
+            "the previous break's splice time survived the new break"
+        );
+    }
+
+    /// Freezes the poll loop until it drops, and releases it even when a test
+    /// fails.
+    struct Brake;
+
+    impl Brake {
+        fn on() -> Self {
+            super::FREEZE.store(true, Ordering::SeqCst);
+            Self
+        }
+    }
+
+    impl Drop for Brake {
+        fn drop(&mut self) {
+            super::FREEZE.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_dead_poll_loop_records_a_fatal_and_stops_serving() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let proxy = proxy(TestUpstream { block: false });
+        wait_for_playlist(&proxy);
+
+        let _brake = Brake::on();
+        let fatal = wait_for_fatal(&proxy, POLL_DEAD + Duration::from_secs(3));
+        assert!(
+            fatal.contains("poll loop"),
+            "unexpected fatal reason: {fatal}"
+        );
+
+        let url = media_url(&proxy);
+        let host = url.host_str().unwrap().to_string();
+        let port = url.port().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if TcpStream::connect((host.as_str(), port)).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        panic!("the proxy kept serving after its poll loop died");
+    }
+
+    #[test]
+    fn a_poisoned_playlist_lock_still_reports_the_fatal() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let proxy = proxy(TestUpstream { block: false });
+        wait_for_playlist(&proxy);
+
+        let shared = Arc::clone(&proxy.shared);
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = shared.inner.lock().unwrap();
+            panic!("poison the playlist lock");
+        }));
+        assert!(poisoned.is_err(), "the lock was not poisoned");
+
+        set_fatal(&proxy.shared, "the test recorded a fatal");
+        assert_eq!(
+            proxy.status().fatal.as_deref(),
+            Some("the test recorded a fatal"),
+            "a poisoned lock hid the fatal reason"
+        );
+
+        // Reads recover through the poisoned guard instead of answering 503.
+        let media = media_url(&proxy);
+        assert_eq!(get(&media).map(|(status, _)| status), Some(200));
+    }
+
+    #[test]
+    fn a_playlist_fetch_that_never_returns_is_a_stall() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let proxy = proxy(TestUpstream { block: true });
+
+        let fatal = wait_for_fatal(&proxy, FETCH_STALL + Duration::from_secs(3));
+        assert!(fatal.contains("fetch"), "unexpected fatal reason: {fatal}");
+
+        // Nothing was rendered, so the media endpoint never answers 200.
+        let media = media_url(&proxy);
+        assert_ne!(get(&media).map(|(status, _)| status), Some(200));
+    }
+
+    #[test]
+    fn dropping_a_proxy_releases_a_request_waiting_for_the_first_playlist() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // This upstream never produces a segment, so the media request waits on
+        // the first-playlist condvar until the drop or its four second deadline.
+        let proxy = proxy(TestUpstream { block: true });
+        let media = media_url(&proxy);
+        let (done_tx, done_rx) = mpsc::channel();
+        let request = std::thread::spawn(move || {
+            let result = get(&media);
+            let _ = done_tx.send(result.clone());
+            result
+        });
+
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "the request returned before the drop"
+        );
+
+        let started = Instant::now();
+        drop(proxy);
+        let result = request.join().expect("the request thread");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the request waited out its deadline: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(result.map(|(status, _)| status), Some(503));
+    }
+
+    /// Open a socket to the proxy without sending anything yet.
+    fn connect_stream(url: &Url) -> TcpStream {
+        let host = url.host_str().expect("a proxy host");
+        let port = url.port().expect("a proxy port");
+        TcpStream::connect((host, port)).expect("a proxy connection")
+    }
+
+    #[test]
+    fn a_partial_request_is_closed_at_its_deadline() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let proxy = proxy(TestUpstream { block: false });
+        let mut stream = connect_stream(proxy.playlist_url());
+        stream
+            .write_all(b"GET /partial HTTP/1.1\r\nHost: proxy\r\n")
+            .expect("a partial request");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("a read timeout");
+
+        let started = Instant::now();
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("the proxy answered");
+
+        assert!(
+            response.starts_with("HTTP/1.1 408"),
+            "a request that never finishes must be timed out: {response:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the request waited for something other than its deadline: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_connection_over_the_cap_is_refused() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let proxy = proxy(TestUpstream { block: false });
+        let url = proxy.playlist_url().clone();
+
+        // Partial requests keep each connection's thread in the read loop, so
+        // the cap is still full when the next connection arrives.
+        let mut held = Vec::new();
+        for _ in 0..super::MAX_CONNECTIONS {
+            let mut stream = connect_stream(&url);
+            stream
+                .write_all(b"GET /held HTTP/1.1\r\nHost: proxy\r\n")
+                .expect("a partial request");
+            held.push(stream);
+        }
+
+        let mut extra = connect_stream(&url);
+        extra
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("a read timeout");
+        write!(
+            extra,
+            "GET {} HTTP/1.1\r\nHost: proxy\r\nConnection: close\r\n\r\n",
+            url.path()
+        )
+        .expect("a full request");
+        let mut response = String::new();
+        extra
+            .read_to_string(&mut response)
+            .expect("the proxy answered");
+
+        assert!(
+            response.starts_with("HTTP/1.1 503"),
+            "a connection over the cap must be refused: {response:?}"
+        );
+        drop(held);
     }
 }

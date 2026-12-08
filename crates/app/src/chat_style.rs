@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use spectate_store::{DEFAULT_CHAT_SCALE, MAX_CHAT_SCALE, MIN_CHAT_SCALE};
 
 /// Chat typography scale in logical pixels. The header slider persists this
@@ -73,6 +76,9 @@ pub(crate) const MIN_CONTRAST: f32 = 4.5;
 ///
 /// `None` means the tag was not `#RRGGBB`, and the caller keeps its normal
 /// text colour.
+///
+/// This walks up to 100 lightness steps, so a paint reuses the answer through
+/// `AuthorColors` instead of calling it for every message.
 pub fn author_color(color: &str, background: u32) -> Option<u32> {
     let start = parse_hex(color)?;
     let backdrop = unpack(background);
@@ -101,6 +107,44 @@ pub fn author_color(color: &str, background: u32) -> Option<u32> {
     // The end of the ramp: white on a dark chat, black on a light one. Only a
     // mid-grey backdrop leaves the floor out of reach from both ends.
     Some(if step > 0.0 { 0xffffff } else { 0x000000 })
+}
+
+/// The adjusted author colours, keyed by colour and background. A busy chat
+/// repeats the same handful of colours on every paint.
+#[derive(Default)]
+pub struct AuthorColors {
+    cache: RefCell<HashMap<u32, HashMap<String, Option<u32>>>>,
+    #[cfg(test)]
+    computed: std::cell::Cell<usize>,
+}
+
+impl AuthorColors {
+    pub fn get(&self, color: &str, background: u32) -> Option<u32> {
+        if let Some(value) = self
+            .cache
+            .borrow()
+            .get(&background)
+            .and_then(|by_color| by_color.get(color))
+            .copied()
+        {
+            return value;
+        }
+
+        let value = author_color(color, background);
+        #[cfg(test)]
+        self.computed.set(self.computed.get() + 1);
+        self.cache
+            .borrow_mut()
+            .entry(background)
+            .or_default()
+            .insert(color.to_string(), value);
+        value
+    }
+
+    #[cfg(test)]
+    fn computed(&self) -> usize {
+        self.computed.get()
+    }
 }
 
 fn parse_hex(color: &str) -> Option<(u8, u8, u8)> {
@@ -315,5 +359,22 @@ mod tests {
         assert_eq!(author_color("not-a-color", DARK), None);
         assert_eq!(author_color("#12345", DARK), None);
         assert_eq!(author_color("", DARK), None);
+    }
+
+    #[test]
+    fn an_author_colour_is_computed_once_per_background() {
+        let colors = super::AuthorColors::default();
+        let first = colors.get("#ff0000", DARK);
+        assert_eq!(colors.computed(), 1);
+
+        assert_eq!(colors.get("#ff0000", DARK), first);
+        assert_eq!(colors.computed(), 1, "the second paint recomputed it");
+
+        assert_eq!(colors.get("#ff0000", LIGHT), author_color("#ff0000", LIGHT));
+        assert_eq!(
+            colors.computed(),
+            2,
+            "a different background is a new answer"
+        );
     }
 }
