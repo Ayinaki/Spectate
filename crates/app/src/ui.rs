@@ -28,8 +28,8 @@ use spectate_player::{
 use spectate_proxy::{Proxy, ProxyConfig};
 use spectate_store::{
     DEFAULT_CHAT_SCALE, DEFAULT_CHAT_TIMESTAMPS, DEFAULT_CHAT_WIDTH, DEFAULT_HARDWARE_DECODE,
-    LastIdentity, MAX_CHAT_WIDTH, MAX_VOLUME, MIN_CHAT_WIDTH, Settings, VodHistoryEntry,
-    WindowSize,
+    LastIdentity, MAX_CHAT_SCALE, MAX_CHAT_WIDTH, MAX_VOLUME, MIN_CHAT_SCALE, MIN_CHAT_WIDTH,
+    Settings, VodHistoryEntry, WindowSize,
 };
 use spectate_twitch::{
     AccessToken, ChannelHit, ChannelProfile, Client, Credentials, DevicePoll, FollowedChannel,
@@ -4178,9 +4178,16 @@ impl SpectateApp {
         // The sheet traps the keyboard while it is up: nothing behind it takes
         // a transport or panel key, and Esc is the way out.
         if self.settings_open {
-            match event.keystroke.key.as_str() {
+            let keystroke = &event.keystroke;
+            match keystroke.key.as_str() {
                 "escape" => self.close_settings(window, cx),
-                "tab" => self.advance_settings_focus(event.keystroke.modifiers.shift, window, cx),
+                "tab" => self.advance_settings_focus(keystroke.modifiers.shift, window, cx),
+                "left" | "right" | "home" | "end" => self.adjust_settings_slider(
+                    keystroke.key.as_str(),
+                    keystroke.modifiers.shift,
+                    window,
+                    cx,
+                ),
                 _ => {}
             }
             cx.stop_propagation();
@@ -11605,6 +11612,51 @@ impl SpectateApp {
         targets[self.settings_focus].focus(window);
         cx.notify();
     }
+
+    /// The slider holding keyboard focus. The handles are the same two the
+    /// rows track focus with, so a key moves the control whose ring is drawn.
+    fn focused_settings_slider(&self, window: &Window) -> Option<SettingsSlider> {
+        if self.settings_section != SettingsSection::Chat {
+            return None;
+        }
+        if self.settings_body_focus[0].is_focused(window) {
+            return Some(SettingsSlider::ChatText);
+        }
+        if self.settings_body_focus[1].is_focused(window) {
+            return Some(SettingsSlider::ChatWidth);
+        }
+        None
+    }
+
+    /// Move the focused settings slider one key press. The key is read here,
+    /// not in each slider, so every slider shares the pointer path's single
+    /// writer and the sheet keeps one keyboard cursor.
+    fn adjust_settings_slider(
+        &mut self,
+        key: &str,
+        large: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(kind) = self.focused_settings_slider(window) else {
+            return;
+        };
+        let action = match key {
+            "left" => SliderAction::Step {
+                forward: false,
+                large,
+            },
+            "right" => SliderAction::Step {
+                forward: true,
+                large,
+            },
+            "home" => SliderAction::Min,
+            "end" => SliderAction::Max,
+            _ => return,
+        };
+        let fraction = slider_key_fraction(kind, &self.settings, action);
+        apply_settings_slider(self, kind, fraction, cx);
+    }
 }
 
 impl Render for SpectateApp {
@@ -15570,6 +15622,69 @@ fn chat_width_from_fraction(fraction: f32) -> f32 {
     width.round()
 }
 
+/// One keyboard move on a settings slider: a step in the direction the key
+/// names, or a jump to an end of the range.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SliderAction {
+    Step { forward: bool, large: bool },
+    Min,
+    Max,
+}
+
+/// How far one keyboard press moves a slider, in the units its row reads. The
+/// pointer commits whole pixels: its 52px text track spans six sizes, so one
+/// text pixel is already the smallest move the row can show, and its 72px
+/// width track spans 180px, so one track pixel is about 2.5px. A plain step is
+/// one text pixel and two track pixels of width; Shift takes two text pixels,
+/// a third of that range, and eight track pixels.
+fn slider_step(kind: SettingsSlider, large: bool) -> f32 {
+    match (kind, large) {
+        (SettingsSlider::ChatText, false) => 1.0,
+        (SettingsSlider::ChatText, true) => 2.0,
+        (SettingsSlider::ChatWidth, false) => 5.0,
+        (SettingsSlider::ChatWidth, true) => 20.0,
+    }
+}
+
+/// The value a keyboard press asks for, in the units its row reads. A stored
+/// value from an older build can sit off a whole pixel, so a step starts from
+/// the rounded number the row shows.
+fn slider_key_value(kind: SettingsSlider, settings: &Settings, action: SliderAction) -> f32 {
+    let (current, min, max) = match kind {
+        SettingsSlider::ChatText => (
+            ChatDensity::new(settings.chat_density).scale(),
+            MIN_CHAT_SCALE,
+            MAX_CHAT_SCALE,
+        ),
+        SettingsSlider::ChatWidth => (settings.chat_width, MIN_CHAT_WIDTH, MAX_CHAT_WIDTH),
+    };
+    let current = current.round().clamp(min, max);
+    match action {
+        SliderAction::Min => min,
+        SliderAction::Max => max,
+        SliderAction::Step { forward, large } => {
+            let step = slider_step(kind, large);
+            let value = if forward {
+                current + step
+            } else {
+                current - step
+            };
+            value.clamp(min, max)
+        }
+    }
+}
+
+/// The slider position a keyboard press asks for, in the same 0 to 1 the
+/// pointer produces, so a key and a drag share `slider_edit` as their one
+/// writer.
+fn slider_key_fraction(kind: SettingsSlider, settings: &Settings, action: SliderAction) -> f32 {
+    let value = slider_key_value(kind, settings, action);
+    match kind {
+        SettingsSlider::ChatText => ChatDensity::new(value).fraction(),
+        SettingsSlider::ChatWidth => chat_width_fraction(value),
+    }
+}
+
 /// Whether a pointer move may move this slider. The drag must have started on
 /// the same control: gpui reports a held left button for the whole window, so
 /// `dragging()` alone would let a press that began on the label or the reset
@@ -17893,6 +18008,139 @@ mod tests {
             Some(SettingsSlider::ChatWidth),
             SettingsSlider::ChatText
         ));
+    }
+
+    /// One keyboard press on a slider, through the same edit a drag uses.
+    fn press_slider(
+        kind: super::SettingsSlider,
+        settings: &mut spectate_store::Settings,
+        action: super::SliderAction,
+    ) {
+        let fraction = super::slider_key_fraction(kind, settings, action);
+        super::apply_slider_edit(settings, super::slider_edit(kind, fraction));
+    }
+
+    /// The keyboard is the pointer path's twin: a press becomes a slider edit,
+    /// so a key moves only the setting its own slider names, and Home and End
+    /// land on the ends of the row's range.
+    #[test]
+    fn the_text_slider_steps_without_touching_the_panel_width() {
+        use super::{SettingsSlider, SliderAction};
+        use spectate_store::{MAX_CHAT_SCALE, MIN_CHAT_SCALE};
+
+        let right = SliderAction::Step {
+            forward: true,
+            large: false,
+        };
+        let left = SliderAction::Step {
+            forward: false,
+            large: false,
+        };
+        let right_large = SliderAction::Step {
+            forward: true,
+            large: true,
+        };
+        let left_large = SliderAction::Step {
+            forward: false,
+            large: true,
+        };
+
+        let mut settings = spectate_store::Settings::default();
+        let width = settings.chat_width;
+
+        press_slider(SettingsSlider::ChatText, &mut settings, right);
+        assert_eq!(settings.chat_density, 13.0);
+        assert_eq!(
+            settings.chat_width, width,
+            "a text step moved the panel width"
+        );
+
+        press_slider(SettingsSlider::ChatText, &mut settings, left);
+        assert_eq!(settings.chat_density, 12.0);
+        press_slider(SettingsSlider::ChatText, &mut settings, right_large);
+        assert_eq!(settings.chat_density, 14.0);
+        press_slider(SettingsSlider::ChatText, &mut settings, left_large);
+        assert_eq!(settings.chat_density, 12.0);
+
+        press_slider(SettingsSlider::ChatText, &mut settings, SliderAction::Max);
+        assert_eq!(settings.chat_density, MAX_CHAT_SCALE);
+        press_slider(SettingsSlider::ChatText, &mut settings, right);
+        assert_eq!(
+            settings.chat_density, MAX_CHAT_SCALE,
+            "a text step left the range"
+        );
+
+        press_slider(SettingsSlider::ChatText, &mut settings, SliderAction::Min);
+        assert_eq!(settings.chat_density, MIN_CHAT_SCALE);
+        press_slider(SettingsSlider::ChatText, &mut settings, left);
+        assert_eq!(
+            settings.chat_density, MIN_CHAT_SCALE,
+            "a text step left the range"
+        );
+        assert_eq!(
+            settings.chat_width, width,
+            "a text step moved the panel width"
+        );
+    }
+
+    #[test]
+    fn the_width_slider_steps_without_touching_the_text_size() {
+        use super::{SettingsSlider, SliderAction};
+        use spectate_store::{MAX_CHAT_WIDTH, MIN_CHAT_WIDTH};
+
+        let right = SliderAction::Step {
+            forward: true,
+            large: false,
+        };
+        let left = SliderAction::Step {
+            forward: false,
+            large: false,
+        };
+        let right_large = SliderAction::Step {
+            forward: true,
+            large: true,
+        };
+        let left_large = SliderAction::Step {
+            forward: false,
+            large: true,
+        };
+
+        let mut settings = spectate_store::Settings::default();
+        let text = settings.chat_density;
+
+        press_slider(SettingsSlider::ChatWidth, &mut settings, right);
+        assert_eq!(settings.chat_width, 305.0);
+        assert_eq!(
+            settings.chat_density, text,
+            "a width step moved the text size"
+        );
+
+        press_slider(SettingsSlider::ChatWidth, &mut settings, left);
+        assert_eq!(settings.chat_width, 300.0);
+        press_slider(SettingsSlider::ChatWidth, &mut settings, right_large);
+        assert_eq!(settings.chat_width, 320.0);
+        press_slider(SettingsSlider::ChatWidth, &mut settings, left_large);
+        assert_eq!(settings.chat_width, 300.0);
+
+        press_slider(SettingsSlider::ChatWidth, &mut settings, SliderAction::Max);
+        assert_eq!(settings.chat_width, MAX_CHAT_WIDTH);
+        press_slider(SettingsSlider::ChatWidth, &mut settings, right);
+        assert_eq!(
+            settings.chat_width, MAX_CHAT_WIDTH,
+            "a width step left the range"
+        );
+
+        press_slider(SettingsSlider::ChatWidth, &mut settings, SliderAction::Min);
+        assert_eq!(settings.chat_width, MIN_CHAT_WIDTH);
+        press_slider(SettingsSlider::ChatWidth, &mut settings, left);
+        assert_eq!(
+            settings.chat_width, MIN_CHAT_WIDTH,
+            "a width step left the range"
+        );
+        assert_eq!(
+            settings.chat_density, text,
+            "a width step moved the text size"
+        );
     }
 
     #[test]
