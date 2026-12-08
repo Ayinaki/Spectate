@@ -1,14 +1,13 @@
 use std::collections::{BTreeMap, HashMap};
-use std::io::Read;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
-use rand::Rng;
 use serde::Deserialize;
 
+use crate::Error;
 use crate::emotes::{Emote, EmoteSet};
-use crate::{Error, USER_AGENT};
+use crate::http;
 
 const API_BASE: &str = "https://api.frankerfacez.com/v1";
 /// One set response is small; a broken body must not grow without limit.
@@ -63,47 +62,11 @@ impl Ffz {
     }
 
     fn get_text(&self, url: &str) -> Result<String, Error> {
-        let mut retried = false;
-        self.check_cancel()?;
-
-        loop {
-            self.check_cancel()?;
-            match self.agent.get(url).header("User-Agent", USER_AGENT).call() {
-                Ok(mut response) => {
-                    let bytes = read_limited(response.body_mut().as_reader(), MAX_BODY_BYTES)?;
-                    self.check_cancel()?;
-                    return String::from_utf8(bytes)
-                        .map_err(|_| Error::Http("FFZ returned a non-UTF-8 body".to_string()));
-                }
-                Err(err) if !retried && retryable(&err) => {
-                    retried = true;
-                    self.backoff()?;
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
-    }
-
-    fn check_cancel(&self) -> Result<(), Error> {
-        if self
-            .cancel
-            .as_ref()
-            .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
-        {
-            return Err(Error::Cancelled);
-        }
-        Ok(())
-    }
-
-    fn backoff(&self) -> Result<(), Error> {
-        self.check_cancel()?;
-        let millis = 250 + rand::rng().random_range(0..250u64);
-        let deadline = Instant::now() + Duration::from_millis(millis);
-        while Instant::now() < deadline {
-            self.check_cancel()?;
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        self.check_cancel()
+        http::get(&self.agent, self.cancel.as_ref(), url, |response| {
+            let bytes = http::read_limited(response.body_mut().as_reader(), MAX_BODY_BYTES, "FFZ")?;
+            String::from_utf8(bytes)
+                .map_err(|_| Error::Http("FFZ returned a non-UTF-8 body".to_string()))
+        })
     }
 }
 
@@ -117,28 +80,6 @@ fn valid_channel_id(channel_id: &str) -> bool {
     !channel_id.is_empty()
         && channel_id.len() <= 20
         && channel_id.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-fn read_limited(mut reader: impl Read, limit: usize) -> Result<Vec<u8>, Error> {
-    let mut bytes = Vec::new();
-    reader
-        .by_ref()
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(Error::Http(format!(
-            "FFZ response exceeds the {limit} byte limit"
-        )));
-    }
-    Ok(bytes)
-}
-
-fn retryable(err: &ureq::Error) -> bool {
-    match err {
-        ureq::Error::Timeout(_) | ureq::Error::Io(_) => true,
-        ureq::Error::StatusCode(status) => *status >= 500,
-        _ => false,
-    }
 }
 
 pub fn parse_room(text: &str) -> Result<EmoteSet, Error> {
@@ -279,11 +220,10 @@ struct RawEmote {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    use super::{Ffz, read_limited};
+    use super::Ffz;
     use crate::Error;
 
     const ROOM: &str = r#"{
@@ -446,14 +386,5 @@ mod tests {
         let client = Ffz::new().with_cancel(Arc::new(AtomicBool::new(true)));
         let result = client.channel_set("12345");
         assert!(matches!(result, Err(Error::Cancelled)));
-    }
-
-    #[test]
-    fn the_body_reader_stops_at_the_limit() {
-        let exact = read_limited(Cursor::new(vec![7u8; 16]), 16).unwrap();
-        assert_eq!(exact.len(), 16);
-
-        let oversized = read_limited(Cursor::new(vec![7u8; 17]), 16);
-        assert!(matches!(oversized, Err(Error::Http(_))));
     }
 }

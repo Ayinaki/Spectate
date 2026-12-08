@@ -261,9 +261,57 @@ impl<T> ImageCache<T> {
     }
 }
 
+/// The start of every frame in one animated image, so a paint finds its frame
+/// by binary search instead of summing every delay for every visible copy.
+pub struct FrameTiming {
+    starts: Vec<std::time::Duration>,
+    total: std::time::Duration,
+}
+
+impl FrameTiming {
+    pub fn new(frame_count: usize, mut delay: impl FnMut(usize) -> std::time::Duration) -> Self {
+        let mut starts = Vec::with_capacity(frame_count);
+        let mut total = std::time::Duration::ZERO;
+        for index in 0..frame_count {
+            starts.push(total);
+            total += delay(index);
+        }
+        Self { starts, total }
+    }
+
+    /// The frame showing at `elapsed`, wrapping at the end of the cycle. A
+    /// zero length frame is skipped, as the old linear scan did.
+    pub fn frame_at(&self, elapsed: std::time::Duration) -> usize {
+        if self.starts.len() <= 1 || self.total.is_zero() {
+            return 0;
+        }
+        let phase = elapsed.as_nanos() % self.total.as_nanos();
+        self.starts
+            .partition_point(|start| start.as_nanos() <= phase)
+            .saturating_sub(1)
+    }
+
+    /// The time until the current frame ends. A zero length frame would ask
+    /// for another wake in a loop, so it waits a millisecond.
+    pub fn next_delay(&self, elapsed: std::time::Duration) -> Option<std::time::Duration> {
+        if self.starts.len() <= 1 || self.total.is_zero() {
+            return None;
+        }
+        let phase = elapsed.as_nanos() % self.total.as_nanos();
+        let index = self.frame_at(elapsed);
+        let end = self
+            .starts
+            .get(index + 1)
+            .map_or(self.total.as_nanos(), |start| start.as_nanos());
+        Some(std::time::Duration::from_nanos(
+            end.saturating_sub(phase).max(1_000_000) as u64,
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ImageCache;
+    use super::{FrameTiming, ImageCache};
     use std::time::{Duration, Instant};
 
     fn cache() -> ImageCache<u32> {
@@ -278,6 +326,60 @@ mod tests {
     fn load_bytes(cache: &mut ImageCache<u32>, key: &str, value: u32, bytes: usize) {
         assert!(cache.begin_load(key.to_string()));
         let _ = cache.finish_load_weighted(key.to_string(), value, bytes);
+    }
+
+    /// The linear scan the paint used to run, kept to compare every frame.
+    fn linear_frame(elapsed: Duration, delays: &[Duration]) -> usize {
+        let total: Duration = delays.iter().sum();
+        if delays.len() <= 1 || total.is_zero() {
+            return 0;
+        }
+        let mut phase = elapsed.as_nanos() % total.as_nanos();
+        for (index, delay) in delays.iter().enumerate() {
+            let span = delay.as_nanos();
+            if phase < span {
+                return index;
+            }
+            phase -= span;
+        }
+        delays.len() - 1
+    }
+
+    #[test]
+    fn a_frame_matches_the_linear_scan() {
+        let delays = [
+            Duration::from_millis(40),
+            Duration::from_millis(40),
+            Duration::from_millis(20),
+        ];
+        let timing = FrameTiming::new(delays.len(), |index| delays[index]);
+
+        for offset in (0..=300).step_by(5) {
+            let elapsed = Duration::from_millis(offset);
+            assert_eq!(
+                timing.frame_at(elapsed),
+                linear_frame(elapsed, &delays),
+                "frame at {offset}ms"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zero_length_frame_is_skipped_and_still_gets_a_wake() {
+        let timing = FrameTiming::new(3, |index| match index {
+            0 => Duration::ZERO,
+            1 => Duration::from_millis(40),
+            _ => Duration::from_millis(40),
+        });
+        assert_eq!(timing.frame_at(Duration::ZERO), 1);
+        assert_eq!(
+            timing.next_delay(Duration::ZERO),
+            Some(Duration::from_millis(40))
+        );
+
+        let still = FrameTiming::new(1, |_| Duration::from_millis(40));
+        assert_eq!(still.frame_at(Duration::from_millis(500)), 0);
+        assert_eq!(still.next_delay(Duration::ZERO), None);
     }
 
     #[test]

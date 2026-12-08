@@ -1,8 +1,8 @@
 use std::time::Duration;
 
-use rand::Rng;
 use serde::Deserialize;
 
+use crate::http;
 use crate::{Author, Badge, ChatMessage, Error, NativeEmote, USER_AGENT};
 
 const GQL_URL: &str = "https://gql.twitch.tv/gql";
@@ -78,31 +78,25 @@ impl ChatReplay {
     }
 
     fn post(&self, body: &str) -> Result<String, Error> {
-        let mut retried = false;
-
-        loop {
-            let result = self
-                .agent
-                .post(GQL_URL)
-                .header("Client-ID", WEB_CLIENT_ID)
-                .header("Content-Type", "application/json")
-                .header("User-Agent", USER_AGENT)
-                .send(body);
-
-            match result {
-                Ok(mut response) => {
-                    return response
-                        .body_mut()
-                        .read_to_string()
-                        .map_err(|err| Error::Http(err.to_string()));
-                }
-                Err(err) if !retried && retryable(&err) => {
-                    retried = true;
-                    backoff();
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
+        // A page has no cancel flag of its own; it is dropped with the
+        // playback that asked for it.
+        http::retry(
+            None,
+            || {
+                self.agent
+                    .post(GQL_URL)
+                    .header("Client-ID", WEB_CLIENT_ID)
+                    .header("Content-Type", "application/json")
+                    .header("User-Agent", USER_AGENT)
+                    .send(body)
+            },
+            |response| {
+                response
+                    .body_mut()
+                    .read_to_string()
+                    .map_err(|err| Error::Http(err.to_string()))
+            },
+        )
     }
 }
 
@@ -250,21 +244,6 @@ fn to_replay(node: RawComment) -> Option<ReplayMessage> {
     })
 }
 
-fn retryable(err: &ureq::Error) -> bool {
-    match err {
-        ureq::Error::Timeout(_) | ureq::Error::Io(_) => true,
-        // One delayed retry covers a rate limit; the caller still stops at
-        // two consecutive failures, so this cannot loop forever.
-        ureq::Error::StatusCode(status) => *status == 429 || *status >= 500,
-        _ => false,
-    }
-}
-
-fn backoff() {
-    let millis = 250 + rand::rng().random_range(0..250u64);
-    std::thread::sleep(Duration::from_millis(millis));
-}
-
 #[derive(Deserialize)]
 struct ReplayResponse {
     #[serde(default)]
@@ -364,9 +343,7 @@ struct GqlError {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ChatReplay, next_page_offset, parse_page, probe_page_offset, replay_request, retryable,
-    };
+    use super::{ChatReplay, next_page_offset, parse_page, probe_page_offset, replay_request};
     use serde_json::Value;
 
     /// Recorded from video 2948219250 (shroud) at offset 0 on 2026-12-04.
@@ -417,13 +394,6 @@ mod tests {
         },
         "extensions": {"durationMilliseconds": 28}
     }]"##;
-
-    #[test]
-    fn a_rate_limit_is_retried_once() {
-        assert!(retryable(&ureq::Error::StatusCode(429)));
-        assert!(retryable(&ureq::Error::StatusCode(503)));
-        assert!(!retryable(&ureq::Error::StatusCode(404)));
-    }
 
     #[test]
     fn a_page_boundary_keeps_the_last_whole_second() {

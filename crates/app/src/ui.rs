@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -40,9 +40,9 @@ use spectate_twitch::{
 use crate::adaptive;
 use crate::auth::StoredAuth;
 use crate::channel_audio::resolve_audio;
-use crate::chat_style::{ChatDensity, author_color};
+use crate::chat_style::{AuthorColors, ChatDensity};
 use crate::icons;
-use crate::image_cache::ImageCache;
+use crate::image_cache::{FrameTiming, ImageCache};
 use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shell_layout};
 use crate::placement::{self, PlacementMode};
 use crate::shortcuts::{PanelAction, TransportAction, panel_action, transport_action};
@@ -162,7 +162,13 @@ const CHAT_PENDING_LIMIT: usize = 64;
 const CHAT_ROW_GAP: f32 = 1.0;
 const IMAGE_CACHE_LIMIT: usize = 400;
 const IMAGE_CACHE_BYTES: usize = 96 * 1024 * 1024;
-const IMAGE_LOADS: usize = 8;
+/// Decodes allowed at once. Three at the decoder's 32 MiB cap keep the peak
+/// decoded memory inside the cache's 96 MiB budget; eight could allocate
+/// 256 MiB before the cache saw any of it. The trade is deliberate: fewer
+/// concurrent loads than the old eight, so a burst of new emotes arrives more
+/// slowly, in exchange for a peak the cache can hold. The test below fails if
+/// the cap ever stops fitting the budget.
+const IMAGE_LOADS: usize = 3;
 const IMAGE_RETRY_AFTER: Duration = Duration::from_secs(300);
 /// A busy 7TV channel can reference more emote ids than the decoded cache
 /// holds. Keep only the newest missing keys, and reload any that become visible.
@@ -529,6 +535,37 @@ struct PlaybackSession {
     /// Whether the current master came from a web viewer session. A saved web
     /// token that Twitch rejects falls back to anonymous and clears this.
     web_session: bool,
+    /// The sorted rendition chips for the drawer, built once per session.
+    quality_chips: QualityChips,
+}
+
+/// The rendition chips in display order. A session's master playlist is fixed,
+/// so the list is built on the first paint and lives with the session instead
+/// of being cloned, sorted and labelled again on every render.
+#[derive(Default, Clone, Debug)]
+struct QualityChips {
+    built: OnceCell<Arc<Vec<(String, String)>>>,
+}
+
+impl PlaybackSession {
+    fn quality_chips(&self) -> Arc<Vec<(String, String)>> {
+        self.quality_chips.get(&self.master.variants)
+    }
+}
+
+impl QualityChips {
+    fn get(&self, variants: &[Variant]) -> Arc<Vec<(String, String)>> {
+        Arc::clone(self.built.get_or_init(|| {
+            let mut ordered = variants.to_vec();
+            ordered.sort_by_key(|variant| std::cmp::Reverse(quality_rank(variant)));
+            Arc::new(
+                ordered
+                    .iter()
+                    .map(|variant| (variant.id.clone(), variant_short_label(variant)))
+                    .collect(),
+            )
+        }))
+    }
 }
 
 /// The recovery ladder. One failed resolve must not end playback, and a
@@ -595,15 +632,6 @@ const HEALTHY_PLAYBACK: Duration = Duration::from_secs(5);
 
 fn playback_is_healthy(played: Duration) -> bool {
     played >= HEALTHY_PLAYBACK
-}
-
-/// A playlist error that a retry cannot fix. Everything else is worth another
-/// poll.
-fn fatal_playlist_error(err: &spectate_twitch::Error) -> bool {
-    matches!(
-        err,
-        spectate_twitch::Error::Unauthorized | spectate_twitch::Error::Status(401 | 403 | 404, _)
-    )
 }
 
 /// A hand-picked VOD rendition is a VOD preference, not this channel's live
@@ -895,13 +923,16 @@ struct SpectateApp {
     chat_messages: VecDeque<ChatMessage>,
     /// Resolved fragments per message id. Rendering reads these instead of
     /// resolving all 200 retained messages on every paint.
-    chat_fragments: HashMap<String, Vec<Fragment>>,
+    chat_fragments: HashMap<String, Vec<ChatPart>>,
     /// How many chat rows still show each emote image, so a trimmed row can
     /// release its decoded frames and the cache stops churning visible emotes.
     chat_image_refs: HashMap<String, usize>,
-    /// The total GIF duration per chat emote image, cached when it decodes so
-    /// a paint does not sum every frame delay for every visible copy.
-    chat_frame_totals: HashMap<String, Duration>,
+    /// The cumulative frame starts per chat emote image, cached when it
+    /// decodes so a paint binary searches instead of summing every delay.
+    chat_frame_timings: HashMap<String, Arc<FrameTiming>>,
+    /// Author colours already adjusted against a background, so a busy chat
+    /// does not walk the lightness ramp for the same colour every paint.
+    author_colors: AuthorColors,
     /// Messages received since the last clear, used for stable row stripes.
     chat_sequence: u64,
     /// Virtualizes chat rows so only the visible rows and their overdraw are
@@ -1348,6 +1379,23 @@ fn emote_card_key(id: &str) -> String {
 /// ids can overlap, and an id-only key can show another source's image.
 fn emote_image_key(emote: &Emote) -> String {
     format!("emote:{}", emote.url)
+}
+
+/// One painted chat fragment. The image key is built when the row resolves, so
+/// a paint reuses it instead of allocating one per emote per frame.
+enum ChatPart {
+    Text(String),
+    Emote { emote: Emote, key: SharedString },
+}
+
+fn chat_part(fragment: Fragment) -> ChatPart {
+    match fragment {
+        Fragment::Text(text) => ChatPart::Text(text),
+        Fragment::Emote(emote) => {
+            let key = SharedString::from(emote_image_key(&emote));
+            ChatPart::Emote { emote, key }
+        }
+    }
 }
 
 /// The emote id inside a card cache key, or None for a chat image key.
@@ -1838,7 +1886,8 @@ impl SpectateApp {
             chat_messages: VecDeque::new(),
             chat_fragments: HashMap::new(),
             chat_image_refs: HashMap::new(),
-            chat_frame_totals: HashMap::new(),
+            chat_frame_timings: HashMap::new(),
+            author_colors: AuthorColors::default(),
             chat_sequence: 0,
             chat_list: ListState::new(0, ListAlignment::Bottom, px(CHAT_OVERDRAW)),
             chat_follow: true,
@@ -6724,6 +6773,7 @@ impl SpectateApp {
             vod: is_vod,
             muted: Vec::new(),
             web_session,
+            quality_chips: QualityChips::default(),
         });
 
         if !is_vod {
@@ -8072,7 +8122,7 @@ impl SpectateApp {
         self.chat_messages.clear();
         self.chat_fragments.clear();
         self.chat_image_refs.clear();
-        self.chat_frame_totals
+        self.chat_frame_timings
             .retain(|key, _| !key.starts_with("emote:"));
         self.chat_sequence = 0;
         self.chat_pending.clear();
@@ -8600,33 +8650,31 @@ impl SpectateApp {
     /// Resolve a message once and own its emote images for as long as the
     /// row is retained. Rendering reads the fragments from this cache.
     fn cache_chat_message(&mut self, message: &ChatMessage, _cx: &mut Context<Self>) {
-        let fragments = resolve(
+        let parts: Vec<ChatPart> = resolve(
             &message.text,
             &message.emotes,
             &self.seven_tv_channel,
             &self.seven_tv_global,
-        );
-        let keys: Vec<String> = fragments
-            .iter()
-            .filter_map(|fragment| match fragment {
-                Fragment::Emote(emote) => Some(emote_image_key(emote)),
-                Fragment::Text(_) => None,
-            })
-            .collect();
-        for key in keys {
-            *self.chat_image_refs.entry(key).or_default() += 1;
+        )
+        .into_iter()
+        .map(chat_part)
+        .collect();
+        for part in &parts {
+            if let ChatPart::Emote { key, .. } = part {
+                *self.chat_image_refs.entry(key.to_string()).or_default() += 1;
+            }
         }
-        self.chat_fragments.insert(message.id.clone(), fragments);
+        self.chat_fragments.insert(message.id.clone(), parts);
     }
 
     fn release_chat_message(&mut self, message: &ChatMessage) {
         let fragments = self.chat_fragments.remove(&message.id);
         let keys: Vec<String> = fragments
             .unwrap_or_default()
-            .iter()
-            .filter_map(|fragment| match fragment {
-                Fragment::Emote(emote) => Some(emote_image_key(emote)),
-                Fragment::Text(_) => None,
+            .into_iter()
+            .filter_map(|part| match part {
+                ChatPart::Emote { key, .. } => Some(key.to_string()),
+                ChatPart::Text(_) => None,
             })
             .collect();
         for key in keys {
@@ -8636,7 +8684,7 @@ impl SpectateApp {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 self.chat_image_refs.remove(&key);
-                self.chat_frame_totals.remove(&key);
+                self.chat_frame_timings.remove(&key);
                 self.image_requests
                     .borrow_mut()
                     .retain(|(requested, _)| requested != &key);
@@ -8816,7 +8864,7 @@ impl SpectateApp {
             .retain(|(key, _)| !key.starts_with("emote:"));
         self.chat_fragments.clear();
         self.chat_image_refs.clear();
-        self.chat_frame_totals
+        self.chat_frame_timings
             .retain(|key, _| !key.starts_with("emote:"));
         let messages: Vec<ChatMessage> = self.chat_messages.iter().cloned().collect();
         for message in messages {
@@ -8905,7 +8953,7 @@ impl SpectateApp {
             .author
             .color
             .as_deref()
-            .and_then(|color| author_color(color, row_background))
+            .and_then(|color| self.author_colors.get(color, row_background))
             .unwrap_or(TEXT);
         let author = message.author.name.clone();
         row = row.child(
@@ -8921,23 +8969,26 @@ impl SpectateApp {
                 })),
         );
 
-        let fallback;
-        let fragments = match self.chat_fragments.get(&message.id) {
-            Some(fragments) => fragments.as_slice(),
+        let built;
+        let parts: &[ChatPart] = match self.chat_fragments.get(&message.id) {
+            Some(parts) => parts.as_slice(),
             None => {
-                fallback = resolve(
+                built = resolve(
                     &message.text,
                     &message.emotes,
                     &self.seven_tv_channel,
                     &self.seven_tv_global,
-                );
-                fallback.as_slice()
+                )
+                .into_iter()
+                .map(chat_part)
+                .collect::<Vec<ChatPart>>();
+                built.as_slice()
             }
         };
         let mut previous_emote = false;
-        for fragment in fragments {
-            match fragment {
-                Fragment::Text(text) => {
+        for part in parts {
+            match part {
+                ChatPart::Text(text) => {
                     previous_emote = false;
                     row = row.child(
                         div()
@@ -8947,7 +8998,8 @@ impl SpectateApp {
                             .child(SharedString::from(text.clone())),
                     );
                 }
-                Fragment::Emote(emote) => {
+                ChatPart::Emote { emote, key } => {
+                    let key: &str = key;
                     let emote_size = density.emote_size();
                     let zero_width_offset = if emote.zero_width && previous_emote {
                         -(emote_size - 4.0)
@@ -8961,17 +9013,15 @@ impl SpectateApp {
                     let hovered_emote = emote.clone();
                     let ordinal = emote_ordinal;
                     emote_ordinal += 1;
-                    let image_key = emote_image_key(emote);
-                    self.images.protect(&image_key);
-                    let image = self.images.peek(&image_key).cloned();
+                    self.images.protect(key);
+                    let image = self.images.peek(key).cloned();
                     if image.is_none()
-                        && (!self.images.settled(&image_key) || self.images.retry_ready(&image_key))
+                        && (!self.images.settled(key) || self.images.retry_ready(key))
                     {
-                        self.request_chat_image(image_key.clone(), emote.url.clone());
+                        self.request_chat_image(key.to_string(), emote.url.clone());
                     }
-                    let pending = image.is_none()
-                        && !self.images.settled(&image_key)
-                        && self.image_is_pending(&image_key);
+                    let pending =
+                        image.is_none() && !self.images.settled(key) && self.image_is_pending(key);
                     let mut slot = div()
                         .ml(px(zero_width_offset))
                         .w(px(width))
@@ -9000,24 +9050,19 @@ impl SpectateApp {
                             // Paint every copy from the chat's one clock.
                             // GPUI's img owns a private clock per element, so
                             // duplicates would start at different frames.
-                            let total = self
-                                .chat_frame_totals
-                                .get(&image_key)
-                                .copied()
-                                .unwrap_or_else(|| frame_delays(&image));
-                            let frame =
-                                animated_frame(phase, image.frame_count(), total, |index| {
-                                    Duration::from(image.delay(index))
-                                });
+                            let timing =
+                                self.chat_frame_timings
+                                    .get(key)
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        Arc::new(FrameTiming::new(image.frame_count(), |index| {
+                                            Duration::from(image.delay(index))
+                                        }))
+                                    });
+                            let frame = timing.frame_at(phase);
                             // Wake on this frame's deadline instead of asking
                             // for every display frame while the row is visible.
-                            if let Some(remaining) = next_frame_delay(
-                                phase,
-                                image.frame_count(),
-                                total,
-                                frame,
-                                |index| Duration::from(image.delay(index)),
-                            ) {
+                            if let Some(remaining) = timing.next_delay(phase) {
                                 self.schedule_emote_frame(self.chat_epoch + phase + remaining, cx);
                             }
                             let painted = image.clone();
@@ -9255,8 +9300,11 @@ impl SpectateApp {
                 match result {
                     Ok(decoded) => {
                         if key.starts_with("emote:") && !card {
-                            this.chat_frame_totals
-                                .insert(key.clone(), frame_delays(&decoded.image));
+                            let timing = FrameTiming::new(decoded.image.frame_count(), |index| {
+                                Duration::from(decoded.image.delay(index))
+                            });
+                            this.chat_frame_timings
+                                .insert(key.clone(), Arc::new(timing));
                         }
                         let card_key = key.clone();
                         let removed =
@@ -9490,7 +9538,7 @@ impl SpectateApp {
                 let message = err.to_string();
                 tracing::warn!(error = %message, "ad playlist poll failed");
 
-                let fatal = fatal_playlist_error(&err);
+                let fatal = err.is_fatal_playlist();
                 let clean_backup = self
                     .session
                     .as_ref()
@@ -9796,22 +9844,16 @@ impl SpectateApp {
                     .child("QUALITY"),
             );
         }
-        let mut ordered = self
-            .session
-            .as_ref()
-            .map(|session| session.master.variants.clone())
-            .unwrap_or_default();
-        ordered.sort_by_key(|variant| std::cmp::Reverse(quality_rank(variant)));
+        let chips_list = self.session.as_ref().map(PlaybackSession::quality_chips);
         let selected = self
             .session
             .as_ref()
             .map(|session| session.selected.clone())
             .unwrap_or_default();
-        for variant in ordered {
-            let is_selected = variant.id == selected;
-            let variant_id = variant.id.clone();
+        for (variant_id, label) in chips_list.iter().flat_map(|chips| chips.iter()) {
+            let is_selected = variant_id == &selected;
+            let variant_id = variant_id.clone();
             let chip_id = SharedString::from(format!("{id_prefix}-{variant_id}"));
-            let label = variant_short_label(&variant);
             let mut chip = div()
                 .id(chip_id)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -9862,7 +9904,7 @@ impl SpectateApp {
                         rgba(0x00000000)
                     }),
             );
-            chips = chips.child(chip.child(label));
+            chips = chips.child(chip.child(label.clone()));
         }
         chips
     }
@@ -12630,20 +12672,18 @@ impl Render for SpectateApp {
             .as_ref()
             .is_some_and(|session| session.in_break);
 
-        let quality_variants: Vec<Variant> = self
-            .session
-            .as_ref()
-            .map(|session| session.master.variants.clone())
-            .unwrap_or_default();
+        let quality_chips = self.session.as_ref().map(PlaybackSession::quality_chips);
         let selected_quality = self
             .session
             .as_ref()
             .map(|session| session.selected.clone())
             .unwrap_or_default();
-        let selected_quality_label = quality_variants
-            .iter()
-            .find(|variant| variant.id == selected_quality)
-            .map(variant_short_label);
+        let selected_quality_label = quality_chips.as_ref().and_then(|chips| {
+            chips
+                .iter()
+                .find(|(id, _)| id == &selected_quality)
+                .map(|(_, label)| label.clone())
+        });
         let quality_label = selected_quality_label
             .clone()
             .unwrap_or_else(|| "Quality".to_string());
@@ -16950,6 +16990,47 @@ mod tests {
         assert!(super::quality_rank(&source) > super::quality_rank(&full_hd));
         assert!(super::quality_rank(&unnamed_source) > super::quality_rank(&full_hd));
         assert!(super::quality_rank(&full_hd) > super::quality_rank(&audio));
+    }
+
+    #[test]
+    fn the_quality_chip_list_is_built_once_per_session() {
+        let variants = vec![
+            quality_variant("480p", 900, Some((854, 480)), Some(30.0)),
+            quality_variant("chunked", 9000, None, None),
+            quality_variant("audio_only", 160, None, None),
+        ];
+        let session = super::QualityChips::default();
+
+        let first = session.get(&variants);
+        let second = session.get(&variants);
+
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "the second render sorted and labelled the list again"
+        );
+        assert_eq!(
+            first.first().map(|(id, _)| id.as_str()),
+            Some("chunked"),
+            "the source leads the list"
+        );
+
+        // A new session starts with an empty cache and builds its own once.
+        let next_session = super::QualityChips::default();
+        let rebuilt = next_session.get(&variants);
+        assert!(!std::sync::Arc::ptr_eq(&first, &rebuilt));
+        assert_eq!(*rebuilt, *first);
+    }
+
+    #[test]
+    fn the_in_flight_image_cap_fits_the_decoded_byte_budget() {
+        let peak = super::IMAGE_LOADS * crate::image_decode::MAX_DECODED_BYTES;
+        assert!(
+            peak <= super::IMAGE_CACHE_BYTES,
+            "{peak} bytes in flight over a {} byte cache",
+            super::IMAGE_CACHE_BYTES
+        );
+        let slots = super::IMAGE_LOADS;
+        assert!(slots >= 2, "one slot would serialise every load");
     }
 
     #[test]

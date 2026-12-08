@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -65,6 +65,19 @@ const WATCHDOG_TICK: Duration = Duration::from_millis(250);
 /// couple of seconds, so a normal gap never reaches this; the silence that
 /// preceded the end of file was four seconds.
 const MEDIA_QUIET: Duration = Duration::from_secs(4);
+/// Concurrent HTTP connections. mpv holds a media playlist, a few segment
+/// fetches, and one init request at once, so eight leaves room without letting
+/// a local client start threads without limit.
+const MAX_CONNECTIONS: usize = 8;
+/// The longest one read may wait. It is only the upper bound: each read gets
+/// the smaller of this and the request's remaining time.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// One request's whole head must arrive within this, however slowly the client
+/// sends it, so a byte every few seconds cannot hold a thread. Tests use a
+/// short deadline so a partial request does not add ten seconds to the suite;
+/// shortcut: no test covers the production value, raise the test deadline if
+/// the read loop changes.
+const REQUEST_DEADLINE: Duration = Duration::from_millis(if cfg!(test) { 800 } else { 10_000 });
 
 pub struct ProxyConfig {
     pub channel: String,
@@ -150,6 +163,8 @@ struct Shared {
     #[cfg(debug_assertions)]
     fault_after: Option<Duration>,
     stop: AtomicBool,
+    /// Connections being served, capped by `MAX_CONNECTIONS`.
+    connections: AtomicUsize,
     init_cache: InitCache,
     /// Media playlist request counts, reported once a second.
     playlist: PlaylistStats,
@@ -538,6 +553,7 @@ impl Proxy {
             #[cfg(debug_assertions)]
             fault_after: config.fault_after,
             stop: AtomicBool::new(false),
+            connections: AtomicUsize::new(0),
             init_cache: InitCache::new(INIT_CACHE_ENTRIES, INIT_CACHE_BYTES),
             playlist: PlaylistStats::new(),
             heartbeat: Heartbeat::new(),
@@ -660,11 +676,21 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     while !shared.stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
-                let shared = shared.clone();
+                if shared.connections.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
+                    shared.connections.fetch_sub(1, Ordering::Relaxed);
+                    refuse(stream);
+                    continue;
+                }
+                let served = shared.clone();
                 let spawned = thread::Builder::new()
                     .name("spectate-proxy-http".to_string())
-                    .spawn(move || serve(stream, &shared));
+                    .spawn(move || {
+                        let _slot = Connection(&served.connections);
+                        serve(stream, &served);
+                    });
                 if spawned.is_err() {
+                    // The failed spawn never ran the slot guard.
+                    shared.connections.fetch_sub(1, Ordering::Relaxed);
                     tracing::warn!("could not serve a proxy request");
                 }
             }
@@ -701,14 +727,59 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     }
 }
 
+/// One in-flight connection slot, released when the request ends. A panic in
+/// the request path still drops this, so the count cannot leak.
+struct Connection<'a>(&'a AtomicUsize);
+
+impl Drop for Connection<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Answer a connection over the cap and close it. mpv treats the 503 as a
+/// failed request, exactly like a proxy that has stopped.
+fn refuse(mut stream: TcpStream) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+    // Read the request before closing: a close with data still queued resets
+    // the connection, and the client would lose the 503 with it.
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let mut sink = Vec::new();
+    let mut chunk = [0u8; 512];
+    while sink.len() < 8192
+        && Instant::now() < deadline
+        && !sink.windows(4).any(|window| window == b"\r\n\r\n")
+    {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => sink.extend_from_slice(&chunk[..read]),
+        }
+    }
+
+    let _ = Response::text(503, "too many proxy connections").write_to(&mut stream, false);
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
 fn serve(mut stream: TcpStream, shared: &Shared) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    // An accepted socket can inherit the listener's non-blocking mode, and a
+    // read that returns at once would let a partial request end early instead
+    // of waiting under the deadline.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
 
-    let request = match Request::read(&mut stream) {
-        Ok(Some(request)) => request,
-        Ok(None) => {
+    let deadline = Instant::now() + REQUEST_DEADLINE;
+    let request = match Request::read(&mut stream, deadline) {
+        Ok(RequestRead::Request(request)) => request,
+        Ok(RequestRead::Empty) => {
             tracing::debug!("proxy request ended before a full request line");
+            return;
+        }
+        Ok(RequestRead::TimedOut) => {
+            tracing::debug!("proxy request missed its deadline");
+            let _ = Response::text(408, "request timed out").write_to(&mut stream, false);
             return;
         }
         Err(err) => {
@@ -740,20 +811,46 @@ struct Request {
     path: String,
 }
 
+/// What one request read produced.
+enum RequestRead {
+    Request(Request),
+    /// The peer closed, or the head was too large to be a request.
+    Empty,
+    /// The head did not arrive inside the deadline.
+    TimedOut,
+}
+
 impl Request {
-    fn read(stream: &mut TcpStream) -> std::io::Result<Option<Self>> {
+    /// Read one request head before `deadline`. Each read waits for the smaller
+    /// of the per-read timeout and the time left, so a client trickling bytes
+    /// cannot extend the total.
+    fn read(stream: &mut TcpStream, deadline: Instant) -> std::io::Result<RequestRead> {
         let mut buffer = Vec::with_capacity(1024);
         let mut chunk = [0u8; 1024];
 
         while !buffer.windows(4).any(|window| window == b"\r\n\r\n") {
             if buffer.len() > 8192 {
-                return Ok(None);
+                return Ok(RequestRead::Empty);
             }
-            let read = stream.read(&mut chunk)?;
-            if read == 0 {
-                return Ok(None);
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(RequestRead::TimedOut);
             }
-            buffer.extend_from_slice(&chunk[..read]);
+            // A zero timeout means no timeout, so never round down to one.
+            stream.set_read_timeout(Some(left.min(READ_TIMEOUT).max(Duration::from_millis(1))))?;
+            match stream.read(&mut chunk) {
+                Ok(0) => return Ok(RequestRead::Empty),
+                Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Ok(RequestRead::TimedOut);
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         let text = String::from_utf8_lossy(&buffer);
@@ -762,7 +859,7 @@ impl Request {
         let method = parts.next().unwrap_or_default().to_string();
         let path = parts.next().unwrap_or("/").to_string();
 
-        Ok(Some(Self { method, path }))
+        Ok(RequestRead::Request(Self { method, path }))
     }
 }
 
@@ -807,6 +904,7 @@ impl Response {
             403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
+            408 => "Request Timeout",
             502 => "Bad Gateway",
             503 => "Service Unavailable",
             _ => "Error",
@@ -1877,12 +1975,11 @@ fn is_rate_limited(err: &Error) -> bool {
 /// The playlist errors that mean the session itself is gone. Other failures
 /// are retried; three in a row is the fallback.
 fn fatal_playlist_error(err: &Error) -> bool {
+    // The status list is the rule shared with the app; this side has no login
+    // state, so it does not treat anything else as fatal.
     matches!(
         err,
-        Error::Status {
-            status: 401 | 403 | 404,
-            ..
-        }
+        Error::Status { status, .. } if spectate_twitch::fatal_playlist_status(*status)
     )
 }
 
@@ -2360,6 +2457,7 @@ mod tests {
             #[cfg(debug_assertions)]
             fault_after: None,
             stop: AtomicBool::new(false),
+            connections: AtomicUsize::new(0),
             init_cache: InitCache::new(4, 1024),
             playlist: PlaylistStats::new(),
             heartbeat: Heartbeat::new(),
@@ -2582,5 +2680,84 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(result.map(|(status, _)| status), Some(503));
+    }
+
+    /// Open a socket to the proxy without sending anything yet.
+    fn connect_stream(url: &Url) -> TcpStream {
+        let host = url.host_str().expect("a proxy host");
+        let port = url.port().expect("a proxy port");
+        TcpStream::connect((host, port)).expect("a proxy connection")
+    }
+
+    #[test]
+    fn a_partial_request_is_closed_at_its_deadline() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let proxy = proxy(TestUpstream { block: false });
+        let mut stream = connect_stream(proxy.playlist_url());
+        stream
+            .write_all(b"GET /partial HTTP/1.1\r\nHost: proxy\r\n")
+            .expect("a partial request");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("a read timeout");
+
+        let started = Instant::now();
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("the proxy answered");
+
+        assert!(
+            response.starts_with("HTTP/1.1 408"),
+            "a request that never finishes must be timed out: {response:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the request waited for something other than its deadline: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_connection_over_the_cap_is_refused() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let proxy = proxy(TestUpstream { block: false });
+        let url = proxy.playlist_url().clone();
+
+        // Partial requests keep each connection's thread in the read loop, so
+        // the cap is still full when the next connection arrives.
+        let mut held = Vec::new();
+        for _ in 0..super::MAX_CONNECTIONS {
+            let mut stream = connect_stream(&url);
+            stream
+                .write_all(b"GET /held HTTP/1.1\r\nHost: proxy\r\n")
+                .expect("a partial request");
+            held.push(stream);
+        }
+
+        let mut extra = connect_stream(&url);
+        extra
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("a read timeout");
+        write!(
+            extra,
+            "GET {} HTTP/1.1\r\nHost: proxy\r\nConnection: close\r\n\r\n",
+            url.path()
+        )
+        .expect("a full request");
+        let mut response = String::new();
+        extra
+            .read_to_string(&mut response)
+            .expect("the proxy answered");
+
+        assert!(
+            response.starts_with("HTTP/1.1 503"),
+            "a connection over the cap must be refused: {response:?}"
+        );
+        drop(held);
     }
 }
