@@ -36,7 +36,7 @@ The build is unsigned, so Windows may show a SmartScreen warning.
 
 ## Status
 
-Current release: 0.1.15. Most of the v1 feature set is in and has run against live Twitch. Playback, metadata, quality switching, F11 and Esc, chat delivery, both 7TV sets, a mid-break switch to a clean 720p60 session, invalid-token handling, and the public profile query have all been checked live. VODs, seek previews, VOD chat replay, pairing login, followed channels, settings, chat sending, its local echo, the 20-per-30-second send budget, the chat text-scale slider, per-channel audio, VOD playback speed, the clickable elapsed/remaining label, local author highlights, and the keyboard shortcuts are implemented; chat sending and the newer chat surfaces have not been checked live.
+Current release: 0.1.16. Most of the v1 feature set is in and has run against live Twitch. Playback, metadata, quality switching, F11 and Esc, chat delivery, both 7TV sets, a mid-break switch to a clean 720p60 session, invalid-token handling, and the public profile query have all been checked live. VODs, seek previews, VOD chat replay, pairing login, followed channels, settings, chat sending, its local echo, the 20-per-30-second send budget, the chat text-scale slider, per-channel audio, VOD playback speed, the clickable elapsed/remaining label, local author highlights, and the keyboard shortcuts are implemented; chat sending and the newer chat surfaces have not been checked live.
 
 Still open: one real chat send with a chat-scoped login, completing the pairing login with a real Twitch account, a full player-bar pass, long-duration runs, monitor-to-monitor DPI movement, a measured busy animated-emote pass, and refresh recovery. `docs/PLAN.md` tracks the rest.
 
@@ -102,7 +102,7 @@ To measure playback against a real channel without opening a window, run `cargo 
 Install Inno Setup 6.3 or newer and 7-Zip, then build the installer and its checksum:
 
 ```
-VERSION=0.1.15 bash scripts/package-windows.sh
+VERSION=0.1.16 bash scripts/package-windows.sh
 ```
 
 The version must match `crates/app/Cargo.toml`, and the output lands in `dist/`. Set `ISCC` if Inno Setup is not in a default location. The Installer workflow runs the same script on Windows and uploads the files as an artifact without creating a release; the Release workflow attaches them to a tagged release.
