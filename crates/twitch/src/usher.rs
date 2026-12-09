@@ -118,6 +118,17 @@ mod tests {
         assert_eq!(query["token"], "v+al/ue=");
     }
 
+    /// A channel pasted with a leading hash plays the same list, and a name the
+    /// login rules reject never becomes a URL the proxy would request.
+    #[test]
+    fn a_pasted_channel_keeps_its_url_and_a_bad_name_never_builds_one() {
+        assert_eq!(
+            usher_url("#Monstercat", &token(), false).unwrap().path(),
+            "/api/channel/hls/monstercat.m3u8"
+        );
+        assert!(usher_url("bad name", &token(), false).is_err());
+    }
+
     #[test]
     fn builds_the_vod_usher_url() {
         let url = vod_usher_url("2943617316", &token()).unwrap();

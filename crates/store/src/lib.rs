@@ -799,4 +799,259 @@ mod tests {
             .is_some()
         );
     }
+
+    /// A saved window must reopen at its size down to the smallest usable
+    /// rectangle, and nothing just inside or outside the range may be rounded
+    /// into an unusable one.
+    #[test]
+    fn a_window_at_either_end_of_the_usable_range_is_judged_exactly() {
+        for (size, usable) in [
+            (
+                WindowSize {
+                    width: MIN_WINDOW_WIDTH,
+                    height: MIN_WINDOW_HEIGHT,
+                },
+                true,
+            ),
+            (
+                WindowSize {
+                    width: MAX_WINDOW_SIZE,
+                    height: MAX_WINDOW_SIZE,
+                },
+                true,
+            ),
+            (
+                WindowSize {
+                    width: MIN_WINDOW_WIDTH - 0.1,
+                    height: MIN_WINDOW_HEIGHT,
+                },
+                false,
+            ),
+            (
+                WindowSize {
+                    width: MIN_WINDOW_WIDTH,
+                    height: MIN_WINDOW_HEIGHT - 0.1,
+                },
+                false,
+            ),
+            (
+                WindowSize {
+                    width: MAX_WINDOW_SIZE + 0.5,
+                    height: 720.0,
+                },
+                false,
+            ),
+            (
+                WindowSize {
+                    width: -MIN_WINDOW_WIDTH,
+                    height: 720.0,
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(size.sane().is_some(), usable, "{size:?}");
+        }
+    }
+
+    /// A first launch has no settings file. The defaults the app renders must
+    /// be usable, must not route a debug build through the HLS proxy, and must
+    /// survive the first save unchanged.
+    #[test]
+    fn a_profile_that_was_never_saved_starts_usable_and_reloads_unchanged() {
+        let dir = temp_dir("fresh-profile");
+        let path = dir.join("settings.json");
+        assert!(matches!(load(&path), Err(LoadError::Missing)));
+
+        let defaults = Settings::default();
+        assert_eq!(defaults.volume, MAX_VOLUME);
+        assert!((MIN_CHAT_SCALE..=MAX_CHAT_SCALE).contains(&defaults.chat_density));
+        assert!((MIN_CHAT_WIDTH..=MAX_CHAT_WIDTH).contains(&defaults.chat_width));
+        assert_eq!(defaults.hls_proxy, !cfg!(debug_assertions));
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, "{}").unwrap();
+        assert_eq!(load(&path).unwrap(), defaults);
+
+        save(&path, &defaults).unwrap();
+        assert_eq!(load(&path).unwrap(), defaults);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The chat column keeps the width it was saved at inside the slider range.
+    /// A hand-edited or older value just outside lands on the nearer end, so
+    /// the column cannot open wider than the layout allows.
+    #[test]
+    fn the_chat_column_reopens_at_the_width_it_was_saved() {
+        let dir = temp_dir("chat-width-bounds");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+
+        for (written, expected) in [
+            (MIN_CHAT_WIDTH, MIN_CHAT_WIDTH),
+            (MAX_CHAT_WIDTH, MAX_CHAT_WIDTH),
+            (MIN_CHAT_WIDTH - 0.1, MIN_CHAT_WIDTH),
+            (MAX_CHAT_WIDTH + 0.1, MAX_CHAT_WIDTH),
+            (300.5, 300.5),
+        ] {
+            fs::write(&path, format!(r#"{{"chat_width": {written}}}"#)).unwrap();
+            assert_eq!(load(&path).unwrap().chat_width, expected, "{written}");
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A text size at either end of the header slider reopens at that size, and
+    /// one outside the range is pulled to the nearer end instead of growing the
+    /// chat past what the rows were laid out for.
+    #[test]
+    fn a_chat_text_size_at_either_end_of_its_range_survives_a_reload() {
+        let dir = temp_dir("chat-scale-bounds");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+
+        for (written, expected) in [
+            (MIN_CHAT_SCALE, MIN_CHAT_SCALE),
+            (MAX_CHAT_SCALE, MAX_CHAT_SCALE),
+            (MIN_CHAT_SCALE - 0.5, MIN_CHAT_SCALE),
+            (MAX_CHAT_SCALE + 0.5, MAX_CHAT_SCALE),
+        ] {
+            fs::write(&path, format!(r#"{{"chat_density": {written}}}"#)).unwrap();
+            assert_eq!(load(&path).unwrap().chat_density, expected, "{written}");
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two saves in a row leave only the settings file: a leftover temp file is
+    /// what a crash between write and rename used to leave, and the next launch
+    /// must never read from it.
+    #[test]
+    fn a_save_leaves_no_temporary_file_for_the_next_launch_to_find() {
+        let dir = temp_dir("no-tmp");
+        let path = dir.join("settings.json");
+        let mut settings = Settings {
+            volume: 42.0,
+            ..Settings::default()
+        };
+
+        save(&path, &settings).unwrap();
+        settings.volume = 43.0;
+        save(&path, &settings).unwrap();
+
+        assert!(!dir.join("settings.json.tmp").exists());
+        assert_eq!(load(&path).unwrap().volume, 43.0);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Pulling the volume to zero is a choice, not a corrupt value. A restart
+    /// must not raise the app back to full volume, globally or for a channel
+    /// that was set to zero on its own.
+    #[test]
+    fn a_volume_of_zero_survives_a_restart_instead_of_jumping_back_to_full() {
+        let dir = temp_dir("zero-volume");
+        let path = dir.join("settings.json");
+        let mut settings = Settings {
+            volume: 0.0,
+            ..Settings::default()
+        };
+        settings.channel_prefs.insert(
+            "tarik".to_string(),
+            ChannelPrefs {
+                quality: None,
+                volume: Some(0.0),
+                muted: None,
+            },
+        );
+
+        save(&path, &settings).unwrap();
+        let loaded = load(&path).unwrap();
+
+        assert_eq!(loaded.volume, 0.0);
+        assert_eq!(loaded.channel_prefs["tarik"].volume, Some(0.0));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An override outside the player's range is impossible to honour, so it is
+    /// dropped and the channel inherits the global volume instead of being
+    /// pinned at a level the player cannot reach.
+    #[test]
+    fn a_channel_override_outside_the_player_range_falls_back_to_the_global_volume() {
+        let dir = temp_dir("bad-pref-volume");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &path,
+            r#"{
+                "volume": 60,
+                "channel_prefs": {
+                    "tarik": {"volume": -5.0},
+                    "shroud": {"volume": 101.0}
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let settings = load(&path).unwrap();
+        assert_eq!(settings.channel_prefs["tarik"].volume, None);
+        assert_eq!(settings.channel_prefs["shroud"].volume, None);
+        assert_eq!(settings.volume, 60.0);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A favourite and its channel override are stored under the normalized
+    /// login, so after a restart the sidebar lookup still finds both when it
+    /// asks with any casing of the same channel name.
+    #[test]
+    fn a_favourite_and_its_channel_override_still_match_the_channel_after_a_restart() {
+        let dir = temp_dir("favourite-key");
+        let path = dir.join("settings.json");
+        let key = channel_key("#Tarik ");
+        assert_eq!(key, "tarik");
+
+        let mut settings = Settings::default();
+        settings.favorite_channels.insert(key.clone());
+        settings.channel_prefs.insert(
+            key.clone(),
+            ChannelPrefs {
+                quality: Some("720p60".to_string()),
+                volume: Some(35.0),
+                muted: Some(false),
+            },
+        );
+
+        save(&path, &settings).unwrap();
+        let loaded = load(&path).unwrap();
+
+        assert!(loaded.favorite_channels.contains(&channel_key("TARIK")));
+        assert_eq!(
+            loaded
+                .channel_prefs
+                .get(&channel_key("Tarik"))
+                .and_then(|prefs| prefs.volume),
+            Some(35.0)
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Autoplay uses the channel the app last played, so a value written with a
+    /// hash, capitals, or padding must reopen as the login the resolver takes.
+    #[test]
+    fn a_channel_saved_with_a_hash_and_capitals_reopens_as_the_login() {
+        let dir = temp_dir("channel-login");
+        let path = dir.join("settings.json");
+        let settings = Settings {
+            channel: "  #TwitchPresents  ".to_string(),
+            ..Settings::default()
+        };
+
+        save(&path, &settings).unwrap();
+
+        assert_eq!(load(&path).unwrap().channel, "twitchpresents");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

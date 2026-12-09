@@ -128,6 +128,38 @@ mod tests {
         );
     }
 
+    /// Audio only is a rendition the viewer picked, not the lowest bitrate. A
+    /// reload must keep it instead of jumping back to the source stream.
+    #[test]
+    fn a_saved_audio_only_rendition_survives_a_reload() {
+        let master = MasterPlaylist {
+            variants: vec![variant("chunked", 6000), variant("audio_only", 160)],
+        };
+
+        assert_eq!(
+            pick_variant(&master, Some("audio_only")).unwrap().id,
+            "audio_only"
+        );
+    }
+
+    /// Two clean renditions at the wanted resolution mean the higher bitrate
+    /// is the upgrade; the lower one is the preview.
+    #[test]
+    fn a_clean_session_at_the_same_resolution_picks_the_higher_bitrate() {
+        let wanted = sized("720p60", 3000, (1280, 720));
+        let clean = MasterPlaylist {
+            variants: vec![
+                sized("clean-low", 2900, (1280, 720)),
+                sized("clean-high", 3100, (1280, 720)),
+            ],
+        };
+
+        assert_eq!(
+            pick_matching_variant(&clean, &wanted).unwrap().id,
+            "clean-high"
+        );
+    }
+
     #[test]
     fn clean_list_falls_back_to_its_highest_rendition() {
         let wanted = sized("720p60", 3000, (1280, 720));
