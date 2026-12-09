@@ -1,7 +1,7 @@
 //! Settings persistence for Spectate.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::fmt;
 use std::fs;
@@ -38,6 +38,9 @@ pub const DEFAULT_REMEMBER_QUALITY: bool = true;
 /// Saved VOD positions are one f64 each, but an account that watches for
 /// years should not make every settings write grow without bound.
 const MAX_VOD_POSITIONS: usize = 200;
+/// The per-channel map has the same growth problem: one entry per channel
+/// ever tuned. Past this many the lowest logins go.
+const MAX_CHANNEL_PREFS: usize = 200;
 /// Twitch logins are at most 25 characters.
 const MAX_CHANNEL_CHARS: usize = 25;
 
@@ -152,9 +155,10 @@ pub struct Settings {
     pub time_remaining: bool,
     /// Reopen the channel from the last session when the app starts.
     pub resume_last_channel: bool,
-    /// Per-channel choices, keyed by the normalized channel login.
+    /// Per-channel choices, keyed by the normalized channel login. Loading
+    /// and saving both keep it at `MAX_CHANNEL_PREFS`.
     #[serde(default)]
-    pub channel_prefs: HashMap<String, ChannelPrefs>,
+    pub channel_prefs: BTreeMap<String, ChannelPrefs>,
     /// Start each channel on the quality last picked there. Off starts every
     /// channel on Auto.
     pub remember_quality: bool,
@@ -215,7 +219,7 @@ impl Default for Settings {
             chat_timestamps: DEFAULT_CHAT_TIMESTAMPS,
             time_remaining: false,
             resume_last_channel: true,
-            channel_prefs: HashMap::new(),
+            channel_prefs: BTreeMap::new(),
             remember_quality: DEFAULT_REMEMBER_QUALITY,
             favorite_channels: BTreeSet::new(),
         }
@@ -245,6 +249,7 @@ impl Settings {
         self.chat_density = sane_chat_density(self.chat_density);
         self.chat_width = sane_chat_width(self.chat_width);
         self.prune_vod_positions(None);
+        self.prune_channel_prefs();
 
         for prefs in self.channel_prefs.values_mut() {
             if prefs
@@ -276,6 +281,26 @@ impl Settings {
             match old {
                 Some(key) => {
                     self.vod_positions.remove(&key);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// One entry per channel ever tuned would grow the settings file for the
+    /// life of the install. The map keeps no insertion order, so past the cap
+    /// the lowest logins go. The channel being played is never the one removed.
+    fn prune_channel_prefs(&mut self) {
+        let keep = self.channel.clone();
+        while self.channel_prefs.len() > MAX_CHANNEL_PREFS {
+            let old = self
+                .channel_prefs
+                .keys()
+                .find(|key| Some(key.as_str()) != Some(keep.as_str()))
+                .cloned();
+            match old {
+                Some(key) => {
+                    self.channel_prefs.remove(&key);
                 }
                 None => break,
             }
@@ -419,7 +444,11 @@ pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
 
-    let json = serde_json::to_vec_pretty(settings).map_err(io::Error::other)?;
+    // Cap the copy on disk even when the live map is over the limit, so a
+    // long session cannot grow the file.
+    let mut capped = settings.clone();
+    capped.prune_channel_prefs();
+    let json = serde_json::to_vec_pretty(&capped).map_err(io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     let mut file = fs::File::create(&tmp)?;
     file.write_all(&json)?;
@@ -498,7 +527,7 @@ mod tests {
             chat_timestamps: true,
             time_remaining: true,
             resume_last_channel: false,
-            channel_prefs: HashMap::from([(
+            channel_prefs: BTreeMap::from([(
                 "tarik".to_string(),
                 ChannelPrefs {
                     quality: Some("720p60".to_string()),
@@ -669,6 +698,56 @@ mod tests {
         let loaded = load(&path).unwrap();
 
         assert_eq!(loaded.vod_positions.len(), MAX_VOD_POSITIONS);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn many_channel_prefs() -> Settings {
+        let mut settings = Settings::default();
+        for index in 0..MAX_CHANNEL_PREFS + 50 {
+            settings.channel_prefs.insert(
+                format!("channel-{index:03}"),
+                ChannelPrefs {
+                    quality: Some("720p60".to_string()),
+                    ..ChannelPrefs::default()
+                },
+            );
+        }
+        settings
+    }
+
+    #[test]
+    fn channel_prefs_stop_at_the_cap() {
+        let mut settings = many_channel_prefs();
+
+        settings.sanitize();
+
+        assert_eq!(settings.channel_prefs.len(), MAX_CHANNEL_PREFS);
+    }
+
+    #[test]
+    fn the_oldest_channel_prefs_are_the_ones_dropped() {
+        let mut settings = many_channel_prefs();
+
+        settings.sanitize();
+
+        assert!(!settings.channel_prefs.contains_key("channel-000"));
+        assert!(!settings.channel_prefs.contains_key("channel-049"));
+        assert!(settings.channel_prefs.contains_key("channel-050"));
+        assert!(settings.channel_prefs.contains_key("channel-249"));
+    }
+
+    /// The file is written without `save`, so it really carries every entry.
+    #[test]
+    fn an_oversized_saved_channel_pref_map_still_loads() {
+        let dir = temp_dir("channel-pref-cap");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, serde_json::to_string(&many_channel_prefs()).unwrap()).unwrap();
+
+        let loaded = load(&path).unwrap();
+
+        assert_eq!(loaded.channel_prefs.len(), MAX_CHANNEL_PREFS);
+        assert!(loaded.channel_prefs.contains_key("channel-249"));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1173,7 +1252,7 @@ mod tests {
             chat_timestamps: true,
             time_remaining: true,
             resume_last_channel: false,
-            channel_prefs: HashMap::from([(
+            channel_prefs: BTreeMap::from([(
                 "shroud".to_string(),
                 ChannelPrefs {
                     quality: Some("720p60".to_string()),
