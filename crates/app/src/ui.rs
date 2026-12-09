@@ -44,6 +44,7 @@ use crate::chat_style::{AuthorColors, ChatDensity};
 use crate::icons;
 use crate::image_cache::{FrameTiming, ImageCache};
 use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shell_layout};
+use crate::login_warning::{self, TokenConsent};
 use crate::placement::{self, PlacementMode};
 use crate::resume::{self, LaunchCheck};
 use crate::shortcuts::{PanelAction, TransportAction, panel_action, transport_action};
@@ -676,7 +677,7 @@ fn start_quality<'a>(remember: bool, settings: &'a Settings, channel: &str) -> O
         .as_deref()
 }
 
-/// An action that rewrites saved data, held until the viewer accepts it.
+/// An action that changes state, held until the viewer accepts it.
 enum Confirmation {
     /// An imported file, loaded and sanitized, waiting to replace the store.
     /// `replaced` names what the import changes, shown before it is applied.
@@ -687,6 +688,9 @@ enum Confirmation {
     },
     /// Remove every watch history entry. Saved playback positions stay.
     ClearHistory,
+    /// A pasted session token, waiting for the viewer to accept the access it
+    /// gives. Shown once per token.
+    SessionToken(AccessToken),
 }
 
 /// The left column of the settings sheet. Every entry here holds at least one
@@ -1133,6 +1137,8 @@ struct SpectateApp {
     device_login: Option<DeviceLogin>,
     login_generation: u64,
     token_input: String,
+    /// The session token the viewer already accepted. Stays in memory only.
+    token_consent: TokenConsent,
     client_id_input: String,
     login_busy: bool,
     login_error: bool,
@@ -2178,6 +2184,7 @@ impl SpectateApp {
             device_login: None,
             login_generation: 0,
             token_input: String::new(),
+            token_consent: TokenConsent::default(),
             client_id_input: String::new(),
             login_busy: false,
             login_error: false,
@@ -3482,6 +3489,12 @@ impl SpectateApp {
             return;
         }
         if self.login_busy {
+            return;
+        }
+
+        if self.token_consent.needs_confirmation(&token) {
+            self.confirm = Some(Confirmation::SessionToken(token));
+            cx.notify();
             return;
         }
 
@@ -6057,6 +6070,11 @@ impl SpectateApp {
             Some(Confirmation::ClearHistory) => self.apply_clear_history(cx),
             Some(Confirmation::Import { path, settings, .. }) => {
                 self.apply_import(path, *settings, cx)
+            }
+            Some(Confirmation::SessionToken(token)) => {
+                self.token_consent.acknowledge(&token);
+                tracing::info!("checking a pasted Twitch token");
+                self.authenticate(token, None, true, cx);
             }
             None => {}
         }
@@ -14683,12 +14701,6 @@ impl Render for SpectateApp {
                     .gap(px(10.0))
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(MUTED))
-                            .child("Use the token from a signed-in Twitch session. It is encrypted on this PC and only sent to Twitch."),
-                    )
-                    .child(
-                        div()
                             .flex()
                             .flex_col()
                             .gap(px(3.0))
@@ -14749,6 +14761,39 @@ impl Render for SpectateApp {
                             .flex()
                             .flex_col()
                             .gap(px(5.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .p(px(10.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(RAISED))
+                                    .border_1()
+                                    .border_color(rgb(EDGE))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(TEXT))
+                                            .child(login_warning::FIELD_HEADLINE),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.0))
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(MUTED))
+                                            .children(login_warning::FIELD_LINES),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(DIM))
+                                            .child(login_warning::FIELD_FOOTNOTE),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .text_size(px(10.0))
@@ -15371,6 +15416,14 @@ impl Render for SpectateApp {
                         path.display()
                     ),
                     "Import",
+                ),
+                Confirmation::SessionToken(_) => (
+                    login_warning::CONFIRM_TITLE,
+                    format!(
+                        "{} Paste it only if you trust this app on this computer.",
+                        login_warning::CONFIRM_BODY
+                    ),
+                    "Use the token",
                 ),
             };
 
