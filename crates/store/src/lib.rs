@@ -119,6 +119,8 @@ pub struct Settings {
     #[serde(default)]
     pub last_identity: Option<LastIdentity>,
     pub sidebar_collapsed: bool,
+    /// The one-time space-to-pause hint has been shown.
+    pub space_pause_hint_seen: bool,
     /// Saved playback positions for VODs, keyed by video id.
     #[serde(default)]
     pub vod_positions: HashMap<String, f64>,
@@ -199,6 +201,7 @@ impl Default for Settings {
             twitch_client_id: String::new(),
             last_identity: None,
             sidebar_collapsed: false,
+            space_pause_hint_seen: false,
             vod_positions: HashMap::new(),
             vod_history: Vec::new(),
             vod_skip_muted: false,
@@ -425,6 +428,7 @@ mod tests {
                 created_at: "2014-09-12T01:23:45Z".to_string(),
             }),
             sidebar_collapsed: true,
+            space_pause_hint_seen: true,
             vod_positions: HashMap::from([("2943617316".to_string(), 1800.0)]),
             vod_history: vec![VodHistoryEntry {
                 id: "2943617316".to_string(),

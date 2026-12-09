@@ -47,7 +47,9 @@ use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shel
 use crate::login_warning::{self, TokenConsent};
 use crate::placement::{self, PlacementMode};
 use crate::resume::{self, LaunchCheck};
-use crate::shortcuts::{PanelAction, TransportAction, panel_action, transport_action};
+use crate::shortcuts::{
+    PanelAction, TransportAction, panel_action, toggled_pause, transport_action_for,
+};
 use crate::time_display::{TimeDisplay, format_time_label};
 use crate::update::{self, UpdateInfo};
 use crate::wake;
@@ -745,23 +747,47 @@ impl SettingsSection {
 }
 
 /// The body controls each section offers to the keyboard, by slot in
-/// `SpectateApp::settings_body_focus`. The account row's first two slots are
-/// the primary action (Log out, or Log in as the remembered name) and the
-/// switch-account action.
-const ACCOUNT_CONTROLS: [usize; 4] = [0, 1, 2, 3];
+/// `SpectateApp::settings_body_focus`, in the order the section paints them. A
+/// reset is folded in beside the control it restores, so it is the stop right
+/// after its own row.
 const DIAGNOSTICS_CONTROLS: [usize; 2] = [0, 1];
 
-fn settings_control_slots(section: SettingsSection, settings: &Settings) -> Vec<usize> {
+/// The account row the sheet paints: signed in, signed out with a remembered
+/// name, or signed out with none. The three rows put their actions in different
+/// slots, and the last one offers no switch-account action at all, so this
+/// decides the Account section's first tab stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccountRow {
+    SignedIn,
+    Remembered,
+    SignedOut,
+}
+
+/// `account` decides only the Account section's first stops; the other sections
+/// ignore it.
+fn settings_control_slots(
+    section: SettingsSection,
+    settings: &Settings,
+    account: AccountRow,
+) -> Vec<usize> {
     match section {
-        SettingsSection::Account => ACCOUNT_CONTROLS.to_vec(),
+        SettingsSection::Account => match account {
+            // The identity line paints Switch account first and Log out last,
+            // so the switch is the earlier stop.
+            AccountRow::SignedIn => vec![1, 0, 2, 3],
+            AccountRow::Remembered => vec![0, 1, 2, 3],
+            // With no remembered name there is only the one login button. The
+            // switch-account slot is not painted, so it is not a stop.
+            AccountRow::SignedOut => vec![0, 2, 3],
+        },
         SettingsSection::Playback => {
-            // Each reset follows the control it restores, and a reset that
-            // would change nothing is inert and so not a tab stop.
-            let mut slots = vec![0];
+            // Painted top to bottom: the quality memory row, then hardware
+            // decode with its reset, then the proxy, then the startup switch.
+            // A reset that would change nothing is inert and so not a tab stop.
+            let mut slots = vec![0, 1];
             if SettingReset::HardwareDecode.changes(settings) {
                 slots.push(2);
             }
-            slots.push(1);
             slots.push(3);
             slots.push(4);
             slots
@@ -4681,7 +4707,7 @@ impl SpectateApp {
                     cx.notify();
                 }
             }
-            "enter" => self.commit(cx),
+            "enter" => self.commit(window, cx),
             "escape" => {
                 if self.fill_window {
                     self.toggle_fill_window(window, cx);
@@ -4715,6 +4741,11 @@ impl SpectateApp {
             }
         }
         cx.stop_propagation();
+    }
+
+    /// True while a text field owns the keyboard, so transport keys stay with it.
+    fn text_field_focused(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window) || self.chat_focus.is_focused(window)
     }
 
     fn on_global_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -4951,6 +4982,7 @@ impl SpectateApp {
         }
 
         let keystroke = &event.keystroke;
+        let text_field_focused = self.text_field_focused(window);
         if keystroke.key.eq_ignore_ascii_case("f11") {
             self.toggle_fullscreen(window, cx);
             cx.stop_propagation();
@@ -5024,10 +5056,20 @@ impl SpectateApp {
             && !keystroke.modifiers.control
             && !keystroke.modifiers.alt
             && !keystroke.modifiers.platform
-            && let Some(action) = transport_action(&keystroke.key, keystroke.modifiers.shift)
+            && !text_field_focused
+            && let Some(action) = transport_action_for(
+                &keystroke.key,
+                keystroke.modifiers.shift,
+                text_field_focused,
+            )
         {
             match action {
-                TransportAction::TogglePause => self.toggle_pause(cx),
+                TransportAction::TogglePause => {
+                    self.toggle_pause(cx);
+                    if keystroke.key == " " || keystroke.key.eq_ignore_ascii_case("space") {
+                        self.note_space_pause(cx);
+                    }
+                }
                 TransportAction::Seek(delta) => {
                     if self.current_vod.is_some() {
                         self.nudge_seek(delta, cx);
@@ -5477,7 +5519,7 @@ impl SpectateApp {
         cx.notify();
     }
 
-    fn commit(&mut self, cx: &mut Context<Self>) {
+    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let channel = match spectate_twitch::normalize_channel(&self.channel_input) {
             Ok(channel) => channel,
             Err(_) => {
@@ -5492,6 +5534,9 @@ impl SpectateApp {
         };
 
         self.watch_channel(channel, cx);
+        // Playback is the player's now, so space pauses without a click and
+        // the channel field keeps every printable key once it is clicked.
+        self.screen_focus.focus(window);
     }
 
     fn watch_channel(&mut self, channel: String, cx: &mut Context<Self>) {
@@ -7281,10 +7326,23 @@ impl SpectateApp {
             .and_then(|mpv| mpv.stats().paused)
             .unwrap_or(false);
         if let Some(mpv) = self.mpv.as_mut()
-            && let Err(err) = mpv.set_paused(!paused)
+            && let Err(err) = mpv.set_paused(toggled_pause(paused))
         {
             tracing::warn!(error = %err, "could not toggle pause");
         }
+        cx.notify();
+    }
+
+    /// Tell the viewer once that space pauses and resumes. The status line is
+    /// the only hint surface the shell has, so the note reuses it.
+    fn note_space_pause(&mut self, cx: &mut Context<Self>) {
+        if self.settings.space_pause_hint_seen {
+            return;
+        }
+        self.settings.space_pause_hint_seen = true;
+        self.persist_settings("space pause hint");
+        self.status = SharedString::from("Space pauses and resumes playback.");
+        self.status_is_error = false;
         cx.notify();
     }
 
@@ -12415,11 +12473,11 @@ impl SpectateApp {
         let hls_proxy = self.settings.hls_proxy;
         let resume = self.settings.resume_last_channel;
         let remember = self.settings.remember_quality;
-        let hardware_focus = self.settings_body_focus[0].clone();
-        let proxy_focus = self.settings_body_focus[1].clone();
+        let remember_focus = self.settings_body_focus[0].clone();
+        let hardware_focus = self.settings_body_focus[1].clone();
         let hardware_reset_focus = self.settings_body_focus[2].clone();
-        let resume_focus = self.settings_body_focus[3].clone();
-        let remember_focus = self.settings_body_focus[4].clone();
+        let proxy_focus = self.settings_body_focus[3].clone();
+        let resume_focus = self.settings_body_focus[4].clone();
 
         let hardware_reset = settings_reset(
             SettingReset::HardwareDecode,
@@ -12427,7 +12485,11 @@ impl SpectateApp {
             self.settings_reset_press,
             settings_slot_keyboard_focus(
                 self.settings_focus,
-                &settings_control_slots(SettingsSection::Playback, &self.settings),
+                &settings_control_slots(
+                    SettingsSection::Playback,
+                    &self.settings,
+                    self.account_row(),
+                ),
                 2,
             ),
             &hardware_reset_focus,
@@ -12563,7 +12625,8 @@ impl SpectateApp {
         let width_reset_focus = self.settings_body_focus[4].clone();
         let timestamps_reset_focus = self.settings_body_focus[5].clone();
 
-        let slots = settings_control_slots(SettingsSection::Chat, &self.settings);
+        let slots =
+            settings_control_slots(SettingsSection::Chat, &self.settings, self.account_row());
         let text_reset = settings_reset(
             SettingReset::ChatText,
             &self.settings,
@@ -12781,12 +12844,27 @@ impl SpectateApp {
             ))
     }
 
+    /// Which account row the sheet paints, from the same two conditions
+    /// `settings_account` branches on. The row's actions decide the Account
+    /// section's first tab stops, so the paint and the tab list read one state.
+    fn account_row(&self) -> AccountRow {
+        if self.auth.is_some() {
+            AccountRow::SignedIn
+        } else if self.settings.last_identity.is_some() {
+            AccountRow::Remembered
+        } else {
+            AccountRow::SignedOut
+        }
+    }
+
     /// The sheet's tab stops, in order: the section list, the close button,
     /// then the chosen section's controls. Tab and Shift+Tab walk this list.
     fn settings_focus_targets(&self) -> Vec<FocusHandle> {
         let mut targets: Vec<FocusHandle> = self.settings_nav_focus.to_vec();
         targets.push(self.settings_close_focus.clone());
-        for slot in settings_control_slots(self.settings_section, &self.settings) {
+        for slot in
+            settings_control_slots(self.settings_section, &self.settings, self.account_row())
+        {
             if let Some(handle) = self.settings_body_focus.get(slot) {
                 targets.push(handle.clone());
             }
@@ -13389,7 +13467,9 @@ impl Render for SpectateApp {
                 div()
                     .id("watch-channel")
                     .flex_none()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.commit(cx)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.commit(window, cx);
+                    }))
                     .flex()
                     .items_center()
                     .h(px(CHANNEL_FIELD_HEIGHT))
@@ -13564,10 +13644,10 @@ impl Render for SpectateApp {
             sidebar_list = sidebar_list.child(
                 div()
                     .id("saved-channel")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         let saved = this.settings.channel.clone();
                         this.set_channel_input(saved);
-                        this.commit(cx);
+                        this.commit(window, cx);
                     }))
                     .px(px(8.0))
                     .py(px(8.0))
@@ -13894,7 +13974,10 @@ impl Render for SpectateApp {
             .justify_center()
             .gap(px(6.0))
             .bg(rgb(0x000000))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pause(cx)))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.screen_focus.focus(window);
+                this.toggle_pause(cx);
+            }))
             .child(
                 div()
                     .text_size(px(20.0))
@@ -19645,25 +19728,177 @@ mod tests {
         assert_eq!(ids.len(), SettingsSection::ALL.len());
     }
 
+    /// The sheet's Tab order is the order it paints its rows in, top to bottom.
+    /// Each row and slider frame carries one id, and the paint functions are
+    /// the only place those ids are written, so their positions there are the
+    /// painted order. Read together with the slot vectors below, a merge that
+    /// moves a row without moving its slot, or the other way round, fails here.
+    #[test]
+    fn the_tab_order_follows_the_painted_order_in_every_settings_section() {
+        use super::{AccountRow, SettingsSection, settings_control_slots};
+        use spectate_store::{DEFAULT_CHAT_TIMESTAMPS, DEFAULT_CHAT_WIDTH, MAX_CHAT_SCALE};
+
+        /// The ids of a section's rows and slider frames, in the order its paint
+        /// function writes them.
+        fn painted(section: SettingsSection, ids: &[&str]) -> Vec<usize> {
+            let paint_fn = match section {
+                SettingsSection::Account => "fn settings_account",
+                SettingsSection::Playback => "fn settings_playback",
+                SettingsSection::Chat => "fn settings_chat",
+                SettingsSection::Diagnostics => "fn settings_diagnostics",
+            };
+            let source = include_str!("ui.rs");
+            let start = source.find(paint_fn).expect("the paint function is gone");
+            let body = &source[start..];
+            let end = body[1..]
+                .find("\n    fn ")
+                .map_or(body.len(), |offset| offset + 1);
+            let body = &body[..end];
+            ids.iter()
+                .map(|id| {
+                    body.find(&format!("\"{id}\""))
+                        .unwrap_or_else(|| panic!("{} does not paint {id}", section.label()))
+                })
+                .collect()
+        }
+
+        /// Assert that the rows named here are painted in the order given, top
+        /// to bottom.
+        fn assert_painted_in_order(section: SettingsSection, ids: &[&str]) {
+            let positions = painted(section, ids);
+            assert!(
+                positions.windows(2).all(|pair| pair[0] < pair[1]),
+                "{} paints these rows in another order: {ids:?}",
+                section.label()
+            );
+        }
+
+        /// No control is reachable twice.
+        fn assert_no_repeat(slots: &[usize]) {
+            let mut sorted = slots.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(
+                sorted.len(),
+                slots.len(),
+                "{slots:?} visits a control twice"
+            );
+        }
+
+        let settings = spectate_store::Settings::default();
+        let signed_in = AccountRow::SignedIn;
+
+        // The identity line paints Switch account before Log out, and the
+        // signed-out row paints one login button and no switch.
+        assert_painted_in_order(
+            SettingsSection::Account,
+            &[
+                "settings-switch",
+                "settings-logout",
+                "settings-login-as",
+                "settings-login-other",
+                "settings-login",
+                "settings-export",
+                "settings-import",
+            ],
+        );
+        assert_eq!(
+            settings_control_slots(SettingsSection::Account, &settings, AccountRow::SignedIn),
+            [1, 0, 2, 3]
+        );
+        assert_eq!(
+            settings_control_slots(SettingsSection::Account, &settings, AccountRow::Remembered),
+            [0, 1, 2, 3]
+        );
+        assert_eq!(
+            settings_control_slots(SettingsSection::Account, &settings, AccountRow::SignedOut),
+            [0, 2, 3]
+        );
+
+        // The quality memory row sits above decode and delivery, and the
+        // startup switch comes last.
+        assert_painted_in_order(
+            SettingsSection::Playback,
+            &[
+                "settings-remember-quality",
+                "settings-hardware-decode",
+                "settings-hls-proxy",
+                "settings-resume-channel",
+            ],
+        );
+        assert_eq!(
+            settings_control_slots(SettingsSection::Playback, &settings, signed_in),
+            [0, 1, 3, 4]
+        );
+        let mut hardware_off = settings.clone();
+        hardware_off.hardware_decode = !spectate_store::DEFAULT_HARDWARE_DECODE;
+        assert_eq!(
+            settings_control_slots(SettingsSection::Playback, &hardware_off, signed_in),
+            [0, 1, 2, 3, 4]
+        );
+
+        // Chat paints text, then width, then the timestamps switch.
+        assert_painted_in_order(
+            SettingsSection::Chat,
+            &[
+                "settings-chat-text-slider",
+                "settings-chat-width-slider",
+                "settings-timestamps",
+            ],
+        );
+        assert_eq!(
+            settings_control_slots(SettingsSection::Chat, &settings, signed_in),
+            [0, 1, 2]
+        );
+        let mut chat_changed = settings.clone();
+        chat_changed.chat_density = MAX_CHAT_SCALE;
+        chat_changed.chat_width = DEFAULT_CHAT_WIDTH + 60.0;
+        chat_changed.chat_timestamps = !DEFAULT_CHAT_TIMESTAMPS;
+        assert_eq!(
+            settings_control_slots(SettingsSection::Chat, &chat_changed, signed_in),
+            [0, 3, 1, 4, 2, 5]
+        );
+
+        // Diagnostics paints the update button above the log folder button.
+        assert_painted_in_order(
+            SettingsSection::Diagnostics,
+            &["settings-check-updates", "settings-open-log"],
+        );
+        assert_eq!(
+            settings_control_slots(SettingsSection::Diagnostics, &settings, signed_in),
+            [0, 1]
+        );
+
+        for section in SettingsSection::ALL {
+            for account in [
+                AccountRow::SignedIn,
+                AccountRow::Remembered,
+                AccountRow::SignedOut,
+            ] {
+                assert_no_repeat(&settings_control_slots(section, &settings, account));
+            }
+        }
+    }
+
     #[test]
     fn every_settings_section_has_a_real_control() {
-        use super::{SettingsSection, settings_control_slots};
+        use super::{AccountRow, SettingsSection, settings_control_slots};
         let settings = spectate_store::Settings::default();
         for section in SettingsSection::ALL {
             assert!(
-                !settings_control_slots(section, &settings).is_empty(),
+                !settings_control_slots(section, &settings, AccountRow::SignedIn).is_empty(),
                 "{} has no control",
                 section.label()
             );
         }
-        // The account row always offers its primary action, the switch-account
-        // action, then the settings file pair.
+        // The signed-in identity line paints the switch-account action before
+        // Log out, then the settings file pair.
         assert_eq!(
-            settings_control_slots(SettingsSection::Account, &settings),
-            [0, 1, 2, 3]
+            settings_control_slots(SettingsSection::Account, &settings, AccountRow::SignedIn),
+            [1, 0, 2, 3]
         );
         assert_eq!(
-            settings_control_slots(SettingsSection::Chat, &settings),
+            settings_control_slots(SettingsSection::Chat, &settings, AccountRow::SignedIn),
             [0, 1, 2]
         );
 
@@ -19672,7 +19907,7 @@ mod tests {
         changed.chat_density = spectate_store::MAX_CHAT_SCALE;
         changed.chat_width = spectate_store::DEFAULT_CHAT_WIDTH + 60.0;
         assert_eq!(
-            settings_control_slots(SettingsSection::Chat, &changed),
+            settings_control_slots(SettingsSection::Chat, &changed, AccountRow::SignedIn),
             [0, 3, 1, 4, 2]
         );
     }
@@ -19717,7 +19952,7 @@ mod tests {
     #[test]
     fn the_keyboard_cursor_is_the_only_thing_that_rings_a_row_control() {
         use super::{
-            SETTINGS_LEADING_TARGETS, SettingsSection, settings_control_slots,
+            AccountRow, SETTINGS_LEADING_TARGETS, SettingsSection, settings_control_slots,
             settings_slot_keyboard_focus,
         };
 
@@ -19730,7 +19965,7 @@ mod tests {
         );
 
         let settings = spectate_store::Settings::default();
-        let slots = settings_control_slots(SettingsSection::Chat, &settings);
+        let slots = settings_control_slots(SettingsSection::Chat, &settings, AccountRow::SignedIn);
         assert_eq!(slots, [0, 1, 2]);
         assert!(settings_slot_keyboard_focus(
             SETTINGS_LEADING_TARGETS,
@@ -19761,7 +19996,7 @@ mod tests {
         // A reset joins the order right after the control it restores.
         let mut changed = settings.clone();
         changed.chat_density = spectate_store::MAX_CHAT_SCALE;
-        let slots = settings_control_slots(SettingsSection::Chat, &changed);
+        let slots = settings_control_slots(SettingsSection::Chat, &changed, AccountRow::SignedIn);
         assert_eq!(slots, [0, 3, 1, 2]);
         assert!(settings_slot_keyboard_focus(
             SETTINGS_LEADING_TARGETS + 1,

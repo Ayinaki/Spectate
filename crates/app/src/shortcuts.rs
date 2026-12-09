@@ -27,6 +27,27 @@ pub fn transport_action(key: &str, shift: bool) -> Option<TransportAction> {
     }
 }
 
+/// A text field takes every printable key, so the transport keys are only for
+/// the player. The channel field and the chat composer both report themselves
+/// as focused here.
+pub fn transport_action_for(
+    key: &str,
+    shift: bool,
+    text_field_focused: bool,
+) -> Option<TransportAction> {
+    if text_field_focused {
+        None
+    } else {
+        transport_action(key, shift)
+    }
+}
+
+/// The pause state a toggle asks mpv for. Every pause entry point goes through
+/// this, so the key and the button cannot drift apart.
+pub fn toggled_pause(paused: bool) -> bool {
+    !paused
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PanelAction {
     Chat,
@@ -110,6 +131,47 @@ mod tests {
             "space", "k", "up", "down", "left", "right", "m", "f11", "f12",
         ] {
             assert_eq!(panel_action(key), None);
+        }
+    }
+
+    #[test]
+    fn space_reaches_playback_when_no_field_has_focus() {
+        for key in [" ", "space", "K"] {
+            assert_eq!(
+                transport_action_for(key, false, false),
+                Some(TransportAction::TogglePause)
+            );
+        }
+    }
+
+    #[test]
+    fn space_never_reaches_playback_while_a_field_has_focus() {
+        for (key, shift) in [
+            (" ", false),
+            ("space", false),
+            ("k", false),
+            ("left", false),
+            ("right", false),
+            ("up", false),
+            ("down", false),
+            ("m", false),
+            ("right", true),
+        ] {
+            assert_eq!(transport_action_for(key, shift, true), None);
+        }
+    }
+
+    #[test]
+    fn a_space_toggle_asks_for_the_state_the_pause_button_asks_for() {
+        // The player bar button, the video click and the space key all call
+        // toggle_pause, which asks mpv for toggled_pause of the state it sees.
+        for paused in [false, true] {
+            assert_eq!(
+                transport_action_for(" ", false, false),
+                Some(TransportAction::TogglePause)
+            );
+            assert_eq!(toggled_pause(paused), !paused);
+            assert_eq!(toggled_pause(toggled_pause(paused)), paused);
         }
     }
 }
