@@ -155,8 +155,8 @@ pub struct Settings {
     pub time_remaining: bool,
     /// Reopen the channel from the last session when the app starts.
     pub resume_last_channel: bool,
-    /// Per-channel choices, keyed by the normalized channel login. Loading
-    /// and saving both keep it at `MAX_CHANNEL_PREFS`.
+    /// Per-channel choices, keyed by the normalized channel login. A load
+    /// prunes it, and a save writes at most `MAX_CHANNEL_PREFS` of it.
     #[serde(default)]
     pub channel_prefs: BTreeMap<String, ChannelPrefs>,
     /// Start each channel on the quality last picked there. Off starts every
