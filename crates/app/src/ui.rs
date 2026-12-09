@@ -1067,7 +1067,7 @@ struct SpectateApp {
     /// Decode tasks that have not reported back yet. Kept here rather than
     /// derived from the cache because clearing a prefix drops cache entries
     /// while their tasks are still running.
-    image_loads: usize,
+    image_loads: crate::image_cache::DecodeSlots,
     /// Visible row requests drained at the end of paint and by the 250ms poll,
     /// so offscreen history never queues downloads and an evicted visible
     /// image reloads.
@@ -1999,7 +1999,7 @@ impl SpectateApp {
                 IMAGE_CACHE_BYTES,
                 IMAGE_RETRY_AFTER,
             ),
-            image_loads: 0,
+            image_loads: crate::image_cache::DecodeSlots::new(IMAGE_LOADS),
             image_requests: RefCell::new(VecDeque::new()),
             deferred_images: VecDeque::new(),
             brand_mark,
@@ -9586,7 +9586,7 @@ impl SpectateApp {
 
     fn load_requested_images(&mut self, cx: &mut Context<Self>) {
         loop {
-            if self.image_loads >= IMAGE_LOADS {
+            if self.image_loads.is_full() {
                 break;
             }
             let Some((key, url)) = self.image_requests.borrow_mut().pop_front() else {
@@ -9635,7 +9635,7 @@ impl SpectateApp {
         if self.images.get(&key).is_some() || self.images.is_loading(&key) {
             return;
         }
-        if self.image_loads >= IMAGE_LOADS || self.deferred_images.len() >= DEFERRED_IMAGES_LIMIT {
+        if self.image_loads.is_full() || self.deferred_images.len() >= DEFERRED_IMAGES_LIMIT {
             if !self
                 .deferred_images
                 .iter()
@@ -9656,7 +9656,13 @@ impl SpectateApp {
         if !self.images.begin_load(key.clone()) {
             return;
         }
-        self.image_loads += 1;
+        if !self.image_loads.acquire() {
+            // The slot check above makes this unreachable on the UI thread. A
+            // reservation without a slot would still keep the key loading
+            // forever, so give it back.
+            let _ = self.images.remove(&key);
+            return;
+        }
         let max_dimension = if key.starts_with("storyboard:") {
             crate::image_decode::MAX_STORYBOARD_DIMENSION
         } else {
@@ -9677,7 +9683,7 @@ impl SpectateApp {
                 .await;
 
             this.update(cx, |this, cx| {
-                this.image_loads = this.image_loads.saturating_sub(1);
+                this.image_loads.release();
                 let card = card_id.is_some();
                 let visible_chat =
                     !card && key.starts_with("emote:") && this.images.is_protected(&key);
@@ -9747,7 +9753,7 @@ impl SpectateApp {
     }
 
     fn start_deferred_image(&mut self, cx: &mut Context<Self>) {
-        while self.image_loads < IMAGE_LOADS {
+        while !self.image_loads.is_full() {
             let Some((key, url)) = self.deferred_images.pop_front() else {
                 break;
             };

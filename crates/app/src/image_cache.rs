@@ -261,6 +261,52 @@ impl<T> ImageCache<T> {
     }
 }
 
+/// The cap on concurrent image downloads and decodes.
+///
+/// One slot covers a download and its decode, so the cap is also the peak of
+/// decoded bytes in flight. The count lives here instead of in the shell so
+/// the rule can be tested without GPUI: a slot is taken before a load starts
+/// and given back by the completion, whether it succeeded or failed. A
+/// completion that skipped the failure path would leave the chat at the cap
+/// with nothing loading.
+pub struct DecodeSlots {
+    max: usize,
+    in_flight: usize,
+}
+
+impl DecodeSlots {
+    pub fn new(max: usize) -> Self {
+        Self {
+            max: max.max(1),
+            in_flight: 0,
+        }
+    }
+
+    /// Take a slot. False when every slot is busy, and nothing is taken.
+    pub fn acquire(&mut self) -> bool {
+        if self.is_full() {
+            return false;
+        }
+        self.in_flight += 1;
+        true
+    }
+
+    /// Give a slot back. A completion reported twice cannot open more slots
+    /// than `max`, so a duplicate release cannot overrun the cap.
+    pub fn release(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.in_flight >= self.max
+    }
+
+    #[cfg(test)]
+    pub fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+}
+
 /// The start of every frame in one animated image, so a paint finds its frame
 /// by binary search instead of summing every delay for every visible copy.
 pub struct FrameTiming {
@@ -311,7 +357,7 @@ impl FrameTiming {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameTiming, ImageCache};
+    use super::{DecodeSlots, FrameTiming, ImageCache};
     use std::time::{Duration, Instant};
 
     fn cache() -> ImageCache<u32> {
@@ -550,6 +596,71 @@ mod tests {
 
         assert_eq!(removed, vec![1, 2]);
         assert_eq!(cache.get("avatar:c"), Some(&3));
+    }
+
+    #[test]
+    fn the_decode_limit_holds_under_load() {
+        let mut slots = DecodeSlots::new(3);
+        let mut taken = 0;
+        let mut refused = 0;
+
+        for _ in 0..20 {
+            if slots.acquire() {
+                taken += 1;
+            } else {
+                refused += 1;
+            }
+        }
+
+        assert_eq!(taken, 3, "three loads run at once, never more");
+        assert_eq!(refused, 17);
+        assert_eq!(slots.in_flight(), 3);
+        assert!(slots.is_full());
+    }
+
+    /// The whole point of the cap: a load that fails has to free its slot, or
+    /// three bad downloads stop every later image from loading.
+    #[test]
+    fn a_failed_load_gives_its_slot_back() {
+        let mut slots = DecodeSlots::new(3);
+        let mut cache: ImageCache<u32> = ImageCache::new(10, Duration::from_secs(60));
+
+        for index in 0..3 {
+            let key = format!("emote:{index}");
+            assert!(cache.begin_load(key.clone()));
+            assert!(slots.acquire());
+        }
+        assert!(slots.is_full());
+
+        for index in 0..3 {
+            cache.fail_load(format!("emote:{index}"));
+            slots.release();
+        }
+
+        assert_eq!(cache.loading_count(), 0);
+        assert_eq!(slots.in_flight(), 0);
+        assert!(cache.begin_load("emote:new".to_string()));
+        assert!(slots.acquire());
+    }
+
+    #[test]
+    fn a_duplicate_release_cannot_open_extra_slots() {
+        let mut slots = DecodeSlots::new(3);
+        for _ in 0..4 {
+            slots.release();
+        }
+        assert!(!slots.is_full());
+        assert!(slots.acquire());
+        assert!(slots.acquire());
+        assert!(slots.acquire());
+        assert!(!slots.acquire());
+    }
+
+    #[test]
+    fn a_zero_limit_still_allows_one_load() {
+        let mut slots = DecodeSlots::new(0);
+        assert!(slots.acquire());
+        assert!(!slots.acquire());
     }
 
     #[test]

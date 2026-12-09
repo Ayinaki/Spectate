@@ -267,6 +267,24 @@ fn http_get(url: &Url) -> (u16, Vec<u8>) {
     (status, response[split + 4..].to_vec())
 }
 
+/// One raw request, for the heads a client library would never build.
+fn raw_request(url: &Url, request: &str) -> String {
+    let host = url.host_str().expect("a proxy host");
+    let port = url.port().expect("a proxy port");
+    let mut stream = TcpStream::connect((host, port)).expect("a proxy connection");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("a read timeout");
+    stream
+        .write_all(request.as_bytes())
+        .expect("the request was sent");
+
+    let mut response = String::new();
+    // A reset after the answer is a defined ending, so only the answer matters.
+    let _ = stream.read_to_string(&mut response);
+    response
+}
+
 fn wait_until(url: &Url, ready: impl Fn(&str) -> bool) -> String {
     let deadline = Instant::now() + Duration::from_secs(5);
 
@@ -322,6 +340,101 @@ fn the_master_is_rewritten_to_the_loopback() {
     let (token, media) = paths(&proxy);
     assert!(body.contains(&format!("/{token}/v/1/live.m3u8")));
     assert!(media.path().ends_with("/v/1/live.m3u8"));
+}
+
+#[test]
+fn a_malformed_request_head_is_answered_with_400() {
+    let fake = Arc::new(Fake::new());
+    let proxy = Proxy::start(config(fake)).unwrap();
+    let url = proxy.playlist_url().clone();
+
+    // No request line at all.
+    let response = raw_request(&url, "\r\n\r\n");
+    assert!(
+        response.starts_with("HTTP/1.1 400"),
+        "a head with no request line: {response:?}"
+    );
+
+    // A request line with no path.
+    let response = raw_request(&url, "GET\r\n\r\n");
+    assert!(
+        response.starts_with("HTTP/1.1 400"),
+        "a request line with no path: {response:?}"
+    );
+
+    // A header line with no colon.
+    let response = raw_request(&url, "GET / HTTP/1.1\r\nHost proxy\r\n\r\n");
+    assert!(
+        response.starts_with("HTTP/1.1 400"),
+        "a header with no colon: {response:?}"
+    );
+
+    // A head larger than the proxy accepts.
+    let mut oversized = String::from("GET / HTTP/1.1\r\nX-Pad: ");
+    oversized.push_str(&"a".repeat(9000));
+    oversized.push_str("\r\n\r\n");
+    let response = raw_request(&url, &oversized);
+    assert!(
+        response.starts_with("HTTP/1.1 400"),
+        "an oversized head: {response:?}"
+    );
+
+    // The proxy keeps serving after every one of them.
+    assert_eq!(http_get(&url).0, 200);
+    assert!(proxy.status().fatal.is_none());
+}
+
+#[test]
+fn an_empty_upstream_segment_is_a_bad_gateway() {
+    let fake = Arc::new(Fake::new());
+    fake.set_body("/live/641.ts", Vec::new());
+    let proxy = Proxy::start(config(fake)).unwrap();
+    let (_, media) = paths(&proxy);
+
+    let body = wait_until(&media, |body| body.matches("#EXTINF").count() == 2);
+    let segment = media.join(segment_uris(&body)[0]).unwrap();
+
+    assert_eq!(
+        http_get(&segment).0,
+        502,
+        "an empty body was served as a segment"
+    );
+    assert_eq!(
+        http_get(&media).0,
+        200,
+        "a failed segment request stopped the playlist"
+    );
+}
+
+#[test]
+fn clients_that_leave_mid_response_do_not_wedge_the_proxy() {
+    let fake = Arc::new(Fake::new());
+    // Larger than the socket buffers, so the server is still writing when the
+    // client goes away.
+    fake.set_body("/live/641.ts", vec![7u8; 400_000]);
+    let proxy = Proxy::start(config(fake)).unwrap();
+    let (_, media) = paths(&proxy);
+
+    let body = wait_until(&media, |body| body.matches("#EXTINF").count() == 2);
+    let segment = media.join(segment_uris(&body)[0]).unwrap();
+    let host = segment.host_str().unwrap().to_string();
+    let port = segment.port().unwrap();
+    let target = segment.path().to_string();
+
+    // More requests than the connection cap, each dropped before it reads.
+    for _ in 0..10 {
+        let mut stream = TcpStream::connect((host.as_str(), port)).unwrap();
+        write!(stream, "GET {target} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+        drop(stream);
+    }
+
+    // Every slot came back: a leaked one would answer 503 here.
+    wait_until(&media, |body| body.contains("#EXTINF"));
+    assert!(
+        proxy.status().fatal.is_none(),
+        "an abandoned request stopped the proxy: {:?}",
+        proxy.status().fatal
+    );
 }
 
 #[test]
