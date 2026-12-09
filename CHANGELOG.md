@@ -9,13 +9,13 @@ What changed in each Spectate build, newest first. The Unreleased section holds 
 - Spectate opens where you left it. The size, the position, and the maximized state come back on the next launch, on the monitor the window was mostly on.
 - A maximized window returns to the size and place it had before it was maximized, because that rectangle is saved with the state.
 - When the saved place no longer matches a monitor, for example after a monitor is unplugged or the layout changes, the window opens centred on the primary monitor at the default size.
-- A settings file written by an older build keeps its size and opens centred once. The next launch records the place.
+- A settings file written by an older build keeps its size and opens centred. The place is recorded only when the window moves or resizes, so a window that is never touched opens centred again.
 
 ### Settings
 
 - The Account section of the settings sheet ends with a Reset settings row. Its Reset button asks first, with Keep and Reset, then puts every setting back to the shipped default.
-- A reset keeps what you built up: the login, the last channel, favourites, per-channel quality and volume, watch history, saved VOD positions, and the saved window. The line under the row names them.
-- The new defaults are saved at once. Audio only turns off, and the HLS proxy restarts live playback when its default differs from yours.
+- A reset keeps what you built up: the login, the last channel, favourites, per-channel quality and volume, watch history, saved VOD positions, and the saved window. The row's line names the login, channels, history, and saved VOD positions.
+- The new defaults use the same delayed save as every other setting: the file is written 500 ms after the last change. Audio only turns off, and the HLS proxy restarts live playback when its default differs from yours.
 
 ### Chat
 
