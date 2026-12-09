@@ -1,8 +1,12 @@
-use gpui::{App, Bounds, DisplayId, Pixels, Size, point, px, size};
+use gpui::{App, Bounds, DisplayId, Pixels, Size, WindowBounds, point, px, size};
 use spectate_store::WindowSize;
 
 const DEFAULT_WIDTH: f32 = 1600.0;
 const DEFAULT_HEIGHT: f32 = 900.0;
+/// A saved rectangle is reused only when at least this much of it sits on one
+/// current monitor: enough title bar to grab and drag back into view.
+const MIN_VISIBLE_WIDTH: f32 = 160.0;
+const MIN_VISIBLE_HEIGHT: f32 = 60.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlacementMode {
@@ -26,9 +30,11 @@ pub fn initial_bounds(
     cx: &App,
     mode: PlacementMode,
     saved: Option<WindowSize>,
-) -> Option<(Bounds<Pixels>, DisplayId)> {
+) -> Option<(WindowBounds, DisplayId)> {
     match mode {
-        PlacementMode::SecondaryBottom => secondary_bottom(cx),
+        PlacementMode::SecondaryBottom => {
+            secondary_bottom(cx).map(|(bounds, id)| (WindowBounds::Windowed(bounds), id))
+        }
         PlacementMode::Saved => saved_bounds(cx, saved),
     }
 }
@@ -61,19 +67,116 @@ fn secondary_bottom(cx: &App) -> Option<(Bounds<Pixels>, DisplayId)> {
     Some((placed, display.id()))
 }
 
-fn saved_bounds(cx: &App, saved: Option<WindowSize>) -> Option<(Bounds<Pixels>, DisplayId)> {
-    let display = match cx.primary_display() {
-        Some(display) => display,
-        None => cx.displays().into_iter().next()?,
+fn saved_bounds(cx: &App, saved: Option<WindowSize>) -> Option<(WindowBounds, DisplayId)> {
+    let displays = cx.displays();
+    if displays.is_empty() {
+        return None;
+    }
+
+    let primary = cx.primary_display().map(|display| display.id());
+    let primary_index = displays
+        .iter()
+        .position(|display| Some(display.id()) == primary)
+        .unwrap_or(0);
+    let areas: Vec<Bounds<Pixels>> = displays.iter().map(|display| display.bounds()).collect();
+
+    let (bounds, index) = restore(saved, &areas, primary_index);
+    Some((bounds, displays[index].id()))
+}
+
+/// Where the window opens for a saved rectangle.
+///
+/// The rectangle is reused when at least `MIN_VISIBLE_WIDTH` by
+/// `MIN_VISIBLE_HEIGHT` logical pixels of it sit on a current monitor, and the
+/// monitor with the most of it wins. Otherwise the window opens centred on the
+/// primary monitor: at the saved size when the file holds only a size, and at
+/// the default size when the saved rectangle no longer fits, which covers a
+/// monitor that is gone. A maximized window keeps the saved rectangle as the
+/// size it returns to.
+fn restore(
+    saved: Option<WindowSize>,
+    areas: &[Bounds<Pixels>],
+    primary: usize,
+) -> (WindowBounds, usize) {
+    let maximized = saved.is_some_and(|saved| saved.maximized);
+    let placed = saved
+        .and_then(|saved| on_a_monitor(saved, areas))
+        .map(|(index, rect)| {
+            let bounds = if maximized {
+                WindowBounds::Maximized(rect)
+            } else {
+                WindowBounds::Windowed(rect)
+            };
+            (bounds, index)
+        });
+
+    placed.unwrap_or_else(|| {
+        // A file written before the place was saved keeps its size.
+        let wanted = saved
+            .filter(|saved| saved.x.is_none() || saved.y.is_none())
+            .and_then(WindowSize::sane)
+            .map(|saved| size(px(saved.width), px(saved.height)))
+            .unwrap_or_else(default_size);
+        let rect = centered_in(areas[primary], wanted);
+        let bounds = if maximized {
+            WindowBounds::Maximized(rect)
+        } else {
+            WindowBounds::Windowed(rect)
+        };
+        (bounds, primary)
+    })
+}
+
+/// The saved rectangle and the monitor it sits on, or None when too little of
+/// it would show.
+fn on_a_monitor(saved: WindowSize, areas: &[Bounds<Pixels>]) -> Option<(usize, Bounds<Pixels>)> {
+    let saved = saved.sane()?;
+    let (Some(x), Some(y)) = (saved.x, saved.y) else {
+        return None;
     };
+    let rect = Bounds::new(point(px(x), px(y)), size(px(saved.width), px(saved.height)));
 
-    let area = display.bounds();
-    let wanted = saved
-        .and_then(WindowSize::sane)
-        .map(|saved| size(px(saved.width), px(saved.height)))
-        .unwrap_or_else(default_size);
+    let mut best: Option<(usize, f32)> = None;
+    for (index, area) in areas.iter().enumerate() {
+        let width = (f32::from(area.origin.x) + f32::from(area.size.width))
+            .min(f32::from(rect.origin.x) + f32::from(rect.size.width))
+            - f32::from(area.origin.x).max(f32::from(rect.origin.x));
+        let height = (f32::from(area.origin.y) + f32::from(area.size.height))
+            .min(f32::from(rect.origin.y) + f32::from(rect.size.height))
+            - f32::from(area.origin.y).max(f32::from(rect.origin.y));
+        if width < MIN_VISIBLE_WIDTH || height < MIN_VISIBLE_HEIGHT {
+            continue;
+        }
+        if best.is_none_or(|(_, most)| width * height > most) {
+            best = Some((index, width * height));
+        }
+    }
 
-    Some((centered_in(area, wanted), display.id()))
+    best.map(|(index, _)| (index, rect))
+}
+
+/// The saved form of a window's bounds. Fullscreen is left alone: the restore
+/// rectangle is already what the window had before it went fullscreen.
+pub fn geometry(bounds: WindowBounds) -> Option<WindowSize> {
+    let (rect, maximized) = match bounds {
+        WindowBounds::Windowed(rect) => (rect, false),
+        WindowBounds::Maximized(rect) => (rect, true),
+        WindowBounds::Fullscreen(_) => return None,
+    };
+    let saved = WindowSize {
+        width: f32::from(rect.size.width),
+        height: f32::from(rect.size.height),
+        x: Some(f32::from(rect.origin.x)),
+        y: Some(f32::from(rect.origin.y)),
+        maximized,
+    };
+    saved.sane().map(|_| saved)
+}
+
+/// True when the window shows something the settings do not hold yet, so a
+/// move or resize that lands where it already was queues no write.
+pub fn saves_geometry(saved: Option<WindowSize>, next: WindowSize) -> bool {
+    saved != Some(next)
 }
 
 fn default_size() -> Size<Pixels> {
@@ -137,6 +240,159 @@ fn bottom_anchored(area: Bounds<Pixels>, wanted: Size<Pixels>) -> Bounds<Pixels>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn saved(x: f32, y: f32, width: f32, height: f32, maximized: bool) -> WindowSize {
+        WindowSize {
+            width,
+            height,
+            x: Some(x),
+            y: Some(y),
+            maximized,
+        }
+    }
+
+    fn two_monitors() -> [Bounds<Pixels>; 2] {
+        [
+            Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1080.0))),
+            Bounds::new(point(px(1920.0), px(0.0)), size(px(2560.0), px(1440.0))),
+        ]
+    }
+
+    #[test]
+    fn a_saved_rectangle_opens_where_it_was() {
+        let monitors = two_monitors();
+        let geometry = saved(2400.0, 200.0, 1200.0, 800.0, false);
+
+        let (bounds, index) = restore(Some(geometry), &monitors, 0);
+
+        assert_eq!(index, 1);
+        assert_eq!(
+            bounds,
+            WindowBounds::Windowed(Bounds::new(
+                point(px(2400.0), px(200.0)),
+                size(px(1200.0), px(800.0)),
+            ))
+        );
+    }
+
+    #[test]
+    fn a_rectangle_on_a_missing_monitor_opens_on_the_primary() {
+        let monitors = two_monitors();
+        let geometry = saved(6000.0, 300.0, 1200.0, 800.0, false);
+
+        let (bounds, index) = restore(Some(geometry), &monitors[..1], 0);
+
+        let primary = monitors[0];
+        assert_eq!(index, 0);
+        assert_eq!(
+            bounds,
+            WindowBounds::Windowed(centered_in(primary, default_size()))
+        );
+        assert_eq!(bounds.get_bounds().size, default_size());
+    }
+
+    #[test]
+    fn a_rectangle_with_too_little_showing_opens_on_the_primary() {
+        let monitors = two_monitors();
+        // Ten pixels of the right edge would show, less than the minimum.
+        let geometry = saved(-790.0, 300.0, 800.0, 600.0, false);
+
+        let (bounds, index) = restore(Some(geometry), &monitors, 0);
+
+        assert_eq!(index, 0);
+        assert_eq!(
+            bounds,
+            WindowBounds::Windowed(centered_in(monitors[0], default_size()))
+        );
+    }
+
+    #[test]
+    fn a_window_below_the_minimum_opens_at_the_default_size() {
+        let monitors = two_monitors();
+
+        let (bounds, index) = restore(Some(saved(100.0, 100.0, 500.0, 400.0, false)), &monitors, 1);
+
+        assert_eq!(index, 1);
+        assert_eq!(
+            bounds,
+            WindowBounds::Windowed(centered_in(monitors[1], default_size()))
+        );
+    }
+
+    #[test]
+    fn an_older_saved_size_without_a_place_opens_centred_on_the_primary() {
+        let monitors = two_monitors();
+        let geometry = WindowSize {
+            width: 1000.0,
+            height: 600.0,
+            x: None,
+            y: None,
+            maximized: false,
+        };
+
+        let (bounds, index) = restore(Some(geometry), &monitors, 1);
+
+        assert_eq!(index, 1);
+        assert_eq!(
+            bounds,
+            WindowBounds::Windowed(centered_in(monitors[1], size(px(1000.0), px(600.0))))
+        );
+    }
+
+    #[test]
+    fn a_maximized_window_keeps_its_restore_rectangle() {
+        let monitors = two_monitors();
+        let geometry = saved(2000.0, 100.0, 1200.0, 800.0, true);
+
+        let (bounds, index) = restore(Some(geometry), &monitors, 0);
+
+        assert_eq!(index, 1);
+        assert!(matches!(bounds, WindowBounds::Maximized(_)));
+        // Unmaximizing returns the window to this rectangle.
+        assert_eq!(
+            bounds.get_bounds(),
+            Bounds::new(point(px(2000.0), px(100.0)), size(px(1200.0), px(800.0)))
+        );
+    }
+
+    #[test]
+    fn a_maximized_window_on_a_missing_monitor_opens_maximized_on_the_primary() {
+        let monitors = two_monitors();
+        let geometry = saved(6000.0, 100.0, 1200.0, 800.0, true);
+
+        let (bounds, index) = restore(Some(geometry), &monitors[..1], 0);
+
+        assert_eq!(index, 0);
+        assert!(matches!(bounds, WindowBounds::Maximized(_)));
+        assert_eq!(bounds.get_bounds().size, default_size());
+    }
+
+    #[test]
+    fn the_window_bounds_round_trip_with_the_maximized_state() {
+        let rect = Bounds::new(point(px(-1920.0), px(40.0)), size(px(1400.0), px(900.0)));
+
+        assert_eq!(
+            geometry(WindowBounds::Windowed(rect)),
+            Some(saved(-1920.0, 40.0, 1400.0, 900.0, false))
+        );
+        assert_eq!(
+            geometry(WindowBounds::Maximized(rect)),
+            Some(saved(-1920.0, 40.0, 1400.0, 900.0, true))
+        );
+        assert_eq!(geometry(WindowBounds::Fullscreen(rect)), None);
+    }
+
+    #[test]
+    fn an_unchanged_rectangle_is_not_saved_again() {
+        let geometry = saved(100.0, 100.0, 900.0, 700.0, false);
+
+        assert!(saves_geometry(None, geometry));
+        assert!(!saves_geometry(Some(geometry), geometry));
+        assert!(saves_geometry(
+            Some(geometry),
+            saved(100.0, 100.0, 901.0, 700.0, false)
+        ));
+    }
 
     #[test]
     fn saved_size_is_centred_on_the_display() {
