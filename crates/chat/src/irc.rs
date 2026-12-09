@@ -16,6 +16,9 @@ pub struct ChatMessage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Author {
     pub name: String,
+    /// The Twitch login handle. The row shows `name`, but a copy, a mention,
+    /// or a command needs this one.
+    pub login: String,
     pub color: Option<String>,
     pub badges: Vec<Badge>,
 }
@@ -114,10 +117,12 @@ pub fn parse_line(line: &str) -> ParsedLine {
         HashMap::new()
     };
 
+    let mut prefix_login = "";
     if let Some(after) = rest.strip_prefix(':') {
-        let Some((_prefix, tail)) = after.split_once(' ') else {
+        let Some((prefix, tail)) = after.split_once(' ') else {
             return ParsedLine::Ignore;
         };
+        prefix_login = prefix.split_once('!').map(|(login, _)| login).unwrap_or("");
         rest = tail;
     }
 
@@ -173,7 +178,7 @@ pub fn parse_line(line: &str) -> ParsedLine {
             let room_id = tags.get("room-id").filter(|id| !id.is_empty()).cloned();
             ParsedLine::Message {
                 room_id,
-                message: message_from_tags(&tags, &text),
+                message: message_from_tags(&tags, &text, prefix_login),
             }
         }
         _ => ParsedLine::Ignore,
@@ -200,7 +205,11 @@ fn split_trailing(input: &str) -> (&str, Option<String>) {
     }
 }
 
-fn message_from_tags(tags: &HashMap<String, String>, raw_text: &str) -> ChatMessage {
+fn message_from_tags(
+    tags: &HashMap<String, String>,
+    raw_text: &str,
+    prefix_login: &str,
+) -> ChatMessage {
     let text = strip_action(raw_text);
     let name = tags
         .get("display-name")
@@ -208,6 +217,18 @@ fn message_from_tags(tags: &HashMap<String, String>, raw_text: &str) -> ChatMess
         .cloned()
         .or_else(|| tags.get("login").cloned())
         .unwrap_or_else(|| "anonymous".to_string());
+    // Twitch sends the login as a tag. The prefix covers a line without it,
+    // and the shown name is the last resort.
+    let login = tags
+        .get("login")
+        .filter(|login| !login.is_empty())
+        .cloned()
+        .unwrap_or_else(|| prefix_login.to_string());
+    let login = if login.is_empty() {
+        name.clone()
+    } else {
+        login
+    };
 
     let mut badges: Vec<Badge> = tags
         .get("badges")
@@ -238,6 +259,7 @@ fn message_from_tags(tags: &HashMap<String, String>, raw_text: &str) -> ChatMess
         id: message_id(tags, &name, &text),
         author: Author {
             name,
+            login,
             color: tags.get("color").filter(|color| !color.is_empty()).cloned(),
             badges,
         },
@@ -352,6 +374,7 @@ tmi-sent-ts=1760000000000 :theuser!theuser@theuser.tmi.twitch.tv PRIVMSG #monste
         assert_eq!(room_id.as_deref(), Some("12345"));
         assert_eq!(message.id, "abc");
         assert_eq!(message.author.name, "TheUser");
+        assert_eq!(message.author.login, "theuser");
         assert_eq!(message.author.color.as_deref(), Some("#FF0000"));
         assert_eq!(message.author.badges.len(), 2);
         assert_eq!(message.author.badges[0].name, "moderator");
@@ -362,6 +385,24 @@ tmi-sent-ts=1760000000000 :theuser!theuser@theuser.tmi.twitch.tv PRIVMSG #monste
         assert_eq!(message.emotes[0].name, "Kappa");
         assert_eq!(message.emotes[1].name, "Hello");
         assert_eq!(message.emotes[2].name, "Keepo");
+    }
+
+    #[test]
+    fn the_login_comes_from_the_tag_then_the_prefix() {
+        let line = "@display-name=TheUser;id=x;room-id=1;tmi-sent-ts=1 \
+:theuser!theuser@theuser.tmi.twitch.tv PRIVMSG #c :hi";
+        let ParsedLine::Message { message, .. } = parse_line(line) else {
+            panic!("expected a message");
+        };
+        assert_eq!(message.author.name, "TheUser");
+        assert_eq!(message.author.login, "theuser");
+
+        let line = "@display-name=TheUser;id=y;login=taghandle;room-id=1;tmi-sent-ts=1 \
+:theuser!theuser@theuser.tmi.twitch.tv PRIVMSG #c :hi";
+        let ParsedLine::Message { message, .. } = parse_line(line) else {
+            panic!("expected a message");
+        };
+        assert_eq!(message.author.login, "taghandle");
     }
 
     #[test]

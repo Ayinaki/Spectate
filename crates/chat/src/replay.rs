@@ -217,6 +217,11 @@ fn to_replay(node: RawComment) -> Option<ReplayMessage> {
     } else {
         "anonymous".to_string()
     };
+    let handle = if login.is_empty() {
+        name.clone()
+    } else {
+        login.to_string()
+    };
     let color = message.user_color.filter(|color| !color.trim().is_empty());
     let badges = message
         .user_badges
@@ -234,6 +239,7 @@ fn to_replay(node: RawComment) -> Option<ReplayMessage> {
             id: node.id,
             author: Author {
                 name,
+                login: handle,
                 color,
                 badges,
             },
