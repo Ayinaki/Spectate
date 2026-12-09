@@ -20194,6 +20194,7 @@ mod tests {
             "settings-hardware-decode",
             "settings-hls-proxy",
             "settings-resume-channel",
+            "settings-vod-resume",
         ];
         assert_tab_order_matches_paint(
             SettingsSection::Playback,
