@@ -50,6 +50,7 @@ use crate::resume::{self, LaunchCheck};
 use crate::shortcuts::{PanelAction, TransportAction, panel_action, transport_action};
 use crate::time_display::{TimeDisplay, format_time_label};
 use crate::update::{self, UpdateInfo};
+use crate::wake;
 use crate::win32;
 
 mod channel_field;
@@ -889,6 +890,12 @@ struct SpectateApp {
     reload_window: Option<(Instant, u8)>,
     /// The retry ladder for recovery and mpv restarts.
     recovery_backoff: RecoveryBackoff,
+    /// The network side of a wake, so a stopped stream is retried once when
+    /// its host answers again.
+    wake: wake::Watch,
+    /// Whether the resolve in flight is the one wake retry, which gets no
+    /// second automatic attempt.
+    wake_retry: bool,
     playing_channel: Option<String>,
     stream_info: Option<StreamMetadata>,
     stream_info_error: Option<SharedString>,
@@ -2047,6 +2054,8 @@ impl SpectateApp {
             recover_at: None,
             reload_window: None,
             recovery_backoff: RecoveryBackoff::default(),
+            wake: wake::Watch::new(),
+            wake_retry: false,
             playing_channel: None,
             stream_info: None,
             stream_info_error: None,
@@ -6633,8 +6642,10 @@ impl SpectateApp {
     ) {
         self.resolve_generation += 1;
         let generation = self.resolve_generation;
-        // A manual resolve supersedes any scheduled recovery.
+        // A manual resolve supersedes any scheduled recovery, and a resolve
+        // starts as a normal one; `wake_retry` marks the one wake attempt.
         self.recover_at = None;
+        self.wake_retry = false;
         if let Some(cancel) = self.resolve_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -6676,15 +6687,26 @@ impl SpectateApp {
                             "channel resolved"
                         );
                         this.recover_at = None;
+                        this.wake_retry = false;
                         this.begin_session(resolved, None, cx);
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "could not resolve channel");
+                        let woke = std::mem::take(&mut this.wake_retry);
                         if let Some(url) = fallback {
                             this.load_url(&url, "Returning to live...", false, cx);
                             return;
                         }
-                        if was_recovering {
+                        if woke {
+                            // One quiet attempt per wake. A second automatic
+                            // one would repeat the same failure, so say what
+                            // happened and leave Watch as the way back.
+                            this.recover_at = None;
+                            this.recovery_backoff.reset();
+                            let failure = wake::wake_failure(&err);
+                            this.status = SharedString::from(failure.status(&err));
+                            this.status_is_error = true;
+                        } else if was_recovering {
                             let delay = this.recovery_backoff.next_delay();
                             this.recover_at = Some(Instant::now() + delay);
                             this.status = SharedString::from(format!(
@@ -8207,6 +8229,11 @@ impl SpectateApp {
         if show && self.settings_open {
             return;
         }
+        // A wake retry can start while the app is minimized. The video window
+        // waits for its owner, the same way the poll keeps it hidden there.
+        if show && self.hwnd.is_some_and(win32::is_window_minimized) {
+            return;
+        }
         if self.video_visible == show {
             return;
         }
@@ -8467,6 +8494,41 @@ impl SpectateApp {
                 self.schedule_recovery(cx);
             }
             notify = true;
+        }
+
+        // A system resume and a network return are the two cases where the app
+        // can see why the stream stopped, so it retries once by itself.
+        if win32::take_resume() {
+            self.wake_retry(wake::Wake::Resume, cx);
+            notify = true;
+        }
+        if self
+            .wake
+            .probe_due(Instant::now(), self.wake_probe_wanted())
+        {
+            match self.wake_probe_target() {
+                Some((host, port)) => {
+                    cx.spawn(async move |this, cx| {
+                        let up = cx
+                            .background_executor()
+                            .spawn(async move { wake::reachable(&host, port) })
+                            .await;
+                        this.update(cx, |this, cx| {
+                            if this.wake.probed(up) {
+                                this.wake_retry(wake::Wake::NetworkBack, cx);
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    })
+                    .detach();
+                }
+                // No URL to probe: clear the mark so a later tick can try.
+                None => {
+                    let online = self.wake.online();
+                    self.wake.probed(online);
+                }
+            }
         }
 
         // A failed 7TV lookup is retried on a stable chat socket. Without
@@ -9024,6 +9086,55 @@ impl SpectateApp {
         self.status = SharedString::from("Reconnecting...");
         self.status_is_error = false;
         self.start_resolve(channel, cx);
+    }
+
+    /// Try a stopped live stream once more after a system resume or a network
+    /// return. The resolve asks Twitch for a fresh playback token, so a URL
+    /// that expired while the machine slept is not reused. One attempt per
+    /// wake: a failure reports plainly and leaves Watch ready.
+    fn wake_retry(&mut self, wake: wake::Wake, cx: &mut Context<Self>) {
+        let playing = self.session.as_ref().is_some_and(|session| !session.vod)
+            && self.playing_channel.is_some()
+            && self.mpv.as_ref().and_then(|mpv| mpv.stats().paused) != Some(true);
+        let busy = self.recovering || self.playback_cancel.is_some() || self.loading;
+        if wake::wake_step(playing, busy) == wake::WakeStep::Idle {
+            return;
+        }
+        let Some(channel) = self.session.as_ref().map(|session| session.channel.clone()) else {
+            return;
+        };
+
+        // A pending ladder attempt is replaced, not joined, so only one
+        // attempt can run.
+        self.recover_at = None;
+        self.recover(cx);
+        if !self.recovering {
+            return;
+        }
+        self.wake_retry = true;
+        self.status = SharedString::from(match wake {
+            wake::Wake::Resume => format!("Back from sleep. Reconnecting {channel}..."),
+            wake::Wake::NetworkBack => "The network is back. Reconnecting...".to_string(),
+        });
+        self.status_is_error = false;
+        cx.notify();
+    }
+
+    /// A stopped live session is the only state a probe helps. While the
+    /// picture plays, or a player starts, there is nothing to wait for.
+    fn wake_probe_wanted(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| !session.vod)
+            && !self.video_ready
+            && !self.loading
+            && self.playback_cancel.is_none()
+            && !self.recovering
+    }
+
+    /// The host the last stream played from. Reachability of that host is what
+    /// a recovery needs, and the session keeps its URL while it retries.
+    fn wake_probe_target(&self) -> Option<(String, u16)> {
+        let url = &self.session.as_ref()?.normal_url;
+        Some((url.host_str()?.to_string(), url.port_or_known_default()?))
     }
 
     fn reconnect_chat(&mut self, cx: &mut Context<Self>) {
