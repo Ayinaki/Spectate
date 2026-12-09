@@ -10,6 +10,7 @@ mod image_decode;
 mod last_avatar;
 mod layout;
 mod logging;
+mod login_warning;
 mod placement;
 mod resume;
 mod shortcuts;
