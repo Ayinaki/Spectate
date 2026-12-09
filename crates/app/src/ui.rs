@@ -7423,14 +7423,16 @@ impl SpectateApp {
     }
 
     /// Tell the viewer once that space pauses and resumes. The status line is
-    /// the only hint surface the shell has, so the note reuses it.
+    /// the only hint surface the shell has, so the note reuses it. A collapsed
+    /// sidebar leaves the hint for the first pause that can show it.
     fn note_space_pause(&mut self, cx: &mut Context<Self>) {
-        if self.settings.space_pause_hint_seen {
+        let width = f32::from(self.window_bounds.size.width);
+        let rail = self.sidebar_is_rail(width);
+        let Some(text) = space_hint_step(&mut self.settings.space_pause_hint_seen, rail) else {
             return;
-        }
-        self.settings.space_pause_hint_seen = true;
+        };
         self.persist_settings("space pause hint");
-        self.status = SharedString::from("Space pauses and resumes playback.");
+        self.status = SharedString::from(text);
         self.status_is_error = false;
         cx.notify();
     }
@@ -17761,6 +17763,17 @@ fn should_lay_out_rail(target_is_rail: bool, animating: bool) -> bool {
     target_is_rail && !animating
 }
 
+/// The one-time space hint, as the text to show and the saved flag it sets. A
+/// collapsed sidebar returns nothing and leaves the flag alone, so the one
+/// showing waits for a pause the viewer can see it on.
+fn space_hint_step(seen: &mut bool, sidebar_is_rail: bool) -> Option<&'static str> {
+    if *seen || sidebar_is_rail {
+        return None;
+    }
+    *seen = true;
+    Some("Space pauses and resumes playback.")
+}
+
 /// Live always has chat; a VOD only when replay is on, and never while the
 /// archive list owns the column.
 fn chat_available_for(vods_open: bool, current_vod: bool, vod_chat: bool) -> bool {
@@ -19897,6 +19910,28 @@ mod tests {
         assert!(super::should_lay_out_rail(true, false));
         assert!(!super::should_lay_out_rail(false, true));
         assert!(!super::should_lay_out_rail(false, false));
+    }
+
+    #[test]
+    fn a_collapsed_sidebar_leaves_the_space_hint_unspent() {
+        let mut seen = false;
+        assert_eq!(super::space_hint_step(&mut seen, true), None);
+        assert!(!seen, "a collapsed sidebar spent the hint");
+    }
+
+    #[test]
+    fn the_first_space_pause_with_the_sidebar_open_shows_the_hint_once() {
+        let mut seen = false;
+        assert!(super::space_hint_step(&mut seen, false).is_some());
+        assert!(seen);
+        assert_eq!(super::space_hint_step(&mut seen, false), None);
+    }
+
+    #[test]
+    fn the_second_space_pause_shows_nothing() {
+        let mut seen = true;
+        assert_eq!(super::space_hint_step(&mut seen, false), None);
+        assert_eq!(super::space_hint_step(&mut seen, true), None);
     }
 
     #[test]
