@@ -33,6 +33,8 @@ pub const DEFAULT_CHAT_WIDTH: f32 = 300.0;
 /// restored with confidence.
 pub const DEFAULT_HARDWARE_DECODE: bool = true;
 pub const DEFAULT_CHAT_TIMESTAMPS: bool = false;
+/// Start each channel on the quality last picked there.
+pub const DEFAULT_REMEMBER_QUALITY: bool = true;
 /// Saved VOD positions are one f64 each, but an account that watches for
 /// years should not make every settings write grow without bound.
 const MAX_VOD_POSITIONS: usize = 200;
@@ -150,6 +152,9 @@ pub struct Settings {
     /// Per-channel choices, keyed by the normalized channel login.
     #[serde(default)]
     pub channel_prefs: HashMap<String, ChannelPrefs>,
+    /// Start each channel on the quality last picked there. Off starts every
+    /// channel on Auto.
+    pub remember_quality: bool,
     /// Channels the viewer pinned, as normalized logins. They lead the followed
     /// list: live favourites first, then offline favourites.
     #[serde(default)]
@@ -207,6 +212,7 @@ impl Default for Settings {
             time_remaining: false,
             resume_last_channel: true,
             channel_prefs: HashMap::new(),
+            remember_quality: DEFAULT_REMEMBER_QUALITY,
             favorite_channels: BTreeSet::new(),
         }
     }
@@ -448,6 +454,7 @@ mod tests {
                     muted: Some(false),
                 },
             )]),
+            remember_quality: false,
             favorite_channels: BTreeSet::from(["Tarik".to_string()]),
         };
 
@@ -520,7 +527,31 @@ mod tests {
         assert!(!settings.time_remaining);
         assert!(settings.resume_last_channel);
         assert!(settings.channel_prefs.is_empty());
+        assert!(settings.remember_quality);
         assert!(settings.favorite_channels.is_empty());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A settings file written before the quality memory existed loads with it
+    /// on, so a viewer who upgrades keeps the behaviour they had.
+    #[test]
+    fn old_settings_files_start_with_the_quality_memory_on() {
+        let dir = temp_dir("quality-memory");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &path,
+            r#"{"channel":"tarik","channel_prefs":{"tarik":{"quality":"720p60"}}}"#,
+        )
+        .unwrap();
+
+        let settings = load(&path).unwrap();
+        assert!(settings.remember_quality);
+        assert_eq!(
+            settings.channel_prefs["tarik"].quality.as_deref(),
+            Some("720p60")
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }
