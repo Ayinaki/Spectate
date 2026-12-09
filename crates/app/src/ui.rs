@@ -7423,16 +7423,15 @@ impl SpectateApp {
     }
 
     /// Tell the viewer once that space pauses and resumes. The status line is
-    /// the only hint surface the shell has, so the note reuses it. A collapsed
-    /// sidebar leaves the hint for the first pause that can show it.
+    /// the only hint surface the shell has, so the note reuses it. It lives in
+    /// the channel bar, a sibling of the sidebar, so a rail cannot hide it.
     fn note_space_pause(&mut self, cx: &mut Context<Self>) {
-        let width = f32::from(self.window_bounds.size.width);
-        let rail = self.sidebar_is_rail(width);
-        let Some(text) = space_hint_step(&mut self.settings.space_pause_hint_seen, rail) else {
+        if self.settings.space_pause_hint_seen {
             return;
-        };
+        }
+        self.settings.space_pause_hint_seen = true;
         self.persist_settings("space pause hint");
-        self.status = SharedString::from(text);
+        self.status = SharedString::from("Space pauses and resumes playback.");
         self.status_is_error = false;
         cx.notify();
     }
@@ -17763,17 +17762,6 @@ fn should_lay_out_rail(target_is_rail: bool, animating: bool) -> bool {
     target_is_rail && !animating
 }
 
-/// The one-time space hint, as the text to show and the saved flag it sets. A
-/// collapsed sidebar returns nothing and leaves the flag alone, so the one
-/// showing waits for a pause the viewer can see it on.
-fn space_hint_step(seen: &mut bool, sidebar_is_rail: bool) -> Option<&'static str> {
-    if *seen || sidebar_is_rail {
-        return None;
-    }
-    *seen = true;
-    Some("Space pauses and resumes playback.")
-}
-
 /// Live always has chat; a VOD only when replay is on, and never while the
 /// archive list owns the column.
 fn chat_available_for(vods_open: bool, current_vod: bool, vod_chat: bool) -> bool {
@@ -19913,28 +19901,6 @@ mod tests {
     }
 
     #[test]
-    fn a_collapsed_sidebar_leaves_the_space_hint_unspent() {
-        let mut seen = false;
-        assert_eq!(super::space_hint_step(&mut seen, true), None);
-        assert!(!seen, "a collapsed sidebar spent the hint");
-    }
-
-    #[test]
-    fn the_first_space_pause_with_the_sidebar_open_shows_the_hint_once() {
-        let mut seen = false;
-        assert!(super::space_hint_step(&mut seen, false).is_some());
-        assert!(seen);
-        assert_eq!(super::space_hint_step(&mut seen, false), None);
-    }
-
-    #[test]
-    fn the_second_space_pause_shows_nothing() {
-        let mut seen = true;
-        assert_eq!(super::space_hint_step(&mut seen, false), None);
-        assert_eq!(super::space_hint_step(&mut seen, true), None);
-    }
-
-    #[test]
     fn the_follow_card_has_one_fixed_geometry() {
         assert_eq!(super::FOLLOW_CARD_WIDTH, 240.0);
         assert_eq!(super::FOLLOW_CARD_HEIGHT, 213.0);
@@ -21354,6 +21320,20 @@ mod tests {
         assert_eq!(super::channel_chat_label(true, true), "Chat");
         assert_eq!(super::channel_chat_label(false, false), "Show chat");
         assert_eq!(super::channel_chat_label(false, true), "Hide chat");
+    }
+
+    #[test]
+    fn the_channel_identity_keeps_its_minimum_width_in_either_sidebar_state() {
+        // 640 is the narrowest window, and chat is off below 900, so the
+        // channel bar row is the window less the sidebar. The row's padding,
+        // avatar, and gaps are fixed next to the identity's own minimum.
+        for sidebar in [super::SIDEBAR_COLLAPSED_WIDTH, super::SIDEBAR_WIDTH] {
+            let identity = 640.0 - sidebar - 2.0 * 18.0 - 46.0 - 2.0 * 14.0;
+            assert!(
+                identity >= super::CHANNEL_BAR_IDENTITY_MIN_WIDTH,
+                "sidebar {sidebar} left the identity {identity}"
+            );
+        }
     }
 
     #[test]
