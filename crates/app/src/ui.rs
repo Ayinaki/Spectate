@@ -15846,7 +15846,7 @@ impl Render for SpectateApp {
                 ),
                 Confirmation::ResetSettings => (
                     "Reset settings",
-                    "Put every setting back to its default? Watch history, saved VOD positions, and your login stay where they are."
+                    RESET_CONFIRM_BODY
                         .to_string(),
                     "Keep",
                     "Reset",
@@ -16557,7 +16557,11 @@ fn settings_slider_frame(
 const SETTINGS_RESET_WIDTH: f32 = 42.0;
 const SETTINGS_RESET_HEIGHT: f32 = 24.0;
 
-/// The line under the Reset settings row. It names each thing a reset keeps,
+/// The body of the Reset settings confirmation. It names the same four groups
+/// as the row's line, and the test holds both to the store.
+const RESET_CONFIRM_BODY: &str = "Put every setting back to its default? Your login, channels, history, and saved VOD positions stay.";
+
+/// The line under the Reset settings row. It names the groups a reset keeps,
 /// and `the_reset_line_names_what_a_reset_keeps` holds it to the store.
 const RESET_SETTINGS_LINE: &str =
     "Back to the shipped defaults. Your login, channels, history, and saved VOD positions stay.";
@@ -20709,7 +20713,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The row's line is the promise a reset must keep. This resets a profile
+    /// The row's line and the dialog body are the promise a reset must keep. This resets a profile
     /// that has every record, then checks each kept group and the word the
     /// line uses for it against the same answer.
     #[test]
@@ -20769,8 +20773,9 @@ mod tests {
         ] {
             assert!(stays, "the reset dropped what the line promises: {word}");
             assert!(
-                super::RESET_SETTINGS_LINE.contains(word),
-                "the line does not name {word}"
+                super::RESET_SETTINGS_LINE.contains(word)
+                    && super::RESET_CONFIRM_BODY.contains(word),
+                "the row line or the dialog does not name {word}"
             );
         }
         assert_eq!(kept.volume, spectate_store::MAX_VOLUME);

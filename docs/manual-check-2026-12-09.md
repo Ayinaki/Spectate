@@ -1,6 +1,6 @@
 # Manual check, 2026-12-09
 
-Build: `D:\Devs\Spectate-build\spectate-2026-12-09.exe`, from main at PR #48 (commit 1aebda2, 08:53 UTC). These steps are written for main after PR #59, so find a control by its row name: a Tab count can differ on this exe or after a later change.
+Build: `D:\Devs\Spectate-build\spectate-2026-12-09.exe`, from main at PR #48 (commit 1aebda2, 08:53 UTC). This exe has no Reset settings row, so steps 3 to 5 need a build from main after today's merges. No such exe is named here. Find each control by its row name, because a Tab count can differ between builds. No step covers PR #51, or the chat mention, window place, space hint, and reset copy changes from #53 to #58. The Reset settings row from #57 appears only as a Tab stop in steps 3 to 5.
 
 ## Login and saved state
 
