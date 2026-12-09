@@ -9,6 +9,7 @@ What changed in each Spectate build, newest first. The Unreleased section holds 
 - Spectate opens where you left it. The size, the position, and the maximized state come back on the next launch, on the monitor the window was mostly on.
 - A maximized window returns to the size and place it had before it was maximized, because that rectangle is saved with the state.
 - When the saved place no longer matches a monitor, for example after a monitor is unplugged or the layout changes, the window opens centred on the primary monitor at the default size.
+- The window stays hidden until the app has painted its first frame, so a launch shows the splash at once instead of an empty window while the window is created and a maximized restore runs.
 - A settings file written by an older build keeps its size and opens centred. The place is recorded only when the window moves or resizes, so a window that is never touched opens centred again.
 
 ### Settings

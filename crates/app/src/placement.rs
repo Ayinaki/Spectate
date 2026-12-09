@@ -26,6 +26,20 @@ pub fn mode() -> PlacementMode {
     }
 }
 
+/// Whether the window is on screen while it is created.
+///
+/// A shipping launch creates it hidden. GPUI 0.2.2 shows a window before the
+/// first frame exists, and a Windows window has no surface to paint until
+/// then. GPUI draws one frame inside `open_window` before it returns, so the
+/// show that follows puts the app's own background on screen first.
+///
+/// A development run opens on the secondary display without taking focus, and
+/// this GPUI version has no show-without-activate call, so it keeps the
+/// placement GPUI applies at creation and stays visible from creation.
+pub fn visible_at_creation(mode: PlacementMode) -> bool {
+    mode == PlacementMode::SecondaryBottom
+}
+
 pub fn initial_bounds(
     cx: &App,
     mode: PlacementMode,
@@ -452,5 +466,13 @@ mod tests {
         );
         assert_eq!(parse_window_size("639x480"), None);
         assert_eq!(parse_window_size("nonsense"), None);
+    }
+
+    #[test]
+    fn a_restored_window_is_hidden_until_the_first_frame() {
+        // The saved placement opens hidden, so no unpainted surface shows;
+        // the development placement keeps its focus-free show at creation.
+        assert!(!visible_at_creation(PlacementMode::Saved));
+        assert!(visible_at_creation(PlacementMode::SecondaryBottom));
     }
 }
