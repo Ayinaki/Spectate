@@ -1,6 +1,6 @@
 # Manual check, 2026-12-09
 
-Build: `D:\Devs\Spectate-build\spectate-2026-12-09.exe`, from main at PR #48 (commit 1aebda2, 08:53 UTC). PR #50 merged at 09:01 and changes tests only. The VOD resume prompt merged in PR #51 at 09:11, after this exe, so no step covers it.
+Build: `D:\Devs\Spectate-build\spectate-2026-12-09.exe`, from main at PR #48 (commit 1aebda2, 08:53 UTC). PR #50 merged at 09:01 and changes tests only. The VOD resume prompt merged in PR #51 at 09:11, after this exe, so no step covers it. PRs #53 to #58 merged later: chat mention highlights, the window place and size on launch, the space hint, and Reset settings. No step covers them. Reset settings adds a fifth Account stop after Import settings, so the Tab counts in steps 3, 4, and 5 each end one stop early.
 
 ## Login and saved state
 
