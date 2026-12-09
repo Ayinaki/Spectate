@@ -12634,9 +12634,7 @@ impl SpectateApp {
         let reset_row = settings_focusable(
             setting_row(
                 "Reset settings",
-                Some(
-                    "Back to the shipped defaults. Watch history, saved VOD positions, and login stay. Nothing needs a restart.",
-                ),
+                Some(RESET_SETTINGS_LINE),
                 settings_control(None, bar_button("Reset", false).id("settings-reset-button")),
             )
             .id("settings-reset-settings")
@@ -16558,6 +16556,11 @@ fn settings_slider_frame(
 /// change its colours and nothing else, so the row cannot move under the hand.
 const SETTINGS_RESET_WIDTH: f32 = 42.0;
 const SETTINGS_RESET_HEIGHT: f32 = 24.0;
+
+/// The line under the Reset settings row. It names each thing a reset keeps,
+/// and `the_reset_line_names_what_a_reset_keeps` holds it to the store.
+const RESET_SETTINGS_LINE: &str =
+    "Back to the shipped defaults. Your login, channels, history, and saved VOD positions stay.";
 
 /// The way back to a setting's default, at the end of the row's control
 /// column. The box is one fixed size in every state; the press is tracked here
@@ -20704,6 +20707,73 @@ mod tests {
         assert!(next.hardware_decode);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The row's line is the promise a reset must keep. This resets a profile
+    /// that has every record, then checks each kept group and the word the
+    /// line uses for it against the same answer.
+    #[test]
+    fn the_reset_line_names_what_a_reset_keeps() {
+        use spectate_store::{ChannelPrefs, LastIdentity, Settings, VodHistoryEntry};
+
+        let mut before = Settings {
+            channel: "Tarik".to_string(),
+            twitch_client_id: "abc123".to_string(),
+            volume: 25.0,
+            ..Settings::default()
+        };
+        before.last_identity = Some(LastIdentity {
+            login: "viewer".to_string(),
+            display_name: "Viewer".to_string(),
+            avatar_url: "https://example.test/avatar.png".to_string(),
+            created_at: "2014-09-12T01:23:45Z".to_string(),
+        });
+        before.favorite_channels.insert("tarik".to_string());
+        before.channel_prefs.insert(
+            "tarik".to_string(),
+            ChannelPrefs {
+                quality: Some("720p60".to_string()),
+                volume: Some(40.0),
+                muted: Some(false),
+            },
+        );
+        before
+            .vod_positions
+            .insert("2943617316".to_string(), 1800.0);
+        before.vod_history.push(VodHistoryEntry {
+            id: "2943617316".to_string(),
+            channel: "shroud".to_string(),
+            title: "Late night raid".to_string(),
+            length_seconds: 7200,
+            published_at: "2026-11-20T02:00:00Z".to_string(),
+            thumbnail_url: "https://example.test/thumb.jpg".to_string(),
+            game: None,
+        });
+
+        let kept = super::reset_answered(true, &before).unwrap();
+
+        for (stays, word) in [
+            (
+                kept.last_identity == before.last_identity
+                    && kept.twitch_client_id == before.twitch_client_id,
+                "login",
+            ),
+            (
+                kept.channel == before.channel
+                    && kept.favorite_channels == before.favorite_channels
+                    && kept.channel_prefs == before.channel_prefs,
+                "channels",
+            ),
+            (kept.vod_history == before.vod_history, "history"),
+            (kept.vod_positions == before.vod_positions, "VOD positions"),
+        ] {
+            assert!(stays, "the reset dropped what the line promises: {word}");
+            assert!(
+                super::RESET_SETTINGS_LINE.contains(word),
+                "the line does not name {word}"
+            );
+        }
+        assert_eq!(kept.volume, spectate_store::MAX_VOLUME);
     }
 
     /// Every reset lands on the value the store documents, changes only its

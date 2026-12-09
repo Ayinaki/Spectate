@@ -283,11 +283,12 @@ impl Settings {
     }
 
     /// Put every setting back to the built-in default. What the viewer made
-    /// stays: the saved window, the login, watch history, saved VOD positions,
-    /// favourites, and per-channel choices.
+    /// stays: the saved window, the login, the last channel, watch history,
+    /// saved VOD positions, favourites, and per-channel choices.
     pub fn reset_to_defaults(&mut self) {
         let kept = std::mem::take(self);
         *self = Self {
+            channel: kept.channel,
             window: kept.window,
             twitch_client_id: kept.twitch_client_id,
             last_identity: kept.last_identity,
@@ -1189,6 +1190,7 @@ mod tests {
     /// records carried over.
     fn kept_after_reset(before: &Settings) -> Settings {
         Settings {
+            channel: before.channel.clone(),
             window: before.window,
             twitch_client_id: before.twitch_client_id.clone(),
             last_identity: before.last_identity.clone(),
@@ -1254,6 +1256,38 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_keeps_the_login_and_identity() {
+        let dir = temp_dir("reset-login");
+        let path = dir.join("settings.json");
+        let mut settings = varied_settings();
+        let identity = settings.last_identity.clone();
+        let client_id = settings.twitch_client_id.clone();
+
+        settings.reset_to_defaults();
+        save(&path, &settings).unwrap();
+        let loaded = load(&path).unwrap();
+
+        assert_eq!(loaded.last_identity, identity);
+        assert_eq!(loaded.twitch_client_id, client_id);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_reset_keeps_the_last_channel() {
+        let dir = temp_dir("reset-channel");
+        let path = dir.join("settings.json");
+        let mut settings = varied_settings();
+
+        settings.reset_to_defaults();
+        save(&path, &settings).unwrap();
+
+        assert_eq!(load(&path).unwrap().channel, "tarik");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_reset_drops_an_unknown_key_from_the_old_file() {
         let dir = temp_dir("reset-unknown");
         let path = dir.join("settings.json");
@@ -1292,6 +1326,7 @@ mod tests {
         save(&path, &settings).unwrap();
         let loaded = load(&path).unwrap();
 
+        assert_eq!(loaded.channel, before.channel);
         assert_eq!(loaded.twitch_client_id, before.twitch_client_id);
         assert_eq!(loaded.last_identity, before.last_identity);
         assert_eq!(loaded.vod_history, before.vod_history);
