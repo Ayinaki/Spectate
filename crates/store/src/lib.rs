@@ -145,6 +145,8 @@ pub struct Settings {
     pub chat_timestamps: bool,
     /// Show the VOD time as time remaining instead of elapsed.
     pub time_remaining: bool,
+    /// Reopen the channel from the last session when the app starts.
+    pub resume_last_channel: bool,
     /// Per-channel choices, keyed by the normalized channel login.
     #[serde(default)]
     pub channel_prefs: HashMap<String, ChannelPrefs>,
@@ -203,6 +205,7 @@ impl Default for Settings {
             chat_width: DEFAULT_CHAT_WIDTH,
             chat_timestamps: DEFAULT_CHAT_TIMESTAMPS,
             time_remaining: false,
+            resume_last_channel: true,
             channel_prefs: HashMap::new(),
             favorite_channels: BTreeSet::new(),
         }
@@ -436,6 +439,7 @@ mod tests {
             chat_width: 360.0,
             chat_timestamps: true,
             time_remaining: true,
+            resume_last_channel: false,
             channel_prefs: HashMap::from([(
                 "tarik".to_string(),
                 ChannelPrefs {
@@ -514,6 +518,7 @@ mod tests {
         assert_eq!(settings.chat_width, 300.0);
         assert!(!settings.chat_timestamps);
         assert!(!settings.time_remaining);
+        assert!(settings.resume_last_channel);
         assert!(settings.channel_prefs.is_empty());
         assert!(settings.favorite_channels.is_empty());
 
@@ -1034,6 +1039,29 @@ mod tests {
                 .and_then(|prefs| prefs.volume),
             Some(35.0)
         );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A settings file written before the launch switch existed reopens the
+    /// last channel, and a viewer who turned it off keeps it off after a
+    /// restart.
+    #[test]
+    fn the_launch_switch_defaults_on_and_keeps_being_off_once_turned_off() {
+        let dir = temp_dir("launch-switch");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(&path, r#"{"channel":"tarik"}"#).unwrap();
+        assert!(load(&path).unwrap().resume_last_channel);
+
+        let settings = Settings {
+            channel: "tarik".to_string(),
+            resume_last_channel: false,
+            ..Settings::default()
+        };
+        save(&path, &settings).unwrap();
+        assert!(!load(&path).unwrap().resume_last_channel);
 
         fs::remove_dir_all(&dir).unwrap();
     }

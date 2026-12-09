@@ -45,13 +45,17 @@ use crate::icons;
 use crate::image_cache::{FrameTiming, ImageCache};
 use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shell_layout};
 use crate::placement::{self, PlacementMode};
+use crate::resume::{self, LaunchCheck};
 use crate::shortcuts::{PanelAction, TransportAction, panel_action, transport_action};
 use crate::time_display::{TimeDisplay, format_time_label};
 use crate::update::{self, UpdateInfo};
 use crate::win32;
 
 mod channel_field;
+mod channel_search_keys;
 mod focus;
+mod follow_card_keys;
+mod follow_menu_keys;
 mod modals;
 mod player_bar_keys;
 mod quality_drawer;
@@ -242,6 +246,9 @@ const FOLLOW_MENU_WIDTH: f32 = 210.0;
 const FOLLOW_MENU_HEIGHT: f32 = 84.0;
 /// The reset action adds one row when the channel has its own preferences.
 const FOLLOW_MENU_RESET_ROW: f32 = 22.0;
+/// The chat copy menu: a name line over two actions.
+const CHAT_MENU_WIDTH: f32 = 190.0;
+const CHAT_MENU_HEIGHT: f32 = 84.0;
 
 // Warm graphite surfaces, a bone text ramp, and one accent. Every accent in the
 // shell reads ACCENT or a variant mixed from it, so the chrome moves as one
@@ -255,10 +262,16 @@ const HOVER: u32 = 0x212124;
 const SELECTED: u32 = 0x2a2926;
 const CHAT_ALT: u32 = 0x161618;
 const BORDER: u32 = 0x27272b;
+/// A boundary that carries meaning: the outline of a text field, which nothing
+/// else on the panel marks. It clears 3:1 on every surface a field sits on, so
+/// the box stays visible without a fill of its own. Dividers keep BORDER.
+const EDGE: u32 = 0x767068;
 const TRACK: u32 = 0x2d2c29;
 const TEXT: u32 = 0xf4f1ea;
 const MUTED: u32 = 0xb5aea4;
-const DIM: u32 = 0x8a837a;
+/// The third step of the bone ramp, for a timestamp, a hint, a note. It stays
+/// under MUTED and clears 4.5:1 on the chrome, hovered and selected rows too.
+const DIM: u32 = 0x9c9489;
 const INK: u32 = 0x121110;
 const ERROR: u32 = 0xf2877a;
 const FOCUS: u32 = 0x7f786d;
@@ -686,7 +699,7 @@ impl SettingsSection {
     fn blurb(self) -> &'static str {
         match self {
             Self::Account => "Your Twitch login and the settings file.",
-            Self::Playback => "Rendition, decoding, and the local proxy.",
+            Self::Playback => "Rendition, decoding, startup, and the local proxy.",
             Self::Chat => "Text size, column width, and send times.",
             Self::Diagnostics => "Build, updates, and log files.",
         }
@@ -729,6 +742,7 @@ fn settings_control_slots(section: SettingsSection, settings: &Settings) -> Vec<
                 slots.push(2);
             }
             slots.push(1);
+            slots.push(3);
             slots
         }
         SettingsSection::Chat => {
@@ -944,6 +958,15 @@ struct SpectateApp {
     chat_wait_seconds: u64,
     chat_composer: Composer,
     chat_focus: FocusHandle,
+    /// The message the last click landed on, so Ctrl+C and the copy menu know
+    /// which row the user meant. Cleared with the rows.
+    chat_focused: Option<String>,
+    /// Whether the chat copy menu is open, and the popup window that shows it.
+    chat_menu: bool,
+    chat_menu_window: Option<WindowHandle<ChatMenuView>>,
+    /// The status line text a copy replaced, restored when the confirmation
+    /// clears so a copy does not leave the chat state hidden.
+    chat_status_flash: Option<SharedString>,
     chat_highlight: LocalHighlight,
     chat_budget: SendBudget,
     chat_pending: VecDeque<String>,
@@ -1021,6 +1044,10 @@ struct SpectateApp {
     follow_menu: bool,
     /// The popup window that shows the menu, closed from the background poll.
     follow_menu_window: Option<WindowHandle<FollowMenuView>>,
+    /// The row a keyboard menu was opened for, and the entry it is on. A
+    /// pointer menu keeps both empty, so its look does not change.
+    follow_menu_login: Option<String>,
+    follow_menu_entry: Option<usize>,
     /// When this launch started, so the splash can hold and then fade.
     boot_at: Instant,
     /// When the first follow refresh settled, so the splash can wait for it.
@@ -1052,7 +1079,9 @@ struct SpectateApp {
     seven_tv_events: Option<SevenTvEvents>,
     /// Debounced public channel search, hosted by its own dropdown window.
     channel_search: Vec<ChannelHit>,
-    channel_search_selected: usize,
+    /// The row the dropdown's keyboard highlight is on. It stays inactive
+    /// while the field is being typed into.
+    channel_search_highlight: channel_search_keys::Highlight,
     channel_search_generation: u64,
     /// The dropdown is open while the field holds a searchable query. It sits
     /// above the native video window and does not reserve shell space.
@@ -1454,7 +1483,21 @@ struct FollowMenuView {
     favorite: bool,
     /// The channel has its own quality, volume, or mute to drop.
     overrides: bool,
+    /// The entry the keyboard is on, or None for a pointer menu.
+    selected: Option<usize>,
     app: Entity<SpectateApp>,
+}
+
+impl FollowMenuView {
+    /// Move the keyboard highlight. The menu window is non-activating, so the
+    /// shell owns the keys and pushes the highlighted row here.
+    fn select(&mut self, selected: Option<usize>) -> bool {
+        if self.selected == selected {
+            return false;
+        }
+        self.selected = selected;
+        true
+    }
 }
 
 impl Render for FollowMenuView {
@@ -1498,6 +1541,11 @@ impl Render for FollowMenuView {
                     .rounded(px(3.0))
                     .text_size(px(11.0))
                     .text_color(rgb(TEXT))
+                    .bg(rgb(if self.selected == Some(0) {
+                        SELECTED
+                    } else {
+                        RAISED
+                    }))
                     .hover(|style| style.bg(rgb(HOVER)))
                     .on_click(move |_, window, cx| {
                         favorite_app.update(cx, |app, cx| app.toggle_favorite(&favorite_login, cx));
@@ -1517,6 +1565,11 @@ impl Render for FollowMenuView {
                     .rounded(px(3.0))
                     .text_size(px(11.0))
                     .text_color(rgb(TEXT))
+                    .bg(rgb(if self.selected == Some(1) {
+                        SELECTED
+                    } else {
+                        RAISED
+                    }))
                     .hover(|style| style.bg(rgb(HOVER)))
                     .on_click(move |_, window, cx| {
                         vods_app.update(cx, |app, cx| app.open_vods_from_menu(&vods_login, cx));
@@ -1534,6 +1587,11 @@ impl Render for FollowMenuView {
                     .rounded(px(3.0))
                     .text_size(px(11.0))
                     .text_color(rgb(TEXT))
+                    .bg(rgb(if self.selected == Some(2) {
+                        SELECTED
+                    } else {
+                        RAISED
+                    }))
                     .hover(|style| style.bg(rgb(HOVER)))
                     .on_click(move |_, window, cx| {
                         reset_app.update(cx, |app, cx| app.reset_channel_prefs(&reset_login, cx));
@@ -1544,6 +1602,80 @@ impl Render for FollowMenuView {
     }
 }
 
+/// The chat copy menu. It is a pointer menu with no keyboard of its own, so it
+/// opens in its own window at the pointer, the way the follow menu does, and
+/// the shell keeps the focus it had.
+struct ChatMenuView {
+    message: ChatMessage,
+    app: Entity<SpectateApp>,
+}
+
+impl Render for ChatMenuView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let message_app = self.app.clone();
+        let name_app = self.app.clone();
+        let copy_message = self.message.clone();
+        let copy_name = self.message.clone();
+        let close_app = self.app.clone();
+
+        div()
+            .w_full()
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .rounded(px(4.0))
+            .bg(rgb(RAISED))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                close_app.update(cx, |app, cx| app.close_chat_menu(cx));
+                // The app cannot remove this window while this window is the
+                // one updating, so the menu closes itself instead.
+                window.remove_window();
+            })
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .text_size(px(9.0))
+                    .text_color(rgb(DIM))
+                    .truncate()
+                    .child(SharedString::from(self.message.author.name.clone())),
+            )
+            .child(
+                div()
+                    .id("chat-menu-copy-message")
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(3.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(TEXT))
+                    .hover(|style| style.bg(rgb(HOVER)))
+                    .on_click(move |_, window, cx| {
+                        message_app.update(cx, |app, cx| app.copy_chat_message(&copy_message, cx));
+                        window.remove_window();
+                    })
+                    .child("Copy message"),
+            )
+            .child(
+                div()
+                    .id("chat-menu-copy-username")
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(3.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(TEXT))
+                    .hover(|style| style.bg(rgb(HOVER)))
+                    .on_click(move |_, window, cx| {
+                        name_app.update(cx, |app, cx| app.copy_chat_username(&copy_name, cx));
+                        window.remove_window();
+                    })
+                    .child("Copy username"),
+            )
+    }
+}
+
 /// The channel search dropdown. It is a regular GPUI view hosted by a small
 /// non-activating window, because the main window cannot paint over the native
 /// mpv video window.
@@ -1551,14 +1683,20 @@ struct ChannelSearchView {
     app: Entity<SpectateApp>,
     hits: Vec<ChannelHit>,
     selected: usize,
+    /// The keyboard is in the list, so the selected row wears the focus mark.
+    active: bool,
     busy: bool,
 }
 
 impl ChannelSearchView {
-    fn sync(&mut self, hits: Vec<ChannelHit>, selected: usize, busy: bool) -> bool {
-        let changed = self.hits != hits || self.selected != selected || self.busy != busy;
+    fn sync(&mut self, hits: Vec<ChannelHit>, selected: usize, active: bool, busy: bool) -> bool {
+        let changed = self.hits != hits
+            || self.selected != selected
+            || self.active != active
+            || self.busy != busy;
         self.hits = hits;
         self.selected = selected;
+        self.active = active;
         self.busy = busy;
         changed
     }
@@ -1593,13 +1731,14 @@ impl Render for ChannelSearchView {
                     .child(if self.busy {
                         "Searching channels..."
                     } else {
-                        "No channels found."
+                        "No channels found. Check the spelling."
                     }),
             );
         }
 
         for (index, hit) in self.hits.iter().enumerate() {
             let selected = index == self.selected;
+            let marked = selected && self.active;
             let app = self.app.clone();
             let login = hit.login.clone();
             let enabled = !self.busy;
@@ -1648,7 +1787,7 @@ impl Render for ChannelSearchView {
                         .flex_none()
                         .size(px(6.0))
                         .rounded_full()
-                        .bg(if hit.live { rgb(LIVE) } else { rgb(DIM) }),
+                        .bg(if hit.live { rgb(LIVE_TEXT) } else { rgb(DIM) }),
                 )
                 .child(identity);
             if !detail.is_empty() {
@@ -1661,6 +1800,11 @@ impl Render for ChannelSearchView {
                         .text_color(rgb(MUTED))
                         .child(detail),
                 );
+            }
+            // The same mark the followed list puts on its keyboard row. The
+            // pointer still only changes the row's background on hover.
+            if marked {
+                row = row.border_1().border_color(rgb(ACCENT_RING));
             }
             panel = panel.child(row);
         }
@@ -1931,6 +2075,10 @@ impl SpectateApp {
             chat_wait_seconds: 0,
             chat_composer: Composer::default(),
             chat_focus: cx.focus_handle(),
+            chat_focused: None,
+            chat_menu: false,
+            chat_menu_window: None,
+            chat_status_flash: None,
             chat_highlight: LocalHighlight::default(),
             chat_budget: SendBudget::new(20, Duration::from_secs(30)),
             chat_pending: VecDeque::new(),
@@ -1969,6 +2117,8 @@ impl SpectateApp {
             vods_anim: None,
             follow_menu: false,
             follow_menu_window: None,
+            follow_menu_login: None,
+            follow_menu_entry: None,
             boot_at: Instant::now(),
             boot_ready_at: None,
             boot_avatar_keys: Vec::new(),
@@ -1987,7 +2137,7 @@ impl SpectateApp {
             seven_tv_generation: 0,
             seven_tv_events: None,
             channel_search: Vec::new(),
-            channel_search_selected: 0,
+            channel_search_highlight: channel_search_keys::Highlight::default(),
             channel_search_generation: 0,
             channel_search_open: false,
             channel_search_busy: false,
@@ -2082,6 +2232,13 @@ impl SpectateApp {
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
                     this.follow_menu = false;
                 }
+                if moved
+                    && this.chat_menu
+                    && let Some(handle) = this.chat_menu_window.take()
+                {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    this.chat_menu = false;
+                }
                 if moved && this.channel_search_open {
                     this.close_channel_search(cx);
                 }
@@ -2130,13 +2287,7 @@ impl SpectateApp {
         })
         .detach();
 
-        if std::env::var_os("SPECTATE_AUTOPLAY").is_some() {
-            let channel = app.settings.channel.clone();
-            if !channel.is_empty() {
-                app.status = SharedString::from(format!("Resolving {channel}..."));
-                app.start_resolve(channel, cx);
-            }
-        }
+        app.open_remembered_channel(cx);
 
         let bounds = window.bounds();
         tracing::info!(
@@ -2261,7 +2412,8 @@ impl SpectateApp {
                     Err(err) => {
                         tracing::warn!(error = %err, "update check failed");
                         if manual {
-                            this.update_notice = SharedString::from("Check failed");
+                            this.update_notice =
+                                SharedString::from("Update check failed. Click to retry.");
                             this.update_notice_error = true;
                         }
                     }
@@ -2316,8 +2468,9 @@ impl SpectateApp {
                         Err(err) => {
                             tracing::warn!(error = %err, "could not start the update installer");
                             this.update = UpdateState::Failed(info);
-                            this.status =
-                                SharedString::from("Could not start the update installer.");
+                            this.status = SharedString::from(
+                                "Could not start the update installer. Try the update again.",
+                            );
                             this.status_is_error = true;
                             cx.notify();
                         }
@@ -2326,7 +2479,9 @@ impl SpectateApp {
                 Err(err) => {
                     tracing::warn!(error = %err, "update download failed");
                     this.update = UpdateState::Failed(info);
-                    this.status = SharedString::from("Could not download the update.");
+                    this.status = SharedString::from(
+                        "Could not download the update. Check your connection and try again.",
+                    );
                     this.status_is_error = true;
                     cx.notify();
                 }
@@ -2807,7 +2962,11 @@ impl SpectateApp {
                                      again or use a pairing code."
                                         .to_string()
                                 }
-                                other => format!("Could not load followed channels: {other}"),
+                                other => {
+                                    tracing::warn!(error = %other, "could not load followed channels");
+                                    "Could not load your followed channels. Spectate retries on its own."
+                                        .to_string()
+                                }
                             })
                     } else {
                         // The login itself succeeded. The sidebar's empty
@@ -2956,7 +3115,13 @@ impl SpectateApp {
                         self.login_method = LoginMethod::Token;
                     }
                     self.login_error = true;
-                    self.login_status = SharedString::from(format!("{failure}"));
+                    self.login_status = SharedString::from(match &failure {
+                        AuthFailure::Other(_) => {
+                            "Could not sign in to Twitch. Check your connection and try again."
+                                .to_string()
+                        }
+                        other => other.to_string(),
+                    });
                 } else {
                     match failure {
                         AuthFailure::Revoked => {
@@ -2987,7 +3152,7 @@ impl SpectateApp {
                             self.chat_budget.reset();
                             self.reconnect_chat(cx);
                         }
-                        AuthFailure::Other(err) => {
+                        AuthFailure::Other(_) => {
                             // A refresh can rotate the pair and save it, then
                             // fail on a later step. Adopt it, or the next poll
                             // retries a token Twitch already replaced.
@@ -3001,9 +3166,9 @@ impl SpectateApp {
                             }
                             // Keep the login already in memory so the follow
                             // poll can retry when the network returns.
-                            self.followed_error = Some(SharedString::from(format!(
-                                "Could not load followed channels: {err}"
-                            )));
+                            self.followed_error = Some(SharedString::from(
+                                "Could not load your followed channels. Spectate retries on its own.",
+                            ));
                         }
                     }
                 }
@@ -3048,7 +3213,7 @@ impl SpectateApp {
         if client_id.chars().count() < 10 {
             self.login_error = true;
             self.login_status =
-                SharedString::from("That client id looks too short. Paste the whole value.");
+                SharedString::from("The client id is too short. Paste the whole value.");
             cx.notify();
             return;
         }
@@ -3123,7 +3288,9 @@ impl SpectateApp {
                     this.update(cx, |this, cx| {
                         this.finish_device_login(
                             generation,
-                            SharedString::from(format!("{err}")),
+                            SharedString::from(
+                                "Could not get a pairing code. Check your connection and try again.",
+                            ),
                             cx,
                         );
                     })
@@ -3231,7 +3398,7 @@ impl SpectateApp {
                         this.update(cx, |this, cx| {
                             this.finish_device_login(
                                 generation,
-                                SharedString::from("Login was denied on Twitch."),
+                                SharedString::from("Login was denied on Twitch. Get a new code to try again."),
                                 cx,
                             );
                         })
@@ -3243,7 +3410,9 @@ impl SpectateApp {
                         this.update(cx, |this, cx| {
                             this.finish_device_login(
                                 generation,
-                                SharedString::from(format!("{err}")),
+                                SharedString::from(
+                                    "Lost contact with Twitch while waiting. Get a new code and try again.",
+                                ),
                                 cx,
                             );
                         })
@@ -3293,7 +3462,9 @@ impl SpectateApp {
         let token = AccessToken::new(&self.token_input);
         if token.is_empty() {
             self.login_error = true;
-            self.login_status = SharedString::from("Paste a token first.");
+            self.login_status = SharedString::from(
+                "The token field is empty. Paste a Twitch session token to log in.",
+            );
             cx.notify();
             return;
         }
@@ -3314,7 +3485,9 @@ impl SpectateApp {
 
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             self.login_error = true;
-            self.login_status = SharedString::from("The clipboard is empty.");
+            self.login_status = SharedString::from(
+                "The clipboard is empty. Copy the token or client id, then paste again.",
+            );
             cx.notify();
             return;
         };
@@ -3329,7 +3502,9 @@ impl SpectateApp {
 
         if value.is_empty() {
             self.login_error = true;
-            self.login_status = SharedString::from("The clipboard did not contain a value.");
+            self.login_status = SharedString::from(
+                "The clipboard has nothing usable. Copy the token or client id, then paste again.",
+            );
             cx.notify();
             return;
         }
@@ -3564,9 +3739,9 @@ impl SpectateApp {
                 tracing::warn!("the saved Twitch login expired");
             }
             Err(err) => {
-                self.followed_error = Some(SharedString::from(format!(
-                    "Could not refresh followed channels: {err}"
-                )));
+                self.followed_error = Some(SharedString::from(
+                    "Could not refresh your followed channels. Spectate retries on its own.",
+                ));
                 tracing::warn!(error = %err, "could not refresh followed channels");
             }
         }
@@ -3647,7 +3822,7 @@ impl SpectateApp {
     fn queue_channel_search(&mut self, cx: &mut Context<Self>) {
         self.channel_search_generation += 1;
         let generation = self.channel_search_generation;
-        self.channel_search_selected = 0;
+        self.channel_search_highlight.clear();
         if let Some(cancel) = self.channel_search_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -3688,7 +3863,7 @@ impl SpectateApp {
                 match result {
                     Ok(hits) => {
                         this.channel_search = hits;
-                        this.channel_search_selected = 0;
+                        this.channel_search_highlight.clear();
                     }
                     Err(spectate_twitch::Error::InvalidSearch) => {
                         this.channel_search.clear();
@@ -3714,7 +3889,7 @@ impl SpectateApp {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         self.channel_search.clear();
-        self.channel_search_selected = 0;
+        self.channel_search_highlight.clear();
         self.channel_search_generation += 1;
         self.channel_search_open = false;
         self.channel_search_busy = false;
@@ -3728,13 +3903,14 @@ impl SpectateApp {
             return;
         }
         let hits = self.channel_search.clone();
-        let selected = self.channel_search_selected;
+        let selected = self.channel_search_highlight.index();
+        let active = self.channel_search_highlight.active();
         let busy = self.channel_search_busy;
         let height = channel_search_popup_height(self.channel_search.len());
         if let Some(handle) = self.channel_search_window.as_ref() {
             let update = handle
                 .update(cx, |view, window, cx| {
-                    if view.sync(hits, selected, busy) {
+                    if view.sync(hits, selected, active, busy) {
                         cx.notify();
                     }
                     let hwnd = win32::window_handle(window);
@@ -3827,7 +4003,8 @@ impl SpectateApp {
         };
 
         let hits = self.channel_search.clone();
-        let selected = self.channel_search_selected;
+        let selected = self.channel_search_highlight.index();
+        let active = self.channel_search_highlight.active();
         let busy = self.channel_search_busy;
         let app = cx.entity();
         let previous_foreground = win32::foreground_window();
@@ -3839,6 +4016,7 @@ impl SpectateApp {
                 app,
                 hits,
                 selected,
+                active,
                 busy,
             })
         });
@@ -3978,11 +4156,11 @@ impl SpectateApp {
         self.channel_anchor = None;
         self.channel_error = if truncated {
             Some(SharedString::from(
-                "Channel names are at most 25 characters.",
+                "Channel names are at most 25 characters. Use a shorter one.",
             ))
         } else if dropped {
             Some(SharedString::from(
-                "Channel names use letters, numbers, or underscores.",
+                "A channel name uses only letters, numbers, and underscores. Remove any other character.",
             ))
         } else {
             None
@@ -4051,16 +4229,70 @@ impl SpectateApp {
         true
     }
 
+    /// Ctrl+C in the chat copies the message under the click, or the newest
+    /// message when nothing was clicked.
+    fn copy_focused_chat_message(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(message) =
+            chat_copy_target(&self.chat_messages, self.chat_focused.as_deref()).cloned()
+        else {
+            return false;
+        };
+        self.copy_chat_message(&message, cx);
+        true
+    }
+
+    fn copy_chat_message(&mut self, message: &ChatMessage, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(chat_copy_text(
+            message,
+            self.settings.chat_timestamps,
+            self.local_utc_offset,
+        )));
+        self.flash_chat_status("Message copied", cx);
+    }
+
+    fn copy_chat_username(&mut self, message: &ChatMessage, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(chat_copy_username(message)));
+        self.flash_chat_status("Username copied", cx);
+    }
+
+    /// Shows a copy confirmation in the chat status line for two seconds. The
+    /// line it replaced comes back only if no other status took it first.
+    fn flash_chat_status(&mut self, text: &'static str, cx: &mut Context<Self>) {
+        if self.chat_status_flash.is_none() {
+            self.chat_status_flash = Some(self.chat_status.clone());
+        }
+        let flash = SharedString::from(text);
+        self.chat_status = flash.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            this.update(cx, |this, cx| {
+                let previous = this.chat_status_flash.take();
+                if this.chat_status != flash {
+                    return;
+                }
+                if let Some(previous) = previous {
+                    this.chat_status = previous;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn paste_channel(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            self.channel_error = Some(SharedString::from("Clipboard is empty."));
+            self.channel_error = Some(SharedString::from(
+                "The clipboard is empty. Copy a channel name or link first.",
+            ));
             cx.notify();
             return true;
         };
         let (channel, dropped) = channel_from_clipboard(&text);
         if channel.is_empty() {
             self.channel_error = Some(SharedString::from(
-                "Clipboard does not contain a channel name.",
+                "The clipboard has no channel name. Copy a Twitch link or a name.",
             ));
             cx.notify();
             return true;
@@ -4164,6 +4396,8 @@ impl SpectateApp {
             FocusStop::Followed => self.focus_followed(window, cx),
             _ => handle.focus(window),
         }
+        // Tab into the list opens the card on its row, and Tab out hides it.
+        self.sync_follow_cursor_card(window, cx);
     }
 
     /// The stop an open dialog has to give the keyboard back to.
@@ -4324,7 +4558,12 @@ impl SpectateApp {
             match keystroke.key.to_ascii_lowercase().as_str() {
                 "a" => self.select_channel_all(),
                 "c" => {
-                    self.copy_channel_selection(cx, false);
+                    // The field keeps its copy while it holds a selection.
+                    // Otherwise Ctrl+C copies the message a click made current,
+                    // or the newest one when nothing was clicked.
+                    if !self.copy_channel_selection(cx, false) {
+                        self.copy_focused_chat_message(cx);
+                    }
                 }
                 "x" => {
                     self.copy_channel_selection(cx, true);
@@ -4341,10 +4580,17 @@ impl SpectateApp {
             return;
         }
 
-        // Esc closes only the dropdown while it is open, so the query stays
-        // for another try. A second Esc reaches the field reset below.
+        // Esc clears the highlight first: the query and the popup stay, and
+        // the field keeps every typed key. A second Esc closes the dropdown,
+        // so a third reaches the field reset below.
         if self.channel_search_open && keystroke.key.eq_ignore_ascii_case("escape") {
-            self.close_channel_search(cx);
+            if self.channel_search_highlight.active() {
+                self.channel_search_highlight.clear();
+                self.focus_handle.focus(window);
+                self.sync_channel_search_window(cx);
+            } else {
+                self.close_channel_search(cx);
+            }
             cx.notify();
             cx.stop_propagation();
             return;
@@ -4352,17 +4598,11 @@ impl SpectateApp {
 
         if !self.channel_search.is_empty() {
             match keystroke.key.to_ascii_lowercase().as_str() {
-                "down" => {
-                    self.channel_search_selected =
-                        (self.channel_search_selected + 1) % self.channel_search.len();
-                    self.sync_channel_search_window(cx);
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                "up" => {
-                    let len = self.channel_search.len();
-                    self.channel_search_selected = (self.channel_search_selected + len - 1) % len;
+                "down" | "up" => {
+                    self.channel_search_highlight.step(
+                        keystroke.key.eq_ignore_ascii_case("up"),
+                        self.channel_search.len(),
+                    );
                     self.sync_channel_search_window(cx);
                     cx.notify();
                     cx.stop_propagation();
@@ -4371,7 +4611,7 @@ impl SpectateApp {
                 "enter" if !self.channel_search_busy => {
                     if let Some(login) = self
                         .channel_search
-                        .get(self.channel_search_selected)
+                        .get(self.channel_search_highlight.index())
                         .map(|hit| hit.login.clone())
                     {
                         self.watch_channel(login, cx);
@@ -4606,10 +4846,68 @@ impl SpectateApp {
             return;
         }
 
-        if event.keystroke.key == "escape" && self.follow_menu {
-            self.close_follow_menu(cx);
-            cx.stop_propagation();
-            return;
+        // An open keyboard menu owns its four keys. It sits in a non-activating
+        // window, so focus never left the followed list, and Escape hands the
+        // keyboard straight back to it. A pointer menu keeps only Escape, as it
+        // always did.
+        if self.follow_menu {
+            let overrides = self.follow_menu_login.as_deref().is_some_and(|login| {
+                self.settings
+                    .channel_prefs
+                    .contains_key(&spectate_store::channel_key(login))
+            });
+            let len = follow_menu_keys::entries(overrides);
+            match event.keystroke.key.to_ascii_lowercase().as_str() {
+                "escape" => {
+                    let keyboard = self.follow_menu_entry.is_some();
+                    self.close_follow_menu(cx);
+                    if keyboard {
+                        self.focus_followed(window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "up" | "down" if self.follow_menu_entry.is_some() => {
+                    let current = self.follow_menu_entry.unwrap_or(0);
+                    let next = follow_menu_keys::step(
+                        len,
+                        current,
+                        event.keystroke.key.eq_ignore_ascii_case("up"),
+                    );
+                    self.follow_menu_entry = Some(next);
+                    if let Some(handle) = self.follow_menu_window.as_ref() {
+                        let _ = handle.update(cx, |view, _, cx| {
+                            if view.select(Some(next)) {
+                                cx.notify();
+                            }
+                        });
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" if self.follow_menu_entry.is_some() => {
+                    if let (Some(login), Some(index)) =
+                        (self.follow_menu_login.clone(), self.follow_menu_entry)
+                    {
+                        match follow_menu_keys::entry(index, overrides) {
+                            Some(follow_menu_keys::Entry::Favorite) => {
+                                self.toggle_favorite(&login, cx)
+                            }
+                            Some(follow_menu_keys::Entry::Vods) => {
+                                self.open_vods_from_menu(&login, cx)
+                            }
+                            Some(follow_menu_keys::Entry::Reset) => {
+                                self.reset_channel_prefs(&login, cx)
+                            }
+                            None => {}
+                        }
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
         }
 
         let keystroke = &event.keystroke;
@@ -4721,6 +5019,68 @@ impl SpectateApp {
             .position(|channel| channel.login == cursor)
     }
 
+    /// The window-space top of one followed row, so a keyboard menu or card
+    /// sits where the pointer would put it. The uniform list keeps the measured
+    /// row height and the scroll offset between paints.
+    fn follow_row_top(&self, index: usize) -> f32 {
+        let state = self.follow_scroll.0.borrow();
+        let row = state
+            .last_item_size
+            .map(|size| f32::from(size.item.height))
+            .unwrap_or(40.0);
+        f32::from(state.base_handle.bounds().origin.y + state.base_handle.offset().y)
+            + index as f32 * row
+    }
+
+    /// Show the hover card on the row the keyboard is on, and hide it when the
+    /// list no longer has the keyboard. It reuses the hover card and its
+    /// placement, so the pointer and the keyboard show the same thing.
+    fn sync_follow_cursor_card(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let index = self.follow_cursor_index();
+        let live = index.is_some_and(|index| self.followed[index].live);
+        if !follow_card_keys::shows(
+            self.follow_focus.is_focused(window),
+            index,
+            live,
+            self.follow_menu,
+        ) {
+            // Only the card this rule opened is dropped. A pointer hover that
+            // is still waiting to promote keeps its own state.
+            if self.follow_card.is_some() {
+                self.follow_hover = None;
+                self.close_follow_card(cx);
+                cx.notify();
+            }
+            return;
+        }
+        let Some(index) = index else {
+            return;
+        };
+        let login = self.followed[index].login.clone();
+        if self
+            .follow_hover
+            .as_ref()
+            .is_some_and(|hover| hover.login == login)
+            && self.follow_card.is_some()
+        {
+            return;
+        }
+        let y = self.follow_row_top(index);
+        // `shown` marks this as the open card, so the poll's preview loader and
+        // its image update treat it the same as the hover path.
+        self.follow_hover = Some(FollowHover {
+            login,
+            y,
+            since: Instant::now(),
+            shown: true,
+        });
+        if let Some((key, url)) = self.hovered_preview() {
+            self.ensure_image(key, url, cx);
+        }
+        let channel = self.followed[index].clone();
+        self.open_follow_card(&channel, y, cx);
+    }
+
     /// Hand the keyboard to the followed list. The cursor starts on the
     /// channel the shell is playing, so the arrows move from there.
     fn focus_followed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4741,10 +5101,11 @@ impl SpectateApp {
             self.follow_scroll
                 .scroll_to_item(index, ScrollStrategy::Center);
         }
+        self.sync_follow_cursor_card(window, cx);
         cx.notify();
     }
 
-    fn move_follow_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn move_follow_cursor(&mut self, delta: isize, window: &Window, cx: &mut Context<Self>) {
         let Some(index) = next_follow_index(self.follow_cursor_index(), delta, self.followed.len())
         else {
             return;
@@ -4752,25 +5113,27 @@ impl SpectateApp {
         self.follow_cursor = Some(self.followed[index].login.clone());
         self.follow_scroll
             .scroll_to_item(index, ScrollStrategy::Center);
+        self.sync_follow_cursor_card(window, cx);
         cx.notify();
     }
 
     /// The keys the followed list owns once it has the keyboard. The arrows
     /// move its cursor instead of the volume, Enter opens the row the way a
-    /// click does, and Shift+F10 or the menu key runs the favourite action
-    /// the row menu offers.
+    /// click does, and Shift+F10 or the menu key opens the row's menu on its
+    /// first entry.
     fn on_follow_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The open menu owns the arrows and Escape, so the list must not move
+        // behind it. Its keys are handled by the shell's handler above it.
+        if self.follow_menu {
+            return;
+        }
         let keystroke = &event.keystroke;
-        let context_menu = (keystroke.key.eq_ignore_ascii_case("f10") && keystroke.modifiers.shift)
-            || matches!(
-                keystroke.key.to_ascii_lowercase().as_str(),
-                "menu" | "apps" | "contextmenu"
-            );
+        let context_menu = follow_menu_keys::opens(&keystroke.key, keystroke.modifiers.shift);
         if keystroke.key.eq_ignore_ascii_case("up") {
-            self.move_follow_cursor(-1, cx);
+            self.move_follow_cursor(-1, window, cx);
             cx.stop_propagation();
         } else if keystroke.key.eq_ignore_ascii_case("down") {
-            self.move_follow_cursor(1, cx);
+            self.move_follow_cursor(1, window, cx);
             cx.stop_propagation();
         } else if keystroke.key.eq_ignore_ascii_case("enter") {
             if let Some(index) = self.follow_cursor_index() {
@@ -4786,12 +5149,15 @@ impl SpectateApp {
         } else if context_menu {
             if let Some(index) = self.follow_cursor_index() {
                 let login = self.followed[index].login.clone();
-                self.toggle_favorite(&login, cx);
+                let name = self.followed[index].name.clone();
+                let y = self.follow_row_top(index);
+                self.open_follow_menu(&login, &name, y, Some(0), window, cx);
                 cx.stop_propagation();
             }
         } else if keystroke.key.eq_ignore_ascii_case("escape") {
             self.follow_cursor = None;
             self.focus_handle.focus(window);
+            self.sync_follow_cursor_card(window, cx);
             cx.notify();
             cx.stop_propagation();
         }
@@ -5190,7 +5556,8 @@ impl SpectateApp {
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "could not resolve VOD");
-                        this.status = SharedString::from(format!("Could not resolve VOD: {err}"));
+                        this.status =
+                            SharedString::from("Could not start this VOD. Try another one.");
                         this.status_is_error = true;
                         this.chat_status = SharedString::from("Chat offline");
                     }
@@ -5344,8 +5711,9 @@ impl SpectateApp {
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "could not load VODs");
-                        this.vods_error =
-                            Some(SharedString::from(format!("Could not load VODs: {err}")));
+                        this.vods_error = Some(SharedString::from(
+                            "Could not load the VOD list. Reopen it to try again.",
+                        ));
                     }
                 }
 
@@ -5557,8 +5925,9 @@ impl SpectateApp {
                 let imported = match imported {
                     Ok(settings) => settings,
                     Err(err) => {
+                        tracing::warn!(error = %err, "could not import settings");
                         this.status = SharedString::from(format!(
-                            "Could not import {}: {err}",
+                            "Could not import {}. The file is not valid Spectate settings.",
                             path.display()
                         ));
                         this.status_is_error = true;
@@ -5609,8 +5978,10 @@ impl SpectateApp {
                 let copy = match written {
                     Ok(copy) => copy,
                     Err(err) => {
-                        this.status =
-                            SharedString::from(format!("Could not import settings: {err}"));
+                        tracing::warn!(error = %err, "could not write imported settings");
+                        this.status = SharedString::from(
+                            "Could not import the settings. The current settings are unchanged.",
+                        );
                         this.status_is_error = true;
                         cx.notify();
                         return;
@@ -6040,6 +6411,58 @@ impl SpectateApp {
         panel
     }
 
+    /// Look up the channel from the last session once, off the UI thread, and
+    /// open it only when it is live. The window and the channel field are up
+    /// before this runs, and a channel the viewer opens first wins.
+    fn open_remembered_channel(&mut self, cx: &mut Context<Self>) {
+        let enabled =
+            self.settings.resume_last_channel || std::env::var_os("SPECTATE_AUTOPLAY").is_some();
+        let Some(channel) = resume::launch_channel(&self.settings.channel, enabled) else {
+            return;
+        };
+        // Opening any channel or VOD bumps this, so a lookup that lands late
+        // cannot replace what the viewer chose.
+        let generation = self.resolve_generation;
+
+        let lookup = channel.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { Client::for_metadata().stream_metadata(&lookup) })
+                .await;
+
+            this.update(cx, |this, cx| {
+                if this.resolve_generation != generation {
+                    return;
+                }
+
+                let check = resume::launch_check(result.as_ref().ok());
+                tracing::debug!(channel = %channel, ?check, "remembered channel checked");
+                match check {
+                    LaunchCheck::Live => this.watch_channel(channel.clone(), cx),
+                    LaunchCheck::Offline => {
+                        // One line, no retry: the field is ready for another
+                        // channel and Watch still works.
+                        this.status = SharedString::from(resume::offline_status(&channel));
+                        cx.notify();
+                    }
+                    LaunchCheck::Missing => {
+                        // The name is gone for good, so the next launch has
+                        // nothing to look up and nothing to say.
+                        this.settings.channel.clear();
+                        this.persist_settings("channel");
+                        this.set_channel_input(String::new());
+                        this.status = SharedString::from(resume::missing_status(&channel));
+                        cx.notify();
+                    }
+                    LaunchCheck::Unknown => {}
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn start_metadata(&mut self, channel: String, cx: &mut Context<Self>) {
         self.stream_info_generation += 1;
         let generation = self.stream_info_generation;
@@ -6210,11 +6633,13 @@ impl SpectateApp {
                             let delay = this.recovery_backoff.next_delay();
                             this.recover_at = Some(Instant::now() + delay);
                             this.status = SharedString::from(format!(
-                                "Could not resolve: {err}. Retrying in {}s.",
+                                "Could not start the stream. Retrying in {}s.",
                                 delay.as_secs()
                             ));
                         } else {
-                            this.status = SharedString::from(format!("Could not resolve: {err}"));
+                            this.status = SharedString::from(
+                                "Could not start the stream. Press Watch to try again.",
+                            );
                         }
                         this.status_is_error = true;
                     }
@@ -6275,6 +6700,7 @@ impl SpectateApp {
         login: &str,
         name: &str,
         y: f32,
+        selected: Option<usize>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -6283,6 +6709,8 @@ impl SpectateApp {
         self.close_follow_card(cx);
         self.vod_menu = None;
         self.follow_menu = true;
+        self.follow_menu_login = Some(login.to_string());
+        self.follow_menu_entry = selected;
 
         // A menu drawn in the shell is cut off where the video's window starts,
         // so it opens in its own window above the video instead. It sits beside
@@ -6353,6 +6781,7 @@ impl SpectateApp {
                 name: menu_name,
                 favorite,
                 overrides,
+                selected,
                 app,
             })
         });
@@ -6373,7 +6802,7 @@ impl SpectateApp {
             }
             Err(err) => {
                 tracing::warn!(error = %err, "could not open the follow menu");
-                self.follow_menu = false;
+                self.close_follow_menu(cx);
             }
         }
         cx.notify();
@@ -6383,7 +6812,101 @@ impl SpectateApp {
     /// is safe from the menu's own click handlers.
     fn close_follow_menu(&mut self, cx: &mut Context<Self>) {
         self.follow_menu = false;
+        self.follow_menu_login = None;
+        self.follow_menu_entry = None;
         if let Some(handle) = self.follow_menu_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        cx.notify();
+    }
+
+    /// Opens the chat copy menu at a pointer position, in its own window so the
+    /// chat column and the video window cannot clip it.
+    fn open_chat_menu(
+        &mut self,
+        message: ChatMessage,
+        x: f32,
+        y: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_chat_menu(cx);
+        self.close_follow_menu(cx);
+        self.chat_focused = Some(message.id.clone());
+        self.chat_menu = true;
+
+        let origin = window.bounds().origin;
+        let mut left = f32::from(origin.x) + x;
+        let mut top = f32::from(origin.y) + y;
+        let display = cx.displays().into_iter().find(|display| {
+            let bounds = display.bounds();
+            origin.x >= bounds.origin.x
+                && origin.x < bounds.origin.x + bounds.size.width
+                && origin.y >= bounds.origin.y
+                && origin.y < bounds.origin.y + bounds.size.height
+        });
+        let display_id = display.as_ref().map(|display| display.id());
+        if let Some(bounds) = display.map(|display| display.bounds()) {
+            let min_left = f32::from(bounds.origin.x) + 4.0;
+            let max_left =
+                f32::from(bounds.origin.x) + f32::from(bounds.size.width) - CHAT_MENU_WIDTH - 4.0;
+            left = left.clamp(min_left, max_left.max(min_left));
+            let min_top = f32::from(bounds.origin.y) + 4.0;
+            let max_top =
+                f32::from(bounds.origin.y) + f32::from(bounds.size.height) - CHAT_MENU_HEIGHT - 4.0;
+            top = top.clamp(min_top, max_top.max(min_top));
+        }
+
+        let bounds = Bounds {
+            origin: point(px(left), px(top)),
+            size: size(px(CHAT_MENU_WIDTH), px(CHAT_MENU_HEIGHT)),
+        };
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
+            kind: WindowKind::PopUp,
+            window_background: WindowBackgroundAppearance::Transparent,
+            titlebar: None,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        };
+
+        let app = cx.entity();
+        let previous_foreground = win32::foreground_window();
+        let opened = cx.open_window(options, move |window, cx| {
+            if let Some(hwnd) = win32::window_handle(window) {
+                win32::make_preview_window(hwnd);
+            }
+            cx.new(|_| ChatMenuView { message, app })
+        });
+
+        match opened {
+            Ok(handle) => {
+                if let Some(previous) = previous_foreground {
+                    win32::restore_foreground_window(previous);
+                }
+                if let Some(hwnd) = handle
+                    .update(cx, |_, window, _| win32::window_handle(window))
+                    .ok()
+                    .flatten()
+                {
+                    win32::raise_preview_window(hwnd);
+                }
+                self.chat_menu_window = Some(handle);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not open the chat copy menu");
+                self.close_chat_menu(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn close_chat_menu(&mut self, cx: &mut Context<Self>) {
+        self.chat_menu = false;
+        if let Some(handle) = self.chat_menu_window.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         cx.notify();
@@ -6739,33 +7262,30 @@ impl SpectateApp {
         if self.current_vod.is_some() {
             return;
         }
-        let seekable = self.proxy_seekable;
-        if !seekable {
-            self.status = SharedString::from("The DVR window is still filling.");
+        let Some(behind) = live_seek_target(
+            self.proxy_seekable,
+            self.live_behind,
+            self.proxy_window_seconds,
+        ) else {
+            self.status = SharedString::from(if self.proxy_seekable {
+                "This is the oldest point you can rewind to."
+            } else {
+                "Rewind is not ready yet. It fills as the stream plays."
+            });
             self.status_is_error = false;
             cx.notify();
             return;
-        }
-        let behind = self.live_behind.unwrap_or(0.0);
-        if behind >= MAX_REWIND_SECONDS {
-            self.status = SharedString::from("At the start of the DVR window.");
-            self.status_is_error = false;
-            cx.notify();
-            return;
-        }
+        };
         let result = self.mpv.as_mut().map(|mpv| mpv.seek_relative(-10.0));
         match result {
             Some(Ok(())) => {
-                let behind = (behind + 10.0)
-                    .min(MAX_REWIND_SECONDS)
-                    .min(self.proxy_window_seconds.max(0.0));
                 self.live_behind = Some(behind);
-                self.status = SharedString::from("Playing behind live in the proxy window.");
+                self.status = SharedString::from("Playing behind live.");
                 self.status_is_error = false;
             }
             Some(Err(err)) => {
                 tracing::warn!(error = %err, "could not step back in the proxy window");
-                self.status = SharedString::from("Could not step back in the proxy window.");
+                self.status = SharedString::from("Could not step back. Try again.");
                 self.status_is_error = true;
             }
             None => {}
@@ -7351,7 +7871,8 @@ impl SpectateApp {
             };
             self.start_playback(&url, &channel, cx);
             self.watch_ads(cx);
-            self.status = SharedString::from("Ad proxy stopped; streaming directly.");
+            self.status =
+                SharedString::from("The ad-free stream stopped. Playing the live stream instead.");
             self.status_is_error = false;
             return true;
         }
@@ -7364,7 +7885,7 @@ impl SpectateApp {
         self.status = if status.in_break && status.preview {
             SharedString::from("Ad break. Full quality unavailable; playing a low-quality preview.")
         } else if status.in_break {
-            SharedString::from("Ad break. Splicing a clean session through the local proxy.")
+            SharedString::from("Ad break. Playing a clean stream through the break.")
         } else {
             SharedString::from("Ad break over.")
         };
@@ -7398,7 +7919,7 @@ impl SpectateApp {
         self.show_video(false);
 
         if self.hwnd.is_none() {
-            self.status = SharedString::from("No native window handle for video.");
+            self.status = SharedString::from("Could not show the video. Restart Spectate.");
             self.status_is_error = true;
             self.loading = false;
             self.loading_since = None;
@@ -7407,7 +7928,7 @@ impl SpectateApp {
         }
 
         let Some(video) = self.ensure_video_window() else {
-            self.status = SharedString::from("Could not create the video window.");
+            self.status = SharedString::from("Could not show the video. Restart Spectate.");
             self.status_is_error = true;
             self.loading = false;
             self.loading_since = None;
@@ -7511,11 +8032,13 @@ impl SpectateApp {
                     let delay = self.recovery_backoff.next_delay();
                     self.recover_at = Some(Instant::now() + delay);
                     self.status = SharedString::from(format!(
-                        "Could not start the player: {err}. Retrying in {}s.",
+                        "The video player did not start. Retrying in {}s.",
                         delay.as_secs()
                     ));
                 } else {
-                    self.status = SharedString::from(format!("Could not start mpv: {err}"));
+                    self.status = SharedString::from(
+                        "The video player did not start. Open the VOD again to retry.",
+                    );
                 }
             }
         }
@@ -7600,7 +8123,7 @@ impl SpectateApp {
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "could not switch playlist");
-                    self.status = SharedString::from(format!("Could not switch playlist: {err}"));
+                    self.status = SharedString::from("Could not switch streams. Try again.");
                     self.status_is_error = true;
                     cx.notify();
                     false
@@ -7850,7 +8373,8 @@ impl SpectateApp {
             self.video_ready = false;
             self.show_video(false);
             if self.session.as_ref().is_some_and(|session| session.vod) {
-                self.status = SharedString::from("The VOD player stopped.");
+                self.status =
+                    SharedString::from("The VOD stopped. Open it again to keep watching.");
                 self.status_is_error = true;
                 self.session = None;
                 self.stop_playback(cx);
@@ -7880,7 +8404,8 @@ impl SpectateApp {
                     self.retire_mpv(mpv, cx);
                 }
                 self.show_video(false);
-                self.status = SharedString::from("The VOD player stopped.");
+                self.status =
+                    SharedString::from("The VOD stopped. Open it again to keep watching.");
                 self.status_is_error = true;
                 self.session = None;
                 self.stop_playback(cx);
@@ -8214,14 +8739,15 @@ impl SpectateApp {
                     notify = true;
                 }
                 ChatEvent::Disconnected(reason) => {
+                    tracing::debug!(reason = %reason, "chat disconnected");
                     let dropped = std::mem::take(&mut self.chat_dropped);
                     self.chat_status = if dropped > 0 {
                         SharedString::from(format!(
-                            "{dropped} message{} not sent. Reconnecting: {reason}",
+                            "{dropped} message{} not sent. Reconnecting now.",
                             if dropped == 1 { "" } else { "s" }
                         ))
                     } else {
-                        SharedString::from(format!("Reconnecting: {reason}"))
+                        SharedString::from("Chat disconnected. Reconnecting now.")
                     };
                     notify = true;
                 }
@@ -8260,7 +8786,7 @@ impl SpectateApp {
                     }
                     if count > 0 {
                         self.chat_status = SharedString::from(format!(
-                            "{count} message{} not sent. Reconnecting...",
+                            "{count} message{} not sent. Reconnecting now.",
                             if count == 1 { "" } else { "s" }
                         ));
                     }
@@ -8318,7 +8844,7 @@ impl SpectateApp {
                 // arrives is another failed attempt, not an immediate retry.
                 self.schedule_recovery(cx);
             } else {
-                self.status = SharedString::from("The VOD did not start.");
+                self.status = SharedString::from("The VOD did not start. Open it again to retry.");
                 self.status_is_error = true;
             }
             notify = true;
@@ -8489,8 +9015,9 @@ impl SpectateApp {
                 // update tick tries again once this pause has passed.
                 let delay = Duration::from_secs(5);
                 self.chat_retry_at = Some(Instant::now() + delay);
+                tracing::warn!(error = %err, "chat connect failed");
                 self.chat_status = SharedString::from(format!(
-                    "Chat unavailable: {err}. Retrying in {}s.",
+                    "Chat did not connect. Retrying in {}s.",
                     delay.as_secs()
                 ));
             }
@@ -8502,7 +9029,9 @@ impl SpectateApp {
     /// Clears the retained chat and everything the rows owned: resolved
     /// fragments, image reference counts, queued downloads, and the list's
     /// item count. Callers set the status and notify.
-    fn clear_chat_rows(&mut self, _cx: &mut Context<Self>) {
+    fn clear_chat_rows(&mut self, cx: &mut Context<Self>) {
+        self.chat_focused = None;
+        self.close_chat_menu(cx);
         self.chat_messages.clear();
         self.chat_fragments.clear();
         self.chat_image_refs.clear();
@@ -8653,6 +9182,7 @@ impl SpectateApp {
                 id: format!("local:{}", self.chat_sequence),
                 author: spectate_chat::Author {
                     name,
+                    login: auth.login.clone(),
                     color: None,
                     badges: Vec::new(),
                 },
@@ -8666,7 +9196,8 @@ impl SpectateApp {
             }
             self.push_chat_message(message, cx);
         } else {
-            self.chat_status = SharedString::from("Send failed. Reconnect chat and try again.");
+            self.chat_status =
+                SharedString::from("Message not sent. Chat is offline and reconnecting.");
         }
         cx.notify();
     }
@@ -8750,7 +9281,7 @@ impl SpectateApp {
             return false;
         };
 
-        let reset = !replay.started || (position - replay.position).abs() > REPLAY_SEEK_THRESHOLD;
+        let reset = replay_needs_reset(replay.started, position, replay.position);
         if reset {
             replay.started = true;
             replay.position = position;
@@ -8780,8 +9311,7 @@ impl SpectateApp {
         }
 
         let need_more = replay.queue.len() < REPLAY_QUEUE_MIN
-            && !replay.exhausted
-            && !replay.fetching
+            && replay_fetch_allowed(replay.fetching, replay.exhausted)
             && replay.retry_at.is_none_or(|at| at <= Instant::now());
         let next_offset = replay.last_offset.floor() as u64;
 
@@ -8802,7 +9332,7 @@ impl SpectateApp {
         let Some(replay) = self.vod_replay.as_mut() else {
             return;
         };
-        if replay.fetching || replay.exhausted {
+        if !replay_fetch_allowed(replay.fetching, replay.exhausted) {
             return;
         }
         let video_id = replay.video_id.clone();
@@ -8895,26 +9425,28 @@ impl SpectateApp {
             }
             Err(err) => {
                 let near_end = replay.length > 0.0 && replay.last_offset + 30.0 >= replay.length;
-                if near_end {
+                let at_start = (replay.position - replay.last_offset).abs() < 0.01;
+                match replay_retry(replay.errors, at_start, replay.last_offset, near_end) {
                     // Twitch can reject the very end of a VOD even though a
-                    // nearby page works. Step back once on a fresh start, then
-                    // treat a failure at the end as the end.
-                    let at_start = (replay.position - replay.last_offset).abs() < 0.01;
-                    if replay.errors == 0 && at_start && replay.last_offset > 60.0 {
+                    // nearby page works, so the one retry steps back there.
+                    ReplayRetry::StepBack => {
                         replay.errors = 1;
                         replay.last_offset -= 60.0;
                         replay.retry_at = Some(Instant::now() + Duration::from_secs(5));
-                    } else {
+                    }
+                    ReplayRetry::Stop => {
                         replay.exhausted = true;
                         replay.retry_at = None;
                     }
-                } else if replay.errors < 2 {
-                    replay.errors += 1;
-                    replay.retry_at = Some(Instant::now() + Duration::from_secs(10));
-                } else {
-                    replay.errors = 0;
-                    replay.last_offset += 60.0;
-                    replay.retry_at = Some(Instant::now() + Duration::from_secs(10));
+                    ReplayRetry::Retry => {
+                        replay.errors += 1;
+                        replay.retry_at = Some(Instant::now() + Duration::from_secs(10));
+                    }
+                    ReplayRetry::SkipAhead => {
+                        replay.errors = 0;
+                        replay.last_offset += 60.0;
+                        replay.retry_at = Some(Instant::now() + Duration::from_secs(10));
+                    }
                 }
                 tracing::warn!(error = %err, "could not load VOD chat");
             }
@@ -9276,6 +9808,7 @@ impl SpectateApp {
         let mut emote_ordinal = 0usize;
         let density = self.chat_density;
         let mut row = div()
+            .id(SharedString::from(format!("chat-row:{sequence}")))
             .flex()
             .flex_none()
             .flex_wrap()
@@ -9287,10 +9820,36 @@ impl SpectateApp {
             .pb(px(CHAT_ROW_GAP))
             .text_size(px(density.font_size()))
             .line_height(px(density.line_height()));
+        let focused = self.chat_focused.as_deref() == Some(message.id.as_str());
+        let focus_id = message.id.clone();
+        let menu_message = message.clone();
+        row = row
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if this.chat_focused.as_deref() != Some(focus_id.as_str()) {
+                    this.chat_focused = Some(focus_id.clone());
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.open_chat_menu(
+                        menu_message.clone(),
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        window,
+                        cx,
+                    );
+                }),
+            );
         // The surface this row is painted on, so the author name can be kept
-        // readable against it. An even row paints nothing and shows the panel.
+        // readable against it. A clicked row keeps a surface until another one
+        // takes it, so the copy target stays visible.
         let row_background = if self.chat_highlight.matches(message) {
             SELECTED
+        } else if focused {
+            HOVER
         } else if sequence % 2 == 1 {
             CHAT_ALT
         } else {
@@ -10000,7 +10559,7 @@ impl SpectateApp {
         self.status = SharedString::from(if preview_active {
             "Ad break. Trying to restore full quality..."
         } else {
-            "Ad break. Checking fresh full-quality sessions..."
+            "Ad break. Looking for a full-quality stream."
         });
         let auth = self.auth.as_ref().map(|auth| auth.token.clone());
         let web_login = self
@@ -10266,7 +10825,7 @@ impl SpectateApp {
                 .px(px(9.0))
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(rgb(if is_selected { ACCENT_MUTED } else { BORDER }))
+                .border_color(rgb(if is_selected { ACCENT_RING } else { BORDER }))
                 .bg(if is_selected {
                     rgba(ACCENT_SELECTION)
                 } else {
@@ -10298,7 +10857,7 @@ impl SpectateApp {
                     .h(px(4.0))
                     .rounded(px(2.0))
                     .bg(if is_selected {
-                        rgb(ACCENT)
+                        rgb(ACCENT_RING)
                     } else {
                         rgba(0x00000000)
                     }),
@@ -10427,7 +10986,8 @@ impl SpectateApp {
                 session.normal_url = previous_url;
             }
             if vod {
-                self.status = SharedString::from("Could not switch the VOD quality.");
+                self.status =
+                    SharedString::from("Could not switch the VOD quality. Pick another quality.");
                 self.status_is_error = true;
             } else {
                 self.recover(cx);
@@ -10795,16 +11355,14 @@ impl SpectateApp {
     }
 
     fn nudge_seek(&mut self, delta: f64, cx: &mut Context<Self>) {
-        let duration = self.duration_seconds();
-        if duration <= 0.0 {
-            return;
-        }
         let position = self
             .mpv
             .as_ref()
             .and_then(|mpv| mpv.stats().time_pos)
             .unwrap_or(0.0);
-        self.commit_seek((position + delta).clamp(0.0, duration), cx);
+        if let Some(target) = seek_target(position, delta, self.duration_seconds()) {
+            self.commit_seek(target, cx);
+        }
     }
 
     fn render_player_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -11692,9 +12250,11 @@ impl SpectateApp {
     fn settings_playback(&mut self, cx: &mut Context<Self>) -> Div {
         let hardware = self.settings.hardware_decode;
         let hls_proxy = self.settings.hls_proxy;
+        let resume = self.settings.resume_last_channel;
         let hardware_focus = self.settings_body_focus[0].clone();
         let proxy_focus = self.settings_body_focus[1].clone();
         let hardware_reset_focus = self.settings_body_focus[2].clone();
+        let resume_focus = self.settings_body_focus[3].clone();
 
         let hardware_reset = settings_reset(
             SettingReset::HardwareDecode,
@@ -11781,6 +12341,29 @@ impl SpectateApp {
                             cx.notify();
                         })),
                         &proxy_focus,
+                    )
+                    .into_any_element(),
+                ],
+            ))
+            .child(settings_group(
+                "STARTUP",
+                vec![
+                    settings_focusable(
+                        setting_row(
+                            "Reopen the last channel",
+                            Some("Opens the channel you watched last when Spectate starts."),
+                            settings_control(None, settings_switch(resume)),
+                        )
+                        .id("settings-resume-channel")
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(RAISED)))
+                        .active(|style| style.bg(rgb(HOVER)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.settings.resume_last_channel = !this.settings.resume_last_channel;
+                            this.persist_settings("reopen last channel");
+                            cx.notify();
+                        })),
+                        &resume_focus,
                     )
                     .into_any_element(),
                 ],
@@ -12529,7 +13112,7 @@ impl Render for SpectateApp {
                 .px(px(if compact { 8.0 } else { 12.0 }))
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(rgb(ACCENT_MUTED))
+                .border_color(rgb(ACCENT_RING))
                 .bg(rgb(PANEL))
                 .text_size(px(11.0))
                 .font_weight(FontWeight::BOLD)
@@ -12579,6 +13162,10 @@ impl Render for SpectateApp {
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
                             this.focus_handle.focus(window);
+                            // The field takes the keyboard from the list, so
+                            // the card the list was wearing goes with it.
+                            this.follow_hover = None;
+                            this.close_follow_card(cx);
                             this.channel_drag = None;
                             if event.click_count >= 2 {
                                 this.select_channel_all();
@@ -12609,7 +13196,7 @@ impl Render for SpectateApp {
                     } else if focused {
                         rgb(FOCUS)
                     } else {
-                        rgb(BORDER)
+                        rgb(EDGE)
                     })
                     .bg(rgb(BG))
                     .child(field)
@@ -12686,9 +13273,8 @@ impl Render for SpectateApp {
                                     .child("Followed channels need the full login"),
                             )
                             .child(div().text_size(px(10.0)).text_color(rgb(MUTED)).child(
-                                "Your current login does not carry the user:read:follows \
-                                         scope, so Twitch will not list your follows. A \
-                                         pairing-code login asks for it.",
+                                "This login cannot read your follows, so the list stays empty. \
+                                 Use a pairing code to grant access.",
                             ))
                             .child(
                                 div()
@@ -12720,7 +13306,7 @@ impl Render for SpectateApp {
                             .child(if self.followed_loading {
                                 "Loading followed channels..."
                             } else {
-                                "No followed channels yet."
+                                "No followed channels yet. Follow some on Twitch to see them here."
                             }),
                     );
                 }
@@ -12981,7 +13567,7 @@ impl Render for SpectateApp {
                     div()
                         .text_size(px(9.0))
                         .text_color(rgb(DIM))
-                        .child("Follows need a Twitch login."),
+                        .child("Log in with Twitch to see your followed channels."),
                 )
                 .child(
                     div()
@@ -13681,7 +14267,7 @@ impl Render for SpectateApp {
                     } else if self.vod_replay.is_some() {
                         "Waiting for replay chat..."
                     } else {
-                        "Chat is not connected."
+                        "Chat is not connected. Open a live channel to join."
                     },
                 ))
                 .child(div().text_size(px(10.0)).text_color(rgb(DIM)).child(
@@ -13710,7 +14296,7 @@ impl Render for SpectateApp {
         let composer = if self.current_vod.is_some() {
             chat_composer_note("Chat replay is read-only.")
         } else if self.chat.is_none() {
-            chat_composer_note("Chat is not connected.")
+            chat_composer_note("Chat is not connected. Open a live channel to chat.")
         } else if self.auth.as_ref().is_some_and(|auth| auth.can_chat) {
             let mut input = div()
                 .id("chat-composer")
@@ -13750,7 +14336,7 @@ impl Render for SpectateApp {
                 .id("send-chat")
                 .flex_none()
                 .px(px(9.0))
-                .py(px(4.0))
+                .py(px(6.0))
                 .rounded(px(3.0))
                 .child("Send");
             let send = if wait.is_some() {
@@ -13774,7 +14360,7 @@ impl Render for SpectateApp {
                 .rounded(px(4.0))
                 .bg(rgb(BG))
                 .border_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(EDGE))
                 .text_size(px(11.0))
                 .child(input);
             if let Some(wait) = wait {
@@ -14088,8 +14674,9 @@ impl Render for SpectateApp {
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         if !win32::open_url("https://www.twitch.tv") {
                                             this.login_error = true;
-                                            this.login_status =
-                                                SharedString::from("Could not open the browser.");
+                                            this.login_status = SharedString::from(
+                                                "Could not open the browser. Open twitch.tv yourself and paste the token.",
+                                            );
                                             cx.notify();
                                         }
                                     }))
@@ -14251,8 +14838,9 @@ impl Render for SpectateApp {
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         if !win32::open_url("https://dev.twitch.tv/console/apps") {
                                             this.login_error = true;
-                                            this.login_status =
-                                                SharedString::from("Could not open the browser.");
+                                            this.login_status = SharedString::from(
+                                                "Could not open the browser. Open dev.twitch.tv/console/apps yourself.",
+                                            );
                                             cx.notify();
                                         }
                                     }))
@@ -14434,8 +15022,9 @@ impl Render for SpectateApp {
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         if !win32::open_url(&activate_url) {
                                             this.login_error = true;
-                                            this.login_status =
-                                                SharedString::from("Could not open the browser.");
+                                            this.login_status = SharedString::from(
+                                                "Could not open the browser. Open twitch.tv/activate yourself and enter the code.",
+                                            );
                                             cx.notify();
                                         }
                                     }))
@@ -15282,7 +15871,7 @@ fn login_method_choice() -> Div {
             LoginMethod::Token,
             "2K (1440p) playback. This token is effectively your whole Twitch session, so treat \
              it like a password. If it is invalidated, your other signed-in places can be logged \
-             out too. It often lacks user:read:follows, so followed channels may not load.",
+             out too. It often cannot read your followed channels, so that list may stay empty.",
         ))
 }
 
@@ -15333,7 +15922,7 @@ fn settings_slider_frame(
 /// The reset's box, the same in every state and under the pointer. A press may
 /// change its colours and nothing else, so the row cannot move under the hand.
 const SETTINGS_RESET_WIDTH: f32 = 42.0;
-const SETTINGS_RESET_HEIGHT: f32 = 20.0;
+const SETTINGS_RESET_HEIGHT: f32 = 24.0;
 
 /// The way back to a setting's default, at the end of the row's control
 /// column. The box is one fixed size in every state; the press is tracked here
@@ -15464,6 +16053,37 @@ fn chat_clock(epoch_millis: u64, offset_seconds: i64) -> String {
     let seconds = (epoch_millis / 1000) as i64 + offset_seconds;
     let day = seconds.rem_euclid(86_400);
     format!("{:02}:{:02}", day / 3_600, (day % 3_600) / 60)
+}
+
+/// The text a copy puts on the clipboard: the name and text the row shows,
+/// with the clock only when the chat already lists one for that message.
+fn chat_copy_text(message: &ChatMessage, timestamps: bool, offset_seconds: i64) -> String {
+    match message.sent_at {
+        Some(sent_at) if timestamps => format!(
+            "{} {}: {}",
+            chat_clock(sent_at, offset_seconds),
+            message.author.name,
+            message.text
+        ),
+        _ => format!("{}: {}", message.author.name, message.text),
+    }
+}
+
+/// A username copy is the login, because that is the name a command or a
+/// mention needs. The row shows the display name.
+fn chat_copy_username(message: &ChatMessage) -> String {
+    message.author.login.clone()
+}
+
+/// The message a copy takes: the one the user clicked, else the newest. A
+/// clicked row that has left the retained list falls back to the newest.
+fn chat_copy_target<'a>(
+    messages: &'a VecDeque<ChatMessage>,
+    focused: Option<&str>,
+) -> Option<&'a ChatMessage> {
+    focused
+        .and_then(|id| messages.iter().find(|message| message.id == id))
+        .or_else(|| messages.back())
 }
 
 fn stat_row(label: &'static str, value: String) -> impl IntoElement {
@@ -15688,6 +16308,70 @@ fn rejected_send_notice(id: &str) -> bool {
             | "msg_timedout"
             | "msg_verified_email"
     )
+}
+
+/// The position a transport nudge seeks to. A live edge has no length to
+/// clamp against, so a nudge there does nothing.
+fn seek_target(position: f64, delta: f64, duration: f64) -> Option<f64> {
+    if duration <= 0.0 {
+        return None;
+    }
+    Some((position + delta).clamp(0.0, duration))
+}
+
+/// The DVR offset after one step back, or None when the proxy window cannot
+/// step back yet or the rewind cap is reached.
+fn live_seek_target(seekable: bool, behind: Option<f64>, window_seconds: f64) -> Option<f64> {
+    if !seekable {
+        return None;
+    }
+    let behind = behind.unwrap_or(0.0);
+    if behind >= MAX_REWIND_SECONDS {
+        return None;
+    }
+    Some(
+        (behind + 10.0)
+            .min(MAX_REWIND_SECONDS)
+            .min(window_seconds.max(0.0)),
+    )
+}
+
+/// A jump of more than a few seconds is a seek, so the replay restarts from
+/// the new position instead of following its queue.
+fn replay_needs_reset(started: bool, position: f64, last_position: f64) -> bool {
+    !started || (position - last_position).abs() > REPLAY_SEEK_THRESHOLD
+}
+
+/// A page request is refused while one is in flight, and after the replay has
+/// run out of comments.
+fn replay_fetch_allowed(fetching: bool, exhausted: bool) -> bool {
+    !fetching && !exhausted
+}
+
+/// What a failed replay page does next.
+#[derive(Debug, PartialEq, Eq)]
+enum ReplayRetry {
+    StepBack,
+    Retry,
+    SkipAhead,
+    Stop,
+}
+
+/// A failure at the very end of a VOD can come from Twitch rejecting that
+/// exact offset, so a fresh failure there steps back once before the replay
+/// treats the end as the end. Elsewhere it retries twice, then skips a minute.
+fn replay_retry(errors: u8, at_start: bool, last_offset: f64, near_end: bool) -> ReplayRetry {
+    if near_end {
+        if errors == 0 && at_start && last_offset > 60.0 {
+            ReplayRetry::StepBack
+        } else {
+            ReplayRetry::Stop
+        }
+    } else if errors < 2 {
+        ReplayRetry::Retry
+    } else {
+        ReplayRetry::SkipAhead
+    }
 }
 
 fn resume_position(length_seconds: u64, saved: Option<f64>) -> Option<f64> {
@@ -15924,7 +16608,7 @@ fn volume_slider(shown_volume: f32, cx: &mut Context<SpectateApp>) -> Stateful<D
         .relative()
         .flex_none()
         .w(px(VOLUME_TRACK_WIDTH))
-        .h(px(18.0))
+        .h(px(24.0))
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
@@ -15960,7 +16644,7 @@ fn volume_slider(shown_volume: f32, cx: &mut Context<SpectateApp>) -> Stateful<D
                 .absolute()
                 .left(px(0.0))
                 .right(px(0.0))
-                .top(px(7.0))
+                .top(px(10.0))
                 .h(px(4.0))
                 .rounded(px(2.0))
                 .bg(rgb(TRACK)),
@@ -15969,7 +16653,7 @@ fn volume_slider(shown_volume: f32, cx: &mut Context<SpectateApp>) -> Stateful<D
             div()
                 .absolute()
                 .left(px(0.0))
-                .top(px(7.0))
+                .top(px(10.0))
                 .h(px(4.0))
                 .w(px(VOLUME_TRACK_WIDTH * volume_fraction))
                 .rounded(px(2.0))
@@ -15979,7 +16663,7 @@ fn volume_slider(shown_volume: f32, cx: &mut Context<SpectateApp>) -> Stateful<D
             div()
                 .absolute()
                 .left(px((VOLUME_TRACK_WIDTH * volume_fraction - 5.0).max(0.0)))
-                .top(px(4.0))
+                .top(px(7.0))
                 .w(px(10.0))
                 .h(px(10.0))
                 .rounded(px(5.0))
@@ -16226,7 +16910,7 @@ fn settings_slider(
         .relative()
         .flex_none()
         .w(px(track_width))
-        .h(px(18.0))
+        .h(px(24.0))
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
@@ -16288,7 +16972,7 @@ fn settings_slider(
                 .absolute()
                 .left(px(0.0))
                 .right(px(0.0))
-                .top(px(7.0))
+                .top(px(10.0))
                 .h(px(4.0))
                 .rounded(px(2.0))
                 .bg(rgb(TRACK)),
@@ -16297,7 +16981,7 @@ fn settings_slider(
             div()
                 .absolute()
                 .left(px(0.0))
-                .top(px(7.0))
+                .top(px(10.0))
                 .h(px(4.0))
                 .w(px(track_width * fraction))
                 .rounded(px(2.0))
@@ -16307,7 +16991,7 @@ fn settings_slider(
             div()
                 .absolute()
                 .left(px((track_width * fraction - 5.0).max(0.0)))
-                .top(px(4.0))
+                .top(px(7.0))
                 .w(px(10.0))
                 .h(px(10.0))
                 .rounded(px(5.0))
@@ -16361,12 +17045,14 @@ fn settings_save_due(dirty: bool, saving: bool, idle: Duration, delay: Duration)
 fn channel_validation_message(input: &str) -> Option<&'static str> {
     let count = input.chars().count();
     if count > CHANNEL_MAX_LEN {
-        Some("Channel names are at most 25 characters.")
+        Some("Channel names are at most 25 characters. Use a shorter one.")
     } else if input
         .chars()
         .any(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'))
     {
-        Some("Channel names use letters, numbers, or underscores.")
+        Some(
+            "A channel name uses only letters, numbers, and underscores. Remove any other character.",
+        )
     } else {
         None
     }
@@ -16673,6 +17359,7 @@ fn follow_row(
                         &menu_login,
                         &menu_name,
                         f32::from(event.position.y),
+                        None,
                         window,
                         cx,
                     );
@@ -16725,6 +17412,7 @@ fn follow_row(
                     &menu_login,
                     &menu_name,
                     f32::from(event.position.y),
+                    None,
                     window,
                     cx,
                 );
@@ -16812,7 +17500,13 @@ fn follow_row(
                         .text_color(rgb(MUTED))
                         .child(SharedString::from(format_viewers(channel.viewers))),
                 )
-                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(rgb(LIVE)))
+                .child(
+                    div()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(LIVE_TEXT)),
+                )
         } else {
             div()
                 .text_size(px(9.0))
@@ -16916,7 +17610,13 @@ fn follow_card(channel: &FollowedChannel, preview: Option<Arc<RenderImage>>) -> 
                                 .flex()
                                 .items_center()
                                 .gap(px(3.0))
-                                .child(div().w(px(4.0)).h(px(4.0)).rounded(px(2.0)).bg(rgb(LIVE)))
+                                .child(
+                                    div()
+                                        .w(px(4.0))
+                                        .h(px(4.0))
+                                        .rounded(px(2.0))
+                                        .bg(rgb(LIVE_TEXT)),
+                                )
                                 .child(
                                     div()
                                         .text_size(px(10.0))
@@ -17368,6 +18068,132 @@ mod tests {
         }
     }
 
+    /// Every foreground the shell paints, on each surface it lands on, at the
+    /// floor its job earns: 4.5:1 for text a viewer reads, 3:1 for a mark, a
+    /// dot, or a boundary that only has to be seen. The pairs read the same
+    /// constants the paint code reads, so a palette change cannot drift below
+    /// the floor in silence.
+    #[test]
+    fn every_painted_pair_clears_its_floor() {
+        let check = |label: &str, ink: u32, surface: u32, floor: f32| {
+            let ratio = contrast(unpack(ink), unpack(surface));
+            assert!(
+                ratio >= floor,
+                "{label} is {ratio:.2}:1, under {floor:.1}:1"
+            );
+        };
+        let surfaces = [
+            ("the app background", super::BG),
+            ("a panel", super::PANEL),
+            ("a raised panel", super::RAISED),
+            ("a hovered row", super::HOVER),
+            ("a selected row", super::SELECTED),
+            ("an alternate chat row", super::CHAT_ALT),
+        ];
+
+        // Body text, secondary text, the hint and disabled ramp, and errors,
+        // everywhere a row or a panel can paint them.
+        for (surface_label, surface) in surfaces {
+            for (ink_label, ink) in [
+                ("body text", super::TEXT),
+                ("secondary text", super::MUTED),
+                ("a hint, a timestamp, a disabled label", super::DIM),
+                ("error text", super::ERROR),
+            ] {
+                check(
+                    &format!("{ink_label} on {surface_label}"),
+                    ink,
+                    surface,
+                    MIN_CONTRAST,
+                );
+            }
+        }
+
+        // Accent text, where the shell paints it. A selected row wears the
+        // accent as the focus ring and the star only, which are marks below.
+        for (surface_label, surface) in [
+            ("the app background", super::BG),
+            ("a panel", super::PANEL),
+            ("a raised panel", super::RAISED),
+            ("a hovered row", super::HOVER),
+            ("an alternate chat row", super::CHAT_ALT),
+        ] {
+            check(
+                &format!("accent text on {surface_label}"),
+                super::ACCENT_ON_DARK,
+                surface,
+                MIN_CONTRAST,
+            );
+        }
+
+        // Marks and boundaries that only have to be seen.
+        const MARK: f32 = 3.0;
+        for (surface_label, surface) in [
+            ("the app background", super::BG),
+            ("a panel", super::PANEL),
+            ("a raised panel", super::RAISED),
+            ("a hovered row", super::HOVER),
+            ("a selected row", super::SELECTED),
+            ("an alternate chat row", super::CHAT_ALT),
+            ("a slider track", super::TRACK),
+            ("the muted accent wash", super::ACCENT_MUTED),
+            ("the hover accent wash", super::ACCENT_HOVER),
+            ("the pressed accent wash", super::ACCENT_ACTIVE),
+        ] {
+            check(
+                &format!("the focus ring on {surface_label}"),
+                super::ACCENT_RING,
+                surface,
+                MARK,
+            );
+            // The live dot stays red and stays visible on an active row.
+            check(
+                &format!("the live dot on {surface_label}"),
+                super::LIVE_TEXT,
+                surface,
+                MARK,
+            );
+        }
+
+        for (surface_label, surface) in [
+            ("the app background", super::BG),
+            ("a panel", super::PANEL),
+            ("a raised panel", super::RAISED),
+            ("a hovered row", super::HOVER),
+        ] {
+            check(
+                &format!("a text field outline on {surface_label}"),
+                super::EDGE,
+                surface,
+                MARK,
+            );
+            check(
+                &format!("a focused field outline on {surface_label}"),
+                super::FOCUS,
+                surface,
+                MARK,
+            );
+        }
+
+        // The current rendition's marker sits on its own wash, and a switch
+        // reads by its knob in both states.
+        check(
+            "the rendition marker on its chip",
+            super::ACCENT_RING,
+            super::ACCENT_MUTED,
+            MARK,
+        );
+        check("the off knob on its track", super::DIM, super::TRACK, MARK);
+        check(
+            "the on knob on its wash",
+            super::ACCENT_ON_DARK,
+            super::ACCENT_MUTED,
+            MARK,
+        );
+        // The brand accent itself does not move to pass a contrast check.
+        assert_eq!(super::ACCENT, 0x9146ff, "the brand accent moved");
+    }
+
     /// The retired vermilion is gone and stays gone: a literal copy in any
     /// source the accent touched fails here rather than reaching a build. The
     /// plan's theme sentence is scanned too, so the docs cannot keep claiming a
@@ -17780,6 +18606,76 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_position_at_the_end_restarts_and_a_near_one_resumes() {
+        // The last ten seconds restart the VOD, from the boundary inward.
+        assert_eq!(super::resume_position(1000, Some(999.0)), None);
+        assert_eq!(super::resume_position(1000, Some(990.0)), None);
+        assert_eq!(super::resume_position(1000, Some(989.0)), Some(989.0));
+        // Under a second starts at zero instead of a stuck resume.
+        assert_eq!(super::resume_position(1000, Some(0.99)), None);
+        assert_eq!(super::resume_position(1000, None), None);
+    }
+
+    #[test]
+    fn a_vod_seek_clamps_to_both_ends() {
+        assert_eq!(super::seek_target(10.0, -10.0, 100.0), Some(0.0));
+        assert_eq!(super::seek_target(3.0, -10.0, 100.0), Some(0.0));
+        assert_eq!(super::seek_target(95.0, 10.0, 100.0), Some(100.0));
+        assert_eq!(super::seek_target(50.0, 60.0, 100.0), Some(100.0));
+        assert_eq!(super::seek_target(50.0, 10.0, 100.0), Some(60.0));
+        assert_eq!(super::seek_target(50.0, -10.0, 100.0), Some(40.0));
+    }
+
+    #[test]
+    fn a_seek_without_a_length_does_nothing() {
+        // Live has no length to clamp against, so a nudge stays put.
+        assert_eq!(super::seek_target(0.0, -10.0, 0.0), None);
+        assert_eq!(super::seek_target(500.0, 10.0, 0.0), None);
+    }
+
+    #[test]
+    fn live_seek_back_stops_at_the_dvr_edge() {
+        // A window that is still filling, and the start of a full one.
+        assert_eq!(super::live_seek_target(false, None, 0.0), None);
+        assert_eq!(super::live_seek_target(true, Some(60.0), 120.0), None);
+        assert_eq!(super::live_seek_target(true, None, 120.0), Some(10.0));
+        assert_eq!(super::live_seek_target(true, Some(55.0), 120.0), Some(60.0));
+        // A proxy window shorter than the step caps the offset too.
+        assert_eq!(super::live_seek_target(true, Some(0.0), 6.0), Some(6.0));
+    }
+
+    #[test]
+    fn a_replay_refetches_after_a_jump() {
+        assert!(super::replay_needs_reset(false, 0.0, 0.0));
+        assert!(super::replay_needs_reset(true, 100.0, 90.0));
+        assert!(super::replay_needs_reset(true, 90.0, 100.0));
+        assert!(!super::replay_needs_reset(true, 93.9, 90.0));
+        assert!(!super::replay_needs_reset(true, 94.0, 90.0));
+    }
+
+    #[test]
+    fn a_replay_refuses_a_page_while_one_is_in_flight_or_after_the_end() {
+        use super::replay_fetch_allowed;
+
+        assert!(replay_fetch_allowed(false, false));
+        assert!(!replay_fetch_allowed(true, false));
+        assert!(!replay_fetch_allowed(false, true));
+        assert!(!replay_fetch_allowed(true, true));
+    }
+
+    #[test]
+    fn a_failed_replay_page_steps_back_once_at_the_very_end() {
+        use super::ReplayRetry::{Retry, SkipAhead, StepBack, Stop};
+
+        assert_eq!(super::replay_retry(0, true, 600.0, true), StepBack);
+        assert_eq!(super::replay_retry(1, true, 600.0, true), Stop);
+        assert_eq!(super::replay_retry(0, false, 600.0, true), Stop);
+        assert_eq!(super::replay_retry(0, true, 100.0, false), Retry);
+        assert_eq!(super::replay_retry(1, false, 100.0, false), Retry);
+        assert_eq!(super::replay_retry(2, false, 100.0, false), SkipAhead);
+    }
+
+    #[test]
     fn the_next_emote_frame_waits_for_the_current_frame() {
         let forty = |_: usize| Duration::from_millis(40);
         let cycle = Duration::from_millis(120);
@@ -18123,12 +19019,14 @@ mod tests {
         assert_eq!(super::channel_validation_message(&"a".repeat(25)), None);
         assert_eq!(
             super::channel_validation_message(&"a".repeat(26)),
-            Some("Channel names are at most 25 characters.")
+            Some("Channel names are at most 25 characters. Use a shorter one.")
         );
         assert_eq!(super::channel_validation_message(""), None);
         assert_eq!(
             super::channel_validation_message("has-hyphen"),
-            Some("Channel names use letters, numbers, or underscores.")
+            Some(
+                "A channel name uses only letters, numbers, and underscores. Remove any other character."
+            )
         );
     }
 
@@ -19305,5 +20203,77 @@ mod tests {
                 .contains(&std::process::id().to_string()),
             "two runs must not share a file"
         );
+    }
+
+    fn copy_message(
+        name: &str,
+        login: &str,
+        text: &str,
+        sent_at: Option<u64>,
+    ) -> super::ChatMessage {
+        super::ChatMessage {
+            id: format!("{login}:{text}"),
+            author: spectate_chat::Author {
+                name: name.to_string(),
+                login: login.to_string(),
+                color: None,
+                badges: Vec::new(),
+            },
+            text: text.to_string(),
+            emotes: Vec::new(),
+            sent_at,
+        }
+    }
+
+    #[test]
+    fn a_copied_message_carries_the_name_and_text() {
+        let message = copy_message("TheUser", "theuser", "Kappa Hello", Some(1_760_000_000_000));
+
+        assert_eq!(
+            super::chat_copy_text(&message, false, 0),
+            "TheUser: Kappa Hello"
+        );
+    }
+
+    #[test]
+    fn a_timestamp_joins_the_copy_only_when_the_chat_shows_one() {
+        let message = copy_message("TheUser", "theuser", "Kappa Hello", Some(1_760_000_000_000));
+
+        assert_eq!(
+            super::chat_copy_text(&message, true, 0),
+            "08:53 TheUser: Kappa Hello"
+        );
+
+        let no_time = copy_message("TheUser", "theuser", "Kappa Hello", None);
+        assert_eq!(
+            super::chat_copy_text(&no_time, true, 0),
+            "TheUser: Kappa Hello"
+        );
+    }
+
+    #[test]
+    fn a_copied_username_is_the_login_not_the_display_name() {
+        let message = copy_message("TheUser", "theuser", "hello", None);
+
+        assert_eq!(super::chat_copy_username(&message), "theuser");
+    }
+
+    #[test]
+    fn the_copy_target_is_the_clicked_message_or_the_newest() {
+        let mut messages = std::collections::VecDeque::new();
+        messages.push_back(copy_message("A", "a", "first", None));
+        messages.push_back(copy_message("B", "b", "second", None));
+        messages.push_back(copy_message("C", "c", "third", None));
+
+        let focused = super::chat_copy_target(&messages, Some("b:second")).expect("clicked row");
+        assert_eq!(focused.text, "second");
+
+        let newest = super::chat_copy_target(&messages, None).expect("newest row");
+        assert_eq!(newest.text, "third");
+
+        let gone = super::chat_copy_target(&messages, Some("missing")).expect("newest row");
+        assert_eq!(gone.text, "third");
+
+        assert!(super::chat_copy_target(&std::collections::VecDeque::new(), None).is_none());
     }
 }

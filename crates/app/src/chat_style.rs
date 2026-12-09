@@ -243,6 +243,10 @@ mod tests {
 
     /// The chat panel and the stripe the list paints on alternate rows.
     const DARK: u32 = 0x121213;
+    /// The stripe on odd rows.
+    const ALT: u32 = 0x161618;
+    /// A highlighted row's fill.
+    const HIGHLIGHT: u32 = 0x2a2926;
     /// A light chat surface this clamp must also survive, should one ship.
     const LIGHT: u32 = 0xf4f1ea;
 
@@ -303,7 +307,7 @@ mod tests {
             "#ffffe0", "#eee8aa", "#ffefd5", "#e0e0e0",
         ];
 
-        for background in [DARK, LIGHT] {
+        for background in [DARK, ALT, HIGHLIGHT, LIGHT] {
             let backdrop = unpack(background);
             for color in colors {
                 let adjusted = author_color(color, background)
