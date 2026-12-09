@@ -11,6 +11,7 @@ mod last_avatar;
 mod layout;
 mod logging;
 mod placement;
+mod resume;
 mod shortcuts;
 mod time_display;
 mod ui;
