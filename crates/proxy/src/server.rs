@@ -65,10 +65,15 @@ const WATCHDOG_TICK: Duration = Duration::from_millis(250);
 /// couple of seconds, so a normal gap never reaches this; the silence that
 /// preceded the end of file was four seconds.
 const MEDIA_QUIET: Duration = Duration::from_secs(4);
-/// Concurrent HTTP connections. mpv holds a media playlist, a few segment
-/// fetches, and one init request at once, so eight leaves room without letting
-/// a local client start threads without limit.
+/// Concurrent segment and init fetches. mpv holds a few of those and one media
+/// playlist at once, so eight leaves room without letting a local client start
+/// threads without limit.
 const MAX_CONNECTIONS: usize = 8;
+/// Spare connections for playlist requests, on top of `MAX_CONNECTIONS`. A
+/// segment fetch holds its connection for its whole upstream read, so without
+/// this headroom a slow segment refuses mpv the media playlist it reloads
+/// every couple of seconds.
+const PLAYLIST_CONNECTIONS: usize = 2;
 /// The longest one read may wait. It is only the upper bound: each read gets
 /// the smaller of this and the request's remaining time.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -163,8 +168,11 @@ struct Shared {
     #[cfg(debug_assertions)]
     fault_after: Option<Duration>,
     stop: AtomicBool,
-    /// Connections being served, capped by `MAX_CONNECTIONS`.
+    /// Connections being served, capped by `MAX_CONNECTIONS` plus the playlist
+    /// headroom.
     connections: AtomicUsize,
+    /// Segment and init fetches being served, capped by `MAX_CONNECTIONS`.
+    segments: AtomicUsize,
     init_cache: InitCache,
     /// Media playlist request counts, reported once a second.
     playlist: PlaylistStats,
@@ -554,6 +562,7 @@ impl Proxy {
             fault_after: config.fault_after,
             stop: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
+            segments: AtomicUsize::new(0),
             init_cache: InitCache::new(INIT_CACHE_ENTRIES, INIT_CACHE_BYTES),
             playlist: PlaylistStats::new(),
             heartbeat: Heartbeat::new(),
@@ -676,7 +685,9 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     while !shared.stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
-                if shared.connections.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
+                if shared.connections.fetch_add(1, Ordering::Relaxed)
+                    >= MAX_CONNECTIONS + PLAYLIST_CONNECTIONS
+                {
                     shared.connections.fetch_sub(1, Ordering::Relaxed);
                     refuse(stream);
                     continue;
@@ -737,6 +748,28 @@ impl Drop for Connection<'_> {
     }
 }
 
+/// One segment or init fetch slot, released when the request ends. Only those
+/// two kinds take it, so a slow upstream read cannot use up the room a media
+/// playlist reload needs.
+struct SegmentSlot<'a>(&'a AtomicUsize);
+
+impl<'a> SegmentSlot<'a> {
+    fn take(count: &'a AtomicUsize) -> Option<Self> {
+        if count.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
+            count.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+
+        Some(Self(count))
+    }
+}
+
+impl Drop for SegmentSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Answer a connection over the cap and close it. mpv treats the 503 as a
 /// failed request, exactly like a proxy that has stopped.
 fn refuse(mut stream: TcpStream) {
@@ -788,9 +821,22 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
         }
     };
     let head_only = request.method == "HEAD";
+    let (kind, id) = describe(&request.path);
+    let _segment = if matches!(kind, "seg" | "init") {
+        match SegmentSlot::take(&shared.segments) {
+            Some(slot) => Some(slot),
+            None => {
+                tracing::info!(kind, id = id.unwrap_or("-"), "proxy segment slots full");
+                let _ = Response::text(503, "all segment connections are busy")
+                    .write_to(&mut stream, head_only);
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let started = Instant::now();
     let response = route(shared, &request);
-    let (kind, id) = describe(&request.path);
     if kind == "media" {
         shared.playlist.note(started.elapsed());
     }
@@ -2069,9 +2115,10 @@ fn sleep(duration: Duration, shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::{
-        BreakState, FETCH_STALL, FetchPool, Heartbeat, InitCache, InitKey, Inner, POLL_DEAD,
-        POLL_STAGES, POLL_STALL, PendingPlaylist, PlaylistStats, Proxy, ProxyConfig, ProxyStatus,
-        SLOW_POLL, Shared, StageClock, resolve_overdue, set_fatal, set_status, slow, stalled,
+        BreakState, FETCH_STALL, FetchPool, Heartbeat, InitCache, InitKey, Inner, MAX_CONNECTIONS,
+        PLAYLIST_CONNECTIONS, POLL_DEAD, POLL_STAGES, POLL_STALL, PendingPlaylist, PlaylistStats,
+        Proxy, ProxyConfig, ProxyStatus, SLOW_POLL, Shared, StageClock, resolve_overdue, set_fatal,
+        set_status, slow, stalled,
     };
     use crate::Error;
     use crate::splice::Splicer;
@@ -2358,13 +2405,17 @@ mod tests {
     }
 
     fn proxy(fake: TestUpstream) -> Proxy {
+        proxy_with(Arc::new(fake))
+    }
+
+    fn proxy_with(upstream: Arc<dyn Upstream>) -> Proxy {
         Proxy::start(ProxyConfig {
             channel: "test".to_string(),
             index: 1,
             variant: variant(),
             normal_url: Url::parse("https://video-edge.test/live/index.m3u8").unwrap(),
             master_text: MASTER.to_string(),
-            upstream: Arc::new(fake),
+            upstream,
             window: Duration::from_secs(60),
             poll: Duration::from_millis(50),
             break_timeout: Duration::from_secs(5),
@@ -2458,6 +2509,7 @@ mod tests {
             fault_after: None,
             stop: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
+            segments: AtomicUsize::new(0),
             init_cache: InitCache::new(4, 1024),
             playlist: PlaylistStats::new(),
             heartbeat: Heartbeat::new(),
@@ -2731,7 +2783,7 @@ mod tests {
         // Partial requests keep each connection's thread in the read loop, so
         // the cap is still full when the next connection arrives.
         let mut held = Vec::new();
-        for _ in 0..super::MAX_CONNECTIONS {
+        for _ in 0..MAX_CONNECTIONS + PLAYLIST_CONNECTIONS {
             let mut stream = connect_stream(&url);
             stream
                 .write_all(b"GET /held HTTP/1.1\r\nHost: proxy\r\n")
@@ -2759,5 +2811,93 @@ mod tests {
             "a connection over the cap must be refused: {response:?}"
         );
         drop(held);
+    }
+
+    /// A recorded upstream whose segment bodies take a while.
+    struct SlowSegments;
+
+    impl Upstream for SlowSegments {
+        fn media_playlist(&self, url: &Url) -> Result<MediaPlaylist, Error> {
+            parse_media(PLAYLIST, url).map_err(|err| Error::Upstream(err.to_string()))
+        }
+
+        fn bytes(&self, _url: &Url) -> Result<Vec<u8>, Error> {
+            std::thread::sleep(Duration::from_millis(1_500));
+            Ok(vec![0u8; 8])
+        }
+
+        fn clean_session(
+            &self,
+            _channel: &str,
+            _wanted: &Variant,
+            _cancel: &Arc<AtomicBool>,
+        ) -> Result<CleanSession, Error> {
+            Err(Error::Upstream("no clean session in this test".to_string()))
+        }
+
+        fn preview_session(
+            &self,
+            _channel: &str,
+            _wanted: &Variant,
+            _cancel: &Arc<AtomicBool>,
+        ) -> Result<CleanSession, Error> {
+            Err(Error::Upstream("no preview in this test".to_string()))
+        }
+    }
+
+    #[test]
+    fn the_media_playlist_is_served_while_segment_fetches_fill_the_cap() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let proxy = proxy_with(Arc::new(SlowSegments));
+        let body = wait_for_playlist(&proxy);
+        let paths: Vec<String> = body
+            .lines()
+            .filter(|line| line.starts_with('/'))
+            .map(str::to_string)
+            .collect();
+        assert!(!paths.is_empty(), "the playlist named no segments");
+
+        let url = proxy.playlist_url().clone();
+        let mut slow = Vec::new();
+        for path in paths.iter().cycle().take(MAX_CONNECTIONS) {
+            let url = url.clone();
+            let path = path.clone();
+            slow.push(std::thread::spawn(move || {
+                let host = url.host_str().expect("a proxy host");
+                let port = url.port().expect("a proxy port");
+                let mut stream = TcpStream::connect((host, port)).expect("a segment connection");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("a read timeout");
+                write!(
+                    stream,
+                    "GET {path} HTTP/1.1\r\nHost: proxy\r\nConnection: close\r\n\r\n"
+                )
+                .expect("a segment request");
+                let mut response = Vec::new();
+                let _ = stream.read_to_end(&mut response);
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+
+        let started = Instant::now();
+        let (status, body) = get(&media_url(&proxy)).expect("the proxy answered");
+        let took = started.elapsed();
+
+        assert_eq!(
+            status, 200,
+            "the media playlist was refused while segments were slow"
+        );
+        assert!(body.contains("#EXTINF"));
+        assert!(
+            took < Duration::from_millis(500),
+            "the media playlist waited {took:?} for a slow segment"
+        );
+
+        for thread in slow {
+            let _ = thread.join();
+        }
     }
 }
