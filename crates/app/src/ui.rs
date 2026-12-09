@@ -1643,7 +1643,7 @@ impl Render for ChannelSearchView {
                     .child(if self.busy {
                         "Searching channels..."
                     } else {
-                        "No channels found."
+                        "No channels found. Check the spelling."
                     }),
             );
         }
@@ -2319,7 +2319,8 @@ impl SpectateApp {
                     Err(err) => {
                         tracing::warn!(error = %err, "update check failed");
                         if manual {
-                            this.update_notice = SharedString::from("Check failed");
+                            this.update_notice =
+                                SharedString::from("Update check failed. Click to retry.");
                             this.update_notice_error = true;
                         }
                     }
@@ -2374,8 +2375,9 @@ impl SpectateApp {
                         Err(err) => {
                             tracing::warn!(error = %err, "could not start the update installer");
                             this.update = UpdateState::Failed(info);
-                            this.status =
-                                SharedString::from("Could not start the update installer.");
+                            this.status = SharedString::from(
+                                "Could not start the update installer. Try the update again.",
+                            );
                             this.status_is_error = true;
                             cx.notify();
                         }
@@ -2384,7 +2386,9 @@ impl SpectateApp {
                 Err(err) => {
                     tracing::warn!(error = %err, "update download failed");
                     this.update = UpdateState::Failed(info);
-                    this.status = SharedString::from("Could not download the update.");
+                    this.status = SharedString::from(
+                        "Could not download the update. Check your connection and try again.",
+                    );
                     this.status_is_error = true;
                     cx.notify();
                 }
@@ -2865,7 +2869,11 @@ impl SpectateApp {
                                      again or use a pairing code."
                                         .to_string()
                                 }
-                                other => format!("Could not load followed channels: {other}"),
+                                other => {
+                                    tracing::warn!(error = %other, "could not load followed channels");
+                                    "Could not load your followed channels. Spectate retries on its own."
+                                        .to_string()
+                                }
                             })
                     } else {
                         // The login itself succeeded. The sidebar's empty
@@ -3014,7 +3022,13 @@ impl SpectateApp {
                         self.login_method = LoginMethod::Token;
                     }
                     self.login_error = true;
-                    self.login_status = SharedString::from(format!("{failure}"));
+                    self.login_status = SharedString::from(match &failure {
+                        AuthFailure::Other(_) => {
+                            "Could not sign in to Twitch. Check your connection and try again."
+                                .to_string()
+                        }
+                        other => other.to_string(),
+                    });
                 } else {
                     match failure {
                         AuthFailure::Revoked => {
@@ -3045,7 +3059,7 @@ impl SpectateApp {
                             self.chat_budget.reset();
                             self.reconnect_chat(cx);
                         }
-                        AuthFailure::Other(err) => {
+                        AuthFailure::Other(_) => {
                             // A refresh can rotate the pair and save it, then
                             // fail on a later step. Adopt it, or the next poll
                             // retries a token Twitch already replaced.
@@ -3059,9 +3073,9 @@ impl SpectateApp {
                             }
                             // Keep the login already in memory so the follow
                             // poll can retry when the network returns.
-                            self.followed_error = Some(SharedString::from(format!(
-                                "Could not load followed channels: {err}"
-                            )));
+                            self.followed_error = Some(SharedString::from(
+                                "Could not load your followed channels. Spectate retries on its own.",
+                            ));
                         }
                     }
                 }
@@ -3106,7 +3120,7 @@ impl SpectateApp {
         if client_id.chars().count() < 10 {
             self.login_error = true;
             self.login_status =
-                SharedString::from("That client id looks too short. Paste the whole value.");
+                SharedString::from("The client id is too short. Paste the whole value.");
             cx.notify();
             return;
         }
@@ -3181,7 +3195,9 @@ impl SpectateApp {
                     this.update(cx, |this, cx| {
                         this.finish_device_login(
                             generation,
-                            SharedString::from(format!("{err}")),
+                            SharedString::from(
+                                "Could not get a pairing code. Check your connection and try again.",
+                            ),
                             cx,
                         );
                     })
@@ -3289,7 +3305,7 @@ impl SpectateApp {
                         this.update(cx, |this, cx| {
                             this.finish_device_login(
                                 generation,
-                                SharedString::from("Login was denied on Twitch."),
+                                SharedString::from("Login was denied on Twitch. Get a new code to try again."),
                                 cx,
                             );
                         })
@@ -3301,7 +3317,9 @@ impl SpectateApp {
                         this.update(cx, |this, cx| {
                             this.finish_device_login(
                                 generation,
-                                SharedString::from(format!("{err}")),
+                                SharedString::from(
+                                    "Lost contact with Twitch while waiting. Get a new code and try again.",
+                                ),
                                 cx,
                             );
                         })
@@ -3351,7 +3369,9 @@ impl SpectateApp {
         let token = AccessToken::new(&self.token_input);
         if token.is_empty() {
             self.login_error = true;
-            self.login_status = SharedString::from("Paste a token first.");
+            self.login_status = SharedString::from(
+                "The token field is empty. Paste a Twitch session token to log in.",
+            );
             cx.notify();
             return;
         }
@@ -3372,7 +3392,9 @@ impl SpectateApp {
 
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             self.login_error = true;
-            self.login_status = SharedString::from("The clipboard is empty.");
+            self.login_status = SharedString::from(
+                "The clipboard is empty. Copy the token or client id, then paste again.",
+            );
             cx.notify();
             return;
         };
@@ -3387,7 +3409,9 @@ impl SpectateApp {
 
         if value.is_empty() {
             self.login_error = true;
-            self.login_status = SharedString::from("The clipboard did not contain a value.");
+            self.login_status = SharedString::from(
+                "The clipboard has nothing usable. Copy the token or client id, then paste again.",
+            );
             cx.notify();
             return;
         }
@@ -3622,9 +3646,9 @@ impl SpectateApp {
                 tracing::warn!("the saved Twitch login expired");
             }
             Err(err) => {
-                self.followed_error = Some(SharedString::from(format!(
-                    "Could not refresh followed channels: {err}"
-                )));
+                self.followed_error = Some(SharedString::from(
+                    "Could not refresh your followed channels. Spectate retries on its own.",
+                ));
                 tracing::warn!(error = %err, "could not refresh followed channels");
             }
         }
@@ -4039,11 +4063,11 @@ impl SpectateApp {
         self.channel_anchor = None;
         self.channel_error = if truncated {
             Some(SharedString::from(
-                "Channel names are at most 25 characters.",
+                "Channel names are at most 25 characters. Use a shorter one.",
             ))
         } else if dropped {
             Some(SharedString::from(
-                "Channel names use letters, numbers, or underscores.",
+                "A channel name uses only letters, numbers, and underscores. Remove any other character.",
             ))
         } else {
             None
@@ -4114,14 +4138,16 @@ impl SpectateApp {
 
     fn paste_channel(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            self.channel_error = Some(SharedString::from("Clipboard is empty."));
+            self.channel_error = Some(SharedString::from(
+                "The clipboard is empty. Copy a channel name or link first.",
+            ));
             cx.notify();
             return true;
         };
         let (channel, dropped) = channel_from_clipboard(&text);
         if channel.is_empty() {
             self.channel_error = Some(SharedString::from(
-                "Clipboard does not contain a channel name.",
+                "The clipboard has no channel name. Copy a Twitch link or a name.",
             ));
             cx.notify();
             return true;
@@ -5380,7 +5406,8 @@ impl SpectateApp {
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "could not resolve VOD");
-                        this.status = SharedString::from(format!("Could not resolve VOD: {err}"));
+                        this.status =
+                            SharedString::from("Could not start this VOD. Try another one.");
                         this.status_is_error = true;
                         this.chat_status = SharedString::from("Chat offline");
                     }
@@ -5534,8 +5561,9 @@ impl SpectateApp {
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "could not load VODs");
-                        this.vods_error =
-                            Some(SharedString::from(format!("Could not load VODs: {err}")));
+                        this.vods_error = Some(SharedString::from(
+                            "Could not load the VOD list. Reopen it to try again.",
+                        ));
                     }
                 }
 
@@ -5747,8 +5775,9 @@ impl SpectateApp {
                 let imported = match imported {
                     Ok(settings) => settings,
                     Err(err) => {
+                        tracing::warn!(error = %err, "could not import settings");
                         this.status = SharedString::from(format!(
-                            "Could not import {}: {err}",
+                            "Could not import {}. The file is not valid Spectate settings.",
                             path.display()
                         ));
                         this.status_is_error = true;
@@ -5799,8 +5828,10 @@ impl SpectateApp {
                 let copy = match written {
                     Ok(copy) => copy,
                     Err(err) => {
-                        this.status =
-                            SharedString::from(format!("Could not import settings: {err}"));
+                        tracing::warn!(error = %err, "could not write imported settings");
+                        this.status = SharedString::from(
+                            "Could not import the settings. The current settings are unchanged.",
+                        );
                         this.status_is_error = true;
                         cx.notify();
                         return;
@@ -6400,11 +6431,13 @@ impl SpectateApp {
                             let delay = this.recovery_backoff.next_delay();
                             this.recover_at = Some(Instant::now() + delay);
                             this.status = SharedString::from(format!(
-                                "Could not resolve: {err}. Retrying in {}s.",
+                                "Could not start the stream. Retrying in {}s.",
                                 delay.as_secs()
                             ));
                         } else {
-                            this.status = SharedString::from(format!("Could not resolve: {err}"));
+                            this.status = SharedString::from(
+                                "Could not start the stream. Press Watch to try again.",
+                            );
                         }
                         this.status_is_error = true;
                     }
@@ -6941,9 +6974,9 @@ impl SpectateApp {
             self.proxy_window_seconds,
         ) else {
             self.status = SharedString::from(if self.proxy_seekable {
-                "At the start of the DVR window."
+                "This is the oldest point you can rewind to."
             } else {
-                "The DVR window is still filling."
+                "Rewind is not ready yet. It fills as the stream plays."
             });
             self.status_is_error = false;
             cx.notify();
@@ -6953,12 +6986,12 @@ impl SpectateApp {
         match result {
             Some(Ok(())) => {
                 self.live_behind = Some(behind);
-                self.status = SharedString::from("Playing behind live in the proxy window.");
+                self.status = SharedString::from("Playing behind live.");
                 self.status_is_error = false;
             }
             Some(Err(err)) => {
                 tracing::warn!(error = %err, "could not step back in the proxy window");
-                self.status = SharedString::from("Could not step back in the proxy window.");
+                self.status = SharedString::from("Could not step back. Try again.");
                 self.status_is_error = true;
             }
             None => {}
@@ -7544,7 +7577,8 @@ impl SpectateApp {
             };
             self.start_playback(&url, &channel, cx);
             self.watch_ads(cx);
-            self.status = SharedString::from("Ad proxy stopped; streaming directly.");
+            self.status =
+                SharedString::from("The ad-free stream stopped. Playing the live stream instead.");
             self.status_is_error = false;
             return true;
         }
@@ -7557,7 +7591,7 @@ impl SpectateApp {
         self.status = if status.in_break && status.preview {
             SharedString::from("Ad break. Full quality unavailable; playing a low-quality preview.")
         } else if status.in_break {
-            SharedString::from("Ad break. Splicing a clean session through the local proxy.")
+            SharedString::from("Ad break. Playing a clean stream through the break.")
         } else {
             SharedString::from("Ad break over.")
         };
@@ -7591,7 +7625,7 @@ impl SpectateApp {
         self.show_video(false);
 
         if self.hwnd.is_none() {
-            self.status = SharedString::from("No native window handle for video.");
+            self.status = SharedString::from("Could not show the video. Restart Spectate.");
             self.status_is_error = true;
             self.loading = false;
             self.loading_since = None;
@@ -7600,7 +7634,7 @@ impl SpectateApp {
         }
 
         let Some(video) = self.ensure_video_window() else {
-            self.status = SharedString::from("Could not create the video window.");
+            self.status = SharedString::from("Could not show the video. Restart Spectate.");
             self.status_is_error = true;
             self.loading = false;
             self.loading_since = None;
@@ -7704,11 +7738,13 @@ impl SpectateApp {
                     let delay = self.recovery_backoff.next_delay();
                     self.recover_at = Some(Instant::now() + delay);
                     self.status = SharedString::from(format!(
-                        "Could not start the player: {err}. Retrying in {}s.",
+                        "The video player did not start. Retrying in {}s.",
                         delay.as_secs()
                     ));
                 } else {
-                    self.status = SharedString::from(format!("Could not start mpv: {err}"));
+                    self.status = SharedString::from(
+                        "The video player did not start. Open the VOD again to retry.",
+                    );
                 }
             }
         }
@@ -7793,7 +7829,7 @@ impl SpectateApp {
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "could not switch playlist");
-                    self.status = SharedString::from(format!("Could not switch playlist: {err}"));
+                    self.status = SharedString::from("Could not switch streams. Try again.");
                     self.status_is_error = true;
                     cx.notify();
                     false
@@ -8043,7 +8079,8 @@ impl SpectateApp {
             self.video_ready = false;
             self.show_video(false);
             if self.session.as_ref().is_some_and(|session| session.vod) {
-                self.status = SharedString::from("The VOD player stopped.");
+                self.status =
+                    SharedString::from("The VOD stopped. Open it again to keep watching.");
                 self.status_is_error = true;
                 self.session = None;
                 self.stop_playback(cx);
@@ -8073,7 +8110,8 @@ impl SpectateApp {
                     self.retire_mpv(mpv, cx);
                 }
                 self.show_video(false);
-                self.status = SharedString::from("The VOD player stopped.");
+                self.status =
+                    SharedString::from("The VOD stopped. Open it again to keep watching.");
                 self.status_is_error = true;
                 self.session = None;
                 self.stop_playback(cx);
@@ -8407,14 +8445,15 @@ impl SpectateApp {
                     notify = true;
                 }
                 ChatEvent::Disconnected(reason) => {
+                    tracing::debug!(reason = %reason, "chat disconnected");
                     let dropped = std::mem::take(&mut self.chat_dropped);
                     self.chat_status = if dropped > 0 {
                         SharedString::from(format!(
-                            "{dropped} message{} not sent. Reconnecting: {reason}",
+                            "{dropped} message{} not sent. Reconnecting now.",
                             if dropped == 1 { "" } else { "s" }
                         ))
                     } else {
-                        SharedString::from(format!("Reconnecting: {reason}"))
+                        SharedString::from("Chat disconnected. Reconnecting now.")
                     };
                     notify = true;
                 }
@@ -8453,7 +8492,7 @@ impl SpectateApp {
                     }
                     if count > 0 {
                         self.chat_status = SharedString::from(format!(
-                            "{count} message{} not sent. Reconnecting...",
+                            "{count} message{} not sent. Reconnecting now.",
                             if count == 1 { "" } else { "s" }
                         ));
                     }
@@ -8511,7 +8550,7 @@ impl SpectateApp {
                 // arrives is another failed attempt, not an immediate retry.
                 self.schedule_recovery(cx);
             } else {
-                self.status = SharedString::from("The VOD did not start.");
+                self.status = SharedString::from("The VOD did not start. Open it again to retry.");
                 self.status_is_error = true;
             }
             notify = true;
@@ -8682,8 +8721,9 @@ impl SpectateApp {
                 // update tick tries again once this pause has passed.
                 let delay = Duration::from_secs(5);
                 self.chat_retry_at = Some(Instant::now() + delay);
+                tracing::warn!(error = %err, "chat connect failed");
                 self.chat_status = SharedString::from(format!(
-                    "Chat unavailable: {err}. Retrying in {}s.",
+                    "Chat did not connect. Retrying in {}s.",
                     delay.as_secs()
                 ));
             }
@@ -8859,7 +8899,8 @@ impl SpectateApp {
             }
             self.push_chat_message(message, cx);
         } else {
-            self.chat_status = SharedString::from("Send failed. Reconnect chat and try again.");
+            self.chat_status =
+                SharedString::from("Message not sent. Chat is offline and reconnecting.");
         }
         cx.notify();
     }
@@ -10194,7 +10235,7 @@ impl SpectateApp {
         self.status = SharedString::from(if preview_active {
             "Ad break. Trying to restore full quality..."
         } else {
-            "Ad break. Checking fresh full-quality sessions..."
+            "Ad break. Looking for a full-quality stream."
         });
         let auth = self.auth.as_ref().map(|auth| auth.token.clone());
         let web_login = self
@@ -10621,7 +10662,8 @@ impl SpectateApp {
                 session.normal_url = previous_url;
             }
             if vod {
-                self.status = SharedString::from("Could not switch the VOD quality.");
+                self.status =
+                    SharedString::from("Could not switch the VOD quality. Pick another quality.");
                 self.status_is_error = true;
             } else {
                 self.recover(cx);
@@ -12882,9 +12924,8 @@ impl Render for SpectateApp {
                                     .child("Followed channels need the full login"),
                             )
                             .child(div().text_size(px(10.0)).text_color(rgb(MUTED)).child(
-                                "Your current login does not carry the user:read:follows \
-                                         scope, so Twitch will not list your follows. A \
-                                         pairing-code login asks for it.",
+                                "This login cannot read your follows, so the list stays empty. \
+                                 Use a pairing code to grant access.",
                             ))
                             .child(
                                 div()
@@ -12916,7 +12957,7 @@ impl Render for SpectateApp {
                             .child(if self.followed_loading {
                                 "Loading followed channels..."
                             } else {
-                                "No followed channels yet."
+                                "No followed channels yet. Follow some on Twitch to see them here."
                             }),
                     );
                 }
@@ -13177,7 +13218,7 @@ impl Render for SpectateApp {
                     div()
                         .text_size(px(9.0))
                         .text_color(rgb(DIM))
-                        .child("Follows need a Twitch login."),
+                        .child("Log in with Twitch to see your followed channels."),
                 )
                 .child(
                     div()
@@ -13877,7 +13918,7 @@ impl Render for SpectateApp {
                     } else if self.vod_replay.is_some() {
                         "Waiting for replay chat..."
                     } else {
-                        "Chat is not connected."
+                        "Chat is not connected. Open a live channel to join."
                     },
                 ))
                 .child(div().text_size(px(10.0)).text_color(rgb(DIM)).child(
@@ -13906,7 +13947,7 @@ impl Render for SpectateApp {
         let composer = if self.current_vod.is_some() {
             chat_composer_note("Chat replay is read-only.")
         } else if self.chat.is_none() {
-            chat_composer_note("Chat is not connected.")
+            chat_composer_note("Chat is not connected. Open a live channel to chat.")
         } else if self.auth.as_ref().is_some_and(|auth| auth.can_chat) {
             let mut input = div()
                 .id("chat-composer")
@@ -14284,8 +14325,9 @@ impl Render for SpectateApp {
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         if !win32::open_url("https://www.twitch.tv") {
                                             this.login_error = true;
-                                            this.login_status =
-                                                SharedString::from("Could not open the browser.");
+                                            this.login_status = SharedString::from(
+                                                "Could not open the browser. Open twitch.tv yourself and paste the token.",
+                                            );
                                             cx.notify();
                                         }
                                     }))
@@ -14447,8 +14489,9 @@ impl Render for SpectateApp {
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         if !win32::open_url("https://dev.twitch.tv/console/apps") {
                                             this.login_error = true;
-                                            this.login_status =
-                                                SharedString::from("Could not open the browser.");
+                                            this.login_status = SharedString::from(
+                                                "Could not open the browser. Open dev.twitch.tv/console/apps yourself.",
+                                            );
                                             cx.notify();
                                         }
                                     }))
@@ -14630,8 +14673,9 @@ impl Render for SpectateApp {
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         if !win32::open_url(&activate_url) {
                                             this.login_error = true;
-                                            this.login_status =
-                                                SharedString::from("Could not open the browser.");
+                                            this.login_status = SharedString::from(
+                                                "Could not open the browser. Open twitch.tv/activate yourself and enter the code.",
+                                            );
                                             cx.notify();
                                         }
                                     }))
@@ -15478,7 +15522,7 @@ fn login_method_choice() -> Div {
             LoginMethod::Token,
             "2K (1440p) playback. This token is effectively your whole Twitch session, so treat \
              it like a password. If it is invalidated, your other signed-in places can be logged \
-             out too. It often lacks user:read:follows, so followed channels may not load.",
+             out too. It often cannot read your followed channels, so that list may stay empty.",
         ))
 }
 
@@ -16621,12 +16665,14 @@ fn settings_save_due(dirty: bool, saving: bool, idle: Duration, delay: Duration)
 fn channel_validation_message(input: &str) -> Option<&'static str> {
     let count = input.chars().count();
     if count > CHANNEL_MAX_LEN {
-        Some("Channel names are at most 25 characters.")
+        Some("Channel names are at most 25 characters. Use a shorter one.")
     } else if input
         .chars()
         .any(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'))
     {
-        Some("Channel names use letters, numbers, or underscores.")
+        Some(
+            "A channel name uses only letters, numbers, and underscores. Remove any other character.",
+        )
     } else {
         None
     }
@@ -18593,12 +18639,14 @@ mod tests {
         assert_eq!(super::channel_validation_message(&"a".repeat(25)), None);
         assert_eq!(
             super::channel_validation_message(&"a".repeat(26)),
-            Some("Channel names are at most 25 characters.")
+            Some("Channel names are at most 25 characters. Use a shorter one.")
         );
         assert_eq!(super::channel_validation_message(""), None);
         assert_eq!(
             super::channel_validation_message("has-hyphen"),
-            Some("Channel names use letters, numbers, or underscores.")
+            Some(
+                "A channel name uses only letters, numbers, and underscores. Remove any other character."
+            )
         );
     }
 
