@@ -33,6 +33,14 @@ pub(crate) enum WakeStep {
     Idle,
 }
 
+/// Whether the stream counts as playing when a wake arrives. A picture that
+/// is up and paused is the viewer's pause. With no picture, a paused player is
+/// mpv holding its last frame after an end of file, which is a stopped stream
+/// that still wants the retry.
+pub(crate) fn was_playing(live: bool, channel_known: bool, picture: bool, paused: bool) -> bool {
+    live && channel_known && !(picture && paused)
+}
+
 /// Retry only when a live stream was playing and no attempt is already
 /// running. The busy flag covers a resolve in flight, a player still starting,
 /// and a load that has not finished, so retries never stack.
@@ -153,6 +161,21 @@ mod tests {
     #[test]
     fn a_resume_leaves_a_stopped_stream_alone() {
         assert_eq!(wake_step(false, false), WakeStep::Idle);
+    }
+
+    #[test]
+    fn a_viewer_pause_leaves_the_stream_alone() {
+        assert!(!was_playing(true, true, true, true));
+        assert!(was_playing(true, true, true, false));
+    }
+
+    #[test]
+    fn mpv_holding_its_last_frame_still_retries_after_a_wake() {
+        // keep-open-pause leaves the player paused with no picture up. That is
+        // a dropped stream, not a pause the viewer asked for.
+        assert!(was_playing(true, true, false, true));
+        assert!(!was_playing(false, true, false, true));
+        assert!(!was_playing(true, false, false, true));
     }
 
     #[test]
