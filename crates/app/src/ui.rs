@@ -19687,31 +19687,42 @@ mod tests {
     }
 
     /// The sheet's Tab order is the order it paints its rows in, top to bottom.
-    /// Each row and slider frame carries one id, and the paint functions are
-    /// the only place those ids are written, so their positions there are the
-    /// painted order. Read together with the slot vectors below, a merge that
-    /// moves a row without moving its slot, or the other way round, fails here.
+    /// A focused row carries one id, and its focus handle comes from one body
+    /// slot. This reads the paint functions' source: the ids' positions there
+    /// are the painted order, and the `settings_body_focus[slot]` line a row's
+    /// handle comes from ties that row to the slot the tab list walks. A merge
+    /// that moves a row without moving its slot, or renumbers a slot, fails.
     #[test]
     fn the_tab_order_follows_the_painted_order_in_every_settings_section() {
         use super::{AccountRow, SettingsSection, settings_control_slots};
         use spectate_store::{DEFAULT_CHAT_TIMESTAMPS, DEFAULT_CHAT_WIDTH, MAX_CHAT_SCALE};
 
-        /// The ids of a section's rows and slider frames, in the order its paint
-        /// function writes them.
-        fn painted(section: SettingsSection, ids: &[&str]) -> Vec<usize> {
-            let paint_fn = match section {
+        fn paint_fn_name(section: SettingsSection) -> &'static str {
+            match section {
                 SettingsSection::Account => "fn settings_account",
                 SettingsSection::Playback => "fn settings_playback",
                 SettingsSection::Chat => "fn settings_chat",
                 SettingsSection::Diagnostics => "fn settings_diagnostics",
-            };
+            }
+        }
+
+        /// A section's paint function, from its signature to the next method.
+        fn paint_body(section: SettingsSection) -> &'static str {
             let source = include_str!("ui.rs");
-            let start = source.find(paint_fn).expect("the paint function is gone");
+            let start = source
+                .find(paint_fn_name(section))
+                .expect("the paint function is gone");
             let body = &source[start..];
             let end = body[1..]
                 .find("\n    fn ")
                 .map_or(body.len(), |offset| offset + 1);
-            let body = &body[..end];
+            &body[..end]
+        }
+
+        /// Where each of these rows sits in its paint function. A later
+        /// position paints lower on screen.
+        fn painted(section: SettingsSection, ids: &[&str]) -> Vec<usize> {
+            let body = paint_body(section);
             ids.iter()
                 .map(|id| {
                     body.find(&format!("\"{id}\""))
@@ -19727,6 +19738,77 @@ mod tests {
             assert!(
                 positions.windows(2).all(|pair| pair[0] < pair[1]),
                 "{} paints these rows in another order: {ids:?}",
+                section.label()
+            );
+        }
+
+        /// The body slot each focus handle in a paint function comes from, by
+        /// the handle's variable name.
+        fn handle_slots(section: SettingsSection) -> Vec<(String, usize)> {
+            const FROM: &str = "self.settings_body_focus[";
+            let body = paint_body(section);
+            let mut slots = Vec::new();
+            let mut rest = body;
+            while let Some(index) = rest.find(FROM) {
+                let after = &rest[index + FROM.len()..];
+                let close = after.find(']').expect("a slot index without a close");
+                let slot = after[..close].parse().expect("a slot that is not a number");
+                let before = &rest[..index];
+                let name = before
+                    .rfind("let ")
+                    .map(|start| &before[start + "let ".len()..])
+                    .and_then(|line| line.split_whitespace().next())
+                    .expect("a slot without a handle");
+                slots.push((name.to_string(), slot));
+                rest = &after[close..];
+            }
+            slots
+        }
+
+        /// The slot of the handle a painted row takes focus with: the nearest
+        /// focus handle after the row's id.
+        fn row_slot(section: SettingsSection, id: &str, handles: &[(String, usize)]) -> usize {
+            let body = paint_body(section);
+            let row = body
+                .find(&format!("\"{id}\""))
+                .unwrap_or_else(|| panic!("{} does not paint {id}", section.label()));
+            handles
+                .iter()
+                .filter_map(|(name, slot)| {
+                    body[row..].find(&format!("&{name}")).map(|at| (at, *slot))
+                })
+                .min()
+                .map(|(_, slot)| slot)
+                .unwrap_or_else(|| panic!("{id} takes no focus handle"))
+        }
+
+        /// The tab list and the painted rows name the same controls in the same
+        /// order. A reset folds in beside its row, so its slot is left out here
+        /// and pinned by the slot vectors below.
+        fn assert_tab_order_matches_paint(
+            section: SettingsSection,
+            settings: &spectate_store::Settings,
+            account: AccountRow,
+            rows: &[&str],
+        ) {
+            let handles = handle_slots(section);
+            let paint_order: Vec<usize> = rows
+                .iter()
+                .map(|id| row_slot(section, id, &handles))
+                .collect();
+            let resets: Vec<usize> = handles
+                .iter()
+                .filter(|(name, _)| name.ends_with("_reset_focus"))
+                .map(|(_, slot)| *slot)
+                .collect();
+            let walked: Vec<usize> = settings_control_slots(section, settings, account)
+                .into_iter()
+                .filter(|slot| !resets.contains(slot))
+                .collect();
+            assert_eq!(
+                walked,
+                paint_order,
+                "{} walks {walked:?} but paints {rows:?}",
                 section.label()
             );
         }
@@ -19760,6 +19842,32 @@ mod tests {
                 "settings-import",
             ],
         );
+        for (account, rows) in [
+            (
+                AccountRow::SignedIn,
+                &[
+                    "settings-switch",
+                    "settings-logout",
+                    "settings-export",
+                    "settings-import",
+                ][..],
+            ),
+            (
+                AccountRow::Remembered,
+                &[
+                    "settings-login-as",
+                    "settings-login-other",
+                    "settings-export",
+                    "settings-import",
+                ][..],
+            ),
+            (
+                AccountRow::SignedOut,
+                &["settings-login", "settings-export", "settings-import"][..],
+            ),
+        ] {
+            assert_tab_order_matches_paint(SettingsSection::Account, &settings, account, rows);
+        }
         assert_eq!(
             settings_control_slots(SettingsSection::Account, &settings, AccountRow::SignedIn),
             [1, 0, 2, 3]
@@ -19784,6 +19892,18 @@ mod tests {
                 "settings-resume-channel",
             ],
         );
+        let playback_rows = [
+            "settings-remember-quality",
+            "settings-hardware-decode",
+            "settings-hls-proxy",
+            "settings-resume-channel",
+        ];
+        assert_tab_order_matches_paint(
+            SettingsSection::Playback,
+            &settings,
+            signed_in,
+            &playback_rows,
+        );
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &settings, signed_in),
             [0, 1, 3, 4]
@@ -19793,6 +19913,12 @@ mod tests {
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &hardware_off, signed_in),
             [0, 1, 2, 3, 4]
+        );
+        assert_tab_order_matches_paint(
+            SettingsSection::Playback,
+            &hardware_off,
+            signed_in,
+            &playback_rows,
         );
 
         // Chat paints text, then width, then the timestamps switch.
@@ -19804,6 +19930,12 @@ mod tests {
                 "settings-timestamps",
             ],
         );
+        let chat_rows = [
+            "settings-chat-text-slider",
+            "settings-chat-width-slider",
+            "settings-timestamps",
+        ];
+        assert_tab_order_matches_paint(SettingsSection::Chat, &settings, signed_in, &chat_rows);
         assert_eq!(
             settings_control_slots(SettingsSection::Chat, &settings, signed_in),
             [0, 1, 2]
@@ -19816,6 +19948,7 @@ mod tests {
             settings_control_slots(SettingsSection::Chat, &chat_changed, signed_in),
             [0, 3, 1, 4, 2, 5]
         );
+        assert_tab_order_matches_paint(SettingsSection::Chat, &chat_changed, signed_in, &chat_rows);
 
         // Diagnostics paints the update button above the log folder button.
         assert_painted_in_order(
@@ -19825,6 +19958,12 @@ mod tests {
         assert_eq!(
             settings_control_slots(SettingsSection::Diagnostics, &settings, signed_in),
             [0, 1]
+        );
+        assert_tab_order_matches_paint(
+            SettingsSection::Diagnostics,
+            &settings,
+            signed_in,
+            &["settings-check-updates", "settings-open-log"],
         );
 
         for section in SettingsSection::ALL {
