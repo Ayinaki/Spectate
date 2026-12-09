@@ -50,6 +50,14 @@ use crate::time_display::{TimeDisplay, format_time_label};
 use crate::update::{self, UpdateInfo};
 use crate::win32;
 
+mod channel_field;
+mod focus;
+mod modals;
+mod player_bar_keys;
+mod quality_drawer;
+
+use player_bar_keys::PlayerBarControl;
+
 #[cfg(debug_assertions)]
 mod proxy_check;
 
@@ -773,6 +781,25 @@ struct SpectateApp {
     resolve_generation: u64,
     focus_handle: FocusHandle,
     screen_focus: FocusHandle,
+    /// One keyboard handle per player bar control, so the Tab order and the
+    /// focus ring share one source.
+    player_focus: Vec<(PlayerBarControl, FocusHandle)>,
+    /// The quality button in the channel bar, which opens the drawer.
+    quality_toggle_focus: FocusHandle,
+    /// The drawer's chip handles, grown to the rendition count on paint.
+    quality_focus: Vec<FocusHandle>,
+    /// The rendition the drawer's keyboard cursor is on.
+    quality_cursor: usize,
+    /// The login panel's stops: the card, then its close control.
+    login_focus: Vec<FocusHandle>,
+    /// The confirm dialog's stops: cancel, then accept.
+    confirm_focus: Vec<FocusHandle>,
+    /// The stop an open dialog gives the keyboard back to.
+    focus_return: FocusStop,
+    /// Whether a dialog held the keyboard on the last frame, so the shell
+    /// takes focus when it opens and gives it back when it closes.
+    confirm_held: bool,
+    login_held: bool,
     bounds_subscription: Option<Subscription>,
     mpv: Option<Mpv>,
     /// Increments whenever playback starts or stops, so a late MPV startup
@@ -1155,6 +1182,18 @@ struct EmoteCardView {
     /// already scheduled for it.
     frame_due: Option<Instant>,
     global: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A stop the Tab order can visit. A dialog remembers the stop it took focus
+/// from instead of a bare handle: a handle can outlive the control it belongs
+/// to, and focus would then land on nothing.
+enum FocusStop {
+    Field,
+    Player(PlayerBarControl),
+    QualityToggle,
+    Chip(usize),
+    Followed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1788,6 +1827,18 @@ impl SpectateApp {
             resolve_generation: 0,
             focus_handle: cx.focus_handle(),
             screen_focus: cx.focus_handle(),
+            player_focus: player_bar_keys::ALL
+                .iter()
+                .map(|control| (*control, cx.focus_handle()))
+                .collect(),
+            quality_toggle_focus: cx.focus_handle(),
+            quality_focus: Vec::new(),
+            quality_cursor: 0,
+            login_focus: (0..2).map(|_| cx.focus_handle()).collect(),
+            confirm_focus: (0..2).map(|_| cx.focus_handle()).collect(),
+            focus_return: FocusStop::Field,
+            confirm_held: false,
+            login_held: false,
             bounds_subscription: None,
             mpv: None,
             playback_generation: 0,
@@ -3303,6 +3354,7 @@ impl SpectateApp {
         self.close_channel_search(cx);
         self.login_open = true;
         self.login_method = LoginMethod::Pairing;
+        self.focus_return = self.current_focus_stop(window);
         self.token_input.clear();
         self.client_id_input.clear();
         self.device_login = None;
@@ -3351,6 +3403,7 @@ impl SpectateApp {
         // Reopening during the close animation carries on from where the card
         // is instead of snapping back to the start.
         self.settings_anim = Some((Instant::now(), self.settings_amount));
+        self.focus_return = self.current_focus_stop(window);
         self.settings_focus = section.nav_index();
         self.show_video(false);
         self.focus_settings_target(window);
@@ -4030,7 +4083,227 @@ impl SpectateApp {
         channel_validation_message(&self.channel_input).map(SharedString::from)
     }
 
+    /// The shape the bar is painting, so the Tab order is the same set of
+    /// controls the viewer can see.
+    fn player_bar_shape(&self, window: &Window) -> player_bar_keys::PlayerBarShape {
+        player_bar_keys::PlayerBarShape {
+            is_vod: self.current_vod.is_some(),
+            dvr_seekable: self.proxy_seekable,
+            dvr_pending: self.proxy.is_some() && !self.proxy_seekable,
+            tiny: player_bar_layout(self.video_pane_width(window)) == PlayerBarLayout::Tiny,
+            fullscreen: self.fullscreen,
+            fullscreen_chat_available: self.chat_available(),
+        }
+    }
+
+    /// The handle for one bar control, keyed by the control so a hidden control
+    /// cannot shift another one's focus.
+    fn player_bar_handle(&self, control: PlayerBarControl) -> &FocusHandle {
+        self.player_focus
+            .iter()
+            .find(|(candidate, _)| *candidate == control)
+            .map(|(_, handle)| handle)
+            .unwrap_or(&self.screen_focus)
+    }
+
+    fn focused_player_control(&self, window: &Window) -> Option<PlayerBarControl> {
+        self.player_focus
+            .iter()
+            .find(|(_, handle)| handle.is_focused(window))
+            .map(|(control, _)| *control)
+    }
+
+    /// Every stop the Tab order visits, in paint order. A surface that is not
+    /// on screen is left out, so Tab never lands on something hidden.
+    fn keyboard_stops(&self, window: &Window) -> Vec<(FocusStop, FocusHandle)> {
+        let mut stops = vec![(FocusStop::Field, self.focus_handle.clone())];
+        for control in player_bar_keys::controls(self.player_bar_shape(window)) {
+            stops.push((
+                FocusStop::Player(control),
+                self.player_bar_handle(control).clone(),
+            ));
+        }
+        if self.session.is_some() {
+            stops.push((FocusStop::QualityToggle, self.quality_toggle_focus.clone()));
+        }
+        if self.quality_open {
+            for (index, handle) in self.quality_focus.iter().enumerate() {
+                stops.push((FocusStop::Chip(index), handle.clone()));
+            }
+        }
+        if self.auth.is_some() && !self.followed.is_empty() {
+            stops.push((FocusStop::Followed, self.follow_focus.clone()));
+        }
+        stops
+    }
+
+    /// Move focus one stop. The field, the player bar, the quality drawer, and
+    /// the followed list share one order, and the ends wrap, so Tab never
+    /// leaves the viewer without a way back.
+    fn step_keyboard_focus(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let stops = self.keyboard_stops(window);
+        let current = stops
+            .iter()
+            .position(|(_, handle)| handle.is_focused(window));
+        let next = match current {
+            Some(index) if back => (index + stops.len() - 1) % stops.len(),
+            Some(index) => (index + 1) % stops.len(),
+            None if back => stops.len() - 1,
+            None => 0,
+        };
+        let (stop, handle) = stops
+            .into_iter()
+            .nth(next)
+            .expect("the stop list always holds the channel field");
+        match stop {
+            FocusStop::Chip(index) => {
+                self.quality_cursor = index;
+                handle.focus(window);
+                cx.notify();
+            }
+            FocusStop::Followed => self.focus_followed(window, cx),
+            _ => handle.focus(window),
+        }
+    }
+
+    /// The stop an open dialog has to give the keyboard back to.
+    fn current_focus_stop(&self, window: &Window) -> FocusStop {
+        if let Some(control) = self.focused_player_control(window) {
+            return FocusStop::Player(control);
+        }
+        if self.quality_toggle_focus.is_focused(window) {
+            return FocusStop::QualityToggle;
+        }
+        FocusStop::Field
+    }
+
+    fn restore_focus(&self, window: &mut Window) {
+        match self.focus_return {
+            FocusStop::Player(control) => self.player_bar_handle(control).focus(window),
+            FocusStop::QualityToggle => self.quality_toggle_focus.focus(window),
+            FocusStop::Field | FocusStop::Chip(_) | FocusStop::Followed => {
+                self.focus_handle.focus(window)
+            }
+        }
+    }
+
+    /// Tab inside an open dialog. The list is the dialog's own stops, so focus
+    /// can never reach the shell behind it.
+    fn advance_dialog_focus(
+        &mut self,
+        handles: &[FocusHandle],
+        back: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = handles.iter().position(|handle| handle.is_focused(window));
+        if let Some(index) = modals::step(handles.len(), current, back) {
+            handles[index].focus(window);
+            cx.notify();
+        }
+    }
+
+    /// Run the action behind one bar control. Every control the bar can paint
+    /// has a case here, so a focused control always does something.
+    fn activate_player_control(
+        &mut self,
+        control: PlayerBarControl,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match control {
+            PlayerBarControl::Pause => self.toggle_pause(cx),
+            PlayerBarControl::GoLive => self.go_live(cx),
+            PlayerBarControl::BackToLive => self.live_seek_back(cx),
+            PlayerBarControl::SeekBack => self.nudge_seek(-10.0, cx),
+            PlayerBarControl::SeekForward => self.nudge_seek(10.0, cx),
+            PlayerBarControl::Speed => self.cycle_vod_speed(cx),
+            PlayerBarControl::SkipMuted => self.toggle_skip_muted(cx),
+            PlayerBarControl::Replay => self.toggle_vod_chat(cx),
+            PlayerBarControl::Mute => self.toggle_mute(cx),
+            PlayerBarControl::Fullscreen => self.toggle_fullscreen(window, cx),
+            PlayerBarControl::Fill => self.toggle_fill_window(window, cx),
+            PlayerBarControl::Chat => self.toggle_fullscreen_chat(cx),
+        }
+    }
+
+    /// The renditions the drawer shows, in paint order.
+    fn quality_ids(&self) -> Vec<String> {
+        self.session
+            .as_ref()
+            .map(|session| {
+                session
+                    .quality_chips()
+                    .iter()
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn focus_quality_cursor(&self, window: &mut Window) {
+        if let Some(handle) = self.quality_focus.get(self.quality_cursor) {
+            handle.focus(window);
+        }
+    }
+
+    /// Open or close the drawer from its button. Opening puts the cursor on the
+    /// rendition that is playing; closing hands the keyboard back to the button.
+    fn toggle_quality_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quality_open {
+            self.close_quality_drawer(window, cx);
+            return;
+        }
+        let Some(selected) = self
+            .session
+            .as_ref()
+            .map(|session| session.selected.clone())
+        else {
+            return;
+        };
+        self.quality_cursor =
+            quality_drawer::opening_cursor(&self.quality_ids(), Some(selected.as_str()));
+        let count = self.quality_ids().len();
+        while self.quality_focus.len() < count {
+            self.quality_focus.push(cx.focus_handle());
+        }
+        self.set_quality_open(true, cx);
+        self.stats_open = false;
+        self.focus_quality_cursor(window);
+        cx.notify();
+    }
+
+    fn close_quality_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_quality_open(false, cx);
+        self.quality_toggle_focus.focus(window);
+        cx.notify();
+    }
+
+    fn move_quality_cursor(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.quality_cursor =
+            quality_drawer::step(self.quality_ids().len(), self.quality_cursor, back);
+        self.focus_quality_cursor(window);
+        cx.notify();
+    }
+
+    fn choose_quality_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.quality_ids().get(self.quality_cursor).cloned() {
+            self.select_quality(id, cx);
+        }
+        self.focus_quality_cursor(window);
+        cx.notify();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Tab is the one key the field hands back to the shell, so focus can
+        // leave it in both directions without a mouse.
+        if let channel_field::FieldRoute::Leave { back } =
+            channel_field::route(&event.keystroke.key, event.keystroke.modifiers.shift)
+        {
+            self.step_keyboard_focus(back, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.login_open || self.settings_open {
             return;
         }
@@ -4152,7 +4425,7 @@ impl SpectateApp {
                 let Some(text) = keystroke.key_char.as_deref() else {
                     return;
                 };
-                if text.chars().any(char::is_control) {
+                if !channel_field::accepts_text(text) {
                     return;
                 }
                 if self.insert_channel_text(text) {
@@ -4168,7 +4441,17 @@ impl SpectateApp {
         if self.confirm.is_some() {
             match event.keystroke.key.as_str() {
                 "escape" => self.cancel_confirmation(cx),
-                "enter" => self.confirm_pending(cx),
+                "tab" => {
+                    let handles = self.confirm_focus.clone();
+                    self.advance_dialog_focus(&handles, event.keystroke.modifiers.shift, window, cx)
+                }
+                "enter" => {
+                    if self.confirm_focus[1].is_focused(window) {
+                        self.confirm_pending(cx);
+                    } else {
+                        self.cancel_confirmation(cx);
+                    }
+                }
                 _ => {}
             }
             cx.stop_propagation();
@@ -4198,6 +4481,10 @@ impl SpectateApp {
             let keystroke = &event.keystroke;
             match keystroke.key.as_str() {
                 "escape" => self.close_login(window, cx),
+                "tab" => {
+                    let handles = self.login_focus.clone();
+                    self.advance_dialog_focus(&handles, event.keystroke.modifiers.shift, window, cx)
+                }
                 "enter" => self.submit_login(window, cx),
                 "backspace" => {
                     if self.login_has_field() && self.active_login_field().pop().is_some() {
@@ -4232,6 +4519,93 @@ impl SpectateApp {
             return;
         }
 
+        // A focused bar control, drawer chip, or the quality button owns Enter,
+        // Space, Tab, and its own arrows. The dialogs returned above, so this
+        // only runs in the shell.
+        let focused = &event.keystroke;
+        if let Some(control) = self.focused_player_control(window) {
+            if player_bar_keys::activates(&focused.key) {
+                self.activate_player_control(control, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if focused.key.eq_ignore_ascii_case("tab") {
+                self.step_keyboard_focus(focused.modifiers.shift, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if focused.key.eq_ignore_ascii_case("escape") {
+                if self.quality_open {
+                    self.close_quality_drawer(window, cx);
+                } else {
+                    self.focus_handle.focus(window);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if self.quality_toggle_focus.is_focused(window) {
+            if quality_drawer::opens(&focused.key) {
+                self.toggle_quality_drawer(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if focused.key.eq_ignore_ascii_case("tab") {
+                self.step_keyboard_focus(focused.modifiers.shift, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if self.quality_open
+            && let Some(index) = self
+                .quality_focus
+                .iter()
+                .position(|handle| handle.is_focused(window))
+        {
+            self.quality_cursor = index;
+            let action = if quality_drawer::opens(&focused.key) {
+                quality_drawer::DrawerKey::Choose
+            } else {
+                quality_drawer::key(&focused.key)
+            };
+            let handled = match action {
+                quality_drawer::DrawerKey::Previous => {
+                    self.move_quality_cursor(true, window, cx);
+                    true
+                }
+                quality_drawer::DrawerKey::Next => {
+                    self.move_quality_cursor(false, window, cx);
+                    true
+                }
+                quality_drawer::DrawerKey::Choose => {
+                    self.choose_quality_cursor(window, cx);
+                    true
+                }
+                quality_drawer::DrawerKey::Close => {
+                    self.close_quality_drawer(window, cx);
+                    true
+                }
+                quality_drawer::DrawerKey::Ignore if focused.key.eq_ignore_ascii_case("tab") => {
+                    self.step_keyboard_focus(focused.modifiers.shift, window, cx);
+                    true
+                }
+                quality_drawer::DrawerKey::Ignore => false,
+            };
+            if handled {
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        // The followed list keeps its own arrows, but Tab belongs to the shell
+        // order, so a viewer can leave it without a mouse.
+        if self.follow_focus.is_focused(window) && focused.key.eq_ignore_ascii_case("tab") {
+            self.step_keyboard_focus(focused.modifiers.shift, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         if event.keystroke.key == "escape" && self.follow_menu {
             self.close_follow_menu(cx);
             cx.stop_propagation();
@@ -4246,6 +4620,9 @@ impl SpectateApp {
             || (keystroke.key == "escape" && self.fill_window)
         {
             self.toggle_fill_window(window, cx);
+            cx.stop_propagation();
+        } else if keystroke.key == "escape" && self.quality_open {
+            self.close_quality_drawer(window, cx);
             cx.stop_propagation();
         } else if keystroke.key == "escape" && self.fullscreen {
             self.toggle_fullscreen(window, cx);
@@ -9852,17 +10229,26 @@ impl SpectateApp {
             );
         }
         let chips_list = self.session.as_ref().map(PlaybackSession::quality_chips);
+        let chip_count = chips_list.as_ref().map_or(0, |chips| chips.len());
+        while self.quality_focus.len() < chip_count {
+            self.quality_focus.push(cx.focus_handle());
+        }
         let selected = self
             .session
             .as_ref()
             .map(|session| session.selected.clone())
             .unwrap_or_default();
-        for (variant_id, label) in chips_list.iter().flat_map(|chips| chips.iter()) {
-            let is_selected = variant_id == &selected;
+        for (index, (variant_id, label)) in
+            chips_list.iter().flat_map(|chips| chips.iter()).enumerate()
+        {
+            let is_selected = quality_drawer::is_current(variant_id, Some(selected.as_str()));
             let variant_id = variant_id.clone();
             let chip_id = SharedString::from(format!("{id_prefix}-{variant_id}"));
+            let chip_focus = self.quality_focus[index].clone();
             let mut chip = div()
                 .id(chip_id)
+                .track_focus(&chip_focus)
+                .focus(focus::style)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.select_quality(variant_id.clone(), cx)
                 }))
@@ -10308,6 +10694,15 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// Flip the VOD muted-range skip. The bar button and the keyboard both
+    /// come through here, so the setting is written once.
+    fn toggle_skip_muted(&mut self, cx: &mut Context<Self>) {
+        self.settings.vod_skip_muted = !self.settings.vod_skip_muted;
+        self.persist_settings("skip muted");
+        self.sync_muted_badge();
+        cx.notify();
+    }
+
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {
         let target = if self.muted {
             self.last_volume.max(1.0)
@@ -10584,12 +10979,16 @@ impl SpectateApp {
             .child(
                 player_icon_button(if paused { icons::PLAY } else { icons::PAUSE })
                     .id("toggle-pause")
+                    .track_focus(self.player_bar_handle(PlayerBarControl::Pause))
+                    .focus(focus::style)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pause(cx))),
             );
         if !is_vod {
             buttons = buttons.child(
                 player_button("Go live")
                     .id("go-live")
+                    .track_focus(self.player_bar_handle(PlayerBarControl::GoLive))
+                    .focus(focus::style)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go_live(cx))),
             );
             let seekable = self.proxy_seekable;
@@ -10599,10 +10998,14 @@ impl SpectateApp {
                 } else {
                     player_icon_label_button(icons::REWIND, "-10s")
                 };
-                buttons =
-                    buttons.child(back.id("live-back").on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.live_seek_back(cx)),
-                    ));
+                buttons = buttons.child(
+                    back.id("live-back")
+                        .track_focus(self.player_bar_handle(PlayerBarControl::BackToLive))
+                        .focus(focus::style)
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.live_seek_back(cx)),
+                        ),
+                );
             } else if self.proxy.is_some() {
                 // The proxy is up but its playlist is still filling; keep the
                 // control visible so the DVR window can be found before it is
@@ -10610,6 +11013,8 @@ impl SpectateApp {
                 buttons = buttons.child(
                     player_button("DVR")
                         .id("live-back")
+                        .track_focus(self.player_bar_handle(PlayerBarControl::BackToLive))
+                        .focus(focus::style)
                         .bg(rgb(RAISED))
                         .on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.live_seek_back(cx)),
@@ -10630,16 +11035,30 @@ impl SpectateApp {
                 player_icon_label_button(icons::FORWARD, "+10")
             };
             buttons = buttons
-                .child(seek_back.id("seek-back").on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(-10.0, cx)),
-                ))
-                .child(seek_forward.id("seek-forward").on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(10.0, cx)),
-                ));
+                .child(
+                    seek_back
+                        .id("seek-back")
+                        .track_focus(self.player_bar_handle(PlayerBarControl::SeekBack))
+                        .focus(focus::style)
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(-10.0, cx)),
+                        ),
+                )
+                .child(
+                    seek_forward
+                        .id("seek-forward")
+                        .track_focus(self.player_bar_handle(PlayerBarControl::SeekForward))
+                        .focus(focus::style)
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(10.0, cx)),
+                        ),
+                );
             if !tiny {
                 buttons = buttons.child(
                     player_button(compact_label(self.vod_speed))
                         .id("vod-speed")
+                        .track_focus(self.player_bar_handle(PlayerBarControl::Speed))
+                        .focus(focus::style)
                         .on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.cycle_vod_speed(cx)),
                         ),
@@ -10649,6 +11068,8 @@ impl SpectateApp {
             buttons = buttons.child(
                 player_button(if short { "Skip" } else { "Skip muted" })
                     .id("toggle-skip-muted")
+                    .track_focus(self.player_bar_handle(PlayerBarControl::SkipMuted))
+                    .focus(focus::style)
                     .bg(if self.settings.vod_skip_muted {
                         rgb(SELECTED)
                     } else {
@@ -10664,6 +11085,8 @@ impl SpectateApp {
             buttons = buttons.child(
                 player_button(if short { "Replay" } else { "Chat replay" })
                     .id("toggle-vod-chat")
+                    .track_focus(self.player_bar_handle(PlayerBarControl::Replay))
+                    .focus(focus::style)
                     .bg(if self.settings.vod_chat {
                         rgb(SELECTED)
                     } else {
@@ -10676,6 +11099,8 @@ impl SpectateApp {
         buttons = buttons.child(
             player_icon_button(volume_icon(shown_volume, muted))
                 .id("toggle-mute")
+                .track_focus(self.player_bar_handle(PlayerBarControl::Mute))
+                .focus(focus::style)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_mute(cx))),
         );
         if !tiny {
@@ -10758,6 +11183,8 @@ impl SpectateApp {
                 )
             })
             .id("fullscreen")
+            .track_focus(self.player_bar_handle(PlayerBarControl::Fullscreen))
+            .focus(focus::style)
             .on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_fullscreen(window, cx)),
             ),
@@ -10766,6 +11193,8 @@ impl SpectateApp {
             buttons = buttons.child(
                 player_button("Chat")
                     .id("toggle-fullscreen-chat")
+                    .track_focus(self.player_bar_handle(PlayerBarControl::Chat))
+                    .focus(focus::style)
                     .bg(if self.fullscreen_chat {
                         rgb(SELECTED)
                     } else {
@@ -10785,9 +11214,15 @@ impl SpectateApp {
             Some(label) => player_icon_label_button(fill_icon, label),
             None => player_icon_button(fill_icon),
         };
-        buttons = buttons.child(fill_button.id("fill-window").on_click(
-            cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_fill_window(window, cx)),
-        ));
+        buttons = buttons.child(
+            fill_button
+                .id("fill-window")
+                .track_focus(self.player_bar_handle(PlayerBarControl::Fill))
+                .focus(focus::style)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.toggle_fill_window(window, cx)
+                })),
+        );
 
         // The bar slides under the pointer during the fill transition. Its hover
         // handling together with the mpv window resize stalls the compositor,
@@ -12781,6 +13216,8 @@ impl Render for SpectateApp {
             channel_actions = channel_actions.child(
                 bar_button(SharedString::from(quality_label), self.quality_open)
                     .id("toggle-quality")
+                    .track_focus(&self.quality_toggle_focus)
+                    .focus(focus::style)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.set_quality_open(!this.quality_open, cx);
                         this.stats_open = false;
@@ -14151,6 +14588,8 @@ impl Render for SpectateApp {
             };
 
             let card = div()
+                .track_focus(&self.login_focus[0])
+                .focus(focus::style)
                 .w(px(480.0))
                 .flex()
                 .flex_col()
@@ -14174,6 +14613,8 @@ impl Render for SpectateApp {
                         .child(
                             div()
                                 .id("close-login")
+                                .track_focus(&self.login_focus[1])
+                                .focus(focus::style)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.close_login(window, cx)
                                 }))
@@ -14259,6 +14700,30 @@ impl Render for SpectateApp {
             (self.settings_open || self.settings_anim.is_some() || self.settings_amount > 0.0)
                 .then(|| self.settings_modal(window, cx));
 
+        // The confirm dialog takes the keyboard when it opens and gives it back
+        // when it closes, so Escape and Tab always have a place to start.
+        if self.confirm.is_some() && !self.confirm_held {
+            self.confirm_held = true;
+            self.focus_return = self.current_focus_stop(window);
+            if let Some(index) = modals::on_open(self.confirm_focus.len(), None) {
+                self.confirm_focus[index].focus(window);
+            }
+        } else if self.confirm.is_none() && self.confirm_held {
+            self.confirm_held = false;
+            self.restore_focus(window);
+        }
+
+        // The login panel takes focus into the card for the same reason: Tab
+        // cycles its own stops instead of the shell behind it.
+        if self.login_open && !self.login_held {
+            self.login_held = true;
+            if let Some(index) = modals::on_open(self.login_focus.len(), None) {
+                self.login_focus[index].focus(window);
+            }
+        } else if !self.login_open && self.login_held {
+            self.login_held = false;
+        }
+
         let confirm_modal = self.confirm.as_ref().map(|confirmation| {
             let (title, body, accept_label) = match confirmation {
                 Confirmation::ClearHistory => (
@@ -14322,6 +14787,8 @@ impl Render for SpectateApp {
                                 .child(
                                     div()
                                         .id("confirm-cancel")
+                                        .track_focus(&self.confirm_focus[0])
+                                        .focus(focus::style)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.cancel_confirmation(cx)
                                         }))
@@ -14341,6 +14808,8 @@ impl Render for SpectateApp {
                                 .child(
                                     div()
                                         .id("confirm-accept")
+                                        .track_focus(&self.confirm_focus[1])
+                                        .focus(focus::style)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.confirm_pending(cx)
                                         }))
@@ -14834,9 +15303,7 @@ fn login_method_line(mode: LoginMethod, detail: &'static str) -> Div {
 /// Give an element the sheet's focus ring: a 1px signal border that is only
 /// painted while the element holds keyboard focus.
 fn settings_focusable<E: InteractiveElement>(element: E, handle: &FocusHandle) -> E {
-    element
-        .track_focus(handle)
-        .focus(|style| style.border_color(rgb(ACCENT_RING)))
+    element.track_focus(handle).focus(focus::style)
 }
 
 fn settings_slider_frame(
