@@ -12,6 +12,10 @@ What changed in each Spectate build, newest first. The Unreleased section holds 
 - The window stays hidden until the app has painted its first frame, so a launch shows the splash at once instead of an empty window while the window is created and a maximized restore runs.
 - A settings file written by an older build keeps its size and opens centred. The place is recorded only when the window moves or resizes, so a window that is never touched opens centred again.
 
+### Player
+
+- The player area stays on the app's background while a stream loads, seeks, or reconnects, instead of showing an empty gray surface. The video window appears once mpv has a frame for it.
+
 ### Settings
 
 - The Account section of the settings sheet ends with a Reset settings row. Its Reset button asks first, with Keep and Reset, then puts every setting back to the shipped default.

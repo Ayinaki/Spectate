@@ -104,6 +104,10 @@ impl Command {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     FileLoaded,
+    /// Playback started after a file load or a seek. mpv starts playback only
+    /// once the first video frame is rendered, so this is the first moment the
+    /// output window holds a picture.
+    PlaybackRestart,
     EndFile {
         reason: String,
     },
@@ -133,6 +137,7 @@ pub fn parse_line(line: &str) -> Option<Event> {
     if let Some(event) = value.get("event").and_then(Value::as_str) {
         return Some(match event {
             "file-loaded" => Event::FileLoaded,
+            "playback-restart" => Event::PlaybackRestart,
             "end-file" => Event::EndFile {
                 reason: value
                     .get("reason")
@@ -244,6 +249,10 @@ mod tests {
         assert_eq!(
             parse_line(r#"{"event":"file-loaded"}"#),
             Some(Event::FileLoaded)
+        );
+        assert_eq!(
+            parse_line(r#"{"event":"playback-restart"}"#),
+            Some(Event::PlaybackRestart)
         );
         assert_eq!(
             parse_line(r#"{"event":"end-file","reason":"eof"}"#),
