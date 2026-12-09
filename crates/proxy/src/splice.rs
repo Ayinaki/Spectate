@@ -16,6 +16,10 @@ pub const WINDOW_MIN: Duration = Duration::from_secs(30);
 /// The longest DVR window the proxy will keep, so a stalled poll cannot pin
 /// minutes of segments in memory.
 pub const WINDOW_MAX: Duration = Duration::from_secs(300);
+/// The largest target duration the proxy will render. A live segment lasts
+/// seconds; a broken playlist asking for more must not pin the tag at the top
+/// of the type.
+const TARGET_DURATION_MAX: u32 = 600;
 
 /// Which upstream session a playlist came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,7 +231,12 @@ impl Splicer {
             return;
         }
 
-        let last = playlist.media_sequence + playlist.segments.len() as u64 - 1;
+        // The sequence range comes from the playlist, so it must not overflow
+        // when a body names a value at the end of the u64 range.
+        let count = u64::try_from(playlist.segments.len()).unwrap_or(u64::MAX);
+        let last = playlist
+            .media_sequence
+            .saturating_add(count.saturating_sub(1));
         let cursor = &mut self.cursors[source.slot()];
         cursor.seen = Some(cursor.seen.map_or(last, |seen| seen.max(last)));
     }
@@ -257,10 +266,14 @@ impl Splicer {
             match self.active {
                 None => 0,
                 Some(active) if active == source => match cursor.seen {
-                    Some(seen) => {
-                        usize::try_from((seen + 1).saturating_sub(playlist.media_sequence))
-                            .unwrap_or(usize::MAX)
-                    }
+                    // Nothing follows the highest sequence, and `seen + 1`
+                    // would wrap to zero and replay the whole window.
+                    Some(u64::MAX) => playlist.segments.len(),
+                    Some(seen) => usize::try_from(
+                        seen.saturating_add(1)
+                            .saturating_sub(playlist.media_sequence),
+                    )
+                    .unwrap_or(usize::MAX),
                     None => 0,
                 },
                 Some(_) => {
@@ -269,9 +282,11 @@ impl Splicer {
                     // one already observed, ads included.
                     match cursor.seen {
                         Some(seen) => {
-                            let by_sequence =
-                                usize::try_from((seen + 1).saturating_sub(playlist.media_sequence))
-                                    .unwrap_or(usize::MAX);
+                            let by_sequence = usize::try_from(
+                                seen.saturating_add(1)
+                                    .saturating_sub(playlist.media_sequence),
+                            )
+                            .unwrap_or(usize::MAX);
                             by_time.max(by_sequence)
                         }
                         None => by_time,
@@ -285,12 +300,22 @@ impl Splicer {
         let mut discontinuity = switching || restarting;
 
         for (index, segment) in playlist.segments.iter().enumerate().skip(join) {
-            let sequence = playlist.media_sequence + index as u64;
+            let sequence = playlist
+                .media_sequence
+                .saturating_add(u64::try_from(index).unwrap_or(u64::MAX));
+
+            // A duration from the playlist can be NaN or negative. Rendering
+            // it would hand mpv a playlist it cannot use, so the segment is
+            // dropped and the gap becomes a discontinuity.
+            if !segment.duration.is_finite() || segment.duration <= 0.0 {
+                discontinuity = true;
+                continue;
+            }
 
             // A jump forward means segments left the upstream window before
             // they were seen. Never fabricate one; splice at a discontinuity.
             if let Some(last) = seen
-                && sequence > last + 1
+                && sequence > last.saturating_add(1)
             {
                 outcome.jumped = true;
                 discontinuity = true;
@@ -504,7 +529,9 @@ fn ceil_duration(duration: f32) -> u32 {
         return 1;
     }
 
-    duration.ceil() as u32
+    // The cast saturates, but an absurd target duration is still unusable, so
+    // it is capped at a value a long segment can reach.
+    duration.ceil().clamp(1.0, TARGET_DURATION_MAX as f32) as u32
 }
 
 #[cfg(test)]
@@ -512,7 +539,7 @@ mod tests {
     use std::fmt::Write as _;
     use std::time::Duration;
 
-    use spectate_twitch::parse_media;
+    use spectate_twitch::{MediaPlaylist, Segment, parse_media};
     use url::Url;
 
     use super::{ByteRange, Rendered, Source, Splicer, WINDOW_MAX, WINDOW_MIN, clamp_window};
@@ -565,6 +592,65 @@ mod tests {
         assert!(has(&rendered, "641.ts"));
         assert!(has(&rendered, "642.ts"));
         assert!(!has(&rendered, "643.ts"));
+    }
+
+    #[test]
+    fn a_sequence_at_the_end_of_the_range_does_not_overflow() {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:18446744073709551615\n#EXTINF:2.000,live\nhttps://video-edge.test/live/1.ts\n";
+        let terminal = media(text);
+        let mut splicer = splicer(60);
+
+        splicer.append(Source::Normal, &terminal);
+        // Both the cursor and the observe path add one past the sequence.
+        splicer.observe(Source::Clean, &terminal);
+        let outcome = splicer.append(Source::Normal, &terminal);
+
+        assert_eq!(outcome.added, 0, "the same window was added twice");
+        assert!(splicer.render().body.contains("#EXT-X-MEDIA-SEQUENCE:"));
+    }
+
+    #[test]
+    fn a_segment_with_an_unusable_duration_is_dropped() {
+        let segment = |duration: f32, name: &str| Segment {
+            duration,
+            title: "live".to_string(),
+            url: Url::parse(&format!("https://video-edge.test/live/{name}")).unwrap(),
+            is_ad: false,
+            init: None,
+            program_date_time: None,
+            discontinuity: false,
+        };
+        let playlist = MediaPlaylist {
+            target_duration: 2.0,
+            media_sequence: 0,
+            segments: vec![segment(2.0, "1.ts"), segment(f32::NAN, "2.ts")],
+            has_endlist: false,
+        };
+        let mut splicer = splicer(60);
+
+        let outcome = splicer.append(Source::Normal, &playlist);
+        let rendered = splicer.render();
+
+        assert_eq!(outcome.added, 1, "the usable segment is kept");
+        assert!(has(&rendered, "1.ts"));
+        assert!(!has(&rendered, "2.ts"), "a NaN duration was rendered");
+        assert!(!rendered.body.contains("NaN"));
+    }
+
+    #[test]
+    fn an_absurd_target_duration_is_capped() {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:4000000000\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.000,live\nhttps://video-edge.test/live/1.ts\n";
+        let mut splicer = splicer(60);
+
+        splicer.append(Source::Normal, &media(text));
+
+        assert!(
+            splicer
+                .render()
+                .body
+                .contains("#EXT-X-TARGETDURATION:600\n"),
+            "a broken target duration reached the rendered playlist"
+        );
     }
 
     #[test]

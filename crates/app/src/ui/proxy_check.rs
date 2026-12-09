@@ -195,7 +195,6 @@ impl Check {
                 Ok((session.channel.clone(), variant.url.clone()))
             })?;
 
-        app.settings.quality = Some(original.clone());
         app.settings
             .channel_prefs
             .entry(spectate_store::channel_key(&channel))

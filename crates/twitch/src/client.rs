@@ -947,4 +947,40 @@ mod tests {
             cancelled.media_playlist_once(&Url::parse("https://example.test/a.m3u8").unwrap());
         assert!(matches!(result, Err(Error::Cancelled)));
     }
+
+    /// The retry budget is one attempt after the first. A repeated failure
+    /// must return, not loop: the count and the elapsed time both prove it.
+    #[test]
+    fn a_repeated_failure_gets_one_retry_and_then_returns() {
+        let client = Client::new();
+        let attempts = std::cell::Cell::new(0);
+        let started = std::time::Instant::now();
+
+        let result = client.with_retry(|| -> Result<(), Error> {
+            attempts.set(attempts.get() + 1);
+            Err(Error::Status(503, String::new()))
+        });
+
+        assert!(matches!(result, Err(Error::Status(503, _))));
+        assert_eq!(attempts.get(), 2, "one retry, then the error is returned");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the backoff is a pause, not a wait: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_failure_that_cannot_recover_is_not_retried() {
+        let client = Client::new();
+        let attempts = std::cell::Cell::new(0);
+
+        let result = client.with_retry(|| -> Result<(), Error> {
+            attempts.set(attempts.get() + 1);
+            Err(Error::Status(404, String::new()))
+        });
+
+        assert!(matches!(result, Err(Error::Status(404, _))));
+        assert_eq!(attempts.get(), 1);
+    }
 }

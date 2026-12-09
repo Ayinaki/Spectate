@@ -1,7 +1,7 @@
 //! Settings persistence for Spectate.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::fmt;
 use std::fs;
@@ -33,9 +33,14 @@ pub const DEFAULT_CHAT_WIDTH: f32 = 300.0;
 /// restored with confidence.
 pub const DEFAULT_HARDWARE_DECODE: bool = true;
 pub const DEFAULT_CHAT_TIMESTAMPS: bool = false;
+/// Start each channel on the quality last picked there.
+pub const DEFAULT_REMEMBER_QUALITY: bool = true;
 /// Saved VOD positions are one f64 each, but an account that watches for
 /// years should not make every settings write grow without bound.
 const MAX_VOD_POSITIONS: usize = 200;
+/// The per-channel map has the same growth problem: one entry per channel
+/// ever tuned. Past this many the lowest logins go.
+const MAX_CHANNEL_PREFS: usize = 200;
 /// Twitch logins are at most 25 characters.
 const MAX_CHANNEL_CHARS: usize = 25;
 
@@ -99,8 +104,6 @@ pub struct LastIdentity {
 pub struct Settings {
     pub channel: String,
     pub window: Option<WindowSize>,
-    /// Twitch rendition id, such as `chunked` or `720p60`.
-    pub quality: Option<String>,
     #[serde(default = "default_volume")]
     pub volume: f32,
     pub muted: bool,
@@ -119,12 +122,17 @@ pub struct Settings {
     #[serde(default)]
     pub last_identity: Option<LastIdentity>,
     pub sidebar_collapsed: bool,
+    /// The one-time space-to-pause hint has been shown.
+    pub space_pause_hint_seen: bool,
     /// Saved playback positions for VODs, keyed by video id.
     #[serde(default)]
     pub vod_positions: HashMap<String, f64>,
     /// VODs the viewer has started, newest first. The app caps the list.
     #[serde(default)]
     pub vod_history: Vec<VodHistoryEntry>,
+    /// Ask before a VOD resumes at its saved position. Off always starts the
+    /// VOD from the beginning.
+    pub vod_resume: bool,
     /// Seek past Twitch's muted ranges while a VOD plays.
     pub vod_skip_muted: bool,
     /// Show a VOD's chat replay beside the video, following the playback
@@ -145,9 +153,15 @@ pub struct Settings {
     pub chat_timestamps: bool,
     /// Show the VOD time as time remaining instead of elapsed.
     pub time_remaining: bool,
-    /// Per-channel choices, keyed by the normalized channel login.
+    /// Reopen the channel from the last session when the app starts.
+    pub resume_last_channel: bool,
+    /// Per-channel choices, keyed by the normalized channel login. Loading
+    /// and saving both keep it at `MAX_CHANNEL_PREFS`.
     #[serde(default)]
-    pub channel_prefs: HashMap<String, ChannelPrefs>,
+    pub channel_prefs: BTreeMap<String, ChannelPrefs>,
+    /// Start each channel on the quality last picked there. Off starts every
+    /// channel on Auto.
+    pub remember_quality: bool,
     /// Channels the viewer pinned, as normalized logins. They lead the followed
     /// list: live favourites first, then offline favourites.
     #[serde(default)]
@@ -186,7 +200,6 @@ impl Default for Settings {
         Self {
             channel: String::new(),
             window: None,
-            quality: None,
             volume: default_volume(),
             muted: false,
             hardware_decode: DEFAULT_HARDWARE_DECODE,
@@ -195,15 +208,19 @@ impl Default for Settings {
             twitch_client_id: String::new(),
             last_identity: None,
             sidebar_collapsed: false,
+            space_pause_hint_seen: false,
             vod_positions: HashMap::new(),
             vod_history: Vec::new(),
+            vod_resume: true,
             vod_skip_muted: false,
             vod_chat: false,
             chat_density: DEFAULT_CHAT_SCALE,
             chat_width: DEFAULT_CHAT_WIDTH,
             chat_timestamps: DEFAULT_CHAT_TIMESTAMPS,
             time_remaining: false,
-            channel_prefs: HashMap::new(),
+            resume_last_channel: true,
+            channel_prefs: BTreeMap::new(),
+            remember_quality: DEFAULT_REMEMBER_QUALITY,
             favorite_channels: BTreeSet::new(),
         }
     }
@@ -232,6 +249,7 @@ impl Settings {
         self.chat_density = sane_chat_density(self.chat_density);
         self.chat_width = sane_chat_width(self.chat_width);
         self.prune_vod_positions(None);
+        self.prune_channel_prefs();
 
         for prefs in self.channel_prefs.values_mut() {
             if prefs
@@ -268,20 +286,74 @@ impl Settings {
             }
         }
     }
+
+    /// One entry per channel ever tuned would grow the settings file for the
+    /// life of the install. The map keeps no insertion order, so past the cap
+    /// the lowest logins go. The channel being played is never the one removed.
+    fn prune_channel_prefs(&mut self) {
+        let keep = self.channel.clone();
+        while self.channel_prefs.len() > MAX_CHANNEL_PREFS {
+            let old = self
+                .channel_prefs
+                .keys()
+                .find(|key| Some(key.as_str()) != Some(keep.as_str()))
+                .cloned();
+            match old {
+                Some(key) => {
+                    self.channel_prefs.remove(&key);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Put every setting back to the built-in default. What the viewer made
+    /// stays: the saved window, the login, the last channel, watch history,
+    /// saved VOD positions, favourites, and per-channel choices.
+    pub fn reset_to_defaults(&mut self) {
+        let kept = std::mem::take(self);
+        *self = Self {
+            channel: kept.channel,
+            window: kept.window,
+            twitch_client_id: kept.twitch_client_id,
+            last_identity: kept.last_identity,
+            vod_positions: kept.vod_positions,
+            vod_history: kept.vod_history,
+            channel_prefs: kept.channel_prefs,
+            favorite_channels: kept.favorite_channels,
+            ..Self::default()
+        };
+    }
 }
 
+/// A saved window: its restore size, where it sat on screen, and whether it
+/// was maximized. Files written before the place was saved hold only the size,
+/// so the origin is optional.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WindowSize {
     pub width: f32,
     pub height: f32,
+    /// Screen origin in logical pixels.
+    #[serde(default)]
+    pub x: Option<f32>,
+    #[serde(default)]
+    pub y: Option<f32>,
+    /// The window was maximized when it was last saved. The size and origin are
+    /// then the rectangle it returns to when it is unmaximized.
+    #[serde(default)]
+    pub maximized: bool,
 }
 
 impl WindowSize {
-    /// Returns the size if it is finite and within a usable range.
+    /// Returns the window if its size and origin are finite and within a usable
+    /// range.
     pub fn sane(self) -> Option<Self> {
         let in_range =
             |value: f32, min: f32| value.is_finite() && (min..=MAX_WINDOW_SIZE).contains(&value);
-        (in_range(self.width, MIN_WINDOW_WIDTH) && in_range(self.height, MIN_WINDOW_HEIGHT))
+        let placed = self.x.is_none_or(f32::is_finite) && self.y.is_none_or(f32::is_finite);
+        (in_range(self.width, MIN_WINDOW_WIDTH)
+            && in_range(self.height, MIN_WINDOW_HEIGHT)
+            && placed)
             .then_some(self)
     }
 }
@@ -372,7 +444,11 @@ pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
 
-    let json = serde_json::to_vec_pretty(settings).map_err(io::Error::other)?;
+    // Cap the copy on disk even when the live map is over the limit, so a
+    // long session cannot grow the file.
+    let mut capped = settings.clone();
+    capped.prune_channel_prefs();
+    let json = serde_json::to_vec_pretty(&capped).map_err(io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     let mut file = fs::File::create(&tmp)?;
     file.write_all(&json)?;
@@ -396,6 +472,16 @@ mod tests {
         std::env::temp_dir().join(format!("spectate-store-{name}-{nanos}"))
     }
 
+    fn sized(width: f32, height: f32) -> WindowSize {
+        WindowSize {
+            width,
+            height,
+            x: None,
+            y: None,
+            maximized: false,
+        }
+    }
+
     #[test]
     fn round_trips_settings() {
         let dir = temp_dir("round-trip");
@@ -405,8 +491,10 @@ mod tests {
             window: Some(WindowSize {
                 width: 1280.0,
                 height: 720.0,
+                x: Some(-1600.0),
+                y: Some(80.0),
+                maximized: true,
             }),
-            quality: Some("720p60".to_string()),
             volume: 35.0,
             muted: true,
             hardware_decode: false,
@@ -420,6 +508,7 @@ mod tests {
                 created_at: "2014-09-12T01:23:45Z".to_string(),
             }),
             sidebar_collapsed: true,
+            space_pause_hint_seen: true,
             vod_positions: HashMap::from([("2943617316".to_string(), 1800.0)]),
             vod_history: vec![VodHistoryEntry {
                 id: "2943617316".to_string(),
@@ -430,13 +519,15 @@ mod tests {
                 thumbnail_url: "https://example.test/thumb.jpg".to_string(),
                 game: Some("Escape from Tarkov".to_string()),
             }],
+            vod_resume: false,
             vod_skip_muted: true,
             vod_chat: true,
             chat_density: 13.5,
             chat_width: 360.0,
             chat_timestamps: true,
             time_remaining: true,
-            channel_prefs: HashMap::from([(
+            resume_last_channel: false,
+            channel_prefs: BTreeMap::from([(
                 "tarik".to_string(),
                 ChannelPrefs {
                     quality: Some("720p60".to_string()),
@@ -444,6 +535,7 @@ mod tests {
                     muted: Some(false),
                 },
             )]),
+            remember_quality: false,
             favorite_channels: BTreeSet::from(["Tarik".to_string()]),
         };
 
@@ -500,7 +592,6 @@ mod tests {
         let settings = load(&path).unwrap();
         assert_eq!(settings.channel, "somebody");
         assert_eq!(settings.window, None);
-        assert_eq!(settings.quality, None);
         assert_eq!(settings.volume, 100.0);
         assert!(!settings.muted);
         assert!(settings.hardware_decode);
@@ -508,14 +599,40 @@ mod tests {
         assert!(!settings.sidebar_collapsed);
         assert!(settings.vod_positions.is_empty());
         assert!(settings.vod_history.is_empty());
+        assert!(settings.vod_resume);
         assert!(!settings.vod_skip_muted);
         assert!(!settings.vod_chat);
         assert_eq!(settings.chat_density, 12.0);
         assert_eq!(settings.chat_width, 300.0);
         assert!(!settings.chat_timestamps);
         assert!(!settings.time_remaining);
+        assert!(settings.resume_last_channel);
         assert!(settings.channel_prefs.is_empty());
+        assert!(settings.remember_quality);
         assert!(settings.favorite_channels.is_empty());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A settings file written before the quality memory existed loads with it
+    /// on, so a viewer who upgrades keeps the behaviour they had.
+    #[test]
+    fn old_settings_files_start_with_the_quality_memory_on() {
+        let dir = temp_dir("quality-memory");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &path,
+            r#"{"channel":"tarik","channel_prefs":{"tarik":{"quality":"720p60"}}}"#,
+        )
+        .unwrap();
+
+        let settings = load(&path).unwrap();
+        assert!(settings.remember_quality);
+        assert_eq!(
+            settings.channel_prefs["tarik"].quality.as_deref(),
+            Some("720p60")
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -581,6 +698,56 @@ mod tests {
         let loaded = load(&path).unwrap();
 
         assert_eq!(loaded.vod_positions.len(), MAX_VOD_POSITIONS);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn many_channel_prefs() -> Settings {
+        let mut settings = Settings::default();
+        for index in 0..MAX_CHANNEL_PREFS + 50 {
+            settings.channel_prefs.insert(
+                format!("channel-{index:03}"),
+                ChannelPrefs {
+                    quality: Some("720p60".to_string()),
+                    ..ChannelPrefs::default()
+                },
+            );
+        }
+        settings
+    }
+
+    #[test]
+    fn channel_prefs_stop_at_the_cap() {
+        let mut settings = many_channel_prefs();
+
+        settings.sanitize();
+
+        assert_eq!(settings.channel_prefs.len(), MAX_CHANNEL_PREFS);
+    }
+
+    #[test]
+    fn the_oldest_channel_prefs_are_the_ones_dropped() {
+        let mut settings = many_channel_prefs();
+
+        settings.sanitize();
+
+        assert!(!settings.channel_prefs.contains_key("channel-000"));
+        assert!(!settings.channel_prefs.contains_key("channel-049"));
+        assert!(settings.channel_prefs.contains_key("channel-050"));
+        assert!(settings.channel_prefs.contains_key("channel-249"));
+    }
+
+    /// The file is written without `save`, so it really carries every entry.
+    #[test]
+    fn an_oversized_saved_channel_pref_map_still_loads() {
+        let dir = temp_dir("channel-pref-cap");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, serde_json::to_string(&many_channel_prefs()).unwrap()).unwrap();
+
+        let loaded = load(&path).unwrap();
+
+        assert_eq!(loaded.channel_prefs.len(), MAX_CHANNEL_PREFS);
+        assert!(loaded.channel_prefs.contains_key("channel-249"));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -699,7 +866,6 @@ mod tests {
         let exported = dir.join("spectate-settings.json");
         let mut original = Settings {
             channel: "tarik".to_string(),
-            quality: Some("720p60".to_string()),
             volume: 40.0,
             ..Settings::default()
         };
@@ -774,29 +940,482 @@ mod tests {
 
     #[test]
     fn rejects_unusable_window_sizes() {
-        assert_eq!(
-            WindowSize {
-                width: 10.0,
-                height: 10.0
-            }
-            .sane(),
-            None
+        assert_eq!(sized(10.0, 10.0).sane(), None);
+        assert_eq!(sized(f32::NAN, 720.0).sane(), None);
+        assert!(sized(1280.0, 720.0).sane().is_some());
+
+        let mut placed = sized(1280.0, 720.0);
+        placed.x = Some(f32::INFINITY);
+        assert_eq!(placed.sane(), None);
+        placed.x = Some(0.0);
+        placed.y = Some(f32::NAN);
+        assert_eq!(placed.sane(), None);
+    }
+
+    /// A file written before the place was saved holds only the size. It must
+    /// load, and the window opens centred.
+    #[test]
+    fn an_older_saved_window_keeps_its_size_and_has_no_place() {
+        let dir = temp_dir("window-place");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"window":{"width":1280.0,"height":720.0}}"#).unwrap();
+
+        assert_eq!(load(&path).unwrap().window, Some(sized(1280.0, 720.0)));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A saved window must reopen at its size down to the smallest usable
+    /// rectangle, and nothing just inside or outside the range may be rounded
+    /// into an unusable one.
+    #[test]
+    fn a_window_at_either_end_of_the_usable_range_is_judged_exactly() {
+        for (size, usable) in [
+            (sized(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT), true),
+            (sized(MAX_WINDOW_SIZE, MAX_WINDOW_SIZE), true),
+            (sized(MIN_WINDOW_WIDTH - 0.1, MIN_WINDOW_HEIGHT), false),
+            (sized(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT - 0.1), false),
+            (sized(MAX_WINDOW_SIZE + 0.5, 720.0), false),
+            (sized(-MIN_WINDOW_WIDTH, 720.0), false),
+        ] {
+            assert_eq!(size.sane().is_some(), usable, "{size:?}");
+        }
+    }
+
+    /// A first launch has no settings file. The defaults the app renders must
+    /// be usable, must not route a debug build through the HLS proxy, and must
+    /// survive the first save unchanged.
+    #[test]
+    fn a_profile_that_was_never_saved_starts_usable_and_reloads_unchanged() {
+        let dir = temp_dir("fresh-profile");
+        let path = dir.join("settings.json");
+        assert!(matches!(load(&path), Err(LoadError::Missing)));
+
+        let defaults = Settings::default();
+        assert_eq!(defaults.volume, MAX_VOLUME);
+        assert!((MIN_CHAT_SCALE..=MAX_CHAT_SCALE).contains(&defaults.chat_density));
+        assert!((MIN_CHAT_WIDTH..=MAX_CHAT_WIDTH).contains(&defaults.chat_width));
+        assert_eq!(defaults.hls_proxy, !cfg!(debug_assertions));
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, "{}").unwrap();
+        assert_eq!(load(&path).unwrap(), defaults);
+
+        save(&path, &defaults).unwrap();
+        assert_eq!(load(&path).unwrap(), defaults);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The chat column keeps the width it was saved at inside the slider range.
+    /// A hand-edited or older value just outside lands on the nearer end, so
+    /// the column cannot open wider than the layout allows.
+    #[test]
+    fn the_chat_column_reopens_at_the_width_it_was_saved() {
+        let dir = temp_dir("chat-width-bounds");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+
+        for (written, expected) in [
+            (MIN_CHAT_WIDTH, MIN_CHAT_WIDTH),
+            (MAX_CHAT_WIDTH, MAX_CHAT_WIDTH),
+            (MIN_CHAT_WIDTH - 0.1, MIN_CHAT_WIDTH),
+            (MAX_CHAT_WIDTH + 0.1, MAX_CHAT_WIDTH),
+            (300.5, 300.5),
+        ] {
+            fs::write(&path, format!(r#"{{"chat_width": {written}}}"#)).unwrap();
+            assert_eq!(load(&path).unwrap().chat_width, expected, "{written}");
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A text size at either end of the header slider reopens at that size, and
+    /// one outside the range is pulled to the nearer end instead of growing the
+    /// chat past what the rows were laid out for.
+    #[test]
+    fn a_chat_text_size_at_either_end_of_its_range_survives_a_reload() {
+        let dir = temp_dir("chat-scale-bounds");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+
+        for (written, expected) in [
+            (MIN_CHAT_SCALE, MIN_CHAT_SCALE),
+            (MAX_CHAT_SCALE, MAX_CHAT_SCALE),
+            (MIN_CHAT_SCALE - 0.5, MIN_CHAT_SCALE),
+            (MAX_CHAT_SCALE + 0.5, MAX_CHAT_SCALE),
+        ] {
+            fs::write(&path, format!(r#"{{"chat_density": {written}}}"#)).unwrap();
+            assert_eq!(load(&path).unwrap().chat_density, expected, "{written}");
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two saves in a row leave only the settings file: a leftover temp file is
+    /// what a crash between write and rename used to leave, and the next launch
+    /// must never read from it.
+    #[test]
+    fn a_save_leaves_no_temporary_file_for_the_next_launch_to_find() {
+        let dir = temp_dir("no-tmp");
+        let path = dir.join("settings.json");
+        let mut settings = Settings {
+            volume: 42.0,
+            ..Settings::default()
+        };
+
+        save(&path, &settings).unwrap();
+        settings.volume = 43.0;
+        save(&path, &settings).unwrap();
+
+        assert!(!dir.join("settings.json.tmp").exists());
+        assert_eq!(load(&path).unwrap().volume, 43.0);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Pulling the volume to zero is a choice, not a corrupt value. A restart
+    /// must not raise the app back to full volume, globally or for a channel
+    /// that was set to zero on its own.
+    #[test]
+    fn a_volume_of_zero_survives_a_restart_instead_of_jumping_back_to_full() {
+        let dir = temp_dir("zero-volume");
+        let path = dir.join("settings.json");
+        let mut settings = Settings {
+            volume: 0.0,
+            ..Settings::default()
+        };
+        settings.channel_prefs.insert(
+            "tarik".to_string(),
+            ChannelPrefs {
+                quality: None,
+                volume: Some(0.0),
+                muted: None,
+            },
         );
-        assert_eq!(
-            WindowSize {
-                width: f32::NAN,
-                height: 720.0
-            }
-            .sane(),
-            None
+
+        save(&path, &settings).unwrap();
+        let loaded = load(&path).unwrap();
+
+        assert_eq!(loaded.volume, 0.0);
+        assert_eq!(loaded.channel_prefs["tarik"].volume, Some(0.0));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An override outside the player's range is impossible to honour, so it is
+    /// dropped and the channel inherits the global volume instead of being
+    /// pinned at a level the player cannot reach.
+    #[test]
+    fn a_channel_override_outside_the_player_range_falls_back_to_the_global_volume() {
+        let dir = temp_dir("bad-pref-volume");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &path,
+            r#"{
+                "volume": 60,
+                "channel_prefs": {
+                    "tarik": {"volume": -5.0},
+                    "shroud": {"volume": 101.0}
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let settings = load(&path).unwrap();
+        assert_eq!(settings.channel_prefs["tarik"].volume, None);
+        assert_eq!(settings.channel_prefs["shroud"].volume, None);
+        assert_eq!(settings.volume, 60.0);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A favourite and its channel override are stored under the normalized
+    /// login, so after a restart the sidebar lookup still finds both when it
+    /// asks with any casing of the same channel name.
+    #[test]
+    fn a_favourite_and_its_channel_override_still_match_the_channel_after_a_restart() {
+        let dir = temp_dir("favourite-key");
+        let path = dir.join("settings.json");
+        let key = channel_key("#Tarik ");
+        assert_eq!(key, "tarik");
+
+        let mut settings = Settings::default();
+        settings.favorite_channels.insert(key.clone());
+        settings.channel_prefs.insert(
+            key.clone(),
+            ChannelPrefs {
+                quality: Some("720p60".to_string()),
+                volume: Some(35.0),
+                muted: Some(false),
+            },
         );
-        assert!(
-            WindowSize {
+
+        save(&path, &settings).unwrap();
+        let loaded = load(&path).unwrap();
+
+        assert!(loaded.favorite_channels.contains(&channel_key("TARIK")));
+        assert_eq!(
+            loaded
+                .channel_prefs
+                .get(&channel_key("Tarik"))
+                .and_then(|prefs| prefs.volume),
+            Some(35.0)
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A settings file written before the launch switch existed reopens the
+    /// last channel, and a viewer who turned it off keeps it off after a
+    /// restart.
+    #[test]
+    fn the_launch_switch_defaults_on_and_keeps_being_off_once_turned_off() {
+        let dir = temp_dir("launch-switch");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(&path, r#"{"channel":"tarik"}"#).unwrap();
+        assert!(load(&path).unwrap().resume_last_channel);
+
+        let settings = Settings {
+            channel: "tarik".to_string(),
+            resume_last_channel: false,
+            ..Settings::default()
+        };
+        save(&path, &settings).unwrap();
+        assert!(!load(&path).unwrap().resume_last_channel);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Autoplay uses the channel the app last played, so a value written with a
+    /// hash, capitals, or padding must reopen as the login the resolver takes.
+    #[test]
+    fn a_channel_saved_with_a_hash_and_capitals_reopens_as_the_login() {
+        let dir = temp_dir("channel-login");
+        let path = dir.join("settings.json");
+        let settings = Settings {
+            channel: "  #TwitchPresents  ".to_string(),
+            ..Settings::default()
+        };
+
+        save(&path, &settings).unwrap();
+
+        assert_eq!(load(&path).unwrap().channel, "twitchpresents");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A profile with every reset field away from its default, plus the records
+    /// a reset must leave alone.
+    fn varied_settings() -> Settings {
+        Settings {
+            channel: "tarik".to_string(),
+            window: Some(WindowSize {
                 width: 1280.0,
-                height: 720.0
-            }
-            .sane()
-            .is_some()
+                height: 720.0,
+                x: Some(-1600.0),
+                y: Some(80.0),
+                maximized: true,
+            }),
+            volume: 30.0,
+            muted: true,
+            hardware_decode: false,
+            hls_proxy: false,
+            audio_only: true,
+            twitch_client_id: "abc123".to_string(),
+            last_identity: Some(LastIdentity {
+                login: "viewer".to_string(),
+                display_name: "Viewer".to_string(),
+                avatar_url: "https://example.test/avatar.png".to_string(),
+                created_at: "2014-09-12T01:23:45Z".to_string(),
+            }),
+            sidebar_collapsed: true,
+            space_pause_hint_seen: true,
+            vod_positions: HashMap::from([("2943617316".to_string(), 1800.0)]),
+            vod_history: vec![VodHistoryEntry {
+                id: "2943617316".to_string(),
+                channel: "shroud".to_string(),
+                title: "Late night raid".to_string(),
+                length_seconds: 7200,
+                published_at: "2026-11-20T02:00:00Z".to_string(),
+                thumbnail_url: "https://example.test/thumb.jpg".to_string(),
+                game: Some("Escape from Tarkov".to_string()),
+            }],
+            vod_resume: false,
+            vod_skip_muted: true,
+            vod_chat: true,
+            chat_density: 15.0,
+            chat_width: 380.0,
+            chat_timestamps: true,
+            time_remaining: true,
+            resume_last_channel: false,
+            channel_prefs: BTreeMap::from([(
+                "shroud".to_string(),
+                ChannelPrefs {
+                    quality: Some("720p60".to_string()),
+                    volume: Some(55.0),
+                    muted: Some(false),
+                },
+            )]),
+            remember_quality: false,
+            favorite_channels: BTreeSet::from(["tarik".to_string()]),
+        }
+    }
+
+    /// The settings a reset produces: the defaults, with the viewer's own
+    /// records carried over.
+    fn kept_after_reset(before: &Settings) -> Settings {
+        Settings {
+            channel: before.channel.clone(),
+            window: before.window,
+            twitch_client_id: before.twitch_client_id.clone(),
+            last_identity: before.last_identity.clone(),
+            vod_positions: before.vod_positions.clone(),
+            vod_history: before.vod_history.clone(),
+            channel_prefs: before.channel_prefs.clone(),
+            favorite_channels: before.favorite_channels.clone(),
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn a_reset_writes_the_defaults_back_exactly() {
+        let dir = temp_dir("reset-exact");
+        let path = dir.join("settings.json");
+        let mut settings = varied_settings();
+        let expected = kept_after_reset(&settings);
+
+        settings.reset_to_defaults();
+        assert_eq!(settings, expected);
+
+        save(&path, &settings).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written, serde_json::to_value(&expected).unwrap());
+        assert_eq!(load(&path).unwrap(), expected);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_reset_keeps_the_saved_window_rectangle() {
+        let dir = temp_dir("reset-window");
+        let path = dir.join("settings.json");
+        let mut settings = varied_settings();
+        let window = settings.window;
+
+        settings.reset_to_defaults();
+        save(&path, &settings).unwrap();
+
+        assert_eq!(load(&path).unwrap().window, window);
+        assert_eq!(window.unwrap().x, Some(-1600.0));
+        assert!(window.unwrap().maximized);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_reset_keeps_a_saved_vod_position() {
+        let dir = temp_dir("reset-position");
+        let path = dir.join("settings.json");
+        let mut settings = varied_settings();
+
+        settings.reset_to_defaults();
+        save(&path, &settings).unwrap();
+
+        assert_eq!(
+            load(&path).unwrap().vod_positions.get("2943617316"),
+            Some(&1800.0)
         );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_reset_keeps_the_login_and_identity() {
+        let dir = temp_dir("reset-login");
+        let path = dir.join("settings.json");
+        let mut settings = varied_settings();
+        let identity = settings.last_identity.clone();
+        let client_id = settings.twitch_client_id.clone();
+
+        settings.reset_to_defaults();
+        save(&path, &settings).unwrap();
+        let loaded = load(&path).unwrap();
+
+        assert_eq!(loaded.last_identity, identity);
+        assert_eq!(loaded.twitch_client_id, client_id);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_reset_keeps_the_last_channel() {
+        let dir = temp_dir("reset-channel");
+        let path = dir.join("settings.json");
+        let mut settings = varied_settings();
+
+        settings.reset_to_defaults();
+        save(&path, &settings).unwrap();
+
+        assert_eq!(load(&path).unwrap().channel, "tarik");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_reset_drops_an_unknown_key_from_the_old_file() {
+        let dir = temp_dir("reset-unknown");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &path,
+            r#"{"volume": 30.0, "future_setting": true, "chat_density": 15.0}"#,
+        )
+        .unwrap();
+
+        let mut settings = load(&path).unwrap();
+        assert_eq!(settings.volume, 30.0);
+        settings.reset_to_defaults();
+        save(&path, &settings).unwrap();
+
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("future_setting")
+        );
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.volume, MAX_VOLUME);
+        assert_eq!(loaded.chat_density, DEFAULT_CHAT_SCALE);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_reset_keeps_history_favourites_and_channel_choices() {
+        let dir = temp_dir("reset-records");
+        let path = dir.join("settings.json");
+        let mut settings = varied_settings();
+        let before = settings.clone();
+
+        settings.reset_to_defaults();
+        save(&path, &settings).unwrap();
+        let loaded = load(&path).unwrap();
+
+        assert_eq!(loaded.channel, before.channel);
+        assert_eq!(loaded.twitch_client_id, before.twitch_client_id);
+        assert_eq!(loaded.last_identity, before.last_identity);
+        assert_eq!(loaded.vod_history, before.vod_history);
+        assert_eq!(loaded.vod_positions, before.vod_positions);
+        assert_eq!(loaded.favorite_channels, before.favorite_channels);
+        assert_eq!(loaded.channel_prefs, before.channel_prefs);
+        assert_eq!(loaded.volume, MAX_VOLUME);
+        assert_eq!(loaded.hardware_decode, DEFAULT_HARDWARE_DECODE);
+        assert_eq!(loaded.chat_density, DEFAULT_CHAT_SCALE);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

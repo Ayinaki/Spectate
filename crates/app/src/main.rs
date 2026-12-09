@@ -10,11 +10,14 @@ mod image_decode;
 mod last_avatar;
 mod layout;
 mod logging;
+mod login_warning;
 mod placement;
+mod resume;
 mod shortcuts;
 mod time_display;
 mod ui;
 mod update;
+mod wake;
 mod win32;
 
 use std::path::Path;
