@@ -1,6 +1,6 @@
 # Manual check, 2026-12-09
 
-Build: `D:\Devs\Spectate-build\spectate-2026-12-09.exe`, from main at PR #48 (commit 1aebda2, 08:53 UTC). PR #50 merged at 09:01 and changes tests only. The VOD resume prompt merged in PR #51 at 09:11, after this exe, so no step covers it. PRs #53 to #58 merged later: chat mention highlights, the window place and size on launch, the space hint, and Reset settings. No step covers them. Reset settings adds a fifth Account stop after Import settings, so the Tab counts in steps 3, 4, and 5 each end one stop early.
+Build: `D:\Devs\Spectate-build\spectate-2026-12-09.exe`, from main at PR #48 (commit 1aebda2, 08:53 UTC). These steps are written for main after PR #59, so find a control by its row name: a Tab count can differ on this exe or after a later change.
 
 ## Login and saved state
 
@@ -14,14 +14,15 @@ A failure here loses the login or a saved value.
 2. Sign out. Open the login panel, choose the session token tab, and paste a copied Twitch `auth-token`.
    See: the warning box sits above the field, and a confirm titled "Use this session token?" comes before the save. Cancel it: nothing is saved. Accept it: you are signed in. Paste the same token later: no second confirm.
 
-3. Signed in, click the avatar, keep Account selected, and press Tab 5 times, then 4 more.
-   See: five Tabs land on Switch account. The next four land on Log out, Export settings, Import settings, then the Account entry.
+3. Signed in, click the avatar, keep Account selected, and press Tab until Switch account is focused.
+   See: five Tabs from the Account entry reach it, because the four section entries and the close button come first. Keep pressing Tab: Log out, Export settings, Import settings, and Reset settings follow in that order, and one more Tab reaches the Account entry.
+   Look closely: Switch account comes before Log out. The reverse order means the section paints out of step.
 
-4. Click Log out. Open Settings from the avatar, keep Account, and press Tab 5 times, then 4 more.
-   See: five Tabs land on "Log in as <name>". The next four land on "Use another account", Export settings, Import settings, then the Account entry.
+4. Click Log out. Open Settings from the avatar, keep Account, and press Tab until "Log in as <name>" is focused.
+   See: "Log in as <name>" takes focus, then "Use another account", Export settings, Import settings, and Reset settings, in that order. One more Tab reaches the Account entry.
 
-5. Click "Use another account". Open Settings again, keep Account, and press Tab 5 times, then 3 more.
-   See: five Tabs land on "Log in with Twitch". The next three land on Export settings, Import settings, then the Account entry. There is no third identity stop.
+5. Click "Use another account". Open Settings again, keep Account, and press Tab until "Log in with Twitch" is focused.
+   See: "Log in with Twitch" takes focus, then Export settings, Import settings, and Reset settings, in that order. One more Tab reaches the Account entry. There is no third identity stop.
 
 6. Put a name Twitch does not have into `channel` in `%APPDATA%\Spectate\settings.json`. Start the exe.
    See: one line, "<name> no longer exists on Twitch.", and an empty channel field. Start it again: no line, because the name was cleared and saved.
