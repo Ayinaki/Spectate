@@ -281,6 +281,23 @@ impl Settings {
             }
         }
     }
+
+    /// Put every setting back to the built-in default. What the viewer made
+    /// stays: the saved window, the login, watch history, saved VOD positions,
+    /// favourites, and per-channel choices.
+    pub fn reset_to_defaults(&mut self) {
+        let kept = std::mem::take(self);
+        *self = Self {
+            window: kept.window,
+            twitch_client_id: kept.twitch_client_id,
+            last_identity: kept.last_identity,
+            vod_positions: kept.vod_positions,
+            vod_history: kept.vod_history,
+            channel_prefs: kept.channel_prefs,
+            favorite_channels: kept.favorite_channels,
+            ..Self::default()
+        };
+    }
 }
 
 /// A saved window: its restore size, where it sat on screen, and whether it
@@ -1108,6 +1125,183 @@ mod tests {
         save(&path, &settings).unwrap();
 
         assert_eq!(load(&path).unwrap().channel, "twitchpresents");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A profile with every reset field away from its default, plus the records
+    /// a reset must leave alone.
+    fn varied_settings() -> Settings {
+        Settings {
+            channel: "tarik".to_string(),
+            window: Some(WindowSize {
+                width: 1280.0,
+                height: 720.0,
+                x: Some(-1600.0),
+                y: Some(80.0),
+                maximized: true,
+            }),
+            volume: 30.0,
+            muted: true,
+            hardware_decode: false,
+            hls_proxy: false,
+            audio_only: true,
+            twitch_client_id: "abc123".to_string(),
+            last_identity: Some(LastIdentity {
+                login: "viewer".to_string(),
+                display_name: "Viewer".to_string(),
+                avatar_url: "https://example.test/avatar.png".to_string(),
+                created_at: "2014-09-12T01:23:45Z".to_string(),
+            }),
+            sidebar_collapsed: true,
+            space_pause_hint_seen: true,
+            vod_positions: HashMap::from([("2943617316".to_string(), 1800.0)]),
+            vod_history: vec![VodHistoryEntry {
+                id: "2943617316".to_string(),
+                channel: "shroud".to_string(),
+                title: "Late night raid".to_string(),
+                length_seconds: 7200,
+                published_at: "2026-11-20T02:00:00Z".to_string(),
+                thumbnail_url: "https://example.test/thumb.jpg".to_string(),
+                game: Some("Escape from Tarkov".to_string()),
+            }],
+            vod_resume: false,
+            vod_skip_muted: true,
+            vod_chat: true,
+            chat_density: 15.0,
+            chat_width: 380.0,
+            chat_timestamps: true,
+            time_remaining: true,
+            resume_last_channel: false,
+            channel_prefs: HashMap::from([(
+                "shroud".to_string(),
+                ChannelPrefs {
+                    quality: Some("720p60".to_string()),
+                    volume: Some(55.0),
+                    muted: Some(false),
+                },
+            )]),
+            remember_quality: false,
+            favorite_channels: BTreeSet::from(["tarik".to_string()]),
+        }
+    }
+
+    /// The settings a reset produces: the defaults, with the viewer's own
+    /// records carried over.
+    fn kept_after_reset(before: &Settings) -> Settings {
+        Settings {
+            window: before.window,
+            twitch_client_id: before.twitch_client_id.clone(),
+            last_identity: before.last_identity.clone(),
+            vod_positions: before.vod_positions.clone(),
+            vod_history: before.vod_history.clone(),
+            channel_prefs: before.channel_prefs.clone(),
+            favorite_channels: before.favorite_channels.clone(),
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn a_reset_writes_the_defaults_back_exactly() {
+        let dir = temp_dir("reset-exact");
+        let path = dir.join("settings.json");
+        let mut settings = varied_settings();
+        let expected = kept_after_reset(&settings);
+
+        settings.reset_to_defaults();
+        assert_eq!(settings, expected);
+
+        save(&path, &settings).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written, serde_json::to_value(&expected).unwrap());
+        assert_eq!(load(&path).unwrap(), expected);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_reset_keeps_the_saved_window_rectangle() {
+        let dir = temp_dir("reset-window");
+        let path = dir.join("settings.json");
+        let mut settings = varied_settings();
+        let window = settings.window;
+
+        settings.reset_to_defaults();
+        save(&path, &settings).unwrap();
+
+        assert_eq!(load(&path).unwrap().window, window);
+        assert_eq!(window.unwrap().x, Some(-1600.0));
+        assert!(window.unwrap().maximized);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_reset_keeps_a_saved_vod_position() {
+        let dir = temp_dir("reset-position");
+        let path = dir.join("settings.json");
+        let mut settings = varied_settings();
+
+        settings.reset_to_defaults();
+        save(&path, &settings).unwrap();
+
+        assert_eq!(
+            load(&path).unwrap().vod_positions.get("2943617316"),
+            Some(&1800.0)
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_reset_drops_an_unknown_key_from_the_old_file() {
+        let dir = temp_dir("reset-unknown");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &path,
+            r#"{"volume": 30.0, "future_setting": true, "chat_density": 15.0}"#,
+        )
+        .unwrap();
+
+        let mut settings = load(&path).unwrap();
+        assert_eq!(settings.volume, 30.0);
+        settings.reset_to_defaults();
+        save(&path, &settings).unwrap();
+
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("future_setting")
+        );
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.volume, MAX_VOLUME);
+        assert_eq!(loaded.chat_density, DEFAULT_CHAT_SCALE);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_reset_keeps_history_favourites_and_channel_choices() {
+        let dir = temp_dir("reset-records");
+        let path = dir.join("settings.json");
+        let mut settings = varied_settings();
+        let before = settings.clone();
+
+        settings.reset_to_defaults();
+        save(&path, &settings).unwrap();
+        let loaded = load(&path).unwrap();
+
+        assert_eq!(loaded.twitch_client_id, before.twitch_client_id);
+        assert_eq!(loaded.last_identity, before.last_identity);
+        assert_eq!(loaded.vod_history, before.vod_history);
+        assert_eq!(loaded.vod_positions, before.vod_positions);
+        assert_eq!(loaded.favorite_channels, before.favorite_channels);
+        assert_eq!(loaded.channel_prefs, before.channel_prefs);
+        assert_eq!(loaded.volume, MAX_VOLUME);
+        assert_eq!(loaded.hardware_decode, DEFAULT_HARDWARE_DECODE);
+        assert_eq!(loaded.chat_density, DEFAULT_CHAT_SCALE);
+
         fs::remove_dir_all(&dir).unwrap();
     }
 }
