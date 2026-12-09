@@ -15916,18 +15916,43 @@ fn sanitize_channel_text(raw: &str) -> (String, bool) {
     (cleaned, dropped)
 }
 
+/// Twitch path segments that address a site page, not a channel login. A link
+/// that opens with one of these has no channel to paste.
+const TWITCH_PAGE_SEGMENTS: [&str; 16] = [
+    "activate",
+    "clip",
+    "clips",
+    "directory",
+    "downloads",
+    "drops",
+    "following",
+    "friends",
+    "inventory",
+    "login",
+    "search",
+    "settings",
+    "signup",
+    "subscriptions",
+    "videos",
+    "wallet",
+];
+
 fn channel_from_clipboard(raw: &str) -> (String, bool) {
     let trimmed = raw.trim();
-    let path = trimmed
-        .split_once("twitch.tv/")
-        .map(|(_, rest)| rest)
-        .unwrap_or(trimmed);
+    // A link host is not part of the channel, and only the first path segment
+    // after it can be the login. Everything later is a page on the channel.
+    let (path, is_link) = match trimmed.split_once("twitch.tv") {
+        Some((_, rest)) => (rest.trim_start_matches('/'), true),
+        None => (trimmed, false),
+    };
     let candidate = path
         .trim_start_matches('#')
-        .split(['?', '#', ' ', '\n', '\r', '\t'])
+        .split(['/', '?', '#', ' ', '\n', '\r', '\t'])
         .next()
-        .unwrap_or(path)
-        .trim_matches('/');
+        .unwrap_or_default();
+    if is_link && TWITCH_PAGE_SEGMENTS.contains(&candidate.to_ascii_lowercase().as_str()) {
+        return (String::new(), false);
+    }
     sanitize_channel_text(candidate)
 }
 
@@ -17443,6 +17468,102 @@ mod tests {
         assert_eq!(
             super::channel_from_clipboard("some-channel"),
             ("somechannel".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn channel_paste_accepts_a_bare_name() {
+        assert_eq!(
+            super::channel_from_clipboard("  shroud \n"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_reads_the_path_of_a_www_link() {
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/shroud"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_reads_the_path_of_an_m_link() {
+        assert_eq!(
+            super::channel_from_clipboard("https://m.twitch.tv/shroud"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_drops_a_query_string() {
+        assert_eq!(
+            super::channel_from_clipboard("https://m.twitch.tv/shroud?tt_content=channel"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_drops_an_anchor() {
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/shroud#videos"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_finds_a_link_inside_prose() {
+        assert_eq!(
+            super::channel_from_clipboard("watch https://www.twitch.tv/shroud tonight"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_keeps_a_pasted_hashtag() {
+        assert_eq!(
+            super::channel_from_clipboard("  #Shroud "),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_stops_before_a_videos_segment() {
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/shroud/videos"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_stops_before_a_clip_segment() {
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/shroud/clip/GloriousClipSlug"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_ignores_a_trailing_slash() {
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/shroud/"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_rejects_a_page_link_that_holds_no_channel() {
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/videos/1234567890"),
+            (String::new(), false)
+        );
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/directory"),
+            (String::new(), false)
+        );
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv"),
+            (String::new(), false)
         );
     }
 
