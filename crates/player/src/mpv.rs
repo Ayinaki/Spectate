@@ -801,12 +801,12 @@ fn apply_event(stats: &Mutex<BackendStats>, event: &Event) {
 
     match name.as_str() {
         "pause" => stats.paused = value.as_bool(),
-        "volume" => stats.volume = value.as_f64().map(|value| value as f32),
+        "volume" => stats.volume = finite_f32(value),
         "width" => stats.width = as_u32(value),
         "height" => stats.height = as_u32(value),
         "video-codec" => stats.video_codec = value.as_str().map(str::to_owned),
         "audio-codec-name" => stats.audio_codec = value.as_str().map(str::to_owned),
-        "estimated-vf-fps" => stats.fps = value.as_f64().map(|value| value as f32),
+        "estimated-vf-fps" => stats.fps = finite_f32(value),
         "demuxer-cache-duration" => stats.cache_duration = value.as_f64(),
         "video-bitrate" => {
             stats.video_bitrate_kbps = value.as_f64().map(|bits| bits / 1000.0);
@@ -823,6 +823,16 @@ fn apply_event(stats: &Mutex<BackendStats>, event: &Event) {
 
 fn as_u32(value: &Value) -> Option<u32> {
     value.as_u64().and_then(|value| u32::try_from(value).ok())
+}
+
+/// A numeric property that is not finite, or too large for the stats field,
+/// is a bad reading rather than a value. Drop it instead of showing an
+/// infinity or a NaN in the stats line.
+fn finite_f32(value: &Value) -> Option<f32> {
+    value
+        .as_f64()
+        .map(|number| number as f32)
+        .filter(|number| number.is_finite())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1412,5 +1422,32 @@ mod tests {
         );
         assert_eq!(written["command"][0], "set_property");
         assert!(!health.report().control_alive);
+    }
+
+    #[test]
+    fn a_property_too_large_for_the_stats_is_dropped() {
+        let stats = std::sync::Mutex::new(BackendStats::default());
+
+        apply_event(
+            &stats,
+            &Event::PropertyChange {
+                name: "volume".to_string(),
+                value: json!(1e300),
+            },
+        );
+        apply_event(
+            &stats,
+            &Event::PropertyChange {
+                name: "estimated-vf-fps".to_string(),
+                value: json!(-1e300),
+            },
+        );
+
+        let stats = stats.lock().unwrap();
+        assert_eq!(stats.volume, None, "an overflowing reading is not a volume");
+        assert_eq!(
+            stats.fps, None,
+            "an overflowing reading is not a frame rate"
+        );
     }
 }

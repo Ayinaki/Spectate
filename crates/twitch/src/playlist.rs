@@ -130,7 +130,7 @@ pub fn parse_master(text: &str, base: &Url) -> Result<MasterPlaylist, Error> {
 }
 
 pub fn parse_media(text: &str, base: &Url) -> Result<MediaPlaylist, Error> {
-    let mut target_duration = 0.0;
+    let mut target_duration: f32 = 0.0;
     let mut media_sequence = 0;
     let mut has_endlist = false;
     let mut pending: Option<(f32, String)> = None;
@@ -152,13 +152,28 @@ pub fn parse_media(text: &str, base: &Url) -> Result<MediaPlaylist, Error> {
                 .trim()
                 .parse()
                 .map_err(|_| Error::Playlist(format!("bad target duration: {}", value.trim())))?;
+            if !target_duration.is_finite() || target_duration < 0.0 {
+                return Err(Error::Playlist(format!(
+                    "bad target duration: {}",
+                    value.trim()
+                )));
+            }
         } else if let Some(value) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
             media_sequence = value.trim().parse().unwrap_or(0);
         } else if let Some(value) = line.strip_prefix("#EXTINF:") {
-            let (duration, title) = value.split_once(',').unwrap_or((value, ""));
-            let duration = duration.trim().parse::<f32>().map_err(|_| {
-                Error::Playlist(format!("bad segment duration: {}", duration.trim()))
+            let (raw_duration, title) = value.split_once(',').unwrap_or((value, ""));
+            let duration = raw_duration.trim().parse::<f32>().map_err(|_| {
+                Error::Playlist(format!("bad segment duration: {}", raw_duration.trim()))
             })?;
+            // `NaN` and `inf` parse as floats. Either would spread through
+            // every duration the window sums, so the playlist is rejected
+            // instead of carrying a segment that cannot be scheduled.
+            if !duration.is_finite() || duration < 0.0 {
+                return Err(Error::Playlist(format!(
+                    "bad segment duration: {}",
+                    raw_duration.trim()
+                )));
+            }
             pending = Some((duration, title.trim().to_string()));
         } else if let Some(value) = line.strip_prefix("#EXT-X-MAP:") {
             // A MAP applies to every following segment until the next one.
@@ -225,7 +240,7 @@ impl StreamInf {
             bandwidth_kbps: attrs
                 .get("BANDWIDTH")
                 .and_then(|value| value.parse::<u64>().ok())
-                .map(|bits| (bits / 1000) as u32)
+                .map(|bits| (bits / 1000).min(u64::from(u32::MAX)) as u32)
                 .unwrap_or(0),
             codecs: attrs.get("CODECS").cloned().unwrap_or_default(),
             resolution: attrs
@@ -265,7 +280,13 @@ fn parse_program_date_time(text: &str) -> Option<f64> {
     let year: i64 = date.next()?.parse().ok()?;
     let month: u32 = date.next()?.parse().ok()?;
     let day: u32 = date.next()?.parse().ok()?;
-    if date.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    // The date arithmetic below is i64. A year past this range overflows it,
+    // which is a panic in a debug build, so the tag is dropped instead.
+    if !(1..=9999).contains(&year)
+        || date.next().is_some()
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+    {
         return None;
     }
 
@@ -627,5 +648,47 @@ https://video-edge.example/2.ts
             Some(0.0)
         );
         assert_eq!(super::parse_program_date_time("not a date"), None);
+    }
+
+    #[test]
+    fn rejects_a_segment_duration_that_is_not_finite() {
+        for value in ["NaN", "inf", "-inf", "-1"] {
+            let text = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:{value},live\nhttps://video-edge.example/a.ts\n"
+            );
+            assert!(
+                parse_media(&text, &base()).is_err(),
+                "{value} is not a playable duration"
+            );
+        }
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.000,live\nhttps://video-edge.example/a.ts\n";
+        assert_eq!(parse_media(text, &base()).unwrap().segments.len(), 1);
+    }
+
+    #[test]
+    fn rejects_a_target_duration_that_is_not_finite() {
+        for value in ["NaN", "inf", "-2"] {
+            let text = format!("#EXTM3U\n#EXT-X-TARGETDURATION:{value}\n");
+            assert!(parse_media(&text, &base()).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn an_oversized_bandwidth_saturates_instead_of_wrapping() {
+        let text =
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=18446744073709551615,VIDEO=\"big\"\nbig.m3u8\n";
+        let master = parse_master(text, &base()).unwrap();
+
+        assert_eq!(master.variants[0].bitrate_kbps, u32::MAX);
+    }
+
+    #[test]
+    fn a_program_date_time_year_outside_the_calendar_is_dropped() {
+        assert_eq!(
+            super::parse_program_date_time("9223372036854775807-01-01T00:00:00Z"),
+            None
+        );
+        assert_eq!(super::parse_program_date_time("0000-01-01T00:00:00Z"), None);
+        assert!(super::parse_program_date_time("2026-11-29T10:00:00Z").is_some());
     }
 }
