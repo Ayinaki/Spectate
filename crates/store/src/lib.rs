@@ -127,6 +127,9 @@ pub struct Settings {
     /// VODs the viewer has started, newest first. The app caps the list.
     #[serde(default)]
     pub vod_history: Vec<VodHistoryEntry>,
+    /// Ask before a VOD resumes at its saved position. Off always starts the
+    /// VOD from the beginning.
+    pub vod_resume: bool,
     /// Seek past Twitch's muted ranges while a VOD plays.
     pub vod_skip_muted: bool,
     /// Show a VOD's chat replay beside the video, following the playback
@@ -204,6 +207,7 @@ impl Default for Settings {
             space_pause_hint_seen: false,
             vod_positions: HashMap::new(),
             vod_history: Vec::new(),
+            vod_resume: true,
             vod_skip_muted: false,
             vod_chat: false,
             chat_density: DEFAULT_CHAT_SCALE,
@@ -439,6 +443,7 @@ mod tests {
                 thumbnail_url: "https://example.test/thumb.jpg".to_string(),
                 game: Some("Escape from Tarkov".to_string()),
             }],
+            vod_resume: false,
             vod_skip_muted: true,
             vod_chat: true,
             chat_density: 13.5,
@@ -518,6 +523,7 @@ mod tests {
         assert!(!settings.sidebar_collapsed);
         assert!(settings.vod_positions.is_empty());
         assert!(settings.vod_history.is_empty());
+        assert!(settings.vod_resume);
         assert!(!settings.vod_skip_muted);
         assert!(!settings.vod_chat);
         assert_eq!(settings.chat_density, 12.0);
