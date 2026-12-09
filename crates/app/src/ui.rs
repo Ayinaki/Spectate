@@ -718,7 +718,7 @@ impl SettingsSection {
     fn blurb(self) -> &'static str {
         match self {
             Self::Account => "Your Twitch login and the settings file.",
-            Self::Playback => "Rendition, decoding, startup, and the local proxy.",
+            Self::Playback => "Quality, decoding, startup, and the local proxy.",
             Self::Chat => "Text size, column width, and send times.",
             Self::Diagnostics => "Build, updates, and log files.",
         }
@@ -2547,14 +2547,11 @@ impl SpectateApp {
     }
 
     fn chat_width_for(&self, width: f32) -> f32 {
-        if self.settings.chat_width.is_finite() {
-            self.settings
-                .chat_width
-                .clamp(MIN_CHAT_WIDTH, MAX_CHAT_WIDTH)
-        } else {
+        chat_column_width(
+            &self.settings,
             self.shell_layout(width, f32::from(self.window_bounds.size.height))
-                .chat_width
-        }
+                .chat_width,
+        )
     }
 
     /// Live always has chat; a VOD only when replay is on, and never while the
@@ -7987,9 +7984,7 @@ impl SpectateApp {
         }
         self.muted_badge = false;
 
-        let mut options = MpvOptions::new(self.mpv_path.clone());
-        options.wid = Some(video as u64);
-        options.hardware_decode = self.settings.hardware_decode;
+        let options = playback_options(self.mpv_path.clone(), video as u64, &self.settings);
         let url = url.clone();
         let volume = if self.muted {
             0.0
@@ -9907,18 +9902,17 @@ impl SpectateApp {
 
         // The send time is the server's, not the arrival time: a slow paint
         // or a reconnect cannot relabel a message.
-        if self.settings.chat_timestamps
-            && let Some(sent_at) = message.sent_at
-        {
+        if let Some(clock) = chat_send_time(
+            self.settings.chat_timestamps,
+            message.sent_at,
+            self.local_utc_offset,
+        ) {
             row = row.child(
                 div()
                     .flex_none()
                     .text_size(px((density.font_size() - 1.5).max(8.0)))
                     .text_color(rgb(DIM))
-                    .child(SharedString::from(chat_clock(
-                        sent_at,
-                        self.local_utc_offset,
-                    ))),
+                    .child(SharedString::from(clock)),
             );
         }
 
@@ -10970,7 +10964,6 @@ impl SpectateApp {
         // A VOD rendition is not this channel's live preference. Saving it
         // here would silently change the quality the next live join picks.
         if should_remember_quality(remember, vod) {
-            self.settings.quality = Some(variant.id.clone());
             self.remember_channel_quality(&channel, &variant.id);
             self.persist_settings("quality");
         }
@@ -12252,7 +12245,7 @@ impl SpectateApp {
             .child(setting_label(
                 "Move settings to another PC",
                 Some(
-                    "Export writes a settings.json to copy across. Import reads one through the same validation as launch, and copies the current file to settings.json.bak first.",
+                    "Export saves your settings as a file you can copy to another PC. Import reads one back, and keeps a backup of the file it replaces.",
                 ),
             ))
             .child(
@@ -12367,7 +12360,7 @@ impl SpectateApp {
                     settings_focusable(
                         setting_row(
                             "Hardware decode",
-                            Some("Ask mpv for hardware decoding. Off forces software decode."),
+                            Some("Uses the graphics card to decode video. Off uses the CPU."),
                             settings_control(Some(hardware_reset), settings_switch(hardware)),
                         )
                         .id("settings-hardware-decode")
@@ -12382,9 +12375,9 @@ impl SpectateApp {
                     .into_any_element(),
                     settings_focusable(
                         setting_row(
-                            "HLS proxy",
+                            "Local proxy",
                             Some(
-                                "Runs live playback through the local proxy for the DVR window and clean ad splices. Changing this restarts live playback.",
+                                "Runs live video through a local copy, which gives a short rewind buffer and a clean switch when an ad break starts. Changing this restarts live playback.",
                             ),
                             settings_control(None, settings_switch(hls_proxy)),
                         )
@@ -12502,8 +12495,8 @@ impl SpectateApp {
                 "LAYOUT",
                 vec![
                     setting_row(
-                        "Panel width",
-                        Some("The chat column's width while the window has room for it."),
+                        "Chat panel width",
+                        Some("The width of the chat column, while the window has room for it."),
                         settings_control(
                             Some(width_reset),
                             div()
@@ -16142,6 +16135,19 @@ fn settings_switch(on: bool) -> Div {
         )
 }
 
+/// The send time a chat row shows in front of a message: only while the
+/// Timestamps row is on, and only for a message that carries a server time.
+fn chat_send_time(
+    chat_timestamps: bool,
+    sent_at: Option<u64>,
+    local_utc_offset: i64,
+) -> Option<String> {
+    if !chat_timestamps {
+        return None;
+    }
+    sent_at.map(|sent_at| chat_clock(sent_at, local_utc_offset))
+}
+
 /// A live message's send time as a wall clock, using the local offset sampled
 /// at launch.
 fn chat_clock(epoch_millis: u64, offset_seconds: i64) -> String {
@@ -16201,9 +16207,6 @@ fn replaced_settings(current: &Settings, imported: &Settings) -> String {
     let mut changed: Vec<String> = Vec::new();
     if current.channel != imported.channel {
         changed.push("channel".to_string());
-    }
-    if current.quality != imported.quality {
-        changed.push("quality".to_string());
     }
     if current.volume != imported.volume || current.muted != imported.muted {
         changed.push("volume".to_string());
@@ -18022,6 +18025,25 @@ fn hold_frame_path() -> PathBuf {
     std::env::temp_dir().join(format!("spectate-hold-{}-{next}.png", std::process::id()))
 }
 
+/// The width of the chat column: the Chat panel width row, held inside the
+/// column's range. A non-finite value falls back to the layout's own width.
+fn chat_column_width(settings: &Settings, fallback: f32) -> f32 {
+    if settings.chat_width.is_finite() {
+        settings.chat_width.clamp(MIN_CHAT_WIDTH, MAX_CHAT_WIDTH)
+    } else {
+        fallback
+    }
+}
+
+/// The options every playback start uses. Hardware decode is the one setting
+/// mpv reads before it spawns; the rest are set on the running player.
+fn playback_options(path: PathBuf, wid: u64, settings: &Settings) -> MpvOptions {
+    let mut options = MpvOptions::new(path);
+    options.wid = Some(wid);
+    options.hardware_decode = settings.hardware_decode;
+    options
+}
+
 /// The local HLS proxy runs by default in release builds. A debug build keeps
 /// it off unless `SPECTATE_HLS_PROXY=1` or the setting is on. The direct
 /// stream is always the fallback.
@@ -18345,20 +18367,23 @@ mod tests {
         let mut imported = current.clone();
         assert_eq!(super::replaced_settings(&current, &imported), "");
 
-        imported.quality = Some("720p60".to_string());
-        imported
-            .channel_prefs
-            .insert("tarik".to_string(), spectate_store::ChannelPrefs::default());
+        imported.channel_prefs.insert(
+            "tarik".to_string(),
+            spectate_store::ChannelPrefs {
+                quality: Some("720p60".to_string()),
+                ..Default::default()
+            },
+        );
         assert_eq!(
             super::replaced_settings(&current, &imported),
-            "quality, 1 channel override"
+            "1 channel override"
         );
 
         imported.muted = true;
         imported.favorite_channels.insert("tarik".to_string());
         assert_eq!(
             super::replaced_settings(&current, &imported),
-            "quality, volume, 1 channel override, 1 favourite"
+            "volume, 1 channel override, 1 favourite"
         );
     }
 
@@ -18555,11 +18580,10 @@ mod tests {
     }
 
     /// A channel with no choice of its own starts on Auto, even when another
-    /// channel has a pick stored and the global field still holds one.
+    /// channel has a pick stored.
     #[test]
     fn a_channel_never_picked_starts_on_auto() {
-        let mut settings = channel_quality_settings("tarik", "720p60");
-        settings.quality = Some("480p".to_string());
+        let settings = channel_quality_settings("tarik", "720p60");
         let master = quality_master();
 
         let saved = super::start_quality(settings.remember_quality, &settings, "shroud");
@@ -20477,5 +20501,95 @@ mod tests {
         assert_eq!(gone.text, "third");
 
         assert!(super::chat_copy_target(&std::collections::VecDeque::new(), None).is_none());
+    }
+
+    /// The Hardware decode row reaches the player through the options every
+    /// start uses.
+    #[test]
+    fn the_hardware_decode_row_sets_the_player_option() {
+        let mut settings = spectate_store::Settings::default();
+        let path = std::path::PathBuf::from("mpv.exe");
+
+        settings.hardware_decode = false;
+        let options = super::playback_options(path.clone(), 7, &settings);
+        assert!(!options.hardware_decode);
+        assert_eq!(options.wid, Some(7));
+
+        settings.hardware_decode = true;
+        assert!(super::playback_options(path, 7, &settings).hardware_decode);
+    }
+
+    /// The Local proxy row decides whether a live start opens the proxy. A
+    /// debug run can also be opted in with the environment variable, so the
+    /// off case is only asserted without it.
+    #[test]
+    fn the_local_proxy_row_decides_whether_the_proxy_starts() {
+        let on = spectate_store::Settings {
+            hls_proxy: true,
+            ..Default::default()
+        };
+        assert!(super::hls_proxy_enabled(&on));
+
+        let off = spectate_store::Settings {
+            hls_proxy: false,
+            ..Default::default()
+        };
+        if std::env::var_os("SPECTATE_HLS_PROXY").is_none() {
+            assert!(!super::hls_proxy_enabled(&off));
+        }
+    }
+
+    /// The Chat text size row is the scale the chat renders its text at.
+    #[test]
+    fn the_chat_text_row_sets_the_rendered_text_size() {
+        let mut settings = spectate_store::Settings::default();
+
+        for scale in [11.0, 13.0, 15.0] {
+            settings.chat_density = scale;
+            assert_eq!(
+                super::ChatDensity::new(settings.chat_density).font_size(),
+                scale
+            );
+        }
+    }
+
+    /// The Chat panel width row is the width of the chat column, held inside
+    /// the column's own range.
+    #[test]
+    fn the_chat_width_row_sets_the_chat_column_width() {
+        let stored = spectate_store::Settings {
+            chat_width: 360.0,
+            ..Default::default()
+        };
+        assert_eq!(super::chat_column_width(&stored, 300.0), 360.0);
+
+        let wide = spectate_store::Settings {
+            chat_width: 900.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::chat_column_width(&wide, 300.0),
+            spectate_store::MAX_CHAT_WIDTH
+        );
+
+        let broken = spectate_store::Settings {
+            chat_width: f32::NAN,
+            ..Default::default()
+        };
+        assert_eq!(super::chat_column_width(&broken, 280.0), 280.0);
+    }
+
+    /// The Timestamps row is what puts a send time in front of a message, and
+    /// a message with no server time never gets one.
+    #[test]
+    fn the_timestamps_row_is_what_shows_a_send_time() {
+        let sent_at = 1_700_000_000_000;
+
+        assert_eq!(super::chat_send_time(false, Some(sent_at), 0), None);
+        assert_eq!(super::chat_send_time(true, None, 0), None);
+        assert_eq!(
+            super::chat_send_time(true, Some(sent_at), 0),
+            Some(super::chat_clock(sent_at, 0))
+        );
     }
 }

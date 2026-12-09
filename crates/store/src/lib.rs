@@ -101,8 +101,6 @@ pub struct LastIdentity {
 pub struct Settings {
     pub channel: String,
     pub window: Option<WindowSize>,
-    /// Twitch rendition id, such as `chunked` or `720p60`.
-    pub quality: Option<String>,
     #[serde(default = "default_volume")]
     pub volume: f32,
     pub muted: bool,
@@ -193,7 +191,6 @@ impl Default for Settings {
         Self {
             channel: String::new(),
             window: None,
-            quality: None,
             volume: default_volume(),
             muted: false,
             hardware_decode: DEFAULT_HARDWARE_DECODE,
@@ -415,7 +412,6 @@ mod tests {
                 width: 1280.0,
                 height: 720.0,
             }),
-            quality: Some("720p60".to_string()),
             volume: 35.0,
             muted: true,
             hardware_decode: false,
@@ -511,7 +507,6 @@ mod tests {
         let settings = load(&path).unwrap();
         assert_eq!(settings.channel, "somebody");
         assert_eq!(settings.window, None);
-        assert_eq!(settings.quality, None);
         assert_eq!(settings.volume, 100.0);
         assert!(!settings.muted);
         assert!(settings.hardware_decode);
@@ -735,7 +730,6 @@ mod tests {
         let exported = dir.join("spectate-settings.json");
         let mut original = Settings {
             channel: "tarik".to_string(),
-            quality: Some("720p60".to_string()),
             volume: 40.0,
             ..Settings::default()
         };
