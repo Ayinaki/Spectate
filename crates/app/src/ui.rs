@@ -925,6 +925,9 @@ struct SpectateApp {
     /// render that did not move the clip must not touch it again.
     video_fit: Option<VideoFit>,
     video_ready: bool,
+    /// Whether mpv has rendered a frame into the host. `FileLoaded` is too
+    /// early: the output window exists then, but it holds nothing.
+    video_started: bool,
     video_visible: bool,
     loading: bool,
     /// A load that never produces `FileLoaded` must not leave "Tuning" up
@@ -2102,6 +2105,7 @@ impl SpectateApp {
             video_fitted: false,
             video_fit: None,
             video_ready: false,
+            video_started: false,
             video_visible: false,
             loading: false,
             loading_since: None,
@@ -3741,7 +3745,7 @@ impl SpectateApp {
     }
 
     fn restore_video(&mut self) {
-        if !self.video_ready || self.login_open || self.settings.audio_only {
+        if !self.video_started || self.login_open || self.settings.audio_only {
             return;
         }
         if let (Some(owner), Some(video)) = (self.hwnd, self.video_hwnd)
@@ -7528,6 +7532,11 @@ impl SpectateApp {
         {
             tracing::warn!(error = %err, "could not change audio-only mode");
         }
+        if !audio_only && self.video_ready {
+            // Video comes back on the frame mpv already has; it sends no new
+            // playback restart for it.
+            self.video_started = true;
+        }
         self.show_video(!audio_only);
     }
 
@@ -8185,6 +8194,7 @@ impl SpectateApp {
         };
         self.status_is_error = false;
         self.video_ready = false;
+        self.video_started = false;
         self.arm_load_watchdog();
         self.muted_skip_at = None;
         self.live_behind = None;
@@ -8212,10 +8222,10 @@ impl SpectateApp {
             return;
         };
 
-        // Show the host before mpv creates its child. An embedded video that
-        // is created in a hidden host does not paint until the host resizes.
+        // The host stays hidden until mpv reports its first frame. Shown
+        // before that, it carries mpv's output window with nothing in it, and
+        // an unpainted window is a hole onto the desktop.
         self.fit_video();
-        self.show_video(!self.settings.audio_only);
 
         // MPV startup connects to named pipes and can wait seconds. Keep the
         // native host setup here, but start the process on a worker and carry
@@ -8374,6 +8384,7 @@ impl SpectateApp {
         self.video_fitted = false;
         self.video_fit = None;
         self.video_ready = false;
+        self.video_started = false;
         self.loading = false;
         self.loading_since = None;
         self.show_video(false);
@@ -8389,6 +8400,11 @@ impl SpectateApp {
         if let Some(mpv) = self.mpv.as_mut() {
             match mpv.load(url, start_paused) {
                 Ok(()) => {
+                    // The new file tears the old output window down. Keep the
+                    // host hidden until the new frame is up.
+                    self.video_started = false;
+                    self.video_ready = false;
+                    self.show_video(false);
                     self.arm_load_watchdog();
                     self.status = SharedString::from(label.to_string());
                     self.status_is_error = false;
@@ -8425,7 +8441,31 @@ impl SpectateApp {
         Some(video)
     }
 
+    /// Bring the host back once mpv has a frame. A host shown before that
+    /// carries mpv's output window with nothing in it, and an unpainted window
+    /// is a hole onto the desktop.
+    fn show_video_first_frame(&mut self) {
+        if self.settings.audio_only {
+            return;
+        }
+        let was_visible = self.video_visible;
+        self.video_started = true;
+        self.fit_video();
+        self.show_video(true);
+        if !was_visible
+            && self.video_visible
+            && let Some(video) = self.video_hwnd
+        {
+            // A same-size show can leave mpv's output unpainted.
+            win32::refresh_video_window(video);
+        }
+    }
+
     fn show_video(&mut self, show: bool) {
+        // Nothing to show before mpv's first frame.
+        if show && !self.video_started {
+            return;
+        }
         // The sheet has to cover the app, and the video is its own window above
         // the shell. A playback restart behind the sheet stays hidden until it
         // closes.
@@ -8458,7 +8498,7 @@ impl SpectateApp {
     /// Take a copy of the last frame mpv is showing before the player is
     /// replaced. mpv holds its own last frame after an `end-file` (keep-open),
     /// so there is a picture to take; the host window paints it from the kill
-    /// until the next session's first frame.
+    /// until the next load starts.
     fn capture_hold_frame(&mut self) {
         let (Some(mpv), Some(video)) = (self.mpv.as_mut(), self.video_hwnd) else {
             return;
@@ -8518,6 +8558,9 @@ impl SpectateApp {
             return false;
         }
 
+        self.video_started = false;
+        self.video_ready = false;
+        self.show_video(false);
         self.arm_load_watchdog();
         self.reload_window = Some(next);
         tracing::info!(attempt = next.1, "reloading the same proxy playlist");
@@ -8650,6 +8693,7 @@ impl SpectateApp {
             self.loading = false;
             self.loading_since = None;
             self.video_ready = false;
+            self.video_started = false;
             self.show_video(false);
             if self.session.as_ref().is_some_and(|session| session.vod) {
                 self.status =
@@ -8677,6 +8721,7 @@ impl SpectateApp {
             self.loading = false;
             self.loading_since = None;
             self.video_ready = false;
+            self.video_started = false;
 
             if self.session.as_ref().is_some_and(|session| session.vod) {
                 if let Some(mpv) = self.mpv.take() {
@@ -8895,7 +8940,7 @@ impl SpectateApp {
                 notify = true;
             } else if !minimized
                 && !self.login_open
-                && self.video_ready
+                && self.video_started
                 && !self.video_visible
                 && !self.settings.audio_only
             {
@@ -8907,6 +8952,14 @@ impl SpectateApp {
         }
 
         for event in events {
+            match host_change(&event) {
+                HostChange::Hide => {
+                    self.video_started = false;
+                    self.show_video(false);
+                }
+                HostChange::Show => self.show_video_first_frame(),
+                HostChange::Keep => {}
+            }
             match event {
                 Event::FileLoaded => {
                     self.loading = false;
@@ -8935,11 +8988,6 @@ impl SpectateApp {
                         "playback started"
                     );
 
-                    // The new session has its first frame, so the held picture
-                    // has done its job and the reload allowance resets.
-                    if let Some(video) = self.video_hwnd {
-                        win32::clear_video_frame(video);
-                    }
                     self.reload_window = None;
                     self.video_ready = true;
                     self.last_vod_save = Instant::now();
@@ -8950,13 +8998,14 @@ impl SpectateApp {
                         tracing::info!(seconds, "resuming VOD");
                         self.commit_seek(seconds, cx);
                     }
-                    if let (Some(owner), Some(video)) = (self.hwnd, self.video_hwnd)
-                        && !win32::is_window_minimized(owner)
-                        && !self.login_open
-                        && !self.settings.audio_only
-                    {
-                        self.show_video(true);
-                        win32::refresh_video_window(video);
+                    notify = true;
+                }
+                Event::PlaybackRestart => {
+                    // mpv starts playback only after the first frame is
+                    // rendered, so the host has a picture to show now.
+                    self.show_video_first_frame();
+                    if let Some(video) = self.video_hwnd {
+                        win32::clear_video_frame(video);
                     }
                     notify = true;
                 }
@@ -8968,6 +9017,7 @@ impl SpectateApp {
                     self.loading = false;
                     self.loading_since = None;
                     self.video_ready = false;
+                    self.video_started = false;
 
                     if reason != "stop" && reason != "quit" {
                         tracing::warn!(reason = %reason, "mpv ended the file");
@@ -8988,10 +9038,10 @@ impl SpectateApp {
                             // A live file that ends on its own is a dropped
                             // stream, not the end of the broadcast; the resolve
                             // that follows is what discovers an offline
-                            // channel. The video window stays up with its last
-                            // frame, so a reconnect is a freeze rather than a
-                            // black gap. Every other live end is a real stop
-                            // and hides it as before.
+                            // channel. The host keeps its held frame up while
+                            // the retry is pending, so a reconnect is a freeze
+                            // rather than an empty window. Every other live end
+                            // is a real stop and hides it as before.
                             if reason == "eof" {
                                 self.log_mpv_tail(&reason);
                             }
@@ -9019,6 +9069,11 @@ impl SpectateApp {
                     notify = true;
                 }
                 Event::PropertyChange { name, .. } => {
+                    // A clock that moves means a frame is up. This covers a
+                    // player that sends no playback restart.
+                    if name == "time-pos" && self.video_ready && !self.video_started {
+                        self.show_video_first_frame();
+                    }
                     if name == "pause"
                         || name == "volume"
                         || self.stats_open
@@ -18643,6 +18698,25 @@ fn clear_emote_owners(owners: &mut HashMap<String, Option<String>>) {
     owners.clear();
 }
 
+/// What an mpv event means for the video host. A file that is loaded has an
+/// output window but no frame in it yet, so the host hides; playback restart
+/// means the first frame is rendered, so the host can come back. Every other
+/// event leaves the host as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostChange {
+    Hide,
+    Show,
+    Keep,
+}
+
+fn host_change(event: &Event) -> HostChange {
+    match event {
+        Event::FileLoaded => HostChange::Hide,
+        Event::PlaybackRestart => HostChange::Show,
+        _ => HostChange::Keep,
+    }
+}
+
 /// A unique PNG in the temp folder for the held frame. The process id keeps two
 /// Spectate runs apart, the counter two reconnects in the same run.
 fn hold_frame_path() -> PathBuf {
@@ -21807,6 +21881,31 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(super::chat_column_width(&broken, 280.0), 280.0);
+    }
+
+    /// The host is a window with mpv's output inside it. Before the first
+    /// frame that output is an unpainted window, so a loaded file hides the
+    /// host and only a playback restart may show it again.
+    #[test]
+    fn the_host_hides_until_mpv_has_a_frame() {
+        assert_eq!(
+            super::host_change(&super::Event::FileLoaded),
+            super::HostChange::Hide
+        );
+        assert_eq!(
+            super::host_change(&super::Event::PlaybackRestart),
+            super::HostChange::Show
+        );
+        assert_eq!(
+            super::host_change(&super::Event::EndFile {
+                reason: "eof".to_string()
+            }),
+            super::HostChange::Keep
+        );
+        assert_eq!(
+            super::host_change(&super::Event::Other("seek".to_string())),
+            super::HostChange::Keep
+        );
     }
 
     /// The Timestamps row is what puts a send time in front of a message, and
