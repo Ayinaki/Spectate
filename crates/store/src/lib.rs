@@ -283,18 +283,34 @@ impl Settings {
     }
 }
 
+/// A saved window: its restore size, where it sat on screen, and whether it
+/// was maximized. Files written before the place was saved hold only the size,
+/// so the origin is optional.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WindowSize {
     pub width: f32,
     pub height: f32,
+    /// Screen origin in logical pixels.
+    #[serde(default)]
+    pub x: Option<f32>,
+    #[serde(default)]
+    pub y: Option<f32>,
+    /// The window was maximized when it was last saved. The size and origin are
+    /// then the rectangle it returns to when it is unmaximized.
+    #[serde(default)]
+    pub maximized: bool,
 }
 
 impl WindowSize {
-    /// Returns the size if it is finite and within a usable range.
+    /// Returns the window if its size and origin are finite and within a usable
+    /// range.
     pub fn sane(self) -> Option<Self> {
         let in_range =
             |value: f32, min: f32| value.is_finite() && (min..=MAX_WINDOW_SIZE).contains(&value);
-        (in_range(self.width, MIN_WINDOW_WIDTH) && in_range(self.height, MIN_WINDOW_HEIGHT))
+        let placed = self.x.is_none_or(f32::is_finite) && self.y.is_none_or(f32::is_finite);
+        (in_range(self.width, MIN_WINDOW_WIDTH)
+            && in_range(self.height, MIN_WINDOW_HEIGHT)
+            && placed)
             .then_some(self)
     }
 }
@@ -409,6 +425,16 @@ mod tests {
         std::env::temp_dir().join(format!("spectate-store-{name}-{nanos}"))
     }
 
+    fn sized(width: f32, height: f32) -> WindowSize {
+        WindowSize {
+            width,
+            height,
+            x: None,
+            y: None,
+            maximized: false,
+        }
+    }
+
     #[test]
     fn round_trips_settings() {
         let dir = temp_dir("round-trip");
@@ -418,6 +444,9 @@ mod tests {
             window: Some(WindowSize {
                 width: 1280.0,
                 height: 720.0,
+                x: Some(-1600.0),
+                y: Some(80.0),
+                maximized: true,
             }),
             volume: 35.0,
             muted: true,
@@ -814,30 +843,30 @@ mod tests {
 
     #[test]
     fn rejects_unusable_window_sizes() {
-        assert_eq!(
-            WindowSize {
-                width: 10.0,
-                height: 10.0
-            }
-            .sane(),
-            None
-        );
-        assert_eq!(
-            WindowSize {
-                width: f32::NAN,
-                height: 720.0
-            }
-            .sane(),
-            None
-        );
-        assert!(
-            WindowSize {
-                width: 1280.0,
-                height: 720.0
-            }
-            .sane()
-            .is_some()
-        );
+        assert_eq!(sized(10.0, 10.0).sane(), None);
+        assert_eq!(sized(f32::NAN, 720.0).sane(), None);
+        assert!(sized(1280.0, 720.0).sane().is_some());
+
+        let mut placed = sized(1280.0, 720.0);
+        placed.x = Some(f32::INFINITY);
+        assert_eq!(placed.sane(), None);
+        placed.x = Some(0.0);
+        placed.y = Some(f32::NAN);
+        assert_eq!(placed.sane(), None);
+    }
+
+    /// A file written before the place was saved holds only the size. It must
+    /// load, and the window opens centred.
+    #[test]
+    fn an_older_saved_window_keeps_its_size_and_has_no_place() {
+        let dir = temp_dir("window-place");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"window":{"width":1280.0,"height":720.0}}"#).unwrap();
+
+        assert_eq!(load(&path).unwrap().window, Some(sized(1280.0, 720.0)));
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A saved window must reopen at its size down to the smallest usable
@@ -846,48 +875,12 @@ mod tests {
     #[test]
     fn a_window_at_either_end_of_the_usable_range_is_judged_exactly() {
         for (size, usable) in [
-            (
-                WindowSize {
-                    width: MIN_WINDOW_WIDTH,
-                    height: MIN_WINDOW_HEIGHT,
-                },
-                true,
-            ),
-            (
-                WindowSize {
-                    width: MAX_WINDOW_SIZE,
-                    height: MAX_WINDOW_SIZE,
-                },
-                true,
-            ),
-            (
-                WindowSize {
-                    width: MIN_WINDOW_WIDTH - 0.1,
-                    height: MIN_WINDOW_HEIGHT,
-                },
-                false,
-            ),
-            (
-                WindowSize {
-                    width: MIN_WINDOW_WIDTH,
-                    height: MIN_WINDOW_HEIGHT - 0.1,
-                },
-                false,
-            ),
-            (
-                WindowSize {
-                    width: MAX_WINDOW_SIZE + 0.5,
-                    height: 720.0,
-                },
-                false,
-            ),
-            (
-                WindowSize {
-                    width: -MIN_WINDOW_WIDTH,
-                    height: 720.0,
-                },
-                false,
-            ),
+            (sized(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT), true),
+            (sized(MAX_WINDOW_SIZE, MAX_WINDOW_SIZE), true),
+            (sized(MIN_WINDOW_WIDTH - 0.1, MIN_WINDOW_HEIGHT), false),
+            (sized(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT - 0.1), false),
+            (sized(MAX_WINDOW_SIZE + 0.5, 720.0), false),
+            (sized(-MIN_WINDOW_WIDTH, 720.0), false),
         ] {
             assert_eq!(size.sane().is_some(), usable, "{size:?}");
         }

@@ -29,7 +29,7 @@ use spectate_proxy::{Proxy, ProxyConfig};
 use spectate_store::{
     DEFAULT_CHAT_SCALE, DEFAULT_CHAT_TIMESTAMPS, DEFAULT_CHAT_WIDTH, DEFAULT_HARDWARE_DECODE,
     LastIdentity, MAX_CHAT_SCALE, MAX_CHAT_WIDTH, MAX_VOLUME, MIN_CHAT_SCALE, MIN_CHAT_WIDTH,
-    Settings, VodHistoryEntry, WindowSize,
+    Settings, VodHistoryEntry,
 };
 use spectate_twitch::{
     AccessToken, ChannelHit, ChannelProfile, Client, Credentials, DevicePoll, FollowedChannel,
@@ -352,9 +352,7 @@ pub fn run(settings: Settings, settings_path: PathBuf) {
             let mode = placement::mode();
             let placed = placement::initial_bounds(cx, mode, settings.window);
             let (window_bounds, display_id) = match placed {
-                Some((bounds, display_id)) => {
-                    (Some(WindowBounds::Windowed(bounds)), Some(display_id))
-                }
+                Some((bounds, display_id)) => (Some(bounds), Some(display_id)),
                 None => (None, None),
             };
 
@@ -390,6 +388,12 @@ pub fn run(settings: Settings, settings_path: PathBuf) {
                     tracing::info!(?mode, "window opened");
                     if mode == PlacementMode::Saved {
                         if let Err(err) = handle.update(cx, |_, window, _| {
+                            // A maximized window already fills its monitor, and
+                            // resizing it here would move the restore size it
+                            // remembered.
+                            if window.is_maximized() {
+                                return;
+                            }
                             if let Some(hwnd) = win32::window_handle(window) {
                                 win32::fit_window_to_work_area(hwnd);
                             }
@@ -2327,8 +2331,8 @@ impl SpectateApp {
                 if moved && this.channel_search_open {
                     this.close_channel_search(cx);
                 }
-                if placement == PlacementMode::Saved && !window.is_fullscreen() {
-                    this.record_window_size(window);
+                if placement == PlacementMode::Saved {
+                    this.record_window(window);
                 }
                 this.fit_video();
             }));
@@ -2392,21 +2396,20 @@ impl SpectateApp {
         app
     }
 
-    fn record_window_size(&mut self, window: &Window) {
-        let bounds = window.bounds();
-        let Some(size) = (WindowSize {
-            width: bounds.size.width.into(),
-            height: bounds.size.height.into(),
-        })
-        .sane() else {
+    /// Save where the window is and how big it is. A maximized window saves the
+    /// rectangle it returns to, so unmaximizing keeps the size it had. The
+    /// rewrite only queues when something changed: a drag or a resize marks the
+    /// settings once per settled move, not once per pixel.
+    fn record_window(&mut self, window: &Window) {
+        let Some(saved) = placement::geometry(window.window_bounds()) else {
             return;
         };
 
-        if self.settings.window == Some(size) {
+        if !placement::saves_geometry(self.settings.window, saved) {
             return;
         }
 
-        self.settings.window = Some(size);
+        self.settings.window = Some(saved);
         self.persist_settings("window size");
     }
 
@@ -21032,6 +21035,63 @@ mod tests {
             std::time::Duration::from_millis(500),
             delay
         ));
+    }
+
+    /// A drag changes the rectangle on every pixel. Each change marks the
+    /// settings, and the debounce writes the file once, after the window stops.
+    #[test]
+    fn a_window_drag_writes_once_when_it_settles() {
+        use crate::placement;
+        use spectate_store::WindowSize;
+
+        let start = WindowSize {
+            width: 1200.0,
+            height: 800.0,
+            x: Some(0.0),
+            y: Some(0.0),
+            maximized: false,
+        };
+        let mut saved = Some(start);
+        let mut dirty = false;
+        let mut dirty_at = Instant::now();
+        let mut writes = 0;
+
+        for step in 1..=400 {
+            let next = WindowSize {
+                width: 1200.0 + step as f32,
+                ..start
+            };
+            if placement::saves_geometry(saved, next) {
+                saved = Some(next);
+                super::mark_settings_dirty(&mut dirty, &mut dirty_at);
+            }
+            // The 250ms poll runs while the window is still moving, so the
+            // write is never due in the middle of the drag.
+            if super::settings_save_due(
+                dirty,
+                false,
+                Duration::from_millis(250),
+                super::SETTINGS_SAVE_DELAY,
+            ) {
+                writes += 1;
+                dirty = false;
+            }
+        }
+
+        assert_eq!(writes, 0);
+        assert!(super::settings_save_due(
+            dirty,
+            false,
+            super::SETTINGS_SAVE_DELAY,
+            super::SETTINGS_SAVE_DELAY,
+        ));
+        writes += 1;
+        dirty = false;
+
+        // Recording the settled rectangle again queues no second write.
+        assert!(!placement::saves_geometry(saved, saved.unwrap()));
+        assert!(!dirty);
+        assert_eq!(writes, 1);
     }
 
     fn stream_info(live: bool, started_at: Option<u64>) -> super::StreamMetadata {
