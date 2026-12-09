@@ -17453,6 +17453,180 @@ mod tests {
         assert!(super::channel_validation_message(&"a".repeat(26)).is_some());
     }
 
+    /// A link from a phone, a watch page with a query or an anchor, a trailing
+    /// slash, or a link picked out of prose all leave the login in the field,
+    /// not the address around it.
+    #[test]
+    fn a_pasted_twitch_link_leaves_only_the_channel_name() {
+        for (paste, expected) in [
+            ("https://m.twitch.tv/Shroud", "shroud"),
+            ("  twitch.tv/shroud/  ", "shroud"),
+            ("Watch https://www.twitch.tv/shroud?x=1 now", "shroud"),
+            ("https://twitch.tv/shroud#chat", "shroud"),
+        ] {
+            assert_eq!(
+                super::channel_from_clipboard(paste),
+                (expected.to_string(), false),
+                "{paste}"
+            );
+        }
+
+        assert_eq!(
+            super::channel_from_clipboard("   "),
+            (String::new(), false),
+            "an empty paste must not invent a channel"
+        );
+    }
+
+    /// A pasted slug longer than a Twitch login is cut to 25 characters and the
+    /// field reports that it changed the text, instead of silently failing.
+    #[test]
+    fn a_long_paste_is_cut_to_a_usable_channel_name() {
+        assert_eq!(
+            super::channel_from_clipboard(&"a".repeat(10_000)),
+            ("a".repeat(25), true)
+        );
+        assert_eq!(
+            super::channel_from_clipboard(&"b".repeat(26)),
+            ("b".repeat(25), true)
+        );
+        assert_eq!(
+            super::channel_from_clipboard(&"c".repeat(25)),
+            ("c".repeat(25), false),
+            "a login that fits must not report a cut"
+        );
+    }
+
+    /// Keys typed into the channel field are lowercased and stop at the login
+    /// length. A space is dropped quietly; any other unusable character is
+    /// reported, so the viewer knows the field changed the name.
+    #[test]
+    fn a_typed_channel_is_lowercased_and_stops_at_twenty_five() {
+        assert_eq!(
+            super::sanitize_channel_text("Twitch_TV"),
+            ("twitch_tv".to_string(), false)
+        );
+        assert_eq!(
+            super::sanitize_channel_text(&"A".repeat(30)),
+            ("a".repeat(25), true)
+        );
+        assert_eq!(
+            super::sanitize_channel_text("a b"),
+            ("ab".to_string(), false)
+        );
+        assert_eq!(
+            super::sanitize_channel_text("a-b"),
+            ("ab".to_string(), true),
+            "a hyphen cannot reach Twitch, so the field must say it dropped it"
+        );
+    }
+
+    /// The 25 character limit is one message for one extra character, and a
+    /// login with a hyphen gets the other message. An empty field is not an
+    /// error: it is what the field shows before the viewer types.
+    #[test]
+    fn the_channel_limit_is_explained_at_the_first_extra_character() {
+        assert_eq!(super::channel_validation_message(&"a".repeat(25)), None);
+        assert_eq!(
+            super::channel_validation_message(&"a".repeat(26)),
+            Some("Channel names are at most 25 characters.")
+        );
+        assert_eq!(super::channel_validation_message(""), None);
+        assert_eq!(
+            super::channel_validation_message("has-hyphen"),
+            Some("Channel names use letters, numbers, or underscores.")
+        );
+    }
+
+    /// A saved playhead at the very end restarts the VOD, and one just inside
+    /// the last ten seconds still resumes. A stored playhead under a second is
+    /// the start of the video, not a place to resume from.
+    #[test]
+    fn a_saved_position_at_the_end_of_a_vod_restarts_from_the_beginning() {
+        assert_eq!(super::resume_position(1000, Some(990.0)), None);
+        assert_eq!(super::resume_position(1000, Some(989.9)), Some(989.9));
+        assert_eq!(super::resume_position(1000, Some(1.0)), Some(1.0));
+        assert_eq!(super::resume_position(1000, Some(0.99)), None);
+    }
+
+    /// The panel width row writes whole pixels, so the readout, the stored value
+    /// and the laid-out column always agree, and a broken fraction falls back to
+    /// the documented default instead of a NaN width.
+    #[test]
+    fn the_panel_width_slider_commits_whole_pixels() {
+        for fraction in [0.0, 0.1, 0.33, 0.5, 0.9, 1.0] {
+            let width = super::chat_width_from_fraction(fraction);
+            assert_eq!(width, width.round(), "{fraction} produced {width}");
+            assert!(
+                (spectate_store::MIN_CHAT_WIDTH..=spectate_store::MAX_CHAT_WIDTH).contains(&width),
+                "{fraction} produced {width}"
+            );
+        }
+        assert_eq!(super::chat_width_from_fraction(0.5), 330.0);
+        assert_eq!(
+            super::chat_width_from_fraction(f32::NAN),
+            spectate_store::DEFAULT_CHAT_WIDTH
+        );
+    }
+
+    /// An older settings file can hold a value between whole pixels. A keyboard
+    /// step starts from the number the row shows, so one press moves one step
+    /// and does not write a fraction back into the store.
+    #[test]
+    fn an_off_grid_saved_value_steps_from_the_number_on_screen() {
+        use super::{SettingsSlider, SliderAction};
+
+        let right = SliderAction::Step {
+            forward: true,
+            large: false,
+        };
+        let left = SliderAction::Step {
+            forward: false,
+            large: false,
+        };
+
+        let mut settings = spectate_store::Settings {
+            chat_density: 12.4,
+            ..spectate_store::Settings::default()
+        };
+        let width = settings.chat_width;
+
+        press_slider(SettingsSlider::ChatText, &mut settings, right);
+        assert_eq!(settings.chat_density, 13.0);
+        assert_eq!(settings.chat_width, width);
+
+        settings.chat_width = 300.4;
+        press_slider(SettingsSlider::ChatWidth, &mut settings, right);
+        assert_eq!(settings.chat_width, 305.0);
+        press_slider(SettingsSlider::ChatWidth, &mut settings, left);
+        assert_eq!(settings.chat_width, 300.0);
+    }
+
+    /// Mute wins over the level, and the three speaker levels meet at their
+    /// documented boundaries, so a muted stream never shows a full speaker.
+    #[test]
+    fn the_volume_icon_reports_mute_before_any_level() {
+        use crate::icons;
+
+        assert_eq!(super::volume_icon(80.0, true), icons::SOUND_OFF);
+        assert_eq!(super::volume_icon(0.0, false), icons::SOUND_OFF);
+        assert_eq!(super::volume_icon(35.0, false), icons::SOUND_MIN);
+        assert_eq!(super::volume_icon(35.1, false), icons::SOUND_LOW);
+        assert_eq!(super::volume_icon(75.0, false), icons::SOUND_LOW);
+        assert_eq!(super::volume_icon(75.1, false), icons::SOUND_HIGH);
+    }
+
+    /// Viewer counts stay whole below a thousand, then read as K, then as M.
+    #[test]
+    fn viewer_counts_switch_units_only_at_a_thousand_and_a_million() {
+        assert_eq!(super::format_viewers(0), "0");
+        assert_eq!(super::format_viewers(999), "999");
+        assert_eq!(super::format_viewers(1_000), "1.0K");
+        assert_eq!(super::format_viewers(1_500), "1.5K");
+        assert_eq!(super::format_viewers(1_000_000), "1.0M");
+        assert_eq!(super::format_viewers(2_450_000), "2.5M");
+    }
+
     #[test]
     fn slide_easing_starts_and_finishes_on_its_ends() {
         assert_eq!(super::ease_out_cubic(0.0), 0.0);
