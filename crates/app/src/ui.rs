@@ -244,6 +244,10 @@ const FOLLOW_CARD_IMAGE_HEIGHT: f32 = FOLLOW_CARD_WIDTH * 9.0 / 16.0;
 const FOLLOW_CARD_BODY_HEIGHT: f32 = 78.0;
 const FOLLOW_CARD_HEIGHT: f32 = FOLLOW_CARD_IMAGE_HEIGHT + FOLLOW_CARD_BODY_HEIGHT;
 const VOD_HISTORY_LIMIT: usize = 50;
+/// A saved playhead this close to either end is not worth resuming: the first
+/// ten seconds are the start, and the last thirty count as finished.
+const VOD_RESUME_LEADING_SECONDS: f64 = 10.0;
+const VOD_RESUME_TRAILING_SECONDS: f64 = 30.0;
 const FOLLOW_MENU_WIDTH: f32 = 210.0;
 /// The channel line and the two actions. The menu is kept inside the window
 /// with this height, so a click near the bottom edge still shows it whole.
@@ -696,6 +700,15 @@ enum Confirmation {
     SessionToken(AccessToken),
 }
 
+/// A VOD with a saved playhead, waiting for the viewer to resume it or start
+/// it over.
+struct VodResumePrompt {
+    vod: Vod,
+    position: f64,
+    /// Keyboard choice: false is Resume, true is Start over.
+    start_over: bool,
+}
+
 /// The left column of the settings sheet. Every entry here holds at least one
 /// control that changes something; read-only facts live in Diagnostics.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -782,14 +795,16 @@ fn settings_control_slots(
         },
         SettingsSection::Playback => {
             // Painted top to bottom: the quality memory row, then hardware
-            // decode with its reset, then the proxy, then the startup switch.
-            // A reset that would change nothing is inert and so not a tab stop.
+            // decode with its reset, then the proxy, then the startup switch,
+            // then the VOD resume switch. A reset that would change nothing is
+            // inert and so not a tab stop.
             let mut slots = vec![0, 1];
             if SettingReset::HardwareDecode.changes(settings) {
                 slots.push(2);
             }
             slots.push(3);
             slots.push(4);
+            slots.push(5);
             slots
         }
         SettingsSection::Chat => {
@@ -1115,6 +1130,11 @@ struct SpectateApp {
     /// Video id whose history row has a context menu open.
     vod_menu: Option<String>,
     current_vod: Option<Vod>,
+    /// A VOD with a saved playhead, waiting for the viewer to resume or start
+    /// over.
+    vod_resume_prompt: Option<VodResumePrompt>,
+    /// A VOD the viewer chose to start over, until its session begins.
+    vod_start_over: Option<String>,
     /// Newest-first archive order for the playing VOD, so the player bar can
     /// step to the adjacent archive.
     vod_sequence: Vec<Vod>,
@@ -2186,6 +2206,8 @@ impl SpectateApp {
             boot_avatar_keys: Vec::new(),
             vod_menu: None,
             current_vod: None,
+            vod_resume_prompt: None,
+            vod_start_over: None,
             vod_sequence: Vec::new(),
             vod_sequence_channel: String::new(),
             vod_sequence_generation: 0,
@@ -4749,6 +4771,35 @@ impl SpectateApp {
     }
 
     fn on_global_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vod_resume_prompt.is_some() {
+            let keystroke = &event.keystroke;
+            match keystroke.key.as_str() {
+                "escape" => self.choose_vod_resume(false, cx),
+                "enter" => {
+                    let resume = self
+                        .vod_resume_prompt
+                        .as_ref()
+                        .is_some_and(|prompt| !prompt.start_over);
+                    self.choose_vod_resume(resume, cx);
+                }
+                "tab" => {
+                    if let Some(prompt) = self.vod_resume_prompt.as_mut() {
+                        prompt.start_over = !prompt.start_over;
+                        cx.notify();
+                    }
+                }
+                "left" | "right" => {
+                    if let Some(prompt) = self.vod_resume_prompt.as_mut() {
+                        prompt.start_over = keystroke.key == "left";
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         if self.confirm.is_some() {
             match event.keystroke.key.as_str() {
                 "escape" => self.cancel_confirmation(cx),
@@ -5573,7 +5624,41 @@ impl SpectateApp {
         self.watch_channel(channel, cx);
     }
 
+    /// A VOD opened from a list. A saved playhead asks one question first;
+    /// every other VOD starts right away.
     fn play_vod(&mut self, vod: Vod, cx: &mut Context<Self>) {
+        if self.vod_resume_prompt.is_none()
+            && self.vod_start_over.as_deref() != Some(vod.id.as_str())
+            && let Some(position) = resume_position(
+                vod.length_seconds,
+                self.settings.vod_positions.get(&vod.id).copied(),
+                self.settings.vod_resume,
+            )
+        {
+            self.vod_resume_prompt = Some(VodResumePrompt {
+                vod,
+                position,
+                start_over: false,
+            });
+            cx.notify();
+            return;
+        }
+        self.start_vod(vod, cx);
+    }
+
+    /// Finish the resume question. Start over is remembered for the session
+    /// that is about to begin, so its playhead is not restored.
+    fn choose_vod_resume(&mut self, resume: bool, cx: &mut Context<Self>) {
+        let Some(prompt) = self.vod_resume_prompt.take() else {
+            return;
+        };
+        if !resume {
+            self.vod_start_over = Some(prompt.vod.id.clone());
+        }
+        self.start_vod(prompt.vod, cx);
+    }
+
+    fn start_vod(&mut self, vod: Vod, cx: &mut Context<Self>) {
         let channel = if self.vods_channel.is_empty() {
             self.playing_channel
                 .clone()
@@ -6204,6 +6289,7 @@ impl SpectateApp {
             match resume_position(
                 vod.length_seconds,
                 self.settings.vod_positions.get(&id).copied(),
+                self.settings.vod_resume,
             ) {
                 Some(position) => {
                     format!("Resume {}  ·  {channel}", format_duration(position as u64))
@@ -7664,9 +7750,13 @@ impl SpectateApp {
     }
 
     fn vod_resume_position(&self, vod: &Vod) -> Option<f64> {
+        if self.vod_start_over.as_deref() == Some(vod.id.as_str()) {
+            return None;
+        }
         resume_position(
             vod.length_seconds,
             self.settings.vod_positions.get(&vod.id).copied(),
+            self.settings.vod_resume,
         )
     }
 
@@ -7727,6 +7817,7 @@ impl SpectateApp {
             "playback session starting"
         );
         let resume_at = vod.as_ref().and_then(|vod| self.vod_resume_position(vod));
+        self.vod_start_over = None;
         self.apply_channel_volume(&channel);
         if let Some(vod) = vod.as_ref() {
             remember_vod(
@@ -8788,13 +8879,11 @@ impl SpectateApp {
                     self.video_ready = true;
                     self.last_vod_save = Instant::now();
                     self.fit_video();
-                    if let Some(seconds) = self.pending_seek.take()
-                        && let Some(mpv) = self.mpv.as_mut()
-                    {
-                        match mpv.seek(seconds) {
-                            Ok(()) => tracing::info!(seconds, "resuming VOD"),
-                            Err(err) => tracing::warn!(error = %err, "could not resume VOD"),
-                        }
+                    if let Some(seconds) = self.pending_seek.take() {
+                        // A resume is a seek like any other, so it lands inside
+                        // the VOD through the same clamp.
+                        tracing::info!(seconds, "resuming VOD");
+                        self.commit_seek(seconds, cx);
                     }
                     if let (Some(owner), Some(video)) = (self.hwnd, self.video_hwnd)
                         && !win32::is_window_minimized(owner)
@@ -11564,7 +11653,7 @@ impl SpectateApp {
 
     fn commit_seek(&mut self, target: f64, cx: &mut Context<Self>) {
         self.pending_seek = None;
-        let target = target.clamp(0.0, self.duration_seconds().max(0.0));
+        let target = clamp_seek_target(target, self.duration_seconds());
         if let Some(mpv) = self.mpv.as_mut()
             && let Err(err) = mpv.seek(target)
         {
@@ -12473,11 +12562,13 @@ impl SpectateApp {
         let hls_proxy = self.settings.hls_proxy;
         let resume = self.settings.resume_last_channel;
         let remember = self.settings.remember_quality;
+        let vod_resume = self.settings.vod_resume;
         let remember_focus = self.settings_body_focus[0].clone();
         let hardware_focus = self.settings_body_focus[1].clone();
         let hardware_reset_focus = self.settings_body_focus[2].clone();
         let proxy_focus = self.settings_body_focus[3].clone();
         let resume_focus = self.settings_body_focus[4].clone();
+        let vod_resume_focus = self.settings_body_focus[5].clone();
 
         let hardware_reset = settings_reset(
             SettingReset::HardwareDecode,
@@ -12608,6 +12699,29 @@ impl SpectateApp {
                             cx.notify();
                         })),
                         &resume_focus,
+                    )
+                    .into_any_element(),
+                ],
+            ))
+            .child(settings_group(
+                "VODS",
+                vec![
+                    settings_focusable(
+                        setting_row(
+                            "Resume VODs",
+                            Some("Reopening a VOD asks whether to continue from the saved position."),
+                            settings_control(None, settings_switch(vod_resume)),
+                        )
+                        .id("settings-vod-resume")
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(RAISED)))
+                        .active(|style| style.bg(rgb(HOVER)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.settings.vod_resume = !this.settings.vod_resume;
+                            this.persist_settings("VOD resume");
+                            cx.notify();
+                        })),
+                        &vod_resume_focus,
                     )
                     .into_any_element(),
                 ],
@@ -15713,6 +15827,122 @@ impl Render for SpectateApp {
                 )
         });
 
+        let resume_modal = self.vod_resume_prompt.as_ref().map(|prompt| {
+            let position = format_duration(prompt.position as u64);
+            let start_over_selected = prompt.start_over;
+            div()
+                .id("vod-resume-backdrop")
+                .occlude()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(BG))
+                .child(
+                    div()
+                        .w(px(420.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .p(px(20.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(PANEL))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .child(
+                            div()
+                                .text_size(px(16.0))
+                                .font_weight(FontWeight::BOLD)
+                                .child("Resume this VOD?"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(MUTED))
+                                .child(SharedString::from(format!(
+                                    "You stopped at {position}. Continue from there, or start from the beginning?"
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(DIM))
+                                        .child("Tab to switch. Esc starts over."),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .id("vod-resume-start-over")
+                                                .on_click(cx.listener(
+                                                    |this, _: &ClickEvent, _, cx| {
+                                                        this.choose_vod_resume(false, cx)
+                                                    },
+                                                ))
+                                                .h(px(28.0))
+                                                .px(px(10.0))
+                                                .rounded(px(4.0))
+                                                .border_1()
+                                                .border_color(rgb(if start_over_selected {
+                                                    ACCENT_RING
+                                                } else {
+                                                    BORDER
+                                                }))
+                                                .flex()
+                                                .items_center()
+                                                .bg(rgb(RAISED))
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(if start_over_selected {
+                                                    TEXT
+                                                } else {
+                                                    MUTED
+                                                }))
+                                                .hover(|style| {
+                                                    style.bg(rgb(HOVER)).text_color(rgb(TEXT))
+                                                })
+                                                .child("Start over"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("vod-resume-accept")
+                                                .on_click(cx.listener(
+                                                    |this, _: &ClickEvent, _, cx| {
+                                                        this.choose_vod_resume(true, cx)
+                                                    },
+                                                ))
+                                                .h(px(28.0))
+                                                .px(px(10.0))
+                                                .rounded(px(4.0))
+                                                .border_1()
+                                                .border_color(rgb(if start_over_selected {
+                                                    BORDER
+                                                } else {
+                                                    ACCENT_RING
+                                                }))
+                                                .flex()
+                                                .items_center()
+                                                .bg(rgb(SELECTED))
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(TEXT))
+                                                .hover(|style| style.bg(rgb(HOVER)))
+                                                .child("Resume"),
+                                        ),
+                                ),
+                        ),
+                )
+        });
+
         let boot_amount = splash_amount(
             self.boot_at.elapsed(),
             self.boot_ready_at
@@ -15814,6 +16044,9 @@ impl Render for SpectateApp {
             root = root.child(modal);
         }
         if let Some(modal) = confirm_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = resume_modal {
             root = root.child(modal);
         }
         if let Some(splash) = boot_splash {
@@ -16431,6 +16664,9 @@ fn replaced_settings(current: &Settings, imported: &Settings) -> String {
     if current.vod_history != imported.vod_history {
         changed.push(counted(imported.vod_history.len(), "history entry"));
     }
+    if current.vod_resume != imported.vod_resume {
+        changed.push("VOD resume".to_string());
+    }
     if current.vod_skip_muted != imported.vod_skip_muted {
         changed.push("skip muted".to_string());
     }
@@ -16674,14 +16910,20 @@ fn replay_retry(errors: u8, at_start: bool, last_offset: f64, near_end: bool) ->
     }
 }
 
-fn resume_position(length_seconds: u64, saved: Option<f64>) -> Option<f64> {
+/// The saved position to resume a VOD at, or None to start from the beginning.
+/// The first ten seconds are still the start, and the last thirty count as
+/// finished, so neither asks a question.
+fn resume_position(length_seconds: u64, saved: Option<f64>, enabled: bool) -> Option<f64> {
+    if !enabled {
+        return None;
+    }
     let position = saved?;
-    if !position.is_finite() || position < 1.0 {
+    if !position.is_finite() || position < VOD_RESUME_LEADING_SECONDS {
         return None;
     }
 
     let duration = length_seconds as f64;
-    if duration > 0.0 && position >= duration - 10.0 {
+    if duration > 0.0 && position >= duration - VOD_RESUME_TRAILING_SECONDS {
         return None;
     }
 
@@ -17457,6 +17699,12 @@ fn channel_from_clipboard(raw: &str) -> (String, bool) {
         return (String::new(), false);
     }
     sanitize_channel_text(candidate)
+}
+
+/// Keep a seek inside the loaded file. A scrub release and a saved playhead use
+/// the same bound, so a resume can never ask for a spot the bar cannot reach.
+fn clamp_seek_target(target: f64, duration: f64) -> f64 {
+    target.clamp(0.0, duration.max(0.0))
 }
 
 fn seek_fraction(pointer_x: f32, track_left: f32, track_width: f32) -> f32 {
@@ -19069,23 +19317,29 @@ mod tests {
     }
 
     #[test]
-    fn resume_position_skips_the_start_and_the_end() {
-        assert_eq!(super::resume_position(1000, Some(500.0)), Some(500.0));
-        assert_eq!(super::resume_position(1000, Some(0.5)), None);
-        assert_eq!(super::resume_position(1000, Some(995.0)), None);
-        assert_eq!(super::resume_position(1000, Some(f64::NAN)), None);
-        assert_eq!(super::resume_position(0, Some(30.0)), Some(0.0));
+    fn a_saved_position_resumes_only_inside_the_watchable_span() {
+        // A middle position resumes.
+        assert_eq!(super::resume_position(1000, Some(500.0), true), Some(500.0));
+        // The first ten seconds are the start.
+        assert_eq!(super::resume_position(1000, Some(5.0), true), None);
+        assert_eq!(super::resume_position(1000, Some(9.9), true), None);
+        // The last thirty seconds count as finished, from the boundary inward.
+        assert_eq!(super::resume_position(1000, Some(999.0), true), None);
+        assert_eq!(super::resume_position(1000, Some(970.0), true), None);
+        assert_eq!(super::resume_position(1000, Some(969.0), true), Some(969.0));
+        assert_eq!(super::resume_position(1000, Some(f64::NAN), true), None);
+        // With the setting off every position starts from the beginning.
+        assert_eq!(super::resume_position(1000, Some(500.0), false), None);
+        assert_eq!(super::resume_position(1000, None, true), None);
+        assert_eq!(super::resume_position(0, Some(30.0), true), Some(0.0));
     }
 
     #[test]
-    fn a_saved_position_at_the_end_restarts_and_a_near_one_resumes() {
-        // The last ten seconds restart the VOD, from the boundary inward.
-        assert_eq!(super::resume_position(1000, Some(999.0)), None);
-        assert_eq!(super::resume_position(1000, Some(990.0)), None);
-        assert_eq!(super::resume_position(1000, Some(989.0)), Some(989.0));
-        // Under a second starts at zero instead of a stuck resume.
-        assert_eq!(super::resume_position(1000, Some(0.99)), None);
-        assert_eq!(super::resume_position(1000, None), None);
+    fn a_resumed_position_goes_through_the_seek_clamp() {
+        assert_eq!(super::clamp_seek_target(750.0, 600.0), 600.0);
+        assert_eq!(super::clamp_seek_target(-4.0, 600.0), 0.0);
+        let resumed = super::resume_position(1000, Some(620.0), true).expect("a middle position");
+        assert_eq!(super::clamp_seek_target(resumed, 600.0), 600.0);
     }
 
     #[test]
@@ -19502,15 +19756,15 @@ mod tests {
         );
     }
 
-    /// A saved playhead at the very end restarts the VOD, and one just inside
-    /// the last ten seconds still resumes. A stored playhead under a second is
-    /// the start of the video, not a place to resume from.
+    /// A saved playhead in the last thirty seconds restarts the VOD, and one
+    /// just inside that window still resumes. A stored playhead in the first
+    /// ten seconds is the start of the video, not a place to resume from.
     #[test]
     fn a_saved_position_at_the_end_of_a_vod_restarts_from_the_beginning() {
-        assert_eq!(super::resume_position(1000, Some(990.0)), None);
-        assert_eq!(super::resume_position(1000, Some(989.9)), Some(989.9));
-        assert_eq!(super::resume_position(1000, Some(1.0)), Some(1.0));
-        assert_eq!(super::resume_position(1000, Some(0.99)), None);
+        assert_eq!(super::resume_position(1000, Some(970.0), true), None);
+        assert_eq!(super::resume_position(1000, Some(969.9), true), Some(969.9));
+        assert_eq!(super::resume_position(1000, Some(10.0), true), Some(10.0));
+        assert_eq!(super::resume_position(1000, Some(9.99), true), None);
     }
 
     /// The panel width row writes whole pixels, so the readout, the stored value
@@ -19924,7 +20178,7 @@ mod tests {
         );
 
         // The quality memory row sits above decode and delivery, and the
-        // startup switch comes last.
+        // startup and VOD switches come last.
         assert_painted_in_order(
             SettingsSection::Playback,
             &[
@@ -19932,6 +20186,7 @@ mod tests {
                 "settings-hardware-decode",
                 "settings-hls-proxy",
                 "settings-resume-channel",
+                "settings-vod-resume",
             ],
         );
         let playback_rows = [
@@ -19939,6 +20194,7 @@ mod tests {
             "settings-hardware-decode",
             "settings-hls-proxy",
             "settings-resume-channel",
+            "settings-vod-resume",
         ];
         assert_tab_order_matches_paint(
             SettingsSection::Playback,
@@ -19948,13 +20204,13 @@ mod tests {
         );
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &settings, signed_in),
-            [0, 1, 3, 4]
+            [0, 1, 3, 4, 5]
         );
         let mut hardware_off = settings.clone();
         hardware_off.hardware_decode = !spectate_store::DEFAULT_HARDWARE_DECODE;
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &hardware_off, signed_in),
-            [0, 1, 2, 3, 4]
+            [0, 1, 2, 3, 4, 5]
         );
         assert_tab_order_matches_paint(
             SettingsSection::Playback,
