@@ -18,7 +18,10 @@ pub(super) fn style(style: StyleRefinement) -> StyleRefinement {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{BG, HOVER, PANEL, RAISED};
+    use super::super::{
+        ACCENT_ACTIVE, ACCENT_HOVER, ACCENT_MUTED, BG, CHAT_ALT, HOVER, PANEL, RAISED, SELECTED,
+        TRACK,
+    };
     use super::*;
 
     fn luminance(color: u32) -> f32 {
@@ -41,9 +44,21 @@ mod tests {
 
     #[test]
     fn the_focus_ring_reads_on_every_chrome_surface() {
-        // The player bar, the drawer, and the dialogs draw the ring on all four
-        // of these, so the mark has to clear the non-text contrast floor on each.
-        for surface in [BG, PANEL, RAISED, HOVER] {
+        // The player bar, the drawer, the chat rows, the sidebar and the dialogs
+        // draw the ring on all of these, the accent washes of a current or a
+        // pressed chip included, so the mark clears the non-text floor on each.
+        for surface in [
+            BG,
+            PANEL,
+            RAISED,
+            HOVER,
+            SELECTED,
+            CHAT_ALT,
+            TRACK,
+            ACCENT_MUTED,
+            ACCENT_HOVER,
+            ACCENT_ACTIVE,
+        ] {
             assert!(
                 contrast(ACCENT_RING, surface) >= 3.0,
                 "the ring is lost on {surface:#06x}"

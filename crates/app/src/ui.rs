@@ -255,10 +255,16 @@ const HOVER: u32 = 0x212124;
 const SELECTED: u32 = 0x2a2926;
 const CHAT_ALT: u32 = 0x161618;
 const BORDER: u32 = 0x27272b;
+/// A boundary that carries meaning: the outline of a text field, which nothing
+/// else on the panel marks. It clears 3:1 on every surface a field sits on, so
+/// the box stays visible without a fill of its own. Dividers keep BORDER.
+const EDGE: u32 = 0x767068;
 const TRACK: u32 = 0x2d2c29;
 const TEXT: u32 = 0xf4f1ea;
 const MUTED: u32 = 0xb5aea4;
-const DIM: u32 = 0x8a837a;
+/// The third step of the bone ramp, for a timestamp, a hint, a note. It stays
+/// under MUTED and clears 4.5:1 on the chrome, hovered and selected rows too.
+const DIM: u32 = 0x9c9489;
 const INK: u32 = 0x121110;
 const ERROR: u32 = 0xf2877a;
 const FOCUS: u32 = 0x7f786d;
@@ -1648,7 +1654,7 @@ impl Render for ChannelSearchView {
                         .flex_none()
                         .size(px(6.0))
                         .rounded_full()
-                        .bg(if hit.live { rgb(LIVE) } else { rgb(DIM) }),
+                        .bg(if hit.live { rgb(LIVE_TEXT) } else { rgb(DIM) }),
                 )
                 .child(identity);
             if !detail.is_empty() {
@@ -10264,7 +10270,7 @@ impl SpectateApp {
                 .px(px(9.0))
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(rgb(if is_selected { ACCENT_MUTED } else { BORDER }))
+                .border_color(rgb(if is_selected { ACCENT_RING } else { BORDER }))
                 .bg(if is_selected {
                     rgba(ACCENT_SELECTION)
                 } else {
@@ -10296,7 +10302,7 @@ impl SpectateApp {
                     .h(px(4.0))
                     .rounded(px(2.0))
                     .bg(if is_selected {
-                        rgb(ACCENT)
+                        rgb(ACCENT_RING)
                     } else {
                         rgba(0x00000000)
                     }),
@@ -12525,7 +12531,7 @@ impl Render for SpectateApp {
                 .px(px(if compact { 8.0 } else { 12.0 }))
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(rgb(ACCENT_MUTED))
+                .border_color(rgb(ACCENT_RING))
                 .bg(rgb(PANEL))
                 .text_size(px(11.0))
                 .font_weight(FontWeight::BOLD)
@@ -12605,7 +12611,7 @@ impl Render for SpectateApp {
                     } else if focused {
                         rgb(FOCUS)
                     } else {
-                        rgb(BORDER)
+                        rgb(EDGE)
                     })
                     .bg(rgb(BG))
                     .child(field)
@@ -13746,7 +13752,7 @@ impl Render for SpectateApp {
                 .id("send-chat")
                 .flex_none()
                 .px(px(9.0))
-                .py(px(4.0))
+                .py(px(6.0))
                 .rounded(px(3.0))
                 .child("Send");
             let send = if wait.is_some() {
@@ -13770,7 +13776,7 @@ impl Render for SpectateApp {
                 .rounded(px(4.0))
                 .bg(rgb(BG))
                 .border_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(EDGE))
                 .text_size(px(11.0))
                 .child(input);
             if let Some(wait) = wait {
@@ -15329,7 +15335,7 @@ fn settings_slider_frame(
 /// The reset's box, the same in every state and under the pointer. A press may
 /// change its colours and nothing else, so the row cannot move under the hand.
 const SETTINGS_RESET_WIDTH: f32 = 42.0;
-const SETTINGS_RESET_HEIGHT: f32 = 20.0;
+const SETTINGS_RESET_HEIGHT: f32 = 24.0;
 
 /// The way back to a setting's default, at the end of the row's control
 /// column. The box is one fixed size in every state; the press is tracked here
@@ -15984,7 +15990,7 @@ fn volume_slider(shown_volume: f32, cx: &mut Context<SpectateApp>) -> Stateful<D
         .relative()
         .flex_none()
         .w(px(VOLUME_TRACK_WIDTH))
-        .h(px(18.0))
+        .h(px(24.0))
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
@@ -16020,7 +16026,7 @@ fn volume_slider(shown_volume: f32, cx: &mut Context<SpectateApp>) -> Stateful<D
                 .absolute()
                 .left(px(0.0))
                 .right(px(0.0))
-                .top(px(7.0))
+                .top(px(10.0))
                 .h(px(4.0))
                 .rounded(px(2.0))
                 .bg(rgb(TRACK)),
@@ -16029,7 +16035,7 @@ fn volume_slider(shown_volume: f32, cx: &mut Context<SpectateApp>) -> Stateful<D
             div()
                 .absolute()
                 .left(px(0.0))
-                .top(px(7.0))
+                .top(px(10.0))
                 .h(px(4.0))
                 .w(px(VOLUME_TRACK_WIDTH * volume_fraction))
                 .rounded(px(2.0))
@@ -16039,7 +16045,7 @@ fn volume_slider(shown_volume: f32, cx: &mut Context<SpectateApp>) -> Stateful<D
             div()
                 .absolute()
                 .left(px((VOLUME_TRACK_WIDTH * volume_fraction - 5.0).max(0.0)))
-                .top(px(4.0))
+                .top(px(7.0))
                 .w(px(10.0))
                 .h(px(10.0))
                 .rounded(px(5.0))
@@ -16286,7 +16292,7 @@ fn settings_slider(
         .relative()
         .flex_none()
         .w(px(track_width))
-        .h(px(18.0))
+        .h(px(24.0))
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
@@ -16348,7 +16354,7 @@ fn settings_slider(
                 .absolute()
                 .left(px(0.0))
                 .right(px(0.0))
-                .top(px(7.0))
+                .top(px(10.0))
                 .h(px(4.0))
                 .rounded(px(2.0))
                 .bg(rgb(TRACK)),
@@ -16357,7 +16363,7 @@ fn settings_slider(
             div()
                 .absolute()
                 .left(px(0.0))
-                .top(px(7.0))
+                .top(px(10.0))
                 .h(px(4.0))
                 .w(px(track_width * fraction))
                 .rounded(px(2.0))
@@ -16367,7 +16373,7 @@ fn settings_slider(
             div()
                 .absolute()
                 .left(px((track_width * fraction - 5.0).max(0.0)))
-                .top(px(4.0))
+                .top(px(7.0))
                 .w(px(10.0))
                 .h(px(10.0))
                 .rounded(px(5.0))
@@ -16872,7 +16878,13 @@ fn follow_row(
                         .text_color(rgb(MUTED))
                         .child(SharedString::from(format_viewers(channel.viewers))),
                 )
-                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(rgb(LIVE)))
+                .child(
+                    div()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(LIVE_TEXT)),
+                )
         } else {
             div()
                 .text_size(px(9.0))
@@ -16976,7 +16988,13 @@ fn follow_card(channel: &FollowedChannel, preview: Option<Arc<RenderImage>>) -> 
                                 .flex()
                                 .items_center()
                                 .gap(px(3.0))
-                                .child(div().w(px(4.0)).h(px(4.0)).rounded(px(2.0)).bg(rgb(LIVE)))
+                                .child(
+                                    div()
+                                        .w(px(4.0))
+                                        .h(px(4.0))
+                                        .rounded(px(2.0))
+                                        .bg(rgb(LIVE_TEXT)),
+                                )
                                 .child(
                                     div()
                                         .text_size(px(10.0))
@@ -17426,6 +17444,132 @@ mod tests {
             let ratio = contrast(unpack(ink), unpack(surface));
             assert!(ratio >= MIN_CONTRAST, "{label} is {ratio:.2}:1");
         }
+    }
+
+    /// Every foreground the shell paints, on each surface it lands on, at the
+    /// floor its job earns: 4.5:1 for text a viewer reads, 3:1 for a mark, a
+    /// dot, or a boundary that only has to be seen. The pairs read the same
+    /// constants the paint code reads, so a palette change cannot drift below
+    /// the floor in silence.
+    #[test]
+    fn every_painted_pair_clears_its_floor() {
+        let check = |label: &str, ink: u32, surface: u32, floor: f32| {
+            let ratio = contrast(unpack(ink), unpack(surface));
+            assert!(
+                ratio >= floor,
+                "{label} is {ratio:.2}:1, under {floor:.1}:1"
+            );
+        };
+        let surfaces = [
+            ("the app background", super::BG),
+            ("a panel", super::PANEL),
+            ("a raised panel", super::RAISED),
+            ("a hovered row", super::HOVER),
+            ("a selected row", super::SELECTED),
+            ("an alternate chat row", super::CHAT_ALT),
+        ];
+
+        // Body text, secondary text, the hint and disabled ramp, and errors,
+        // everywhere a row or a panel can paint them.
+        for (surface_label, surface) in surfaces {
+            for (ink_label, ink) in [
+                ("body text", super::TEXT),
+                ("secondary text", super::MUTED),
+                ("a hint, a timestamp, a disabled label", super::DIM),
+                ("error text", super::ERROR),
+            ] {
+                check(
+                    &format!("{ink_label} on {surface_label}"),
+                    ink,
+                    surface,
+                    MIN_CONTRAST,
+                );
+            }
+        }
+
+        // Accent text, where the shell paints it. A selected row wears the
+        // accent as the focus ring and the star only, which are marks below.
+        for (surface_label, surface) in [
+            ("the app background", super::BG),
+            ("a panel", super::PANEL),
+            ("a raised panel", super::RAISED),
+            ("a hovered row", super::HOVER),
+            ("an alternate chat row", super::CHAT_ALT),
+        ] {
+            check(
+                &format!("accent text on {surface_label}"),
+                super::ACCENT_ON_DARK,
+                surface,
+                MIN_CONTRAST,
+            );
+        }
+
+        // Marks and boundaries that only have to be seen.
+        const MARK: f32 = 3.0;
+        for (surface_label, surface) in [
+            ("the app background", super::BG),
+            ("a panel", super::PANEL),
+            ("a raised panel", super::RAISED),
+            ("a hovered row", super::HOVER),
+            ("a selected row", super::SELECTED),
+            ("an alternate chat row", super::CHAT_ALT),
+            ("a slider track", super::TRACK),
+            ("the muted accent wash", super::ACCENT_MUTED),
+            ("the hover accent wash", super::ACCENT_HOVER),
+            ("the pressed accent wash", super::ACCENT_ACTIVE),
+        ] {
+            check(
+                &format!("the focus ring on {surface_label}"),
+                super::ACCENT_RING,
+                surface,
+                MARK,
+            );
+            // The live dot stays red and stays visible on an active row.
+            check(
+                &format!("the live dot on {surface_label}"),
+                super::LIVE_TEXT,
+                surface,
+                MARK,
+            );
+        }
+
+        for (surface_label, surface) in [
+            ("the app background", super::BG),
+            ("a panel", super::PANEL),
+            ("a raised panel", super::RAISED),
+            ("a hovered row", super::HOVER),
+        ] {
+            check(
+                &format!("a text field outline on {surface_label}"),
+                super::EDGE,
+                surface,
+                MARK,
+            );
+            check(
+                &format!("a focused field outline on {surface_label}"),
+                super::FOCUS,
+                surface,
+                MARK,
+            );
+        }
+
+        // The current rendition's marker sits on its own wash, and a switch
+        // reads by its knob in both states.
+        check(
+            "the rendition marker on its chip",
+            super::ACCENT_RING,
+            super::ACCENT_MUTED,
+            MARK,
+        );
+        check("the off knob on its track", super::DIM, super::TRACK, MARK);
+        check(
+            "the on knob on its wash",
+            super::ACCENT_ON_DARK,
+            super::ACCENT_MUTED,
+            MARK,
+        );
+        // The brand accent itself does not move to pass a contrast check.
+        assert_eq!(super::ACCENT, 0x9146ff, "the brand accent moved");
     }
 
     /// The retired vermilion is gone and stays gone: a literal copy in any
