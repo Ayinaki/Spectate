@@ -843,6 +843,10 @@ struct SpectateApp {
     /// One keyboard handle per player bar control, so the Tab order and the
     /// focus ring share one source.
     player_focus: Vec<(PlayerBarControl, FocusHandle)>,
+    /// Keyboard focus for the player volume slider, so Home and End reach its
+    /// ends. A click on the track takes it; the slider stays out of the Tab
+    /// order.
+    volume_focus: FocusHandle,
     /// The quality button in the channel bar, which opens the drawer.
     quality_toggle_focus: FocusHandle,
     /// The drawer's chip handles, grown to the rendition count on paint.
@@ -2130,6 +2134,7 @@ impl SpectateApp {
             chat_wait_seconds: 0,
             chat_composer: Composer::default(),
             chat_focus: cx.focus_handle(),
+            volume_focus: cx.focus_handle(),
             chat_focused: None,
             chat_menu: false,
             chat_menu_window: None,
@@ -5025,6 +5030,14 @@ impl SpectateApp {
                     cx.notify();
                 }
             }
+            cx.stop_propagation();
+        } else if self.volume_focus.is_focused(window)
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.platform
+            && let Some(target) = volume_end(&keystroke.key)
+        {
+            self.set_volume(target, cx);
             cx.stop_propagation();
         } else if self.mpv.is_some()
             && !self.follow_menu
@@ -11840,15 +11853,17 @@ impl SpectateApp {
             // The mute button still works at the narrowest width. Dropping
             // the slider and percentage keeps the fullscreen Chat button and
             // the transport controls inside the pane.
-            buttons = buttons.child(volume_slider(shown_volume, cx)).child(
-                div()
-                    .w(px(34.0))
-                    .flex_none()
-                    .text_size(px(10.0))
-                    .text_color(rgb(MUTED))
-                    .text_center()
-                    .child(SharedString::from(format!("{shown_volume:.0}%"))),
-            );
+            buttons = buttons
+                .child(volume_slider(shown_volume, self.volume_focus.clone(), cx))
+                .child(
+                    div()
+                        .w(px(34.0))
+                        .flex_none()
+                        .text_size(px(10.0))
+                        .text_color(rgb(MUTED))
+                        .text_center()
+                        .child(SharedString::from(format!("{shown_volume:.0}%"))),
+                );
         }
         buttons = buttons.child(div().flex_1());
         if let Some(resolution) = resolution {
@@ -12860,9 +12875,10 @@ impl SpectateApp {
         None
     }
 
-    /// Move the focused settings slider one key press. The key is read here,
-    /// not in each slider, so every slider shares the pointer path's single
-    /// writer and the sheet keeps one keyboard cursor.
+    /// Move the focused settings slider one key press. Home and End reach the
+    /// ends of the range. The key is read here, not in each slider, so every
+    /// slider shares the pointer path's single writer and the sheet keeps one
+    /// keyboard cursor.
     fn adjust_settings_slider(
         &mut self,
         key: &str,
@@ -12870,21 +12886,10 @@ impl SpectateApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(kind) = self.focused_settings_slider(window) else {
+        let Some((kind, action)) =
+            slider_key_move(self.focused_settings_slider(window), key, large)
+        else {
             return;
-        };
-        let action = match key {
-            "left" => SliderAction::Step {
-                forward: false,
-                large,
-            },
-            "right" => SliderAction::Step {
-                forward: true,
-                large,
-            },
-            "home" => SliderAction::Min,
-            "end" => SliderAction::Max,
-            _ => return,
         };
         let fraction = slider_key_fraction(kind, &self.settings, action);
         apply_settings_slider(self, kind, fraction, cx);
@@ -16849,7 +16854,13 @@ fn player_icon_label_button(path: &'static str, label: &'static str) -> Div {
         .child(label)
 }
 
-fn volume_slider(shown_volume: f32, cx: &mut Context<SpectateApp>) -> Stateful<Div> {
+/// The player volume track. A click takes keyboard focus, so Home and End
+/// reach the ends of the range through `set_volume`.
+fn volume_slider(
+    shown_volume: f32,
+    focus: FocusHandle,
+    cx: &mut Context<SpectateApp>,
+) -> Stateful<Div> {
     let volume_fraction = volume_slider_fraction(shown_volume);
     let volume_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
     let volume_down = volume_bounds.clone();
@@ -16865,7 +16876,8 @@ fn volume_slider(shown_volume: f32, cx: &mut Context<SpectateApp>) -> Stateful<D
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                focus.focus(window);
                 if let Some(bounds) = volume_down.get() {
                     this.set_volume(
                         volume_at(
@@ -17054,6 +17066,33 @@ fn slider_step(kind: SettingsSlider, large: bool) -> f32 {
         (SettingsSlider::ChatWidth, false) => 5.0,
         (SettingsSlider::ChatWidth, true) => 20.0,
     }
+}
+
+/// The move a key asks for on a slider, or None for a key that moves nothing.
+fn slider_action(key: &str, large: bool) -> Option<SliderAction> {
+    match key {
+        "left" => Some(SliderAction::Step {
+            forward: false,
+            large,
+        }),
+        "right" => Some(SliderAction::Step {
+            forward: true,
+            large,
+        }),
+        "home" => Some(SliderAction::Min),
+        "end" => Some(SliderAction::Max),
+        _ => None,
+    }
+}
+
+/// The slider a key moves, and that move. A key reaches only the slider that
+/// holds focus, so Home and End on any other row do nothing.
+fn slider_key_move(
+    focused: Option<SettingsSlider>,
+    key: &str,
+    large: bool,
+) -> Option<(SettingsSlider, SliderAction)> {
+    Some((focused?, slider_action(key, large)?))
 }
 
 /// The value a keyboard press asks for, in the units its row reads. A stored
@@ -17281,6 +17320,16 @@ fn volume_slider_fraction(volume: f32) -> f32 {
 
 fn volume_at(pointer_x: f32, track_left: f32, track_width: f32) -> f32 {
     (seek_fraction(pointer_x, track_left, track_width) * VOLUME_MAX).round()
+}
+
+/// The volume a Home or End press asks for. Only the two ends move: any other
+/// key leaves the volume where it is.
+fn volume_end(key: &str) -> Option<f32> {
+    match key {
+        "home" => Some(0.0),
+        "end" => Some(VOLUME_MAX),
+        _ => None,
+    }
 }
 
 /// Mark the settings for the debounced writer. Nothing here reaches the disk:
@@ -20339,6 +20388,131 @@ mod tests {
         assert_eq!(
             settings.chat_density, text,
             "a width step moved the text size"
+        );
+    }
+
+    /// One keyboard press read through the sheet's own routing, so the test
+    /// covers the key the window sees and not only the action it becomes.
+    fn press_key(kind: super::SettingsSlider, settings: &mut spectate_store::Settings, key: &str) {
+        let Some((kind, action)) = super::slider_key_move(Some(kind), key, false) else {
+            panic!("{key} must move its own slider");
+        };
+        press_slider(kind, settings, action);
+    }
+
+    /// Home and End land on the ends of the row that holds the keyboard, and
+    /// leave the other row where it was.
+    #[test]
+    fn home_and_end_reach_the_ends_of_both_sliders() {
+        use super::SettingsSlider;
+        use spectate_store::{MAX_CHAT_SCALE, MAX_CHAT_WIDTH, MIN_CHAT_SCALE, MIN_CHAT_WIDTH};
+
+        let mut settings = spectate_store::Settings::default();
+        let width = settings.chat_width;
+
+        press_key(SettingsSlider::ChatText, &mut settings, "home");
+        assert_eq!(settings.chat_density, MIN_CHAT_SCALE);
+        assert_eq!(
+            settings.chat_width, width,
+            "a text press moved the panel width"
+        );
+
+        press_key(SettingsSlider::ChatText, &mut settings, "end");
+        assert_eq!(settings.chat_density, MAX_CHAT_SCALE);
+        assert_eq!(
+            settings.chat_width, width,
+            "a text press moved the panel width"
+        );
+
+        let text = settings.chat_density;
+        press_key(SettingsSlider::ChatWidth, &mut settings, "home");
+        assert_eq!(settings.chat_width, MIN_CHAT_WIDTH);
+        assert_eq!(
+            settings.chat_density, text,
+            "a width press moved the text size"
+        );
+
+        press_key(SettingsSlider::ChatWidth, &mut settings, "end");
+        assert_eq!(settings.chat_width, MAX_CHAT_WIDTH);
+        assert_eq!(
+            settings.chat_density, text,
+            "a width press moved the text size"
+        );
+    }
+
+    /// The key reaches the focused slider only. With no slider holding the
+    /// keyboard, Home and End move nothing.
+    #[test]
+    fn home_and_end_do_nothing_on_a_slider_that_is_not_focused() {
+        use super::{SettingsSlider, SliderAction, slider_key_move};
+
+        for key in ["home", "end", "left", "right", "pageup"] {
+            assert!(
+                slider_key_move(None, key, false).is_none(),
+                "{key} moved an unfocused slider"
+            );
+            assert!(
+                slider_key_move(None, key, true).is_none(),
+                "{key} moved an unfocused slider"
+            );
+        }
+
+        // The guard lets a key through to the slider it names, so the test
+        // would catch a guard that refused every press.
+        assert!(matches!(
+            slider_key_move(Some(SettingsSlider::ChatWidth), "home", false),
+            Some((SettingsSlider::ChatWidth, SliderAction::Min))
+        ));
+        assert!(matches!(
+            slider_key_move(Some(SettingsSlider::ChatWidth), "end", true),
+            Some((SettingsSlider::ChatWidth, SliderAction::Max))
+        ));
+    }
+
+    /// A stored value from an older build can sit outside the range. Home and
+    /// End still write the clamped end of the row.
+    #[test]
+    fn a_home_or_end_press_writes_the_clamped_value() {
+        use super::SettingsSlider;
+        use spectate_store::{MAX_CHAT_SCALE, MAX_CHAT_WIDTH, MIN_CHAT_SCALE, MIN_CHAT_WIDTH};
+
+        let mut settings = spectate_store::Settings {
+            chat_width: MAX_CHAT_WIDTH + 50.0,
+            ..Default::default()
+        };
+        press_key(SettingsSlider::ChatWidth, &mut settings, "end");
+        assert_eq!(settings.chat_width, MAX_CHAT_WIDTH);
+
+        settings.chat_density = MIN_CHAT_SCALE - 3.0;
+        press_key(SettingsSlider::ChatText, &mut settings, "home");
+        assert_eq!(settings.chat_density, MIN_CHAT_SCALE);
+
+        settings.chat_density = MAX_CHAT_SCALE + 3.0;
+        press_key(SettingsSlider::ChatText, &mut settings, "end");
+        assert_eq!(settings.chat_density, MAX_CHAT_SCALE);
+
+        settings.chat_width = MIN_CHAT_WIDTH - 50.0;
+        press_key(SettingsSlider::ChatWidth, &mut settings, "home");
+        assert_eq!(settings.chat_width, MIN_CHAT_WIDTH);
+    }
+
+    /// The player volume slider reads 0 to 100, so Home and End land on the
+    /// ends of the track and every other key leaves it alone.
+    #[test]
+    fn the_volume_slider_end_keys_are_the_two_ends() {
+        assert_eq!(super::volume_end("home"), Some(0.0));
+        assert_eq!(super::volume_end("end"), Some(super::VOLUME_MAX));
+        assert_eq!(super::volume_end("up"), None);
+        assert_eq!(super::volume_end("left"), None);
+        assert_eq!(super::volume_end("m"), None);
+
+        assert_eq!(
+            super::volume_slider_fraction(super::volume_end("end").unwrap()),
+            1.0
+        );
+        assert_eq!(
+            super::volume_slider_fraction(super::volume_end("home").unwrap()),
+            0.0
         );
     }
 
