@@ -8472,6 +8472,13 @@ impl SpectateApp {
         if show && self.settings_open {
             return;
         }
+        // The login panel is drawn inside the shell, so the video window above
+        // the shell would cover it. A playback restart behind the panel stays
+        // hidden; close_login's restore_video brings the frame back, and it
+        // needs video_started, which the first-frame path sets first.
+        if show && self.login_open {
+            return;
+        }
         // A wake retry can start while the app is minimized. The video window
         // waits for its owner, the same way the poll keeps it hidden there.
         if show && self.hwnd.is_some_and(win32::is_window_minimized) {
@@ -9038,10 +9045,11 @@ impl SpectateApp {
                             // A live file that ends on its own is a dropped
                             // stream, not the end of the broadcast; the resolve
                             // that follows is what discovers an offline
-                            // channel. The host keeps its held frame up while
-                            // the retry is pending, so a reconnect is a freeze
-                            // rather than an empty window. Every other live end
-                            // is a real stop and hides it as before.
+                            // channel. The held frame stays up only while a
+                            // retry waits for that resolve; a reload in place
+                            // hides the host, so the app's background shows
+                            // until the new file has a frame. Every other live
+                            // end is a real stop and hides it as before.
                             if reason == "eof" {
                                 self.log_mpv_tail(&reason);
                             }
