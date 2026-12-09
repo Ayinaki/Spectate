@@ -78,6 +78,13 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// shortcut: no test covers the production value, raise the test deadline if
 /// the read loop changes.
 const REQUEST_DEADLINE: Duration = Duration::from_millis(if cfg!(test) { 800 } else { 10_000 });
+/// The largest request head accepted. A request line, a host and a couple of
+/// headers fit well inside it, so a client that sends more is answered 400
+/// instead of being dropped without a reply.
+const MAX_HEAD: usize = 8192;
+/// Consecutive rate-limit answers that mean the normal session is gone. Each
+/// one is a delay, so this many is minutes of waiting, not a burst.
+const RATE_LIMIT_ATTEMPTS: u32 = 8;
 
 pub struct ProxyConfig {
     pub channel: String,
@@ -529,14 +536,16 @@ impl Proxy {
         })?
         .body;
 
-        // A fetch pool that cannot progress would stall the proxy with no way
-        // to recover, so a start with no worker fails here.
-        let fetchers = FetchPool::start(FETCH_WORKERS, FETCH_BACKLOG).map_err(Error::Spawn)?;
-
-        let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(Error::Bind)?;
+        // Bind before any thread starts, so a bind failure returns the error
+        // with nothing left running behind it.
+        let listener = bind_listener(0)?;
         listener.set_nonblocking(true).map_err(Error::Bind)?;
         let addr = listener.local_addr().map_err(Error::Bind)?;
         let url = Url::parse(&format!("http://{addr}{base}/master.m3u8"))?;
+
+        // A fetch pool that cannot progress would stall the proxy with no way
+        // to recover, so a start with no worker fails here.
+        let fetchers = FetchPool::start(FETCH_WORKERS, FETCH_BACKLOG).map_err(Error::Spawn)?;
 
         let window = clamp_window(config.window);
         let shared = Arc::new(Shared {
@@ -663,6 +672,13 @@ impl Drop for Proxy {
     }
 }
 
+/// Bind the loopback listener. The proxy asks for port 0, so a busy port is
+/// not the usual failure, but an occupied loopback, a firewall or a full
+/// listener table all arrive here as an error the caller can report.
+fn bind_listener(port: u16) -> Result<TcpListener, Error> {
+    TcpListener::bind(("127.0.0.1", port)).map_err(Error::Bind)
+}
+
 fn token() -> String {
     const CHARS: &[u8] = b"0123456789abcdef";
     let mut rng = rand::rng();
@@ -741,26 +757,39 @@ impl Drop for Connection<'_> {
 /// failed request, exactly like a proxy that has stopped.
 fn refuse(mut stream: TcpStream) {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
     // Read the request before closing: a close with data still queued resets
     // the connection, and the client would lose the 503 with it.
-    let deadline = Instant::now() + Duration::from_millis(200);
+    drain(
+        &mut stream,
+        MAX_HEAD,
+        Instant::now() + Duration::from_millis(200),
+    );
+
+    if let Err(err) = Response::text(503, "too many proxy connections").write_to(&mut stream, false)
+    {
+        tracing::debug!(error = %err, "the refusal did not reach the client");
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
+/// Read and discard what the client is still sending, up to `limit` bytes or
+/// `deadline`, and stop at the end of the head. A close with unread data
+/// queued resets the connection, and the client loses the response with it.
+fn drain(stream: &mut TcpStream, limit: usize, deadline: Instant) {
     let mut sink = Vec::new();
     let mut chunk = [0u8; 512];
-    while sink.len() < 8192
+    while sink.len() < limit
         && Instant::now() < deadline
         && !sink.windows(4).any(|window| window == b"\r\n\r\n")
     {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(read) => sink.extend_from_slice(&chunk[..read]),
         }
     }
-
-    let _ = Response::text(503, "too many proxy connections").write_to(&mut stream, false);
-    let _ = stream.shutdown(std::net::Shutdown::Both);
 }
 
 fn serve(mut stream: TcpStream, shared: &Shared) {
@@ -780,6 +809,18 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
         Ok(RequestRead::TimedOut) => {
             tracing::debug!("proxy request missed its deadline");
             let _ = Response::text(408, "request timed out").write_to(&mut stream, false);
+            return;
+        }
+        Ok(RequestRead::Malformed) => {
+            tracing::debug!("proxy request head was malformed");
+            // The client may still be sending; read that off before the reply
+            // or the close resets the connection and the 400 is lost.
+            drain(
+                &mut stream,
+                MAX_HEAD * 8,
+                Instant::now() + Duration::from_millis(200),
+            );
+            let _ = Response::text(400, "malformed request").write_to(&mut stream, false);
             return;
         }
         Err(err) => {
@@ -803,7 +844,12 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
         );
     }
 
-    let _ = response.write_to(&mut stream, head_only);
+    if let Err(err) = response.write_to(&mut stream, head_only) {
+        // A player that reloads or abandons a request drops the connection on
+        // purpose, so a failed write ends this request and nothing else. The
+        // connection slot is released by its guard on the way out.
+        tracing::debug!(error = %err, "proxy response did not reach the client");
+    }
 }
 
 struct Request {
@@ -814,10 +860,13 @@ struct Request {
 /// What one request read produced.
 enum RequestRead {
     Request(Request),
-    /// The peer closed, or the head was too large to be a request.
+    /// The peer closed before a request line.
     Empty,
     /// The head did not arrive inside the deadline.
     TimedOut,
+    /// The head arrived, but its request line or a header line is not valid,
+    /// or it grew past `MAX_HEAD`.
+    Malformed,
 }
 
 impl Request {
@@ -829,8 +878,8 @@ impl Request {
         let mut chunk = [0u8; 1024];
 
         while !buffer.windows(4).any(|window| window == b"\r\n\r\n") {
-            if buffer.len() > 8192 {
-                return Ok(RequestRead::Empty);
+            if buffer.len() > MAX_HEAD {
+                return Ok(RequestRead::Malformed);
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -853,13 +902,34 @@ impl Request {
             }
         }
 
-        let text = String::from_utf8_lossy(&buffer);
-        let line = text.lines().next().unwrap_or_default();
-        let mut parts = line.split(' ');
-        let method = parts.next().unwrap_or_default().to_string();
-        let path = parts.next().unwrap_or("/").to_string();
+        // A head whose terminator arrived in the same read as its overflow
+        // still has to be refused for its size.
+        if buffer.len() > MAX_HEAD {
+            return Ok(RequestRead::Malformed);
+        }
 
-        Ok(RequestRead::Request(Self { method, path }))
+        let text = String::from_utf8_lossy(&buffer);
+        let mut lines = text.split("\r\n");
+        let line = lines.next().unwrap_or_default();
+        let mut parts = line.split(' ');
+        let method = parts.next().unwrap_or_default();
+        let path = parts.next().unwrap_or_default();
+
+        // A request line needs a method and an absolute path, and every header
+        // line needs its colon. Anything else cannot be routed, so it ends in
+        // a 400 instead of a guessed path.
+        if method.is_empty()
+            || method.len() > 16
+            || !path.starts_with('/')
+            || lines.any(|header| !header.is_empty() && !header.contains(':'))
+        {
+            return Ok(RequestRead::Malformed);
+        }
+
+        Ok(RequestRead::Request(Self {
+            method: method.to_string(),
+            path: path.to_string(),
+        }))
     }
 }
 
@@ -901,6 +971,7 @@ impl Response {
     fn write_to(self, stream: &mut TcpStream, head_only: bool) -> std::io::Result<()> {
         let reason = match self.status {
             200 => "OK",
+            400 => "Bad Request",
             403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
@@ -1097,6 +1168,12 @@ fn segment(shared: &Shared, id: &str) -> Response {
     };
 
     match shared.upstream.bytes(&url) {
+        // A zero byte body is not a segment. Serving it as a 200 would make
+        // mpv fail on a file it thought it had, so it is an upstream failure.
+        Ok(bytes) if bytes.is_empty() => {
+            tracing::warn!("an upstream segment body was empty");
+            Response::text(502, "the upstream segment was empty")
+        }
         Ok(bytes) => Response::media(bytes),
         Err(err) => {
             tracing::warn!(error = %err, "proxy segment fetch failed");
@@ -1127,6 +1204,10 @@ fn init(shared: &Shared, id: &str) -> Response {
     // section and slice it here, so an upstream that ignores a `Range` request
     // cannot hand mpv the wrong bytes.
     let bytes = match shared.upstream.bytes(&url) {
+        Ok(bytes) if bytes.is_empty() => {
+            tracing::warn!("an upstream init body was empty");
+            return Response::text(502, "the upstream init section was empty");
+        }
         Ok(bytes) => bytes,
         Err(err) => {
             tracing::warn!(error = %err, "proxy init fetch failed");
@@ -1940,6 +2021,17 @@ impl BreakState {
         }
 
         if is_rate_limited(&err) {
+            // A rate limit is worth waiting out, but not forever: a session
+            // that never stops answering 429 is gone, and the app needs a
+            // fatal state to fall back on instead of a frozen picture.
+            if self.retry_attempt >= RATE_LIMIT_ATTEMPTS {
+                tracing::warn!(
+                    attempts = self.retry_attempt,
+                    "the normal playlist stayed rate limited"
+                );
+                stop_with_fatal(shared, "the normal playlist stayed rate limited");
+                return;
+            }
             self.failures = 0;
             self.normal_retry_at = Some(now + retry_delay(self.retry_attempt));
             self.retry_attempt = self.retry_attempt.saturating_add(1);
@@ -2173,6 +2265,69 @@ mod tests {
             started + Duration::from_secs(9),
             budget
         ));
+    }
+
+    #[test]
+    fn retry_delays_are_capped() {
+        assert_eq!(super::retry_delay(0), Duration::from_secs(5));
+        assert_eq!(super::retry_delay(1), Duration::from_secs(10));
+        assert_eq!(super::retry_delay(2), Duration::from_secs(30));
+        assert_eq!(
+            super::retry_delay(u32::MAX),
+            Duration::from_secs(30),
+            "a long run of failures must not wait longer than the cap"
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_that_never_clears_ends_in_a_fatal() {
+        let shared = shared_for_test();
+        let mut state = BreakState::default();
+        let mut now = Instant::now();
+        let rate_limited = || Error::Status {
+            status: 429,
+            message: "slow down".to_string(),
+        };
+
+        for _ in 0..super::RATE_LIMIT_ATTEMPTS {
+            now += Duration::from_secs(1);
+            state.on_error(&shared, rate_limited(), now);
+            assert!(
+                super::fatal_reason(&shared).is_none(),
+                "the proxy gave up before its attempt cap"
+            );
+            assert!(
+                state.normal_retry_at.is_some(),
+                "a rate limit must back off instead of polling again at once"
+            );
+            state.normal_retry_at = None;
+        }
+
+        now += Duration::from_secs(1);
+        state.on_error(&shared, rate_limited(), now);
+
+        assert_eq!(
+            super::fatal_reason(&shared).as_deref(),
+            Some("the normal playlist stayed rate limited"),
+            "a permanent rate limit must end in a state the app can show"
+        );
+        assert!(
+            shared.stop.load(Ordering::Relaxed),
+            "the server must stop so the app falls back"
+        );
+    }
+
+    #[test]
+    fn a_taken_loopback_port_is_a_bind_error() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a held port");
+        let port = held.local_addr().expect("a bound address").port();
+
+        let err = super::bind_listener(port).expect_err("the port is taken");
+        assert!(matches!(err, Error::Bind(_)), "unexpected error: {err:?}");
+        assert!(
+            super::bind_listener(0).is_ok(),
+            "a free port must still bind"
+        );
     }
 
     #[test]
