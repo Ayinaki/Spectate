@@ -2162,11 +2162,12 @@ fn sleep(duration: Duration, shared: &Shared) {
 mod tests {
     use super::{
         BreakState, FETCH_STALL, FetchPool, Heartbeat, InitCache, InitKey, Inner, POLL_DEAD,
-        POLL_STAGES, POLL_STALL, PendingPlaylist, PlaylistStats, Proxy, ProxyConfig, ProxyStatus,
-        SLOW_POLL, Shared, StageClock, resolve_overdue, set_fatal, set_status, slow, stalled,
+        POLL_STAGES, POLL_STALL, PendingPlaylist, PendingResolve, PlaylistStats, Proxy,
+        ProxyConfig, ProxyStatus, ResolveKind, SLOW_POLL, Shared, StageClock, append, fatal_reason,
+        resolve_overdue, set_fatal, set_status, slow, stalled, stop_with_fatal,
     };
     use crate::Error;
-    use crate::splice::Splicer;
+    use crate::splice::{Source, Splicer};
     use crate::upstream::{CleanSession, Upstream};
     use spectate_twitch::{MediaPlaylist, Variant, parse_media};
     use std::collections::HashMap;
@@ -2914,5 +2915,281 @@ mod tests {
             "a connection over the cap must be refused: {response:?}"
         );
         drop(held);
+    }
+
+    fn parsed(text: &str) -> MediaPlaylist {
+        let url = Url::parse("https://video-edge.test/live/index.m3u8").unwrap();
+        parse_media(text, &url).expect("a recorded playlist")
+    }
+
+    fn clean_media() -> MediaPlaylist {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.000,live\nhttps://video-weaver.test/hls/720p60/900.ts\n";
+        let url = Url::parse("https://video-weaver.test/hls/720p60/clean.m3u8").unwrap();
+        parse_media(text, &url).expect("a recorded clean playlist")
+    }
+
+    /// A normal-list fetch whose result is already waiting.
+    fn queued(media: MediaPlaylist) -> PendingPlaylist {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(media)).expect("a queued playlist");
+        PendingPlaylist {
+            rx,
+            generation: 0,
+            started: Instant::now(),
+        }
+    }
+
+    /// A preview upgrade that has already answered.
+    fn upgrade_result(
+        result: Result<(CleanSession, bool), Error>,
+        generation: u64,
+    ) -> PendingResolve {
+        let (tx, rx) = mpsc::channel();
+        tx.send(result).expect("a queued resolve");
+        PendingResolve {
+            rx,
+            kind: ResolveKind::Upgrade,
+            cancel: Arc::new(AtomicBool::new(false)),
+            generation,
+            started: Instant::now(),
+        }
+    }
+
+    /// Once the app has been told to fall back, a poll that lands afterwards
+    /// must not make the proxy look healthy again: the app would keep mpv on a
+    /// server that has already stopped.
+    #[test]
+    fn a_proxy_that_gave_up_cannot_report_healthy_again() {
+        let shared = shared_for_test();
+        append(&shared, Source::Normal, &parsed(PLAYLIST));
+        stop_with_fatal(&shared, "the playlist poll loop stopped");
+
+        append(&shared, Source::Normal, &parsed(PLAYLIST));
+
+        let status = status_of(&shared);
+        assert!(status.segments > 0, "the window should still be readable");
+        assert_eq!(
+            status.fatal.as_deref(),
+            Some("the playlist poll loop stopped")
+        );
+        assert_eq!(
+            fatal_reason(&shared).as_deref(),
+            Some("the playlist poll loop stopped")
+        );
+        assert!(
+            shared.stop.load(Ordering::Relaxed),
+            "the proxy resumed serving after it gave up"
+        );
+    }
+
+    /// Two failures in a row are a hiccup, not a dead session. A good poll
+    /// resets the count, so a stream that drops now and then never falls back.
+    #[test]
+    fn a_stream_that_fails_twice_in_a_row_keeps_playing() {
+        let shared = shared_for_test();
+        let mut state = BreakState::default();
+        let now = Instant::now();
+
+        for _ in 0..2 {
+            state.on_error(&shared, Error::Upstream("drop".to_string()), now);
+        }
+        assert!(fatal_reason(&shared).is_none());
+        assert!(!shared.stop.load(Ordering::Relaxed));
+
+        state.normal_fetch = Some(queued(parsed(PLAYLIST)));
+        state.apply_normal_playlist(&shared, now);
+        for _ in 0..2 {
+            state.on_error(&shared, Error::Upstream("drop".to_string()), now);
+        }
+
+        assert!(
+            fatal_reason(&shared).is_none(),
+            "a good poll did not reset the failure count"
+        );
+        assert!(!shared.stop.load(Ordering::Relaxed));
+    }
+
+    /// The third failure in a row is the point where the app must restart on
+    /// the direct stream instead of waiting on a playlist that will not come.
+    #[test]
+    fn the_third_failure_in_a_row_hands_back_to_the_direct_stream() {
+        let shared = shared_for_test();
+        let mut state = BreakState::default();
+        let now = Instant::now();
+
+        for _ in 0..2 {
+            state.on_error(&shared, Error::Upstream("drop".to_string()), now);
+        }
+        assert!(fatal_reason(&shared).is_none());
+
+        state.on_error(&shared, Error::Upstream("drop".to_string()), now);
+
+        assert!(
+            fatal_reason(&shared).is_some_and(|reason| reason.contains("drop")),
+            "the third failure was not recorded as a fatal"
+        );
+        assert!(
+            shared.stop.load(Ordering::Relaxed),
+            "the proxy kept running after the session was gone"
+        );
+    }
+
+    /// A 429 is a pause, never a dead session. Counting it toward the fallback
+    /// would throw away a stream that is only being throttled.
+    #[test]
+    fn a_rate_limited_normal_list_never_hands_back_to_the_direct_stream() {
+        let shared = shared_for_test();
+        let mut state = BreakState::default();
+        let now = Instant::now();
+
+        for _ in 0..5 {
+            state.on_error(
+                &shared,
+                Error::Status {
+                    status: 429,
+                    message: "slow down".to_string(),
+                },
+                now,
+            );
+        }
+
+        assert!(fatal_reason(&shared).is_none());
+        assert!(!shared.stop.load(Ordering::Relaxed));
+        assert!(
+            state.normal_retry_at.is_some(),
+            "a rate limit must wait before the next normal poll"
+        );
+    }
+
+    /// A 403 means the session itself is gone. Waiting for two more failures
+    /// only leaves the viewer on a frozen picture.
+    #[test]
+    fn a_fatal_normal_status_hands_back_immediately() {
+        let shared = shared_for_test();
+        let mut state = BreakState::default();
+
+        state.on_error(
+            &shared,
+            Error::Status {
+                status: 403,
+                message: "gone".to_string(),
+            },
+            Instant::now(),
+        );
+
+        assert!(fatal_reason(&shared).is_some_and(|reason| reason.contains("403")));
+        assert!(shared.stop.load(Ordering::Relaxed));
+    }
+
+    /// An upstream that returns the same window forever is not healthy: mpv
+    /// plays out the synthetic window and waits. A retry backoff in progress is
+    /// not that freeze, so the check must wait for it.
+    #[test]
+    fn a_frozen_upstream_hands_back_but_a_retry_wait_does_not() {
+        let shared = shared_for_test();
+        append(&shared, Source::Normal, &parsed(PLAYLIST));
+        let mut state = BreakState::default();
+        let now = Instant::now();
+        state.last_progress = Some(now - state.progress_after - Duration::from_secs(1));
+        state.normal_retry_at = Some(now + Duration::from_secs(5));
+
+        state.check_progress(&shared, now);
+        assert!(
+            fatal_reason(&shared).is_none(),
+            "a paused retry was reported as a frozen stream"
+        );
+
+        state.normal_retry_at = None;
+        state.check_progress(&shared, now);
+
+        assert!(
+            fatal_reason(&shared).is_some_and(|reason| reason.contains("stopped advancing")),
+            "a playlist that stopped advancing kept the viewer waiting"
+        );
+        assert!(shared.stop.load(Ordering::Relaxed));
+    }
+
+    /// Startup has no segments yet and must not be mistaken for a freeze.
+    #[test]
+    fn an_empty_window_is_not_a_frozen_upstream() {
+        let shared = shared_for_test();
+        let mut state = BreakState::default();
+        let now = Instant::now();
+        state.last_progress = Some(now - state.progress_after - Duration::from_secs(1));
+
+        state.check_progress(&shared, now);
+
+        assert!(fatal_reason(&shared).is_none());
+        assert!(!shared.stop.load(Ordering::Relaxed));
+    }
+
+    /// A viewer on the low-quality preview must keep watching it while the app
+    /// retries the full-quality session, instead of losing the clean picture.
+    #[test]
+    fn a_failed_preview_upgrade_keeps_the_clean_picture_and_retries() {
+        let shared = shared_for_test();
+        set_status(&shared, |status| status.preview = true);
+        let mut state = BreakState {
+            in_break: true,
+            clean: Some(preview_session()),
+            clean_playing: true,
+            ..Default::default()
+        };
+        state.pending = Some(upgrade_result(
+            Err(Error::Upstream("no full quality yet".to_string())),
+            state.resolve_generation,
+        ));
+
+        state.apply_pending(&shared, Instant::now());
+
+        assert!(state.clean.is_some(), "the preview session was dropped");
+        assert!(status_of(&shared).preview);
+        assert!(state.upgrade_at.is_some(), "the upgrade was not retried");
+        assert!(fatal_reason(&shared).is_none());
+    }
+
+    /// A clean list that answers after the break has ended belongs to a replaced
+    /// session. Splicing it would put clean segments into normal playback.
+    #[test]
+    fn a_late_clean_playlist_cannot_splice_after_the_break() {
+        let shared = shared_for_test();
+        let mut state = BreakState::default();
+        state.clean_fetch = Some(clean_fetch(&state, Ok(clean_media())));
+        state.playlist_generation = state.playlist_generation.wrapping_add(1);
+
+        state.apply_clean_playlist(&shared, Instant::now());
+
+        assert!(state.clean.is_none());
+        assert!(
+            !shared.has_segments(),
+            "a stale clean playlist reached playback"
+        );
+    }
+
+    /// A 429 on the clean list pauses the fetch but keeps the session, so the
+    /// viewer stays on the clean picture instead of dropping into the ad.
+    #[test]
+    fn a_rate_limited_clean_list_keeps_the_session_playing() {
+        let shared = shared_for_test();
+        set_status(&shared, |status| status.preview = true);
+        let mut state = BreakState {
+            in_break: true,
+            clean: Some(preview_session()),
+            clean_playing: true,
+            ..Default::default()
+        };
+        state.clean_fetch = Some(clean_fetch(
+            &state,
+            Err(Error::Status {
+                status: 429,
+                message: "slow down".to_string(),
+            }),
+        ));
+
+        state.apply_clean_playlist(&shared, Instant::now());
+
+        assert!(state.clean.is_some(), "a 429 dropped the clean session");
+        assert!(status_of(&shared).preview);
+        assert!(state.retry_at.is_some());
     }
 }

@@ -298,4 +298,67 @@ mod tests {
             Some(Event::Other("audio-reconfig".to_string()))
         );
     }
+
+    /// A partial write, a JSON scalar, or an object with neither field is not
+    /// an event. Guessing here would report a stop or a property change that
+    /// never happened.
+    #[test]
+    fn a_malformed_line_never_becomes_a_playback_event() {
+        for line in [
+            "",
+            "   ",
+            "{",
+            "null",
+            "[]",
+            "42",
+            r#"{"request_id":7,"data":1920}"#,
+            r#"{"event":null,"data":1}"#,
+        ] {
+            assert_eq!(parse_line(line), None, "{line:?}");
+        }
+    }
+
+    /// A long ffmpeg line, such as a playlist dump, must arrive whole: the log
+    /// ring and the single log line are built from this text.
+    #[test]
+    fn a_megabyte_log_line_is_kept_whole() {
+        let text = "hls: ".to_string() + &"x".repeat(1024 * 1024);
+        let line = serde_json::json!({
+            "event": "log-message",
+            "prefix": "ffmpeg",
+            "level": "info",
+            "text": text,
+        })
+        .to_string();
+
+        let Some(Event::LogMessage { text: parsed, .. }) = parse_line(&line) else {
+            panic!("expected a log message");
+        };
+        assert_eq!(parsed.len(), text.len());
+    }
+
+    /// Only reason `eof` is a dropped live stream. An end-file with no reason
+    /// must read as empty, or a plain stop would take the reconnect path.
+    #[test]
+    fn an_end_file_without_a_reason_is_not_an_eof() {
+        assert_eq!(
+            parse_line(r#"{"event":"end-file"}"#),
+            Some(Event::EndFile {
+                reason: String::new()
+            })
+        );
+    }
+
+    /// A property mpv cannot report carries no data field. The event must still
+    /// arrive, so the stats can tell "unknown" from "unchanged".
+    #[test]
+    fn a_property_change_without_data_still_reports_the_property() {
+        assert_eq!(
+            parse_line(r#"{"event":"property-change","name":"pause"}"#),
+            Some(Event::PropertyChange {
+                name: "pause".to_string(),
+                value: serde_json::Value::Null
+            })
+        );
+    }
 }

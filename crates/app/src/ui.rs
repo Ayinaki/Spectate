@@ -50,6 +50,14 @@ use crate::time_display::{TimeDisplay, format_time_label};
 use crate::update::{self, UpdateInfo};
 use crate::win32;
 
+mod channel_field;
+mod focus;
+mod modals;
+mod player_bar_keys;
+mod quality_drawer;
+
+use player_bar_keys::PlayerBarControl;
+
 #[cfg(debug_assertions)]
 mod proxy_check;
 
@@ -773,6 +781,25 @@ struct SpectateApp {
     resolve_generation: u64,
     focus_handle: FocusHandle,
     screen_focus: FocusHandle,
+    /// One keyboard handle per player bar control, so the Tab order and the
+    /// focus ring share one source.
+    player_focus: Vec<(PlayerBarControl, FocusHandle)>,
+    /// The quality button in the channel bar, which opens the drawer.
+    quality_toggle_focus: FocusHandle,
+    /// The drawer's chip handles, grown to the rendition count on paint.
+    quality_focus: Vec<FocusHandle>,
+    /// The rendition the drawer's keyboard cursor is on.
+    quality_cursor: usize,
+    /// The login panel's stops: the card, then its close control.
+    login_focus: Vec<FocusHandle>,
+    /// The confirm dialog's stops: cancel, then accept.
+    confirm_focus: Vec<FocusHandle>,
+    /// The stop an open dialog gives the keyboard back to.
+    focus_return: FocusStop,
+    /// Whether a dialog held the keyboard on the last frame, so the shell
+    /// takes focus when it opens and gives it back when it closes.
+    confirm_held: bool,
+    login_held: bool,
     bounds_subscription: Option<Subscription>,
     mpv: Option<Mpv>,
     /// Increments whenever playback starts or stops, so a late MPV startup
@@ -1155,6 +1182,18 @@ struct EmoteCardView {
     /// already scheduled for it.
     frame_due: Option<Instant>,
     global: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A stop the Tab order can visit. A dialog remembers the stop it took focus
+/// from instead of a bare handle: a handle can outlive the control it belongs
+/// to, and focus would then land on nothing.
+enum FocusStop {
+    Field,
+    Player(PlayerBarControl),
+    QualityToggle,
+    Chip(usize),
+    Followed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1788,6 +1827,18 @@ impl SpectateApp {
             resolve_generation: 0,
             focus_handle: cx.focus_handle(),
             screen_focus: cx.focus_handle(),
+            player_focus: player_bar_keys::ALL
+                .iter()
+                .map(|control| (*control, cx.focus_handle()))
+                .collect(),
+            quality_toggle_focus: cx.focus_handle(),
+            quality_focus: Vec::new(),
+            quality_cursor: 0,
+            login_focus: (0..2).map(|_| cx.focus_handle()).collect(),
+            confirm_focus: (0..2).map(|_| cx.focus_handle()).collect(),
+            focus_return: FocusStop::Field,
+            confirm_held: false,
+            login_held: false,
             bounds_subscription: None,
             mpv: None,
             playback_generation: 0,
@@ -3303,6 +3354,7 @@ impl SpectateApp {
         self.close_channel_search(cx);
         self.login_open = true;
         self.login_method = LoginMethod::Pairing;
+        self.focus_return = self.current_focus_stop(window);
         self.token_input.clear();
         self.client_id_input.clear();
         self.device_login = None;
@@ -3351,6 +3403,7 @@ impl SpectateApp {
         // Reopening during the close animation carries on from where the card
         // is instead of snapping back to the start.
         self.settings_anim = Some((Instant::now(), self.settings_amount));
+        self.focus_return = self.current_focus_stop(window);
         self.settings_focus = section.nav_index();
         self.show_video(false);
         self.focus_settings_target(window);
@@ -4030,7 +4083,227 @@ impl SpectateApp {
         channel_validation_message(&self.channel_input).map(SharedString::from)
     }
 
+    /// The shape the bar is painting, so the Tab order is the same set of
+    /// controls the viewer can see.
+    fn player_bar_shape(&self, window: &Window) -> player_bar_keys::PlayerBarShape {
+        player_bar_keys::PlayerBarShape {
+            is_vod: self.current_vod.is_some(),
+            dvr_seekable: self.proxy_seekable,
+            dvr_pending: self.proxy.is_some() && !self.proxy_seekable,
+            tiny: player_bar_layout(self.video_pane_width(window)) == PlayerBarLayout::Tiny,
+            fullscreen: self.fullscreen,
+            fullscreen_chat_available: self.chat_available(),
+        }
+    }
+
+    /// The handle for one bar control, keyed by the control so a hidden control
+    /// cannot shift another one's focus.
+    fn player_bar_handle(&self, control: PlayerBarControl) -> &FocusHandle {
+        self.player_focus
+            .iter()
+            .find(|(candidate, _)| *candidate == control)
+            .map(|(_, handle)| handle)
+            .unwrap_or(&self.screen_focus)
+    }
+
+    fn focused_player_control(&self, window: &Window) -> Option<PlayerBarControl> {
+        self.player_focus
+            .iter()
+            .find(|(_, handle)| handle.is_focused(window))
+            .map(|(control, _)| *control)
+    }
+
+    /// Every stop the Tab order visits, in paint order. A surface that is not
+    /// on screen is left out, so Tab never lands on something hidden.
+    fn keyboard_stops(&self, window: &Window) -> Vec<(FocusStop, FocusHandle)> {
+        let mut stops = vec![(FocusStop::Field, self.focus_handle.clone())];
+        for control in player_bar_keys::controls(self.player_bar_shape(window)) {
+            stops.push((
+                FocusStop::Player(control),
+                self.player_bar_handle(control).clone(),
+            ));
+        }
+        if self.session.is_some() {
+            stops.push((FocusStop::QualityToggle, self.quality_toggle_focus.clone()));
+        }
+        if self.quality_open {
+            for (index, handle) in self.quality_focus.iter().enumerate() {
+                stops.push((FocusStop::Chip(index), handle.clone()));
+            }
+        }
+        if self.auth.is_some() && !self.followed.is_empty() {
+            stops.push((FocusStop::Followed, self.follow_focus.clone()));
+        }
+        stops
+    }
+
+    /// Move focus one stop. The field, the player bar, the quality drawer, and
+    /// the followed list share one order, and the ends wrap, so Tab never
+    /// leaves the viewer without a way back.
+    fn step_keyboard_focus(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let stops = self.keyboard_stops(window);
+        let current = stops
+            .iter()
+            .position(|(_, handle)| handle.is_focused(window));
+        let next = match current {
+            Some(index) if back => (index + stops.len() - 1) % stops.len(),
+            Some(index) => (index + 1) % stops.len(),
+            None if back => stops.len() - 1,
+            None => 0,
+        };
+        let (stop, handle) = stops
+            .into_iter()
+            .nth(next)
+            .expect("the stop list always holds the channel field");
+        match stop {
+            FocusStop::Chip(index) => {
+                self.quality_cursor = index;
+                handle.focus(window);
+                cx.notify();
+            }
+            FocusStop::Followed => self.focus_followed(window, cx),
+            _ => handle.focus(window),
+        }
+    }
+
+    /// The stop an open dialog has to give the keyboard back to.
+    fn current_focus_stop(&self, window: &Window) -> FocusStop {
+        if let Some(control) = self.focused_player_control(window) {
+            return FocusStop::Player(control);
+        }
+        if self.quality_toggle_focus.is_focused(window) {
+            return FocusStop::QualityToggle;
+        }
+        FocusStop::Field
+    }
+
+    fn restore_focus(&self, window: &mut Window) {
+        match self.focus_return {
+            FocusStop::Player(control) => self.player_bar_handle(control).focus(window),
+            FocusStop::QualityToggle => self.quality_toggle_focus.focus(window),
+            FocusStop::Field | FocusStop::Chip(_) | FocusStop::Followed => {
+                self.focus_handle.focus(window)
+            }
+        }
+    }
+
+    /// Tab inside an open dialog. The list is the dialog's own stops, so focus
+    /// can never reach the shell behind it.
+    fn advance_dialog_focus(
+        &mut self,
+        handles: &[FocusHandle],
+        back: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = handles.iter().position(|handle| handle.is_focused(window));
+        if let Some(index) = modals::step(handles.len(), current, back) {
+            handles[index].focus(window);
+            cx.notify();
+        }
+    }
+
+    /// Run the action behind one bar control. Every control the bar can paint
+    /// has a case here, so a focused control always does something.
+    fn activate_player_control(
+        &mut self,
+        control: PlayerBarControl,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match control {
+            PlayerBarControl::Pause => self.toggle_pause(cx),
+            PlayerBarControl::GoLive => self.go_live(cx),
+            PlayerBarControl::BackToLive => self.live_seek_back(cx),
+            PlayerBarControl::SeekBack => self.nudge_seek(-10.0, cx),
+            PlayerBarControl::SeekForward => self.nudge_seek(10.0, cx),
+            PlayerBarControl::Speed => self.cycle_vod_speed(cx),
+            PlayerBarControl::SkipMuted => self.toggle_skip_muted(cx),
+            PlayerBarControl::Replay => self.toggle_vod_chat(cx),
+            PlayerBarControl::Mute => self.toggle_mute(cx),
+            PlayerBarControl::Fullscreen => self.toggle_fullscreen(window, cx),
+            PlayerBarControl::Fill => self.toggle_fill_window(window, cx),
+            PlayerBarControl::Chat => self.toggle_fullscreen_chat(cx),
+        }
+    }
+
+    /// The renditions the drawer shows, in paint order.
+    fn quality_ids(&self) -> Vec<String> {
+        self.session
+            .as_ref()
+            .map(|session| {
+                session
+                    .quality_chips()
+                    .iter()
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn focus_quality_cursor(&self, window: &mut Window) {
+        if let Some(handle) = self.quality_focus.get(self.quality_cursor) {
+            handle.focus(window);
+        }
+    }
+
+    /// Open or close the drawer from its button. Opening puts the cursor on the
+    /// rendition that is playing; closing hands the keyboard back to the button.
+    fn toggle_quality_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quality_open {
+            self.close_quality_drawer(window, cx);
+            return;
+        }
+        let Some(selected) = self
+            .session
+            .as_ref()
+            .map(|session| session.selected.clone())
+        else {
+            return;
+        };
+        self.quality_cursor =
+            quality_drawer::opening_cursor(&self.quality_ids(), Some(selected.as_str()));
+        let count = self.quality_ids().len();
+        while self.quality_focus.len() < count {
+            self.quality_focus.push(cx.focus_handle());
+        }
+        self.set_quality_open(true, cx);
+        self.stats_open = false;
+        self.focus_quality_cursor(window);
+        cx.notify();
+    }
+
+    fn close_quality_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_quality_open(false, cx);
+        self.quality_toggle_focus.focus(window);
+        cx.notify();
+    }
+
+    fn move_quality_cursor(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.quality_cursor =
+            quality_drawer::step(self.quality_ids().len(), self.quality_cursor, back);
+        self.focus_quality_cursor(window);
+        cx.notify();
+    }
+
+    fn choose_quality_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.quality_ids().get(self.quality_cursor).cloned() {
+            self.select_quality(id, cx);
+        }
+        self.focus_quality_cursor(window);
+        cx.notify();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Tab is the one key the field hands back to the shell, so focus can
+        // leave it in both directions without a mouse.
+        if let channel_field::FieldRoute::Leave { back } =
+            channel_field::route(&event.keystroke.key, event.keystroke.modifiers.shift)
+        {
+            self.step_keyboard_focus(back, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.login_open || self.settings_open {
             return;
         }
@@ -4152,7 +4425,7 @@ impl SpectateApp {
                 let Some(text) = keystroke.key_char.as_deref() else {
                     return;
                 };
-                if text.chars().any(char::is_control) {
+                if !channel_field::accepts_text(text) {
                     return;
                 }
                 if self.insert_channel_text(text) {
@@ -4168,7 +4441,17 @@ impl SpectateApp {
         if self.confirm.is_some() {
             match event.keystroke.key.as_str() {
                 "escape" => self.cancel_confirmation(cx),
-                "enter" => self.confirm_pending(cx),
+                "tab" => {
+                    let handles = self.confirm_focus.clone();
+                    self.advance_dialog_focus(&handles, event.keystroke.modifiers.shift, window, cx)
+                }
+                "enter" => {
+                    if self.confirm_focus[1].is_focused(window) {
+                        self.confirm_pending(cx);
+                    } else {
+                        self.cancel_confirmation(cx);
+                    }
+                }
                 _ => {}
             }
             cx.stop_propagation();
@@ -4198,6 +4481,10 @@ impl SpectateApp {
             let keystroke = &event.keystroke;
             match keystroke.key.as_str() {
                 "escape" => self.close_login(window, cx),
+                "tab" => {
+                    let handles = self.login_focus.clone();
+                    self.advance_dialog_focus(&handles, event.keystroke.modifiers.shift, window, cx)
+                }
                 "enter" => self.submit_login(window, cx),
                 "backspace" => {
                     if self.login_has_field() && self.active_login_field().pop().is_some() {
@@ -4232,6 +4519,93 @@ impl SpectateApp {
             return;
         }
 
+        // A focused bar control, drawer chip, or the quality button owns Enter,
+        // Space, Tab, and its own arrows. The dialogs returned above, so this
+        // only runs in the shell.
+        let focused = &event.keystroke;
+        if let Some(control) = self.focused_player_control(window) {
+            if player_bar_keys::activates(&focused.key) {
+                self.activate_player_control(control, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if focused.key.eq_ignore_ascii_case("tab") {
+                self.step_keyboard_focus(focused.modifiers.shift, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if focused.key.eq_ignore_ascii_case("escape") {
+                if self.quality_open {
+                    self.close_quality_drawer(window, cx);
+                } else {
+                    self.focus_handle.focus(window);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if self.quality_toggle_focus.is_focused(window) {
+            if quality_drawer::opens(&focused.key) {
+                self.toggle_quality_drawer(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if focused.key.eq_ignore_ascii_case("tab") {
+                self.step_keyboard_focus(focused.modifiers.shift, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if self.quality_open
+            && let Some(index) = self
+                .quality_focus
+                .iter()
+                .position(|handle| handle.is_focused(window))
+        {
+            self.quality_cursor = index;
+            let action = if quality_drawer::opens(&focused.key) {
+                quality_drawer::DrawerKey::Choose
+            } else {
+                quality_drawer::key(&focused.key)
+            };
+            let handled = match action {
+                quality_drawer::DrawerKey::Previous => {
+                    self.move_quality_cursor(true, window, cx);
+                    true
+                }
+                quality_drawer::DrawerKey::Next => {
+                    self.move_quality_cursor(false, window, cx);
+                    true
+                }
+                quality_drawer::DrawerKey::Choose => {
+                    self.choose_quality_cursor(window, cx);
+                    true
+                }
+                quality_drawer::DrawerKey::Close => {
+                    self.close_quality_drawer(window, cx);
+                    true
+                }
+                quality_drawer::DrawerKey::Ignore if focused.key.eq_ignore_ascii_case("tab") => {
+                    self.step_keyboard_focus(focused.modifiers.shift, window, cx);
+                    true
+                }
+                quality_drawer::DrawerKey::Ignore => false,
+            };
+            if handled {
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        // The followed list keeps its own arrows, but Tab belongs to the shell
+        // order, so a viewer can leave it without a mouse.
+        if self.follow_focus.is_focused(window) && focused.key.eq_ignore_ascii_case("tab") {
+            self.step_keyboard_focus(focused.modifiers.shift, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         if event.keystroke.key == "escape" && self.follow_menu {
             self.close_follow_menu(cx);
             cx.stop_propagation();
@@ -4246,6 +4620,9 @@ impl SpectateApp {
             || (keystroke.key == "escape" && self.fill_window)
         {
             self.toggle_fill_window(window, cx);
+            cx.stop_propagation();
+        } else if keystroke.key == "escape" && self.quality_open {
+            self.close_quality_drawer(window, cx);
             cx.stop_propagation();
         } else if keystroke.key == "escape" && self.fullscreen {
             self.toggle_fullscreen(window, cx);
@@ -9858,17 +10235,26 @@ impl SpectateApp {
             );
         }
         let chips_list = self.session.as_ref().map(PlaybackSession::quality_chips);
+        let chip_count = chips_list.as_ref().map_or(0, |chips| chips.len());
+        while self.quality_focus.len() < chip_count {
+            self.quality_focus.push(cx.focus_handle());
+        }
         let selected = self
             .session
             .as_ref()
             .map(|session| session.selected.clone())
             .unwrap_or_default();
-        for (variant_id, label) in chips_list.iter().flat_map(|chips| chips.iter()) {
-            let is_selected = variant_id == &selected;
+        for (index, (variant_id, label)) in
+            chips_list.iter().flat_map(|chips| chips.iter()).enumerate()
+        {
+            let is_selected = quality_drawer::is_current(variant_id, Some(selected.as_str()));
             let variant_id = variant_id.clone();
             let chip_id = SharedString::from(format!("{id_prefix}-{variant_id}"));
+            let chip_focus = self.quality_focus[index].clone();
             let mut chip = div()
                 .id(chip_id)
+                .track_focus(&chip_focus)
+                .focus(focus::style)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.select_quality(variant_id.clone(), cx)
                 }))
@@ -10314,6 +10700,15 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// Flip the VOD muted-range skip. The bar button and the keyboard both
+    /// come through here, so the setting is written once.
+    fn toggle_skip_muted(&mut self, cx: &mut Context<Self>) {
+        self.settings.vod_skip_muted = !self.settings.vod_skip_muted;
+        self.persist_settings("skip muted");
+        self.sync_muted_badge();
+        cx.notify();
+    }
+
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {
         let target = if self.muted {
             self.last_volume.max(1.0)
@@ -10590,12 +10985,16 @@ impl SpectateApp {
             .child(
                 player_icon_button(if paused { icons::PLAY } else { icons::PAUSE })
                     .id("toggle-pause")
+                    .track_focus(self.player_bar_handle(PlayerBarControl::Pause))
+                    .focus(focus::style)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pause(cx))),
             );
         if !is_vod {
             buttons = buttons.child(
                 player_button("Go live")
                     .id("go-live")
+                    .track_focus(self.player_bar_handle(PlayerBarControl::GoLive))
+                    .focus(focus::style)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go_live(cx))),
             );
             let seekable = self.proxy_seekable;
@@ -10605,10 +11004,14 @@ impl SpectateApp {
                 } else {
                     player_icon_label_button(icons::REWIND, "-10s")
                 };
-                buttons =
-                    buttons.child(back.id("live-back").on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.live_seek_back(cx)),
-                    ));
+                buttons = buttons.child(
+                    back.id("live-back")
+                        .track_focus(self.player_bar_handle(PlayerBarControl::BackToLive))
+                        .focus(focus::style)
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.live_seek_back(cx)),
+                        ),
+                );
             } else if self.proxy.is_some() {
                 // The proxy is up but its playlist is still filling; keep the
                 // control visible so the DVR window can be found before it is
@@ -10616,6 +11019,8 @@ impl SpectateApp {
                 buttons = buttons.child(
                     player_button("DVR")
                         .id("live-back")
+                        .track_focus(self.player_bar_handle(PlayerBarControl::BackToLive))
+                        .focus(focus::style)
                         .bg(rgb(RAISED))
                         .on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.live_seek_back(cx)),
@@ -10636,16 +11041,30 @@ impl SpectateApp {
                 player_icon_label_button(icons::FORWARD, "+10")
             };
             buttons = buttons
-                .child(seek_back.id("seek-back").on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(-10.0, cx)),
-                ))
-                .child(seek_forward.id("seek-forward").on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(10.0, cx)),
-                ));
+                .child(
+                    seek_back
+                        .id("seek-back")
+                        .track_focus(self.player_bar_handle(PlayerBarControl::SeekBack))
+                        .focus(focus::style)
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(-10.0, cx)),
+                        ),
+                )
+                .child(
+                    seek_forward
+                        .id("seek-forward")
+                        .track_focus(self.player_bar_handle(PlayerBarControl::SeekForward))
+                        .focus(focus::style)
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(10.0, cx)),
+                        ),
+                );
             if !tiny {
                 buttons = buttons.child(
                     player_button(compact_label(self.vod_speed))
                         .id("vod-speed")
+                        .track_focus(self.player_bar_handle(PlayerBarControl::Speed))
+                        .focus(focus::style)
                         .on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.cycle_vod_speed(cx)),
                         ),
@@ -10655,6 +11074,8 @@ impl SpectateApp {
             buttons = buttons.child(
                 player_button(if short { "Skip" } else { "Skip muted" })
                     .id("toggle-skip-muted")
+                    .track_focus(self.player_bar_handle(PlayerBarControl::SkipMuted))
+                    .focus(focus::style)
                     .bg(if self.settings.vod_skip_muted {
                         rgb(SELECTED)
                     } else {
@@ -10670,6 +11091,8 @@ impl SpectateApp {
             buttons = buttons.child(
                 player_button(if short { "Replay" } else { "Chat replay" })
                     .id("toggle-vod-chat")
+                    .track_focus(self.player_bar_handle(PlayerBarControl::Replay))
+                    .focus(focus::style)
                     .bg(if self.settings.vod_chat {
                         rgb(SELECTED)
                     } else {
@@ -10682,6 +11105,8 @@ impl SpectateApp {
         buttons = buttons.child(
             player_icon_button(volume_icon(shown_volume, muted))
                 .id("toggle-mute")
+                .track_focus(self.player_bar_handle(PlayerBarControl::Mute))
+                .focus(focus::style)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_mute(cx))),
         );
         if !tiny {
@@ -10764,6 +11189,8 @@ impl SpectateApp {
                 )
             })
             .id("fullscreen")
+            .track_focus(self.player_bar_handle(PlayerBarControl::Fullscreen))
+            .focus(focus::style)
             .on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_fullscreen(window, cx)),
             ),
@@ -10772,6 +11199,8 @@ impl SpectateApp {
             buttons = buttons.child(
                 player_button("Chat")
                     .id("toggle-fullscreen-chat")
+                    .track_focus(self.player_bar_handle(PlayerBarControl::Chat))
+                    .focus(focus::style)
                     .bg(if self.fullscreen_chat {
                         rgb(SELECTED)
                     } else {
@@ -10791,9 +11220,15 @@ impl SpectateApp {
             Some(label) => player_icon_label_button(fill_icon, label),
             None => player_icon_button(fill_icon),
         };
-        buttons = buttons.child(fill_button.id("fill-window").on_click(
-            cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_fill_window(window, cx)),
-        ));
+        buttons = buttons.child(
+            fill_button
+                .id("fill-window")
+                .track_focus(self.player_bar_handle(PlayerBarControl::Fill))
+                .focus(focus::style)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.toggle_fill_window(window, cx)
+                })),
+        );
 
         // The bar slides under the pointer during the fill transition. Its hover
         // handling together with the mpv window resize stalls the compositor,
@@ -12787,6 +13222,8 @@ impl Render for SpectateApp {
             channel_actions = channel_actions.child(
                 bar_button(SharedString::from(quality_label), self.quality_open)
                     .id("toggle-quality")
+                    .track_focus(&self.quality_toggle_focus)
+                    .focus(focus::style)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.set_quality_open(!this.quality_open, cx);
                         this.stats_open = false;
@@ -14157,6 +14594,8 @@ impl Render for SpectateApp {
             };
 
             let card = div()
+                .track_focus(&self.login_focus[0])
+                .focus(focus::style)
                 .w(px(480.0))
                 .flex()
                 .flex_col()
@@ -14180,6 +14619,8 @@ impl Render for SpectateApp {
                         .child(
                             div()
                                 .id("close-login")
+                                .track_focus(&self.login_focus[1])
+                                .focus(focus::style)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.close_login(window, cx)
                                 }))
@@ -14265,6 +14706,30 @@ impl Render for SpectateApp {
             (self.settings_open || self.settings_anim.is_some() || self.settings_amount > 0.0)
                 .then(|| self.settings_modal(window, cx));
 
+        // The confirm dialog takes the keyboard when it opens and gives it back
+        // when it closes, so Escape and Tab always have a place to start.
+        if self.confirm.is_some() && !self.confirm_held {
+            self.confirm_held = true;
+            self.focus_return = self.current_focus_stop(window);
+            if let Some(index) = modals::on_open(self.confirm_focus.len(), None) {
+                self.confirm_focus[index].focus(window);
+            }
+        } else if self.confirm.is_none() && self.confirm_held {
+            self.confirm_held = false;
+            self.restore_focus(window);
+        }
+
+        // The login panel takes focus into the card for the same reason: Tab
+        // cycles its own stops instead of the shell behind it.
+        if self.login_open && !self.login_held {
+            self.login_held = true;
+            if let Some(index) = modals::on_open(self.login_focus.len(), None) {
+                self.login_focus[index].focus(window);
+            }
+        } else if !self.login_open && self.login_held {
+            self.login_held = false;
+        }
+
         let confirm_modal = self.confirm.as_ref().map(|confirmation| {
             let (title, body, accept_label) = match confirmation {
                 Confirmation::ClearHistory => (
@@ -14328,6 +14793,8 @@ impl Render for SpectateApp {
                                 .child(
                                     div()
                                         .id("confirm-cancel")
+                                        .track_focus(&self.confirm_focus[0])
+                                        .focus(focus::style)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.cancel_confirmation(cx)
                                         }))
@@ -14347,6 +14814,8 @@ impl Render for SpectateApp {
                                 .child(
                                     div()
                                         .id("confirm-accept")
+                                        .track_focus(&self.confirm_focus[1])
+                                        .focus(focus::style)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.confirm_pending(cx)
                                         }))
@@ -14840,9 +15309,7 @@ fn login_method_line(mode: LoginMethod, detail: &'static str) -> Div {
 /// Give an element the sheet's focus ring: a 1px signal border that is only
 /// painted while the element holds keyboard focus.
 fn settings_focusable<E: InteractiveElement>(element: E, handle: &FocusHandle) -> E {
-    element
-        .track_focus(handle)
-        .focus(|style| style.border_color(rgb(ACCENT_RING)))
+    element.track_focus(handle).focus(focus::style)
 }
 
 fn settings_slider_frame(
@@ -15922,18 +16389,43 @@ fn sanitize_channel_text(raw: &str) -> (String, bool) {
     (cleaned, dropped)
 }
 
+/// Twitch path segments that address a site page, not a channel login. A link
+/// that opens with one of these has no channel to paste.
+const TWITCH_PAGE_SEGMENTS: [&str; 16] = [
+    "activate",
+    "clip",
+    "clips",
+    "directory",
+    "downloads",
+    "drops",
+    "following",
+    "friends",
+    "inventory",
+    "login",
+    "search",
+    "settings",
+    "signup",
+    "subscriptions",
+    "videos",
+    "wallet",
+];
+
 fn channel_from_clipboard(raw: &str) -> (String, bool) {
     let trimmed = raw.trim();
-    let path = trimmed
-        .split_once("twitch.tv/")
-        .map(|(_, rest)| rest)
-        .unwrap_or(trimmed);
+    // A link host is not part of the channel, and only the first path segment
+    // after it can be the login. Everything later is a page on the channel.
+    let (path, is_link) = match trimmed.split_once("twitch.tv") {
+        Some((_, rest)) => (rest.trim_start_matches('/'), true),
+        None => (trimmed, false),
+    };
     let candidate = path
         .trim_start_matches('#')
-        .split(['?', '#', ' ', '\n', '\r', '\t'])
+        .split(['/', '?', '#', ' ', '\n', '\r', '\t'])
         .next()
-        .unwrap_or(path)
-        .trim_matches('/');
+        .unwrap_or_default();
+    if is_link && TWITCH_PAGE_SEGMENTS.contains(&candidate.to_ascii_lowercase().as_str()) {
+        return (String::new(), false);
+    }
     sanitize_channel_text(candidate)
 }
 
@@ -17453,10 +17945,280 @@ mod tests {
     }
 
     #[test]
+    fn channel_paste_accepts_a_bare_name() {
+        assert_eq!(
+            super::channel_from_clipboard("  shroud \n"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_reads_the_path_of_a_www_link() {
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/shroud"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_reads_the_path_of_an_m_link() {
+        assert_eq!(
+            super::channel_from_clipboard("https://m.twitch.tv/shroud"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_drops_a_query_string() {
+        assert_eq!(
+            super::channel_from_clipboard("https://m.twitch.tv/shroud?tt_content=channel"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_drops_an_anchor() {
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/shroud#videos"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_finds_a_link_inside_prose() {
+        assert_eq!(
+            super::channel_from_clipboard("watch https://www.twitch.tv/shroud tonight"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_keeps_a_pasted_hashtag() {
+        assert_eq!(
+            super::channel_from_clipboard("  #Shroud "),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_stops_before_a_videos_segment() {
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/shroud/videos"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_stops_before_a_clip_segment() {
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/shroud/clip/GloriousClipSlug"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_ignores_a_trailing_slash() {
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/shroud/"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_rejects_a_page_link_that_holds_no_channel() {
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/videos/1234567890"),
+            (String::new(), false)
+        );
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/directory"),
+            (String::new(), false)
+        );
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv"),
+            (String::new(), false)
+        );
+    }
+
+    #[test]
     fn channel_validation_explains_what_is_wrong() {
         assert_eq!(super::channel_validation_message("good_name"), None);
         assert!(super::channel_validation_message("bad name").is_some());
         assert!(super::channel_validation_message(&"a".repeat(26)).is_some());
+    }
+
+    /// A link from a phone, a watch page with a query or an anchor, a trailing
+    /// slash, or a link picked out of prose all leave the login in the field,
+    /// not the address around it.
+    #[test]
+    fn a_pasted_twitch_link_leaves_only_the_channel_name() {
+        for (paste, expected) in [
+            ("https://m.twitch.tv/Shroud", "shroud"),
+            ("  twitch.tv/shroud/  ", "shroud"),
+            ("Watch https://www.twitch.tv/shroud?x=1 now", "shroud"),
+            ("https://twitch.tv/shroud#chat", "shroud"),
+        ] {
+            assert_eq!(
+                super::channel_from_clipboard(paste),
+                (expected.to_string(), false),
+                "{paste}"
+            );
+        }
+
+        assert_eq!(
+            super::channel_from_clipboard("   "),
+            (String::new(), false),
+            "an empty paste must not invent a channel"
+        );
+    }
+
+    /// A pasted slug longer than a Twitch login is cut to 25 characters and the
+    /// field reports that it changed the text, instead of silently failing.
+    #[test]
+    fn a_long_paste_is_cut_to_a_usable_channel_name() {
+        assert_eq!(
+            super::channel_from_clipboard(&"a".repeat(10_000)),
+            ("a".repeat(25), true)
+        );
+        assert_eq!(
+            super::channel_from_clipboard(&"b".repeat(26)),
+            ("b".repeat(25), true)
+        );
+        assert_eq!(
+            super::channel_from_clipboard(&"c".repeat(25)),
+            ("c".repeat(25), false),
+            "a login that fits must not report a cut"
+        );
+    }
+
+    /// Keys typed into the channel field are lowercased and stop at the login
+    /// length. A space is dropped quietly; any other unusable character is
+    /// reported, so the viewer knows the field changed the name.
+    #[test]
+    fn a_typed_channel_is_lowercased_and_stops_at_twenty_five() {
+        assert_eq!(
+            super::sanitize_channel_text("Twitch_TV"),
+            ("twitch_tv".to_string(), false)
+        );
+        assert_eq!(
+            super::sanitize_channel_text(&"A".repeat(30)),
+            ("a".repeat(25), true)
+        );
+        assert_eq!(
+            super::sanitize_channel_text("a b"),
+            ("ab".to_string(), false)
+        );
+        assert_eq!(
+            super::sanitize_channel_text("a-b"),
+            ("ab".to_string(), true),
+            "a hyphen cannot reach Twitch, so the field must say it dropped it"
+        );
+    }
+
+    /// The 25 character limit is one message for one extra character, and a
+    /// login with a hyphen gets the other message. An empty field is not an
+    /// error: it is what the field shows before the viewer types.
+    #[test]
+    fn the_channel_limit_is_explained_at_the_first_extra_character() {
+        assert_eq!(super::channel_validation_message(&"a".repeat(25)), None);
+        assert_eq!(
+            super::channel_validation_message(&"a".repeat(26)),
+            Some("Channel names are at most 25 characters.")
+        );
+        assert_eq!(super::channel_validation_message(""), None);
+        assert_eq!(
+            super::channel_validation_message("has-hyphen"),
+            Some("Channel names use letters, numbers, or underscores.")
+        );
+    }
+
+    /// A saved playhead at the very end restarts the VOD, and one just inside
+    /// the last ten seconds still resumes. A stored playhead under a second is
+    /// the start of the video, not a place to resume from.
+    #[test]
+    fn a_saved_position_at_the_end_of_a_vod_restarts_from_the_beginning() {
+        assert_eq!(super::resume_position(1000, Some(990.0)), None);
+        assert_eq!(super::resume_position(1000, Some(989.9)), Some(989.9));
+        assert_eq!(super::resume_position(1000, Some(1.0)), Some(1.0));
+        assert_eq!(super::resume_position(1000, Some(0.99)), None);
+    }
+
+    /// The panel width row writes whole pixels, so the readout, the stored value
+    /// and the laid-out column always agree, and a broken fraction falls back to
+    /// the documented default instead of a NaN width.
+    #[test]
+    fn the_panel_width_slider_commits_whole_pixels() {
+        for fraction in [0.0, 0.1, 0.33, 0.5, 0.9, 1.0] {
+            let width = super::chat_width_from_fraction(fraction);
+            assert_eq!(width, width.round(), "{fraction} produced {width}");
+            assert!(
+                (spectate_store::MIN_CHAT_WIDTH..=spectate_store::MAX_CHAT_WIDTH).contains(&width),
+                "{fraction} produced {width}"
+            );
+        }
+        assert_eq!(super::chat_width_from_fraction(0.5), 330.0);
+        assert_eq!(
+            super::chat_width_from_fraction(f32::NAN),
+            spectate_store::DEFAULT_CHAT_WIDTH
+        );
+    }
+
+    /// An older settings file can hold a value between whole pixels. A keyboard
+    /// step starts from the number the row shows, so one press moves one step
+    /// and does not write a fraction back into the store.
+    #[test]
+    fn an_off_grid_saved_value_steps_from_the_number_on_screen() {
+        use super::{SettingsSlider, SliderAction};
+
+        let right = SliderAction::Step {
+            forward: true,
+            large: false,
+        };
+        let left = SliderAction::Step {
+            forward: false,
+            large: false,
+        };
+
+        let mut settings = spectate_store::Settings {
+            chat_density: 12.4,
+            ..spectate_store::Settings::default()
+        };
+        let width = settings.chat_width;
+
+        press_slider(SettingsSlider::ChatText, &mut settings, right);
+        assert_eq!(settings.chat_density, 13.0);
+        assert_eq!(settings.chat_width, width);
+
+        settings.chat_width = 300.4;
+        press_slider(SettingsSlider::ChatWidth, &mut settings, right);
+        assert_eq!(settings.chat_width, 305.0);
+        press_slider(SettingsSlider::ChatWidth, &mut settings, left);
+        assert_eq!(settings.chat_width, 300.0);
+    }
+
+    /// Mute wins over the level, and the three speaker levels meet at their
+    /// documented boundaries, so a muted stream never shows a full speaker.
+    #[test]
+    fn the_volume_icon_reports_mute_before_any_level() {
+        use crate::icons;
+
+        assert_eq!(super::volume_icon(80.0, true), icons::SOUND_OFF);
+        assert_eq!(super::volume_icon(0.0, false), icons::SOUND_OFF);
+        assert_eq!(super::volume_icon(35.0, false), icons::SOUND_MIN);
+        assert_eq!(super::volume_icon(35.1, false), icons::SOUND_LOW);
+        assert_eq!(super::volume_icon(75.0, false), icons::SOUND_LOW);
+        assert_eq!(super::volume_icon(75.1, false), icons::SOUND_HIGH);
+    }
+
+    /// Viewer counts stay whole below a thousand, then read as K, then as M.
+    #[test]
+    fn viewer_counts_switch_units_only_at_a_thousand_and_a_million() {
+        assert_eq!(super::format_viewers(0), "0");
+        assert_eq!(super::format_viewers(999), "999");
+        assert_eq!(super::format_viewers(1_000), "1.0K");
+        assert_eq!(super::format_viewers(1_500), "1.5K");
+        assert_eq!(super::format_viewers(1_000_000), "1.0M");
+        assert_eq!(super::format_viewers(2_450_000), "2.5M");
     }
 
     #[test]

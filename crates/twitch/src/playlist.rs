@@ -482,6 +482,60 @@ https://video-edge.example/2.ts
         );
     }
 
+    /// A playlist cut off after a duration must not invent a segment with no
+    /// URL; the proxy would serve it and mpv would wait on a 404.
+    #[test]
+    fn a_playlist_cut_off_after_a_duration_has_no_segment() {
+        let media = parse_media(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.000,live\n",
+            &base(),
+        )
+        .unwrap();
+
+        assert!(media.segments.is_empty());
+    }
+
+    /// A URL with no `#EXTINF` before it is ignored, so a stray line cannot
+    /// enter the window as a zero-length segment.
+    #[test]
+    fn a_url_without_a_duration_is_ignored() {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\nhttps://video-edge.example/a.ts\n#EXTINF:2.000,live\nhttps://video-edge.example/b.ts\n";
+        let media = parse_media(text, &base()).unwrap();
+
+        assert_eq!(media.segments.len(), 1);
+        assert_eq!(
+            media.segments[0].url.as_str(),
+            "https://video-edge.example/b.ts"
+        );
+    }
+
+    /// A broken target duration is an error, not a zero: the proxy schedules
+    /// its poll from this value, and zero would reload without pause.
+    #[test]
+    fn a_broken_target_duration_is_rejected() {
+        assert!(parse_media("#EXTM3U\n#EXT-X-TARGETDURATION:two\n", &base()).is_err());
+    }
+
+    /// A segment URL that cannot be resolved fails the whole playlist instead
+    /// of shortening the window and hiding the missing moment.
+    #[test]
+    fn an_unresolvable_segment_url_is_an_error() {
+        assert!(
+            parse_media(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,live\nhttp://[\n",
+                &base()
+            )
+            .is_err()
+        );
+    }
+
+    /// A master whose only STREAM-INF has no URI after it is truncated, not an
+    /// empty success; the app must ask for a fresh master instead.
+    #[test]
+    fn a_master_that_names_no_playable_rendition_is_an_error() {
+        assert!(parse_master("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000000\n", &base()).is_err());
+    }
+
     #[test]
     fn a_live_tail_is_not_an_ad_break() {
         let media = parse_media(MEDIA, &base()).unwrap();

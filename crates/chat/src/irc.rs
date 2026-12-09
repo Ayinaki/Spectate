@@ -550,4 +550,77 @@ tmi-sent-ts=1760000000000 :theuser!theuser@theuser.tmi.twitch.tv PRIVMSG #monste
         };
         assert_eq!(message.emotes[0].name, "Kappa");
     }
+
+    /// A range that runs past the message or ends before it starts must not
+    /// panic the reader or paint part of the text as an emote.
+    #[test]
+    fn an_impossible_emote_range_is_dropped_not_painted() {
+        let line = "@display-name=A;id=x;room-id=1;emotes=25:50-60/26:4-2/27:0-99;tmi-sent-ts=1 \
+:a!a@a PRIVMSG #c :Kappa";
+        let ParsedLine::Message { message, .. } = parse_line(line) else {
+            panic!("expected a message");
+        };
+
+        assert!(message.emotes.is_empty());
+        assert_eq!(message.text, "Kappa");
+    }
+
+    /// Ranges listed out of order are painted left to right, because the
+    /// resolver turns each range into a fragment in sequence.
+    #[test]
+    fn emote_ranges_are_painted_in_text_order() {
+        let line = "@display-name=A;id=x;room-id=1;emotes=2:6-10/1:0-4;tmi-sent-ts=1 \
+:a!a@a PRIVMSG #c :Kappa Hello";
+        let ParsedLine::Message { message, .. } = parse_line(line) else {
+            panic!("expected a message");
+        };
+
+        let names: Vec<&str> = message
+            .emotes
+            .iter()
+            .map(|emote| emote.name.as_str())
+            .collect();
+        assert_eq!(names, ["Kappa", "Hello"]);
+    }
+
+    /// A long copypasta keeps its whole text and its last emote; a cap here
+    /// would silently cut a message Twitch did deliver.
+    #[test]
+    fn a_ten_thousand_character_message_keeps_its_text_and_last_emote() {
+        let text = "a".repeat(9_995) + "Kappa";
+        let line = format!(
+            "@display-name=A;id=x;room-id=1;emotes=25:9995-9999;tmi-sent-ts=1 :a!a@a PRIVMSG #c :{text}"
+        );
+        let ParsedLine::Message { message, .. } = parse_line(&line) else {
+            panic!("expected a message");
+        };
+
+        assert_eq!(message.text.chars().count(), 10_000);
+        assert_eq!(message.emotes[0].name, "Kappa");
+    }
+
+    /// A PRIVMSG with no body is not a message; showing one would add a blank
+    /// row that no chat line produced.
+    #[test]
+    fn a_message_with_no_body_is_ignored() {
+        assert_eq!(
+            parse_line("@display-name=A;id=x;room-id=1 :a!a@a PRIVMSG #c"),
+            ParsedLine::Ignore
+        );
+    }
+
+    /// A tag value that ends in a lone backslash stays a backslash instead of
+    /// swallowing the next tag or the rest of the line.
+    #[test]
+    fn a_trailing_escape_in_a_tag_does_not_eat_the_next_tag() {
+        let line = "@display-name=bad\\;id=x;room-id=1;emotes=;tmi-sent-ts=1 \
+:a!a@a PRIVMSG #c :hi";
+        let ParsedLine::Message { message, .. } = parse_line(line) else {
+            panic!("expected a message");
+        };
+
+        assert_eq!(message.author.name, "bad\\");
+        assert_eq!(message.id, "x");
+        assert_eq!(message.text, "hi");
+    }
 }
