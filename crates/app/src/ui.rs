@@ -51,7 +51,10 @@ use crate::update::{self, UpdateInfo};
 use crate::win32;
 
 mod channel_field;
+mod channel_search_keys;
 mod focus;
+mod follow_card_keys;
+mod follow_menu_keys;
 mod modals;
 mod player_bar_keys;
 mod quality_drawer;
@@ -1027,6 +1030,10 @@ struct SpectateApp {
     follow_menu: bool,
     /// The popup window that shows the menu, closed from the background poll.
     follow_menu_window: Option<WindowHandle<FollowMenuView>>,
+    /// The row a keyboard menu was opened for, and the entry it is on. A
+    /// pointer menu keeps both empty, so its look does not change.
+    follow_menu_login: Option<String>,
+    follow_menu_entry: Option<usize>,
     /// When this launch started, so the splash can hold and then fade.
     boot_at: Instant,
     /// When the first follow refresh settled, so the splash can wait for it.
@@ -1058,7 +1065,9 @@ struct SpectateApp {
     seven_tv_events: Option<SevenTvEvents>,
     /// Debounced public channel search, hosted by its own dropdown window.
     channel_search: Vec<ChannelHit>,
-    channel_search_selected: usize,
+    /// The row the dropdown's keyboard highlight is on. It stays inactive
+    /// while the field is being typed into.
+    channel_search_highlight: channel_search_keys::Highlight,
     channel_search_generation: u64,
     /// The dropdown is open while the field holds a searchable query. It sits
     /// above the native video window and does not reserve shell space.
@@ -1460,7 +1469,21 @@ struct FollowMenuView {
     favorite: bool,
     /// The channel has its own quality, volume, or mute to drop.
     overrides: bool,
+    /// The entry the keyboard is on, or None for a pointer menu.
+    selected: Option<usize>,
     app: Entity<SpectateApp>,
+}
+
+impl FollowMenuView {
+    /// Move the keyboard highlight. The menu window is non-activating, so the
+    /// shell owns the keys and pushes the highlighted row here.
+    fn select(&mut self, selected: Option<usize>) -> bool {
+        if self.selected == selected {
+            return false;
+        }
+        self.selected = selected;
+        true
+    }
 }
 
 impl Render for FollowMenuView {
@@ -1504,6 +1527,11 @@ impl Render for FollowMenuView {
                     .rounded(px(3.0))
                     .text_size(px(11.0))
                     .text_color(rgb(TEXT))
+                    .bg(rgb(if self.selected == Some(0) {
+                        SELECTED
+                    } else {
+                        RAISED
+                    }))
                     .hover(|style| style.bg(rgb(HOVER)))
                     .on_click(move |_, window, cx| {
                         favorite_app.update(cx, |app, cx| app.toggle_favorite(&favorite_login, cx));
@@ -1523,6 +1551,11 @@ impl Render for FollowMenuView {
                     .rounded(px(3.0))
                     .text_size(px(11.0))
                     .text_color(rgb(TEXT))
+                    .bg(rgb(if self.selected == Some(1) {
+                        SELECTED
+                    } else {
+                        RAISED
+                    }))
                     .hover(|style| style.bg(rgb(HOVER)))
                     .on_click(move |_, window, cx| {
                         vods_app.update(cx, |app, cx| app.open_vods_from_menu(&vods_login, cx));
@@ -1540,6 +1573,11 @@ impl Render for FollowMenuView {
                     .rounded(px(3.0))
                     .text_size(px(11.0))
                     .text_color(rgb(TEXT))
+                    .bg(rgb(if self.selected == Some(2) {
+                        SELECTED
+                    } else {
+                        RAISED
+                    }))
                     .hover(|style| style.bg(rgb(HOVER)))
                     .on_click(move |_, window, cx| {
                         reset_app.update(cx, |app, cx| app.reset_channel_prefs(&reset_login, cx));
@@ -1557,14 +1595,20 @@ struct ChannelSearchView {
     app: Entity<SpectateApp>,
     hits: Vec<ChannelHit>,
     selected: usize,
+    /// The keyboard is in the list, so the selected row wears the focus mark.
+    active: bool,
     busy: bool,
 }
 
 impl ChannelSearchView {
-    fn sync(&mut self, hits: Vec<ChannelHit>, selected: usize, busy: bool) -> bool {
-        let changed = self.hits != hits || self.selected != selected || self.busy != busy;
+    fn sync(&mut self, hits: Vec<ChannelHit>, selected: usize, active: bool, busy: bool) -> bool {
+        let changed = self.hits != hits
+            || self.selected != selected
+            || self.active != active
+            || self.busy != busy;
         self.hits = hits;
         self.selected = selected;
+        self.active = active;
         self.busy = busy;
         changed
     }
@@ -1606,6 +1650,7 @@ impl Render for ChannelSearchView {
 
         for (index, hit) in self.hits.iter().enumerate() {
             let selected = index == self.selected;
+            let marked = selected && self.active;
             let app = self.app.clone();
             let login = hit.login.clone();
             let enabled = !self.busy;
@@ -1667,6 +1712,11 @@ impl Render for ChannelSearchView {
                         .text_color(rgb(MUTED))
                         .child(detail),
                 );
+            }
+            // The same mark the followed list puts on its keyboard row. The
+            // pointer still only changes the row's background on hover.
+            if marked {
+                row = row.border_1().border_color(rgb(ACCENT_RING));
             }
             panel = panel.child(row);
         }
@@ -1975,6 +2025,8 @@ impl SpectateApp {
             vods_anim: None,
             follow_menu: false,
             follow_menu_window: None,
+            follow_menu_login: None,
+            follow_menu_entry: None,
             boot_at: Instant::now(),
             boot_ready_at: None,
             boot_avatar_keys: Vec::new(),
@@ -1993,7 +2045,7 @@ impl SpectateApp {
             seven_tv_generation: 0,
             seven_tv_events: None,
             channel_search: Vec::new(),
-            channel_search_selected: 0,
+            channel_search_highlight: channel_search_keys::Highlight::default(),
             channel_search_generation: 0,
             channel_search_open: false,
             channel_search_busy: false,
@@ -3653,7 +3705,7 @@ impl SpectateApp {
     fn queue_channel_search(&mut self, cx: &mut Context<Self>) {
         self.channel_search_generation += 1;
         let generation = self.channel_search_generation;
-        self.channel_search_selected = 0;
+        self.channel_search_highlight.clear();
         if let Some(cancel) = self.channel_search_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -3694,7 +3746,7 @@ impl SpectateApp {
                 match result {
                     Ok(hits) => {
                         this.channel_search = hits;
-                        this.channel_search_selected = 0;
+                        this.channel_search_highlight.clear();
                     }
                     Err(spectate_twitch::Error::InvalidSearch) => {
                         this.channel_search.clear();
@@ -3720,7 +3772,7 @@ impl SpectateApp {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         self.channel_search.clear();
-        self.channel_search_selected = 0;
+        self.channel_search_highlight.clear();
         self.channel_search_generation += 1;
         self.channel_search_open = false;
         self.channel_search_busy = false;
@@ -3734,13 +3786,14 @@ impl SpectateApp {
             return;
         }
         let hits = self.channel_search.clone();
-        let selected = self.channel_search_selected;
+        let selected = self.channel_search_highlight.index();
+        let active = self.channel_search_highlight.active();
         let busy = self.channel_search_busy;
         let height = channel_search_popup_height(self.channel_search.len());
         if let Some(handle) = self.channel_search_window.as_ref() {
             let update = handle
                 .update(cx, |view, window, cx| {
-                    if view.sync(hits, selected, busy) {
+                    if view.sync(hits, selected, active, busy) {
                         cx.notify();
                     }
                     let hwnd = win32::window_handle(window);
@@ -3833,7 +3886,8 @@ impl SpectateApp {
         };
 
         let hits = self.channel_search.clone();
-        let selected = self.channel_search_selected;
+        let selected = self.channel_search_highlight.index();
+        let active = self.channel_search_highlight.active();
         let busy = self.channel_search_busy;
         let app = cx.entity();
         let previous_foreground = win32::foreground_window();
@@ -3845,6 +3899,7 @@ impl SpectateApp {
                 app,
                 hits,
                 selected,
+                active,
                 busy,
             })
         });
@@ -4170,6 +4225,8 @@ impl SpectateApp {
             FocusStop::Followed => self.focus_followed(window, cx),
             _ => handle.focus(window),
         }
+        // Tab into the list opens the card on its row, and Tab out hides it.
+        self.sync_follow_cursor_card(window, cx);
     }
 
     /// The stop an open dialog has to give the keyboard back to.
@@ -4347,10 +4404,17 @@ impl SpectateApp {
             return;
         }
 
-        // Esc closes only the dropdown while it is open, so the query stays
-        // for another try. A second Esc reaches the field reset below.
+        // Esc clears the highlight first: the query and the popup stay, and
+        // the field keeps every typed key. A second Esc closes the dropdown,
+        // so a third reaches the field reset below.
         if self.channel_search_open && keystroke.key.eq_ignore_ascii_case("escape") {
-            self.close_channel_search(cx);
+            if self.channel_search_highlight.active() {
+                self.channel_search_highlight.clear();
+                self.focus_handle.focus(window);
+                self.sync_channel_search_window(cx);
+            } else {
+                self.close_channel_search(cx);
+            }
             cx.notify();
             cx.stop_propagation();
             return;
@@ -4358,17 +4422,11 @@ impl SpectateApp {
 
         if !self.channel_search.is_empty() {
             match keystroke.key.to_ascii_lowercase().as_str() {
-                "down" => {
-                    self.channel_search_selected =
-                        (self.channel_search_selected + 1) % self.channel_search.len();
-                    self.sync_channel_search_window(cx);
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                "up" => {
-                    let len = self.channel_search.len();
-                    self.channel_search_selected = (self.channel_search_selected + len - 1) % len;
+                "down" | "up" => {
+                    self.channel_search_highlight.step(
+                        keystroke.key.eq_ignore_ascii_case("up"),
+                        self.channel_search.len(),
+                    );
                     self.sync_channel_search_window(cx);
                     cx.notify();
                     cx.stop_propagation();
@@ -4377,7 +4435,7 @@ impl SpectateApp {
                 "enter" if !self.channel_search_busy => {
                     if let Some(login) = self
                         .channel_search
-                        .get(self.channel_search_selected)
+                        .get(self.channel_search_highlight.index())
                         .map(|hit| hit.login.clone())
                     {
                         self.watch_channel(login, cx);
@@ -4612,10 +4670,68 @@ impl SpectateApp {
             return;
         }
 
-        if event.keystroke.key == "escape" && self.follow_menu {
-            self.close_follow_menu(cx);
-            cx.stop_propagation();
-            return;
+        // An open keyboard menu owns its four keys. It sits in a non-activating
+        // window, so focus never left the followed list, and Escape hands the
+        // keyboard straight back to it. A pointer menu keeps only Escape, as it
+        // always did.
+        if self.follow_menu {
+            let overrides = self.follow_menu_login.as_deref().is_some_and(|login| {
+                self.settings
+                    .channel_prefs
+                    .contains_key(&spectate_store::channel_key(login))
+            });
+            let len = follow_menu_keys::entries(overrides);
+            match event.keystroke.key.to_ascii_lowercase().as_str() {
+                "escape" => {
+                    let keyboard = self.follow_menu_entry.is_some();
+                    self.close_follow_menu(cx);
+                    if keyboard {
+                        self.focus_followed(window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "up" | "down" if self.follow_menu_entry.is_some() => {
+                    let current = self.follow_menu_entry.unwrap_or(0);
+                    let next = follow_menu_keys::step(
+                        len,
+                        current,
+                        event.keystroke.key.eq_ignore_ascii_case("up"),
+                    );
+                    self.follow_menu_entry = Some(next);
+                    if let Some(handle) = self.follow_menu_window.as_ref() {
+                        let _ = handle.update(cx, |view, _, cx| {
+                            if view.select(Some(next)) {
+                                cx.notify();
+                            }
+                        });
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" if self.follow_menu_entry.is_some() => {
+                    if let (Some(login), Some(index)) =
+                        (self.follow_menu_login.clone(), self.follow_menu_entry)
+                    {
+                        match follow_menu_keys::entry(index, overrides) {
+                            Some(follow_menu_keys::Entry::Favorite) => {
+                                self.toggle_favorite(&login, cx)
+                            }
+                            Some(follow_menu_keys::Entry::Vods) => {
+                                self.open_vods_from_menu(&login, cx)
+                            }
+                            Some(follow_menu_keys::Entry::Reset) => {
+                                self.reset_channel_prefs(&login, cx)
+                            }
+                            None => {}
+                        }
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
         }
 
         let keystroke = &event.keystroke;
@@ -4727,6 +4843,68 @@ impl SpectateApp {
             .position(|channel| channel.login == cursor)
     }
 
+    /// The window-space top of one followed row, so a keyboard menu or card
+    /// sits where the pointer would put it. The uniform list keeps the measured
+    /// row height and the scroll offset between paints.
+    fn follow_row_top(&self, index: usize) -> f32 {
+        let state = self.follow_scroll.0.borrow();
+        let row = state
+            .last_item_size
+            .map(|size| f32::from(size.item.height))
+            .unwrap_or(40.0);
+        f32::from(state.base_handle.bounds().origin.y + state.base_handle.offset().y)
+            + index as f32 * row
+    }
+
+    /// Show the hover card on the row the keyboard is on, and hide it when the
+    /// list no longer has the keyboard. It reuses the hover card and its
+    /// placement, so the pointer and the keyboard show the same thing.
+    fn sync_follow_cursor_card(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let index = self.follow_cursor_index();
+        let live = index.is_some_and(|index| self.followed[index].live);
+        if !follow_card_keys::shows(
+            self.follow_focus.is_focused(window),
+            index,
+            live,
+            self.follow_menu,
+        ) {
+            // Only the card this rule opened is dropped. A pointer hover that
+            // is still waiting to promote keeps its own state.
+            if self.follow_card.is_some() {
+                self.follow_hover = None;
+                self.close_follow_card(cx);
+                cx.notify();
+            }
+            return;
+        }
+        let Some(index) = index else {
+            return;
+        };
+        let login = self.followed[index].login.clone();
+        if self
+            .follow_hover
+            .as_ref()
+            .is_some_and(|hover| hover.login == login)
+            && self.follow_card.is_some()
+        {
+            return;
+        }
+        let y = self.follow_row_top(index);
+        // `shown` marks this as the open card, so the poll's preview loader and
+        // its image update treat it the same as the hover path.
+        self.follow_hover = Some(FollowHover {
+            login,
+            y,
+            since: Instant::now(),
+            shown: true,
+        });
+        if let Some((key, url)) = self.hovered_preview() {
+            self.ensure_image(key, url, cx);
+        }
+        let channel = self.followed[index].clone();
+        self.open_follow_card(&channel, y, cx);
+    }
+
     /// Hand the keyboard to the followed list. The cursor starts on the
     /// channel the shell is playing, so the arrows move from there.
     fn focus_followed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4747,10 +4925,11 @@ impl SpectateApp {
             self.follow_scroll
                 .scroll_to_item(index, ScrollStrategy::Center);
         }
+        self.sync_follow_cursor_card(window, cx);
         cx.notify();
     }
 
-    fn move_follow_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn move_follow_cursor(&mut self, delta: isize, window: &Window, cx: &mut Context<Self>) {
         let Some(index) = next_follow_index(self.follow_cursor_index(), delta, self.followed.len())
         else {
             return;
@@ -4758,25 +4937,27 @@ impl SpectateApp {
         self.follow_cursor = Some(self.followed[index].login.clone());
         self.follow_scroll
             .scroll_to_item(index, ScrollStrategy::Center);
+        self.sync_follow_cursor_card(window, cx);
         cx.notify();
     }
 
     /// The keys the followed list owns once it has the keyboard. The arrows
     /// move its cursor instead of the volume, Enter opens the row the way a
-    /// click does, and Shift+F10 or the menu key runs the favourite action
-    /// the row menu offers.
+    /// click does, and Shift+F10 or the menu key opens the row's menu on its
+    /// first entry.
     fn on_follow_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The open menu owns the arrows and Escape, so the list must not move
+        // behind it. Its keys are handled by the shell's handler above it.
+        if self.follow_menu {
+            return;
+        }
         let keystroke = &event.keystroke;
-        let context_menu = (keystroke.key.eq_ignore_ascii_case("f10") && keystroke.modifiers.shift)
-            || matches!(
-                keystroke.key.to_ascii_lowercase().as_str(),
-                "menu" | "apps" | "contextmenu"
-            );
+        let context_menu = follow_menu_keys::opens(&keystroke.key, keystroke.modifiers.shift);
         if keystroke.key.eq_ignore_ascii_case("up") {
-            self.move_follow_cursor(-1, cx);
+            self.move_follow_cursor(-1, window, cx);
             cx.stop_propagation();
         } else if keystroke.key.eq_ignore_ascii_case("down") {
-            self.move_follow_cursor(1, cx);
+            self.move_follow_cursor(1, window, cx);
             cx.stop_propagation();
         } else if keystroke.key.eq_ignore_ascii_case("enter") {
             if let Some(index) = self.follow_cursor_index() {
@@ -4792,12 +4973,15 @@ impl SpectateApp {
         } else if context_menu {
             if let Some(index) = self.follow_cursor_index() {
                 let login = self.followed[index].login.clone();
-                self.toggle_favorite(&login, cx);
+                let name = self.followed[index].name.clone();
+                let y = self.follow_row_top(index);
+                self.open_follow_menu(&login, &name, y, Some(0), window, cx);
                 cx.stop_propagation();
             }
         } else if keystroke.key.eq_ignore_ascii_case("escape") {
             self.follow_cursor = None;
             self.focus_handle.focus(window);
+            self.sync_follow_cursor_card(window, cx);
             cx.notify();
             cx.stop_propagation();
         }
@@ -6281,6 +6465,7 @@ impl SpectateApp {
         login: &str,
         name: &str,
         y: f32,
+        selected: Option<usize>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -6289,6 +6474,8 @@ impl SpectateApp {
         self.close_follow_card(cx);
         self.vod_menu = None;
         self.follow_menu = true;
+        self.follow_menu_login = Some(login.to_string());
+        self.follow_menu_entry = selected;
 
         // A menu drawn in the shell is cut off where the video's window starts,
         // so it opens in its own window above the video instead. It sits beside
@@ -6359,6 +6546,7 @@ impl SpectateApp {
                 name: menu_name,
                 favorite,
                 overrides,
+                selected,
                 app,
             })
         });
@@ -6379,7 +6567,7 @@ impl SpectateApp {
             }
             Err(err) => {
                 tracing::warn!(error = %err, "could not open the follow menu");
-                self.follow_menu = false;
+                self.close_follow_menu(cx);
             }
         }
         cx.notify();
@@ -6389,6 +6577,8 @@ impl SpectateApp {
     /// is safe from the menu's own click handlers.
     fn close_follow_menu(&mut self, cx: &mut Context<Self>) {
         self.follow_menu = false;
+        self.follow_menu_login = None;
+        self.follow_menu_entry = None;
         if let Some(handle) = self.follow_menu_window.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
@@ -12581,6 +12771,10 @@ impl Render for SpectateApp {
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
                             this.focus_handle.focus(window);
+                            // The field takes the keyboard from the list, so
+                            // the card the list was wearing goes with it.
+                            this.follow_hover = None;
+                            this.close_follow_card(cx);
                             this.channel_drag = None;
                             if event.click_count >= 2 {
                                 this.select_channel_all();
@@ -16739,6 +16933,7 @@ fn follow_row(
                         &menu_login,
                         &menu_name,
                         f32::from(event.position.y),
+                        None,
                         window,
                         cx,
                     );
@@ -16791,6 +16986,7 @@ fn follow_row(
                     &menu_login,
                     &menu_name,
                     f32::from(event.position.y),
+                    None,
                     window,
                     cx,
                 );
