@@ -702,6 +702,19 @@ enum Confirmation {
     /// A pasted session token, waiting for the viewer to accept the access it
     /// gives. Shown once per token.
     SessionToken(AccessToken),
+    /// Put every setting back to the built-in default. Saved history and the
+    /// login stay.
+    ResetSettings,
+}
+
+/// The settings a reset answer keeps. Keeping is the cancel path and returns
+/// nothing, so the settings file is only reached when the viewer accepts.
+fn reset_answered(accepted: bool, current: &Settings) -> Option<Settings> {
+    accepted.then(|| {
+        let mut next = current.clone();
+        next.reset_to_defaults();
+        next
+    })
 }
 
 /// A VOD with a saved playhead, waiting for the viewer to resume it or start
@@ -791,11 +804,11 @@ fn settings_control_slots(
         SettingsSection::Account => match account {
             // The identity line paints Switch account first and Log out last,
             // so the switch is the earlier stop.
-            AccountRow::SignedIn => vec![1, 0, 2, 3],
-            AccountRow::Remembered => vec![0, 1, 2, 3],
+            AccountRow::SignedIn => vec![1, 0, 2, 3, 4],
+            AccountRow::Remembered => vec![0, 1, 2, 3, 4],
             // With no remembered name there is only the one login button. The
             // switch-account slot is not painted, so it is not a stop.
-            AccountRow::SignedOut => vec![0, 2, 3],
+            AccountRow::SignedOut => vec![0, 2, 3, 4],
         },
         SettingsSection::Playback => {
             // Painted top to bottom: the quality memory row, then hardware
@@ -6214,6 +6227,40 @@ impl SpectateApp {
         }
     }
 
+    /// Put every setting back to the store's default through the same writer
+    /// the rows use. The debounced save writes the file, and the running app
+    /// adopts what can change without a restart.
+    fn reset_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(next) = reset_answered(true, &self.settings) else {
+            return;
+        };
+        let was_audio_only = self.settings.audio_only;
+        let proxy_was = self.settings.hls_proxy;
+        self.settings = next;
+        self.adopt_imported_settings();
+        if self.playing_channel.is_none() {
+            self.last_volume = self.settings.sane_volume();
+            self.muted = self.settings.muted;
+            self.sync_player_volume();
+        }
+        if was_audio_only && !self.settings.audio_only {
+            self.apply_audio_only(false);
+            self.fit_video();
+        }
+        // The proxy restarts live playback the way its switch does, so the new
+        // choice is in force now rather than at the next tune.
+        if self.settings.hls_proxy != proxy_was
+            && self.session.is_some()
+            && self.current_vod.is_none()
+        {
+            self.go_live(cx);
+        }
+        self.persist_settings("reset");
+        self.status = SharedString::from("Settings are back to their defaults.");
+        self.status_is_error = false;
+        cx.notify();
+    }
+
     fn cancel_confirmation(&mut self, cx: &mut Context<Self>) {
         if self.confirm.take().is_some() {
             cx.notify();
@@ -6226,6 +6273,7 @@ impl SpectateApp {
             Some(Confirmation::Import { path, settings, .. }) => {
                 self.apply_import(path, *settings, cx)
             }
+            Some(Confirmation::ResetSettings) => self.reset_settings(cx),
             Some(Confirmation::SessionToken(token)) => {
                 self.token_consent.acknowledge(&token);
                 tracing::info!("checking a pasted Twitch token");
@@ -12363,6 +12411,7 @@ impl SpectateApp {
         let switch_focus = self.settings_body_focus[1].clone();
         let export_focus = self.settings_body_focus[2].clone();
         let import_focus = self.settings_body_focus[3].clone();
+        let reset_focus = self.settings_body_focus[4].clone();
 
         let mut rows: Vec<AnyElement> = Vec::new();
         if let Some(auth) = self.auth.clone() {
@@ -12582,11 +12631,32 @@ impl SpectateApp {
             )
             .into_any_element();
 
+        let reset_row = settings_focusable(
+            setting_row(
+                "Reset settings",
+                Some(
+                    "Back to the shipped defaults. Watch history, saved VOD positions, and login stay. Nothing needs a restart.",
+                ),
+                settings_control(None, bar_button("Reset", false).id("settings-reset-button")),
+            )
+            .id("settings-reset-settings")
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(RAISED)))
+            .active(|style| style.bg(rgb(HOVER)))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.confirm = Some(Confirmation::ResetSettings);
+                cx.notify();
+            })),
+            &reset_focus,
+        )
+        .into_any_element();
+
         div()
             .flex()
             .flex_col()
             .child(settings_group("TWITCH", rows))
             .child(settings_group("SETTINGS FILE", vec![export_row]))
+            .child(settings_group("RESET", vec![reset_row]))
     }
 
     fn settings_playback(&mut self, cx: &mut Context<Self>) -> Div {
@@ -15748,13 +15818,14 @@ impl Render for SpectateApp {
         }
 
         let confirm_modal = self.confirm.as_ref().map(|confirmation| {
-            let (title, body, accept_label) = match confirmation {
+            let (title, body, cancel_label, accept_label) = match confirmation {
                 Confirmation::ClearHistory => (
                     "Clear watch history",
                     format!(
                         "Remove {} from the watch history? Saved playback positions stay.",
                         counted(self.settings.vod_history.len(), "entry")
                     ),
+                    "Cancel",
                     "Clear history",
                 ),
                 Confirmation::Import { path, replaced, .. } => (
@@ -15763,6 +15834,7 @@ impl Render for SpectateApp {
                         "{} replaces: {replaced}. The current settings.json is copied beside it first, as settings.json.bak.",
                         path.display()
                     ),
+                    "Cancel",
                     "Import",
                 ),
                 Confirmation::SessionToken(_) => (
@@ -15771,7 +15843,15 @@ impl Render for SpectateApp {
                         "{} Paste it only if you trust this app on this computer.",
                         login_warning::CONFIRM_BODY
                     ),
+                    "Cancel",
                     "Use the token",
+                ),
+                Confirmation::ResetSettings => (
+                    "Reset settings",
+                    "Put every setting back to its default? Watch history, saved VOD positions, and your login stay where they are."
+                        .to_string(),
+                    "Keep",
+                    "Reset",
                 ),
             };
 
@@ -15834,7 +15914,7 @@ impl Render for SpectateApp {
                                         .hover(|style| {
                                             style.bg(rgb(HOVER)).text_color(rgb(TEXT))
                                         })
-                                        .child("Cancel"),
+                                        .child(cancel_label),
                                 )
                                 .child(
                                     div()
@@ -20168,6 +20248,7 @@ mod tests {
                 "settings-login",
                 "settings-export",
                 "settings-import",
+                "settings-reset-settings",
             ],
         );
         for (account, rows) in [
@@ -20178,6 +20259,7 @@ mod tests {
                     "settings-logout",
                     "settings-export",
                     "settings-import",
+                    "settings-reset-settings",
                 ][..],
             ),
             (
@@ -20187,26 +20269,32 @@ mod tests {
                     "settings-login-other",
                     "settings-export",
                     "settings-import",
+                    "settings-reset-settings",
                 ][..],
             ),
             (
                 AccountRow::SignedOut,
-                &["settings-login", "settings-export", "settings-import"][..],
+                &[
+                    "settings-login",
+                    "settings-export",
+                    "settings-import",
+                    "settings-reset-settings",
+                ][..],
             ),
         ] {
             assert_tab_order_matches_paint(SettingsSection::Account, &settings, account, rows);
         }
         assert_eq!(
             settings_control_slots(SettingsSection::Account, &settings, AccountRow::SignedIn),
-            [1, 0, 2, 3]
+            [1, 0, 2, 3, 4]
         );
         assert_eq!(
             settings_control_slots(SettingsSection::Account, &settings, AccountRow::Remembered),
-            [0, 1, 2, 3]
+            [0, 1, 2, 3, 4]
         );
         assert_eq!(
             settings_control_slots(SettingsSection::Account, &settings, AccountRow::SignedOut),
-            [0, 2, 3]
+            [0, 2, 3, 4]
         );
 
         // The quality memory row sits above decode and delivery, and the
@@ -20322,7 +20410,7 @@ mod tests {
         // Log out, then the settings file pair.
         assert_eq!(
             settings_control_slots(SettingsSection::Account, &settings, AccountRow::SignedIn),
-            [1, 0, 2, 3]
+            [1, 0, 2, 3, 4]
         );
         assert_eq!(
             settings_control_slots(SettingsSection::Chat, &settings, AccountRow::SignedIn),
@@ -20583,6 +20671,39 @@ mod tests {
         assert_eq!(settings.chat_density, spectate_store::MAX_CHAT_SCALE);
         assert_eq!(settings.chat_width, 330.0);
         assert_ne!(settings.chat_width, width);
+    }
+
+    /// Keep is the answer that writes nothing, so the saved file is byte for
+    /// byte what it was. Accept returns the store's defaults.
+    #[test]
+    fn keeping_a_reset_leaves_the_saved_file_untouched() {
+        use spectate_store::{Settings, load, save};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("spectate-reset-ui-{nanos}"));
+        let path = dir.join("settings.json");
+        let saved = Settings {
+            volume: 25.0,
+            chat_density: 15.0,
+            hardware_decode: false,
+            ..Settings::default()
+        };
+        save(&path, &saved).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        assert!(super::reset_answered(false, &saved).is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(load(&path).unwrap(), saved);
+
+        let next = super::reset_answered(true, &saved).unwrap();
+        assert_eq!(next.volume, Settings::default().volume);
+        assert_eq!(next.chat_density, Settings::default().chat_density);
+        assert!(next.hardware_decode);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Every reset lands on the value the store documents, changes only its
