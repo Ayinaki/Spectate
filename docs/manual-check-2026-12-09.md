@@ -1,6 +1,6 @@
 # Manual check, 2026-12-09
 
-Build: `D:\Devs\Spectate-build\spectate-2026-12-09.exe`, from main at PR #48 (commit 1aebda2, 08:53 UTC). PR #50 merged at 09:01 and changes tests only. The VOD resume prompt is not in main, so no step covers it.
+Build: `D:\Devs\Spectate-build\spectate-2026-12-09.exe`, from main at PR #48 (commit 1aebda2, 08:53 UTC). PR #50 merged at 09:01 and changes tests only. The VOD resume prompt merged in PR #51 at 09:11, after this exe, so no step covers it.
 
 ## Login and saved state
 
