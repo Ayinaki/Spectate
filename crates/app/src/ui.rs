@@ -45,6 +45,7 @@ use crate::icons;
 use crate::image_cache::{FrameTiming, ImageCache};
 use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shell_layout};
 use crate::placement::{self, PlacementMode};
+use crate::resume::{self, LaunchCheck};
 use crate::shortcuts::{PanelAction, TransportAction, panel_action, transport_action};
 use crate::time_display::{TimeDisplay, format_time_label};
 use crate::update::{self, UpdateInfo};
@@ -698,7 +699,7 @@ impl SettingsSection {
     fn blurb(self) -> &'static str {
         match self {
             Self::Account => "Your Twitch login and the settings file.",
-            Self::Playback => "Rendition, decoding, and the local proxy.",
+            Self::Playback => "Rendition, decoding, startup, and the local proxy.",
             Self::Chat => "Text size, column width, and send times.",
             Self::Diagnostics => "Build, updates, and log files.",
         }
@@ -741,6 +742,7 @@ fn settings_control_slots(section: SettingsSection, settings: &Settings) -> Vec<
                 slots.push(2);
             }
             slots.push(1);
+            slots.push(3);
             slots
         }
         SettingsSection::Chat => {
@@ -2285,13 +2287,7 @@ impl SpectateApp {
         })
         .detach();
 
-        if std::env::var_os("SPECTATE_AUTOPLAY").is_some() {
-            let channel = app.settings.channel.clone();
-            if !channel.is_empty() {
-                app.status = SharedString::from(format!("Resolving {channel}..."));
-                app.start_resolve(channel, cx);
-            }
-        }
+        app.open_remembered_channel(cx);
 
         let bounds = window.bounds();
         tracing::info!(
@@ -6413,6 +6409,58 @@ impl SpectateApp {
         }
 
         panel
+    }
+
+    /// Look up the channel from the last session once, off the UI thread, and
+    /// open it only when it is live. The window and the channel field are up
+    /// before this runs, and a channel the viewer opens first wins.
+    fn open_remembered_channel(&mut self, cx: &mut Context<Self>) {
+        let enabled =
+            self.settings.resume_last_channel || std::env::var_os("SPECTATE_AUTOPLAY").is_some();
+        let Some(channel) = resume::launch_channel(&self.settings.channel, enabled) else {
+            return;
+        };
+        // Opening any channel or VOD bumps this, so a lookup that lands late
+        // cannot replace what the viewer chose.
+        let generation = self.resolve_generation;
+
+        let lookup = channel.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { Client::for_metadata().stream_metadata(&lookup) })
+                .await;
+
+            this.update(cx, |this, cx| {
+                if this.resolve_generation != generation {
+                    return;
+                }
+
+                let check = resume::launch_check(result.as_ref().ok());
+                tracing::debug!(channel = %channel, ?check, "remembered channel checked");
+                match check {
+                    LaunchCheck::Live => this.watch_channel(channel.clone(), cx),
+                    LaunchCheck::Offline => {
+                        // One line, no retry: the field is ready for another
+                        // channel and Watch still works.
+                        this.status = SharedString::from(resume::offline_status(&channel));
+                        cx.notify();
+                    }
+                    LaunchCheck::Missing => {
+                        // The name is gone for good, so the next launch has
+                        // nothing to look up and nothing to say.
+                        this.settings.channel.clear();
+                        this.persist_settings("channel");
+                        this.set_channel_input(String::new());
+                        this.status = SharedString::from(resume::missing_status(&channel));
+                        cx.notify();
+                    }
+                    LaunchCheck::Unknown => {}
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn start_metadata(&mut self, channel: String, cx: &mut Context<Self>) {
@@ -12202,9 +12250,11 @@ impl SpectateApp {
     fn settings_playback(&mut self, cx: &mut Context<Self>) -> Div {
         let hardware = self.settings.hardware_decode;
         let hls_proxy = self.settings.hls_proxy;
+        let resume = self.settings.resume_last_channel;
         let hardware_focus = self.settings_body_focus[0].clone();
         let proxy_focus = self.settings_body_focus[1].clone();
         let hardware_reset_focus = self.settings_body_focus[2].clone();
+        let resume_focus = self.settings_body_focus[3].clone();
 
         let hardware_reset = settings_reset(
             SettingReset::HardwareDecode,
@@ -12291,6 +12341,29 @@ impl SpectateApp {
                             cx.notify();
                         })),
                         &proxy_focus,
+                    )
+                    .into_any_element(),
+                ],
+            ))
+            .child(settings_group(
+                "STARTUP",
+                vec![
+                    settings_focusable(
+                        setting_row(
+                            "Reopen the last channel",
+                            Some("Opens the channel you watched last when Spectate starts."),
+                            settings_control(None, settings_switch(resume)),
+                        )
+                        .id("settings-resume-channel")
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(RAISED)))
+                        .active(|style| style.bg(rgb(HOVER)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.settings.resume_last_channel = !this.settings.resume_last_channel;
+                            this.persist_settings("reopen last channel");
+                            cx.notify();
+                        })),
+                        &resume_focus,
                     )
                     .into_any_element(),
                 ],
