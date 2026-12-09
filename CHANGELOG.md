@@ -14,7 +14,7 @@ What changed in each Spectate build, newest first. The Unreleased section holds 
 
 ### Player
 
-- The player area stays on the app's background while a stream loads, seeks, or reconnects, instead of showing an empty gray surface. The video window appears once mpv has a frame for it.
+- The player area stays on the app's background while a stream loads or reconnects, instead of showing an empty gray surface. The video window appears once mpv has a frame for it.
 
 ### Settings
 
