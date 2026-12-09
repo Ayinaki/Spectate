@@ -356,12 +356,21 @@ pub fn run(settings: Settings, settings_path: PathBuf) {
                 None => (None, None),
             };
 
+            // A maximized restore fills its monitor already, and a work-area
+            // fit would move the size it returns to when unmaximized.
+            let restore_maximized = matches!(window_bounds, Some(WindowBounds::Maximized(_)));
+
             let options = WindowOptions {
                 window_bounds,
                 display_id,
                 // A development run opens on the secondary display without taking
                 // focus from whatever the user is doing.
                 focus: mode == PlacementMode::Saved,
+                // A shipping launch shows the window only once it holds a frame,
+                // so the first thing on screen is the app's own background. GPUI
+                // shows a window before it has painted anything otherwise, and a
+                // window with no frame is a hole onto the desktop.
+                show: placement::visible_at_creation(mode),
                 window_min_size: Some(size(px(640.0), px(480.0))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Spectate".into()),
@@ -386,21 +395,25 @@ pub fn run(settings: Settings, settings_path: PathBuf) {
             match opened {
                 Ok(handle) => {
                     tracing::info!(?mode, "window opened");
-                    if mode == PlacementMode::Saved {
-                        if let Err(err) = handle.update(cx, |_, window, _| {
-                            // A maximized window already fills its monitor, and
-                            // resizing it here would move the restore size it
-                            // remembered.
-                            if window.is_maximized() {
+                    if mode == PlacementMode::Saved
+                        && let Err(err) = handle.update(cx, |_, window, _| {
+                            // This show is the first thing on screen, and the
+                            // window already holds the first painted frame. GPUI
+                            // applies the saved placement as it activates, so a
+                            // work-area fit here would be overwritten: run it on
+                            // the frame after the placement has landed.
+                            window.activate_window();
+                            if restore_maximized {
                                 return;
                             }
-                            if let Some(hwnd) = win32::window_handle(window) {
-                                win32::fit_window_to_work_area(hwnd);
-                            }
-                        }) {
-                            tracing::warn!(error = %err, "could not fit the window to the monitor");
-                        }
-                        cx.activate(true);
+                            window.on_next_frame(|window, _| {
+                                if let Some(hwnd) = win32::window_handle(window) {
+                                    win32::fit_window_to_work_area(hwnd);
+                                }
+                            });
+                        })
+                    {
+                        tracing::warn!(error = %err, "could not show the window");
                     }
                 }
                 Err(err) => {
