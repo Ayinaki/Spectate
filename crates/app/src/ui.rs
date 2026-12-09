@@ -655,20 +655,25 @@ fn playback_is_healthy(played: Duration) -> bool {
     played >= HEALTHY_PLAYBACK
 }
 
-/// The rendition a channel starts on: the channel's own saved pick from the
-/// channel menu, then the global pick the Quality row writes.
-fn remembered_quality(settings: &Settings, channel: &str) -> Option<String> {
-    settings
-        .channel_prefs
-        .get(&spectate_store::channel_key(channel))
-        .and_then(|prefs| prefs.quality.clone())
-        .or_else(|| settings.quality.clone())
-}
-
 /// A hand-picked VOD rendition is a VOD preference, not this channel's live
 /// quality.
 fn should_remember_quality(remember: bool, vod: bool) -> bool {
     remember && !vod
+}
+
+/// The quality a playback starts on, or None for Auto. The memory is read once,
+/// when the rendition is resolved, so a session that is already playing is
+/// never re-pointed. A channel the viewer has not picked a quality for starts
+/// on Auto, and so does every channel while the memory is off.
+fn start_quality<'a>(remember: bool, settings: &'a Settings, channel: &str) -> Option<&'a str> {
+    if !remember {
+        return None;
+    }
+    settings
+        .channel_prefs
+        .get(&spectate_store::channel_key(channel))?
+        .quality
+        .as_deref()
 }
 
 /// An action that rewrites saved data, held until the viewer accepts it.
@@ -753,6 +758,7 @@ fn settings_control_slots(section: SettingsSection, settings: &Settings) -> Vec<
             }
             slots.push(1);
             slots.push(3);
+            slots.push(4);
             slots
         }
         SettingsSection::Chat => {
@@ -7516,7 +7522,7 @@ impl SpectateApp {
     }
 
     fn quality_for(&self, channel: &str) -> Option<String> {
-        remembered_quality(&self.settings, channel)
+        start_quality(self.settings.remember_quality, &self.settings, channel).map(str::to_string)
     }
 
     fn remember_channel_quality(&mut self, channel: &str, quality: &str) {
@@ -10940,7 +10946,6 @@ impl SpectateApp {
         // A VOD rendition is not this channel's live preference. Saving it
         // here would silently change the quality the next live join picks.
         if should_remember_quality(remember, vod) {
-            self.settings.quality = Some(variant.id.clone());
             self.remember_channel_quality(&channel, &variant.id);
             self.persist_settings("quality");
         }
@@ -11192,6 +11197,17 @@ impl SpectateApp {
         }
         self.settings.chat_timestamps = on;
         self.persist_settings("chat timestamps");
+        cx.notify();
+    }
+
+    /// The memory applies to the next playback that starts, so this setter
+    /// never touches the stream that is playing.
+    fn set_remember_quality(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.settings.remember_quality == on {
+            return;
+        }
+        self.settings.remember_quality = on;
+        self.persist_settings("quality memory");
         cx.notify();
     }
 
@@ -12251,10 +12267,12 @@ impl SpectateApp {
         let hardware = self.settings.hardware_decode;
         let hls_proxy = self.settings.hls_proxy;
         let resume = self.settings.resume_last_channel;
+        let remember = self.settings.remember_quality;
         let hardware_focus = self.settings_body_focus[0].clone();
         let proxy_focus = self.settings_body_focus[1].clone();
         let hardware_reset_focus = self.settings_body_focus[2].clone();
         let resume_focus = self.settings_body_focus[3].clone();
+        let remember_focus = self.settings_body_focus[4].clone();
 
         let hardware_reset = settings_reset(
             SettingReset::HardwareDecode,
@@ -12297,10 +12315,27 @@ impl SpectateApp {
                 .into_any_element()
         };
 
+        let remember_row = settings_focusable(
+            setting_row(
+                "Remember channel quality",
+                Some("Start a channel on the quality you last picked there. Off starts on Auto."),
+                settings_control(None, settings_switch(remember)),
+            )
+            .id("settings-remember-quality")
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(RAISED)))
+            .active(|style| style.bg(rgb(HOVER)))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.set_remember_quality(!this.settings.remember_quality, cx);
+            })),
+            &remember_focus,
+        )
+        .into_any_element();
+
         div()
             .flex()
             .flex_col()
-            .child(settings_group("QUALITY", vec![quality]))
+            .child(settings_group("QUALITY", vec![quality, remember_row]))
             .child(settings_group(
                 "DECODE AND DELIVERY",
                 vec![
@@ -16120,9 +16155,6 @@ fn replaced_settings(current: &Settings, imported: &Settings) -> String {
     if current.channel != imported.channel {
         changed.push("channel".to_string());
     }
-    if current.quality != imported.quality {
-        changed.push("quality".to_string());
-    }
     if current.volume != imported.volume || current.muted != imported.muted {
         changed.push("volume".to_string());
     }
@@ -18282,20 +18314,23 @@ mod tests {
         let mut imported = current.clone();
         assert_eq!(super::replaced_settings(&current, &imported), "");
 
-        imported.quality = Some("720p60".to_string());
-        imported
-            .channel_prefs
-            .insert("tarik".to_string(), spectate_store::ChannelPrefs::default());
+        imported.channel_prefs.insert(
+            "tarik".to_string(),
+            spectate_store::ChannelPrefs {
+                quality: Some("720p60".to_string()),
+                ..Default::default()
+            },
+        );
         assert_eq!(
             super::replaced_settings(&current, &imported),
-            "quality, 1 channel override"
+            "1 channel override"
         );
 
         imported.muted = true;
         imported.favorite_channels.insert("tarik".to_string());
         assert_eq!(
             super::replaced_settings(&current, &imported),
-            "quality, volume, 1 channel override, 1 favourite"
+            "volume, 1 channel override, 1 favourite"
         );
     }
 
@@ -18449,6 +18484,112 @@ mod tests {
             frame_rate,
             url: super::Url::parse("https://video-edge.example/variant.m3u8").unwrap(),
         }
+    }
+
+    /// Settings with one channel's picked quality, normalized the way the app
+    /// keys channel prefs.
+    fn channel_quality_settings(channel: &str, quality: &str) -> super::Settings {
+        let mut settings = super::Settings::default();
+        settings
+            .channel_prefs
+            .entry(spectate_store::channel_key(channel))
+            .or_default()
+            .quality = Some(quality.to_string());
+        settings
+    }
+
+    fn quality_master() -> super::MasterPlaylist {
+        super::MasterPlaylist {
+            variants: vec![
+                quality_variant("chunked", 9000, Some((2560, 1440)), Some(60.0)),
+                quality_variant("1080p60", 6000, Some((1920, 1080)), Some(60.0)),
+                quality_variant("720p60", 3000, Some((1280, 720)), Some(60.0)),
+                quality_variant("480p", 1200, Some((854, 480)), Some(30.0)),
+            ],
+        }
+    }
+
+    fn picked(master: &super::MasterPlaylist, saved: Option<&str>) -> Option<String> {
+        spectate_twitch::pick_variant(master, saved).map(|variant| variant.id.clone())
+    }
+
+    /// A quality picked on a channel is the one the next playback there starts
+    /// on, whatever case the channel name arrives in.
+    #[test]
+    fn a_picked_quality_is_the_next_start_for_that_channel() {
+        let settings = channel_quality_settings("Tarik", "720p60");
+        let master = quality_master();
+
+        let saved = super::start_quality(settings.remember_quality, &settings, "tarik");
+
+        assert_eq!(saved, Some("720p60"));
+        assert_eq!(picked(&master, saved).as_deref(), Some("720p60"));
+    }
+
+    /// A channel with no choice of its own starts on Auto, even when another
+    /// channel has a pick stored.
+    #[test]
+    fn a_channel_never_picked_starts_on_auto() {
+        let settings = channel_quality_settings("tarik", "720p60");
+        let master = quality_master();
+
+        let saved = super::start_quality(settings.remember_quality, &settings, "shroud");
+
+        assert_eq!(saved, None, "another channel's pick leaked into this one");
+        assert_eq!(picked(&master, saved).as_deref(), Some("chunked"));
+    }
+
+    /// The stream changed resolution since the pick, so the saved id is gone.
+    /// The closest rendition plays and no warning is raised on the way.
+    #[test]
+    fn a_remembered_rendition_that_is_gone_falls_back_to_the_closest() {
+        let settings = channel_quality_settings("tarik", "720p60");
+        let master = super::MasterPlaylist {
+            variants: vec![
+                quality_variant("1080p60", 6000, Some((1920, 1080)), Some(60.0)),
+                quality_variant("480p", 1200, Some((854, 480)), Some(30.0)),
+            ],
+        };
+        let saved = super::start_quality(settings.remember_quality, &settings, "tarik");
+
+        assert_eq!(saved, Some("720p60"));
+        assert_eq!(picked(&master, saved).as_deref(), Some("480p"));
+    }
+
+    /// With the memory off every channel starts on Auto, including one that has
+    /// a quality stored.
+    #[test]
+    fn the_memory_off_starts_every_channel_on_auto() {
+        let settings = channel_quality_settings("tarik", "720p60");
+
+        assert_eq!(super::start_quality(false, &settings, "tarik"), None);
+        assert_eq!(
+            super::start_quality(settings.remember_quality, &settings, "tarik"),
+            Some("720p60")
+        );
+    }
+
+    /// Only a resolve reads the memory, so a running session is never
+    /// re-pointed at a saved value: `start_quality` takes settings and nothing
+    /// about the session. An automatic rendition step takes the not-remembered
+    /// path (see `a_vod_pick_is_not_saved_as_the_live_quality`), so it cannot
+    /// rewrite what the next start reads either. This is the strongest check
+    /// available without constructing a GPUI app.
+    #[test]
+    fn the_memory_never_touches_a_running_session() {
+        let settings = channel_quality_settings("tarik", "720p60");
+
+        assert_eq!(
+            super::start_quality(settings.remember_quality, &settings, "tarik"),
+            Some("720p60")
+        );
+        // Turning the memory off asks no running stream to move, and it keeps
+        // the stored picks for when the memory comes back on.
+        assert_eq!(super::start_quality(false, &settings, "tarik"), None);
+        assert_eq!(
+            settings.channel_prefs["tarik"].quality.as_deref(),
+            Some("720p60")
+        );
     }
 
     #[test]
@@ -20307,36 +20448,6 @@ mod tests {
         assert_eq!(gone.text, "third");
 
         assert!(super::chat_copy_target(&std::collections::VecDeque::new(), None).is_none());
-    }
-
-    /// The Quality row's pick is the rendition the next join uses, and a
-    /// channel's own pick from its menu wins over it.
-    #[test]
-    fn the_quality_row_sets_the_rendition_a_join_uses() {
-        let mut settings = spectate_store::Settings::default();
-        assert_eq!(super::remembered_quality(&settings, "tarik"), None);
-
-        settings.quality = Some("720p60".to_string());
-        assert_eq!(
-            super::remembered_quality(&settings, "tarik").as_deref(),
-            Some("720p60")
-        );
-
-        settings.channel_prefs.insert(
-            "tarik".to_string(),
-            spectate_store::ChannelPrefs {
-                quality: Some("1080p60".to_string()),
-                ..Default::default()
-            },
-        );
-        assert_eq!(
-            super::remembered_quality(&settings, " TARIK ").as_deref(),
-            Some("1080p60")
-        );
-        assert_eq!(
-            super::remembered_quality(&settings, "shroud").as_deref(),
-            Some("720p60")
-        );
     }
 
     /// The Hardware decode row reaches the player through the options every
