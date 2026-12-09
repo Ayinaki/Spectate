@@ -9082,9 +9082,12 @@ impl SpectateApp {
     /// that expired while the machine slept is not reused. One attempt per
     /// wake: a failure reports plainly and leaves Watch ready.
     fn wake_retry(&mut self, wake: wake::Wake, cx: &mut Context<Self>) {
-        let playing = self.session.as_ref().is_some_and(|session| !session.vod)
-            && self.playing_channel.is_some()
-            && self.mpv.as_ref().and_then(|mpv| mpv.stats().paused) != Some(true);
+        let playing = wake::was_playing(
+            self.session.as_ref().is_some_and(|session| !session.vod),
+            self.playing_channel.is_some(),
+            self.video_ready,
+            self.mpv.as_ref().and_then(|mpv| mpv.stats().paused) == Some(true),
+        );
         let busy = self.recovering || self.playback_cancel.is_some() || self.loading;
         if wake::wake_step(playing, busy) == wake::WakeStep::Idle {
             return;
