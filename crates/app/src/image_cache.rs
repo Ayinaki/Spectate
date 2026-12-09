@@ -6,6 +6,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+/// The most failed keys the cache keeps. A key that nothing asks for again
+/// would otherwise hold its entry for the life of the session, so the oldest
+/// failure leaves when this fills.
+const FAILED_LIMIT: usize = 256;
+
 struct Entry<T> {
     value: T,
     used: u64,
@@ -126,7 +131,7 @@ impl<T> ImageCache<T> {
             return removed;
         }
         if bytes > self.max_bytes {
-            self.failed.insert(key, Instant::now());
+            self.remember_failure(key);
             return removed;
         }
 
@@ -142,7 +147,7 @@ impl<T> ImageCache<T> {
                 // Every cached frame is on screen. Dropping this completion
                 // keeps the visible set stable instead of evicting one visible
                 // frame so the row can request it again in a cycle.
-                self.failed.insert(key, Instant::now());
+                self.remember_failure(key);
                 return removed;
             };
             self.protected.borrow_mut().remove(&oldest);
@@ -199,8 +204,25 @@ impl<T> ImageCache<T> {
 
     pub fn fail_load(&mut self, key: String) {
         if self.loading.remove(&key).is_some() {
-            self.failed.insert(key, Instant::now());
+            self.remember_failure(key);
         }
+    }
+
+    /// Remember a failed key for its retry window, keeping the map bounded.
+    /// The oldest failure leaves first: a key nothing asked for again is the
+    /// one least likely to be asked for later.
+    fn remember_failure(&mut self, key: String) {
+        if self.failed.len() >= FAILED_LIMIT && !self.failed.contains_key(&key) {
+            let oldest = self
+                .failed
+                .iter()
+                .min_by_key(|(_, failed_at)| **failed_at)
+                .map(|(oldest, _)| oldest.clone());
+            if let Some(oldest) = oldest {
+                self.failed.remove(&oldest);
+            }
+        }
+        self.failed.insert(key, Instant::now());
     }
 
     /// Whether a key finished loading or failed. A key that is still loading or
@@ -251,6 +273,11 @@ impl<T> ImageCache<T> {
     }
 
     #[cfg(test)]
+    fn failed_count(&self) -> usize {
+        self.failed.len()
+    }
+
+    #[cfg(test)]
     pub fn loading_count(&self) -> usize {
         self.loading.len()
     }
@@ -258,6 +285,52 @@ impl<T> ImageCache<T> {
     #[cfg(test)]
     fn total_bytes(&self) -> usize {
         self.total_bytes
+    }
+}
+
+/// The cap on concurrent image downloads and decodes.
+///
+/// One slot covers a download and its decode, so the cap is also the peak of
+/// decoded bytes in flight. The count lives here instead of in the shell so
+/// the rule can be tested without GPUI: a slot is taken before a load starts
+/// and given back by the completion, whether it succeeded or failed. A
+/// completion that skipped the failure path would leave the chat at the cap
+/// with nothing loading.
+pub struct DecodeSlots {
+    max: usize,
+    in_flight: usize,
+}
+
+impl DecodeSlots {
+    pub fn new(max: usize) -> Self {
+        Self {
+            max: max.max(1),
+            in_flight: 0,
+        }
+    }
+
+    /// Take a slot. False when every slot is busy, and nothing is taken.
+    pub fn acquire(&mut self) -> bool {
+        if self.is_full() {
+            return false;
+        }
+        self.in_flight += 1;
+        true
+    }
+
+    /// Give a slot back. A completion reported twice cannot open more slots
+    /// than `max`, so a duplicate release cannot overrun the cap.
+    pub fn release(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.in_flight >= self.max
+    }
+
+    #[cfg(test)]
+    pub fn in_flight(&self) -> usize {
+        self.in_flight
     }
 }
 
@@ -311,7 +384,7 @@ impl FrameTiming {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameTiming, ImageCache};
+    use super::{DecodeSlots, FAILED_LIMIT, FrameTiming, ImageCache};
     use std::time::{Duration, Instant};
 
     fn cache() -> ImageCache<u32> {
@@ -553,11 +626,114 @@ mod tests {
     }
 
     #[test]
+    fn the_decode_limit_holds_under_load() {
+        let mut slots = DecodeSlots::new(3);
+        let mut taken = 0;
+        let mut refused = 0;
+
+        for _ in 0..20 {
+            if slots.acquire() {
+                taken += 1;
+            } else {
+                refused += 1;
+            }
+        }
+
+        assert_eq!(taken, 3, "three loads run at once, never more");
+        assert_eq!(refused, 17);
+        assert_eq!(slots.in_flight(), 3);
+        assert!(slots.is_full());
+    }
+
+    /// The whole point of the cap: a load that fails has to free its slot, or
+    /// three bad downloads stop every later image from loading.
+    #[test]
+    fn a_failed_load_gives_its_slot_back() {
+        let mut slots = DecodeSlots::new(3);
+        let mut cache: ImageCache<u32> = ImageCache::new(10, Duration::from_secs(60));
+
+        for index in 0..3 {
+            let key = format!("emote:{index}");
+            assert!(cache.begin_load(key.clone()));
+            assert!(slots.acquire());
+        }
+        assert!(slots.is_full());
+
+        for index in 0..3 {
+            cache.fail_load(format!("emote:{index}"));
+            slots.release();
+        }
+
+        assert_eq!(cache.loading_count(), 0);
+        assert_eq!(slots.in_flight(), 0);
+        assert!(cache.begin_load("emote:new".to_string()));
+        assert!(slots.acquire());
+    }
+
+    #[test]
+    fn a_duplicate_release_cannot_open_extra_slots() {
+        let mut slots = DecodeSlots::new(3);
+        for _ in 0..4 {
+            slots.release();
+        }
+        assert!(!slots.is_full());
+        assert!(slots.acquire());
+        assert!(slots.acquire());
+        assert!(slots.acquire());
+        assert!(!slots.acquire());
+    }
+
+    #[test]
+    fn a_zero_limit_still_allows_one_load() {
+        let mut slots = DecodeSlots::new(0);
+        assert!(slots.acquire());
+        assert!(!slots.acquire());
+    }
+
+    #[test]
     fn failed_downloads_retry_after_the_window() {
         let mut cache = cache();
         assert!(cache.begin_load("broken".to_string()));
         cache.fail_load("broken".to_string());
         assert!(cache.begin_load("broken".to_string()));
+    }
+
+    #[test]
+    fn a_long_session_of_failed_urls_keeps_the_failure_map_bounded() {
+        let mut cache: ImageCache<u32> = ImageCache::new(4, Duration::from_secs(300));
+
+        for index in 0..FAILED_LIMIT * 4 {
+            let key = format!("avatar:{index}");
+            assert!(cache.begin_load(key.clone()));
+            cache.fail_load(key);
+        }
+
+        assert_eq!(cache.failed_count(), FAILED_LIMIT);
+    }
+
+    #[test]
+    fn the_oldest_failure_leaves_the_map_and_can_be_tried_again() {
+        let mut cache: ImageCache<u32> = ImageCache::new(4, Duration::from_secs(300));
+        for index in 0..FAILED_LIMIT {
+            let key = format!("avatar:{index}");
+            assert!(cache.begin_load(key.clone()));
+            cache.fail_load(key);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(cache.begin_load("fresh".to_string()));
+        cache.fail_load("fresh".to_string());
+
+        assert!(
+            !cache.begin_load("fresh".to_string()),
+            "the newest failure still waits out its window"
+        );
+        let retriable = (0..FAILED_LIMIT)
+            .filter(|index| cache.begin_load(format!("avatar:{index}")))
+            .count();
+        assert_eq!(
+            retriable, 1,
+            "exactly one old failure left the map and can be tried again"
+        );
     }
 
     #[test]

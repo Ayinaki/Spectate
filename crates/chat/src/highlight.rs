@@ -48,6 +48,7 @@ mod tests {
             id: "message".to_string(),
             author: Author {
                 name: author.to_string(),
+                login: author.to_string(),
                 color: None,
                 badges: Vec::new(),
             },
