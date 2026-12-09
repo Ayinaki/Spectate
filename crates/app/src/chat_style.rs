@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 
 use spectate_store::{DEFAULT_CHAT_SCALE, MAX_CHAT_SCALE, MIN_CHAT_SCALE};
 
@@ -147,6 +148,66 @@ impl AuthorColors {
     }
 }
 
+/// Whether a chat row's author is the signed-in viewer. A missing login
+/// matches nobody.
+pub fn is_own_author(author: &str, login: &str) -> bool {
+    let author = author.trim();
+    !author.is_empty() && author.eq_ignore_ascii_case(login.trim())
+}
+
+/// The byte ranges in `text` where `name` appears as a whole word, ignoring
+/// case. A letter, digit, or underscore next to it makes it part of a longer
+/// word, so `buffy` is not found in `buffyfan` or `its_buffy`.
+pub fn mention_ranges(text: &str, name: &str) -> Vec<Range<usize>> {
+    let name = name.trim();
+    let mut ranges = Vec::new();
+    if name.is_empty() {
+        return ranges;
+    }
+    let mut from = 0;
+    while let Some((start, end)) = next_mention(text, from, name) {
+        ranges.push(start..end);
+        from = end;
+    }
+    ranges
+}
+
+fn next_mention(text: &str, from: usize, name: &str) -> Option<(usize, usize)> {
+    for (start, _) in text.char_indices() {
+        if start < from {
+            continue;
+        }
+        let Some(end) = name_end(text, start, name) else {
+            continue;
+        };
+        let before = text[..start].chars().next_back();
+        let after = text[end..].chars().next();
+        if !joins_word(before) && !joins_word(after) {
+            return Some((start, end));
+        }
+    }
+    None
+}
+
+fn joins_word(c: Option<char>) -> bool {
+    c.is_some_and(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// The end of `name` at `start`, matched without case, or None when the text
+/// does not spell it there.
+fn name_end(text: &str, start: usize, name: &str) -> Option<usize> {
+    let mut chars = text[start..].char_indices();
+    let mut end = start;
+    for expected in name.chars() {
+        let (offset, actual) = chars.next()?;
+        if !actual.eq_ignore_ascii_case(&expected) {
+            return None;
+        }
+        end = start + offset + actual.len_utf8();
+    }
+    Some(end)
+}
+
 fn parse_hex(color: &str) -> Option<(u8, u8, u8)> {
     let hex = color.trim().strip_prefix('#')?;
     if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -239,7 +300,10 @@ fn channel(value: f32) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatDensity, MIN_CONTRAST, author_color, contrast, parse_hex, to_hsl, unpack};
+    use super::{
+        ChatDensity, MIN_CONTRAST, author_color, contrast, is_own_author, mention_ranges,
+        parse_hex, to_hsl, unpack,
+    };
 
     /// The chat panel and the stripe the list paints on alternate rows.
     const DARK: u32 = 0x121213;
@@ -363,6 +427,30 @@ mod tests {
         assert_eq!(author_color("not-a-color", DARK), None);
         assert_eq!(author_color("#12345", DARK), None);
         assert_eq!(author_color("", DARK), None);
+    }
+
+    #[test]
+    fn your_own_row_is_marked_by_the_name_not_the_case() {
+        assert!(is_own_author("buffy", "buffy"));
+        assert!(is_own_author("BUFFY", "buffy"));
+        assert!(!is_own_author("buffyfan", "buffy"));
+    }
+
+    #[test]
+    fn signed_out_marks_nothing() {
+        assert!(!is_own_author("buffy", ""));
+        assert!(mention_ranges("hello buffy", "").is_empty());
+    }
+
+    #[test]
+    fn another_user_naming_you_is_found_as_a_whole_word() {
+        assert_eq!(
+            mention_ranges("hello buffy, how are you", "buffy"),
+            vec![6..11]
+        );
+        assert_eq!(mention_ranges("hey BUFFY", "buffy"), vec![4..9]);
+        assert!(mention_ranges("buffystream and its_buffy", "buffy").is_empty());
+        assert_eq!(mention_ranges("buffy buffy", "buffy"), vec![0..5, 6..11]);
     }
 
     #[test]
