@@ -245,6 +245,9 @@ const FOLLOW_MENU_WIDTH: f32 = 210.0;
 const FOLLOW_MENU_HEIGHT: f32 = 84.0;
 /// The reset action adds one row when the channel has its own preferences.
 const FOLLOW_MENU_RESET_ROW: f32 = 22.0;
+/// The chat copy menu: a name line over two actions.
+const CHAT_MENU_WIDTH: f32 = 190.0;
+const CHAT_MENU_HEIGHT: f32 = 84.0;
 
 // Warm graphite surfaces, a bone text ramp, and one accent. Every accent in the
 // shell reads ACCENT or a variant mixed from it, so the chrome moves as one
@@ -953,6 +956,15 @@ struct SpectateApp {
     chat_wait_seconds: u64,
     chat_composer: Composer,
     chat_focus: FocusHandle,
+    /// The message the last click landed on, so Ctrl+C and the copy menu know
+    /// which row the user meant. Cleared with the rows.
+    chat_focused: Option<String>,
+    /// Whether the chat copy menu is open, and the popup window that shows it.
+    chat_menu: bool,
+    chat_menu_window: Option<WindowHandle<ChatMenuView>>,
+    /// The status line text a copy replaced, restored when the confirmation
+    /// clears so a copy does not leave the chat state hidden.
+    chat_status_flash: Option<SharedString>,
     chat_highlight: LocalHighlight,
     chat_budget: SendBudget,
     chat_pending: VecDeque<String>,
@@ -1588,6 +1600,80 @@ impl Render for FollowMenuView {
     }
 }
 
+/// The chat copy menu. It is a pointer menu with no keyboard of its own, so it
+/// opens in its own window at the pointer, the way the follow menu does, and
+/// the shell keeps the focus it had.
+struct ChatMenuView {
+    message: ChatMessage,
+    app: Entity<SpectateApp>,
+}
+
+impl Render for ChatMenuView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let message_app = self.app.clone();
+        let name_app = self.app.clone();
+        let copy_message = self.message.clone();
+        let copy_name = self.message.clone();
+        let close_app = self.app.clone();
+
+        div()
+            .w_full()
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .rounded(px(4.0))
+            .bg(rgb(RAISED))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                close_app.update(cx, |app, cx| app.close_chat_menu(cx));
+                // The app cannot remove this window while this window is the
+                // one updating, so the menu closes itself instead.
+                window.remove_window();
+            })
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .text_size(px(9.0))
+                    .text_color(rgb(DIM))
+                    .truncate()
+                    .child(SharedString::from(self.message.author.name.clone())),
+            )
+            .child(
+                div()
+                    .id("chat-menu-copy-message")
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(3.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(TEXT))
+                    .hover(|style| style.bg(rgb(HOVER)))
+                    .on_click(move |_, window, cx| {
+                        message_app.update(cx, |app, cx| app.copy_chat_message(&copy_message, cx));
+                        window.remove_window();
+                    })
+                    .child("Copy message"),
+            )
+            .child(
+                div()
+                    .id("chat-menu-copy-username")
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(3.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(TEXT))
+                    .hover(|style| style.bg(rgb(HOVER)))
+                    .on_click(move |_, window, cx| {
+                        name_app.update(cx, |app, cx| app.copy_chat_username(&copy_name, cx));
+                        window.remove_window();
+                    })
+                    .child("Copy username"),
+            )
+    }
+}
+
 /// The channel search dropdown. It is a regular GPUI view hosted by a small
 /// non-activating window, because the main window cannot paint over the native
 /// mpv video window.
@@ -1987,6 +2073,10 @@ impl SpectateApp {
             chat_wait_seconds: 0,
             chat_composer: Composer::default(),
             chat_focus: cx.focus_handle(),
+            chat_focused: None,
+            chat_menu: false,
+            chat_menu_window: None,
+            chat_status_flash: None,
             chat_highlight: LocalHighlight::default(),
             chat_budget: SendBudget::new(20, Duration::from_secs(30)),
             chat_pending: VecDeque::new(),
@@ -2139,6 +2229,13 @@ impl SpectateApp {
                 {
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
                     this.follow_menu = false;
+                }
+                if moved
+                    && this.chat_menu
+                    && let Some(handle) = this.chat_menu_window.take()
+                {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    this.chat_menu = false;
                 }
                 if moved && this.channel_search_open {
                     this.close_channel_search(cx);
@@ -4136,6 +4233,58 @@ impl SpectateApp {
         true
     }
 
+    /// Ctrl+C in the chat copies the message under the click, or the newest
+    /// message when nothing was clicked.
+    fn copy_focused_chat_message(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(message) =
+            chat_copy_target(&self.chat_messages, self.chat_focused.as_deref()).cloned()
+        else {
+            return false;
+        };
+        self.copy_chat_message(&message, cx);
+        true
+    }
+
+    fn copy_chat_message(&mut self, message: &ChatMessage, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(chat_copy_text(
+            message,
+            self.settings.chat_timestamps,
+            self.local_utc_offset,
+        )));
+        self.flash_chat_status("Message copied", cx);
+    }
+
+    fn copy_chat_username(&mut self, message: &ChatMessage, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(chat_copy_username(message)));
+        self.flash_chat_status("Username copied", cx);
+    }
+
+    /// Shows a copy confirmation in the chat status line for two seconds. The
+    /// line it replaced comes back only if no other status took it first.
+    fn flash_chat_status(&mut self, text: &'static str, cx: &mut Context<Self>) {
+        if self.chat_status_flash.is_none() {
+            self.chat_status_flash = Some(self.chat_status.clone());
+        }
+        let flash = SharedString::from(text);
+        self.chat_status = flash.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            this.update(cx, |this, cx| {
+                let previous = this.chat_status_flash.take();
+                if this.chat_status != flash {
+                    return;
+                }
+                if let Some(previous) = previous {
+                    this.chat_status = previous;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn paste_channel(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             self.channel_error = Some(SharedString::from(
@@ -4413,7 +4562,12 @@ impl SpectateApp {
             match keystroke.key.to_ascii_lowercase().as_str() {
                 "a" => self.select_channel_all(),
                 "c" => {
-                    self.copy_channel_selection(cx, false);
+                    // The field keeps its copy while it holds a selection.
+                    // Otherwise Ctrl+C copies the message a click made current,
+                    // or the newest one when nothing was clicked.
+                    if !self.copy_channel_selection(cx, false) {
+                        self.copy_focused_chat_message(cx);
+                    }
                 }
                 "x" => {
                     self.copy_channel_selection(cx, true);
@@ -6618,6 +6772,98 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// Opens the chat copy menu at a pointer position, in its own window so the
+    /// chat column and the video window cannot clip it.
+    fn open_chat_menu(
+        &mut self,
+        message: ChatMessage,
+        x: f32,
+        y: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_chat_menu(cx);
+        self.close_follow_menu(cx);
+        self.chat_focused = Some(message.id.clone());
+        self.chat_menu = true;
+
+        let origin = window.bounds().origin;
+        let mut left = f32::from(origin.x) + x;
+        let mut top = f32::from(origin.y) + y;
+        let display = cx.displays().into_iter().find(|display| {
+            let bounds = display.bounds();
+            origin.x >= bounds.origin.x
+                && origin.x < bounds.origin.x + bounds.size.width
+                && origin.y >= bounds.origin.y
+                && origin.y < bounds.origin.y + bounds.size.height
+        });
+        let display_id = display.as_ref().map(|display| display.id());
+        if let Some(bounds) = display.map(|display| display.bounds()) {
+            let min_left = f32::from(bounds.origin.x) + 4.0;
+            let max_left =
+                f32::from(bounds.origin.x) + f32::from(bounds.size.width) - CHAT_MENU_WIDTH - 4.0;
+            left = left.clamp(min_left, max_left.max(min_left));
+            let min_top = f32::from(bounds.origin.y) + 4.0;
+            let max_top =
+                f32::from(bounds.origin.y) + f32::from(bounds.size.height) - CHAT_MENU_HEIGHT - 4.0;
+            top = top.clamp(min_top, max_top.max(min_top));
+        }
+
+        let bounds = Bounds {
+            origin: point(px(left), px(top)),
+            size: size(px(CHAT_MENU_WIDTH), px(CHAT_MENU_HEIGHT)),
+        };
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
+            kind: WindowKind::PopUp,
+            window_background: WindowBackgroundAppearance::Transparent,
+            titlebar: None,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        };
+
+        let app = cx.entity();
+        let previous_foreground = win32::foreground_window();
+        let opened = cx.open_window(options, move |window, cx| {
+            if let Some(hwnd) = win32::window_handle(window) {
+                win32::make_preview_window(hwnd);
+            }
+            cx.new(|_| ChatMenuView { message, app })
+        });
+
+        match opened {
+            Ok(handle) => {
+                if let Some(previous) = previous_foreground {
+                    win32::restore_foreground_window(previous);
+                }
+                if let Some(hwnd) = handle
+                    .update(cx, |_, window, _| win32::window_handle(window))
+                    .ok()
+                    .flatten()
+                {
+                    win32::raise_preview_window(hwnd);
+                }
+                self.chat_menu_window = Some(handle);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not open the chat copy menu");
+                self.close_chat_menu(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn close_chat_menu(&mut self, cx: &mut Context<Self>) {
+        self.chat_menu = false;
+        if let Some(handle) = self.chat_menu_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        cx.notify();
+    }
+
     fn open_vods_from_menu(&mut self, login: &str, cx: &mut Context<Self>) {
         self.close_follow_menu(cx);
         self.follow_hover = None;
@@ -8735,7 +8981,9 @@ impl SpectateApp {
     /// Clears the retained chat and everything the rows owned: resolved
     /// fragments, image reference counts, queued downloads, and the list's
     /// item count. Callers set the status and notify.
-    fn clear_chat_rows(&mut self, _cx: &mut Context<Self>) {
+    fn clear_chat_rows(&mut self, cx: &mut Context<Self>) {
+        self.chat_focused = None;
+        self.close_chat_menu(cx);
         self.chat_messages.clear();
         self.chat_fragments.clear();
         self.chat_image_refs.clear();
@@ -8886,6 +9134,7 @@ impl SpectateApp {
                 id: format!("local:{}", self.chat_sequence),
                 author: spectate_chat::Author {
                     name,
+                    login: auth.login.clone(),
                     color: None,
                     badges: Vec::new(),
                 },
@@ -9511,6 +9760,7 @@ impl SpectateApp {
         let mut emote_ordinal = 0usize;
         let density = self.chat_density;
         let mut row = div()
+            .id(SharedString::from(format!("chat-row:{sequence}")))
             .flex()
             .flex_none()
             .flex_wrap()
@@ -9522,10 +9772,36 @@ impl SpectateApp {
             .pb(px(CHAT_ROW_GAP))
             .text_size(px(density.font_size()))
             .line_height(px(density.line_height()));
+        let focused = self.chat_focused.as_deref() == Some(message.id.as_str());
+        let focus_id = message.id.clone();
+        let menu_message = message.clone();
+        row = row
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if this.chat_focused.as_deref() != Some(focus_id.as_str()) {
+                    this.chat_focused = Some(focus_id.clone());
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.open_chat_menu(
+                        menu_message.clone(),
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        window,
+                        cx,
+                    );
+                }),
+            );
         // The surface this row is painted on, so the author name can be kept
-        // readable against it. An even row paints nothing and shows the panel.
+        // readable against it. A clicked row keeps a surface until another one
+        // takes it, so the copy target stays visible.
         let row_background = if self.chat_highlight.matches(message) {
             SELECTED
+        } else if focused {
+            HOVER
         } else if sequence % 2 == 1 {
             CHAT_ALT
         } else {
@@ -15706,6 +15982,37 @@ fn chat_clock(epoch_millis: u64, offset_seconds: i64) -> String {
     format!("{:02}:{:02}", day / 3_600, (day % 3_600) / 60)
 }
 
+/// The text a copy puts on the clipboard: the name and text the row shows,
+/// with the clock only when the chat already lists one for that message.
+fn chat_copy_text(message: &ChatMessage, timestamps: bool, offset_seconds: i64) -> String {
+    match message.sent_at {
+        Some(sent_at) if timestamps => format!(
+            "{} {}: {}",
+            chat_clock(sent_at, offset_seconds),
+            message.author.name,
+            message.text
+        ),
+        _ => format!("{}: {}", message.author.name, message.text),
+    }
+}
+
+/// A username copy is the login, because that is the name a command or a
+/// mention needs. The row shows the display name.
+fn chat_copy_username(message: &ChatMessage) -> String {
+    message.author.login.clone()
+}
+
+/// The message a copy takes: the one the user clicked, else the newest. A
+/// clicked row that has left the retained list falls back to the newest.
+fn chat_copy_target<'a>(
+    messages: &'a VecDeque<ChatMessage>,
+    focused: Option<&str>,
+) -> Option<&'a ChatMessage> {
+    focused
+        .and_then(|id| messages.iter().find(|message| message.id == id))
+        .or_else(|| messages.back())
+}
+
 fn stat_row(label: &'static str, value: String) -> impl IntoElement {
     div()
         .flex()
@@ -19823,5 +20130,77 @@ mod tests {
                 .contains(&std::process::id().to_string()),
             "two runs must not share a file"
         );
+    }
+
+    fn copy_message(
+        name: &str,
+        login: &str,
+        text: &str,
+        sent_at: Option<u64>,
+    ) -> super::ChatMessage {
+        super::ChatMessage {
+            id: format!("{login}:{text}"),
+            author: spectate_chat::Author {
+                name: name.to_string(),
+                login: login.to_string(),
+                color: None,
+                badges: Vec::new(),
+            },
+            text: text.to_string(),
+            emotes: Vec::new(),
+            sent_at,
+        }
+    }
+
+    #[test]
+    fn a_copied_message_carries_the_name_and_text() {
+        let message = copy_message("TheUser", "theuser", "Kappa Hello", Some(1_760_000_000_000));
+
+        assert_eq!(
+            super::chat_copy_text(&message, false, 0),
+            "TheUser: Kappa Hello"
+        );
+    }
+
+    #[test]
+    fn a_timestamp_joins_the_copy_only_when_the_chat_shows_one() {
+        let message = copy_message("TheUser", "theuser", "Kappa Hello", Some(1_760_000_000_000));
+
+        assert_eq!(
+            super::chat_copy_text(&message, true, 0),
+            "08:53 TheUser: Kappa Hello"
+        );
+
+        let no_time = copy_message("TheUser", "theuser", "Kappa Hello", None);
+        assert_eq!(
+            super::chat_copy_text(&no_time, true, 0),
+            "TheUser: Kappa Hello"
+        );
+    }
+
+    #[test]
+    fn a_copied_username_is_the_login_not_the_display_name() {
+        let message = copy_message("TheUser", "theuser", "hello", None);
+
+        assert_eq!(super::chat_copy_username(&message), "theuser");
+    }
+
+    #[test]
+    fn the_copy_target_is_the_clicked_message_or_the_newest() {
+        let mut messages = std::collections::VecDeque::new();
+        messages.push_back(copy_message("A", "a", "first", None));
+        messages.push_back(copy_message("B", "b", "second", None));
+        messages.push_back(copy_message("C", "c", "third", None));
+
+        let focused = super::chat_copy_target(&messages, Some("b:second")).expect("clicked row");
+        assert_eq!(focused.text, "second");
+
+        let newest = super::chat_copy_target(&messages, None).expect("newest row");
+        assert_eq!(newest.text, "third");
+
+        let gone = super::chat_copy_target(&messages, Some("missing")).expect("newest row");
+        assert_eq!(gone.text, "third");
+
+        assert!(super::chat_copy_target(&std::collections::VecDeque::new(), None).is_none());
     }
 }
