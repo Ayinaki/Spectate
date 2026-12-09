@@ -6739,26 +6739,23 @@ impl SpectateApp {
         if self.current_vod.is_some() {
             return;
         }
-        let seekable = self.proxy_seekable;
-        if !seekable {
-            self.status = SharedString::from("The DVR window is still filling.");
+        let Some(behind) = live_seek_target(
+            self.proxy_seekable,
+            self.live_behind,
+            self.proxy_window_seconds,
+        ) else {
+            self.status = SharedString::from(if self.proxy_seekable {
+                "At the start of the DVR window."
+            } else {
+                "The DVR window is still filling."
+            });
             self.status_is_error = false;
             cx.notify();
             return;
-        }
-        let behind = self.live_behind.unwrap_or(0.0);
-        if behind >= MAX_REWIND_SECONDS {
-            self.status = SharedString::from("At the start of the DVR window.");
-            self.status_is_error = false;
-            cx.notify();
-            return;
-        }
+        };
         let result = self.mpv.as_mut().map(|mpv| mpv.seek_relative(-10.0));
         match result {
             Some(Ok(())) => {
-                let behind = (behind + 10.0)
-                    .min(MAX_REWIND_SECONDS)
-                    .min(self.proxy_window_seconds.max(0.0));
                 self.live_behind = Some(behind);
                 self.status = SharedString::from("Playing behind live in the proxy window.");
                 self.status_is_error = false;
@@ -8750,7 +8747,7 @@ impl SpectateApp {
             return false;
         };
 
-        let reset = !replay.started || (position - replay.position).abs() > REPLAY_SEEK_THRESHOLD;
+        let reset = replay_needs_reset(replay.started, position, replay.position);
         if reset {
             replay.started = true;
             replay.position = position;
@@ -8780,8 +8777,7 @@ impl SpectateApp {
         }
 
         let need_more = replay.queue.len() < REPLAY_QUEUE_MIN
-            && !replay.exhausted
-            && !replay.fetching
+            && replay_fetch_allowed(replay.fetching, replay.exhausted)
             && replay.retry_at.is_none_or(|at| at <= Instant::now());
         let next_offset = replay.last_offset.floor() as u64;
 
@@ -8802,7 +8798,7 @@ impl SpectateApp {
         let Some(replay) = self.vod_replay.as_mut() else {
             return;
         };
-        if replay.fetching || replay.exhausted {
+        if !replay_fetch_allowed(replay.fetching, replay.exhausted) {
             return;
         }
         let video_id = replay.video_id.clone();
@@ -8895,26 +8891,28 @@ impl SpectateApp {
             }
             Err(err) => {
                 let near_end = replay.length > 0.0 && replay.last_offset + 30.0 >= replay.length;
-                if near_end {
+                let at_start = (replay.position - replay.last_offset).abs() < 0.01;
+                match replay_retry(replay.errors, at_start, replay.last_offset, near_end) {
                     // Twitch can reject the very end of a VOD even though a
-                    // nearby page works. Step back once on a fresh start, then
-                    // treat a failure at the end as the end.
-                    let at_start = (replay.position - replay.last_offset).abs() < 0.01;
-                    if replay.errors == 0 && at_start && replay.last_offset > 60.0 {
+                    // nearby page works, so the one retry steps back there.
+                    ReplayRetry::StepBack => {
                         replay.errors = 1;
                         replay.last_offset -= 60.0;
                         replay.retry_at = Some(Instant::now() + Duration::from_secs(5));
-                    } else {
+                    }
+                    ReplayRetry::Stop => {
                         replay.exhausted = true;
                         replay.retry_at = None;
                     }
-                } else if replay.errors < 2 {
-                    replay.errors += 1;
-                    replay.retry_at = Some(Instant::now() + Duration::from_secs(10));
-                } else {
-                    replay.errors = 0;
-                    replay.last_offset += 60.0;
-                    replay.retry_at = Some(Instant::now() + Duration::from_secs(10));
+                    ReplayRetry::Retry => {
+                        replay.errors += 1;
+                        replay.retry_at = Some(Instant::now() + Duration::from_secs(10));
+                    }
+                    ReplayRetry::SkipAhead => {
+                        replay.errors = 0;
+                        replay.last_offset += 60.0;
+                        replay.retry_at = Some(Instant::now() + Duration::from_secs(10));
+                    }
                 }
                 tracing::warn!(error = %err, "could not load VOD chat");
             }
@@ -10795,16 +10793,14 @@ impl SpectateApp {
     }
 
     fn nudge_seek(&mut self, delta: f64, cx: &mut Context<Self>) {
-        let duration = self.duration_seconds();
-        if duration <= 0.0 {
-            return;
-        }
         let position = self
             .mpv
             .as_ref()
             .and_then(|mpv| mpv.stats().time_pos)
             .unwrap_or(0.0);
-        self.commit_seek((position + delta).clamp(0.0, duration), cx);
+        if let Some(target) = seek_target(position, delta, self.duration_seconds()) {
+            self.commit_seek(target, cx);
+        }
     }
 
     fn render_player_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -15690,6 +15686,70 @@ fn rejected_send_notice(id: &str) -> bool {
     )
 }
 
+/// The position a transport nudge seeks to. A live edge has no length to
+/// clamp against, so a nudge there does nothing.
+fn seek_target(position: f64, delta: f64, duration: f64) -> Option<f64> {
+    if duration <= 0.0 {
+        return None;
+    }
+    Some((position + delta).clamp(0.0, duration))
+}
+
+/// The DVR offset after one step back, or None when the proxy window cannot
+/// step back yet or the rewind cap is reached.
+fn live_seek_target(seekable: bool, behind: Option<f64>, window_seconds: f64) -> Option<f64> {
+    if !seekable {
+        return None;
+    }
+    let behind = behind.unwrap_or(0.0);
+    if behind >= MAX_REWIND_SECONDS {
+        return None;
+    }
+    Some(
+        (behind + 10.0)
+            .min(MAX_REWIND_SECONDS)
+            .min(window_seconds.max(0.0)),
+    )
+}
+
+/// A jump of more than a few seconds is a seek, so the replay restarts from
+/// the new position instead of following its queue.
+fn replay_needs_reset(started: bool, position: f64, last_position: f64) -> bool {
+    !started || (position - last_position).abs() > REPLAY_SEEK_THRESHOLD
+}
+
+/// A page request is refused while one is in flight, and after the replay has
+/// run out of comments.
+fn replay_fetch_allowed(fetching: bool, exhausted: bool) -> bool {
+    !fetching && !exhausted
+}
+
+/// What a failed replay page does next.
+#[derive(Debug, PartialEq, Eq)]
+enum ReplayRetry {
+    StepBack,
+    Retry,
+    SkipAhead,
+    Stop,
+}
+
+/// A failure at the very end of a VOD can come from Twitch rejecting that
+/// exact offset, so a fresh failure there steps back once before the replay
+/// treats the end as the end. Elsewhere it retries twice, then skips a minute.
+fn replay_retry(errors: u8, at_start: bool, last_offset: f64, near_end: bool) -> ReplayRetry {
+    if near_end {
+        if errors == 0 && at_start && last_offset > 60.0 {
+            ReplayRetry::StepBack
+        } else {
+            ReplayRetry::Stop
+        }
+    } else if errors < 2 {
+        ReplayRetry::Retry
+    } else {
+        ReplayRetry::SkipAhead
+    }
+}
+
 fn resume_position(length_seconds: u64, saved: Option<f64>) -> Option<f64> {
     let position = saved?;
     if !position.is_finite() || position < 1.0 {
@@ -17777,6 +17837,76 @@ mod tests {
         assert_eq!(super::resume_position(1000, Some(995.0)), None);
         assert_eq!(super::resume_position(1000, Some(f64::NAN)), None);
         assert_eq!(super::resume_position(0, Some(30.0)), Some(0.0));
+    }
+
+    #[test]
+    fn a_saved_position_at_the_end_restarts_and_a_near_one_resumes() {
+        // The last ten seconds restart the VOD, from the boundary inward.
+        assert_eq!(super::resume_position(1000, Some(999.0)), None);
+        assert_eq!(super::resume_position(1000, Some(990.0)), None);
+        assert_eq!(super::resume_position(1000, Some(989.0)), Some(989.0));
+        // Under a second starts at zero instead of a stuck resume.
+        assert_eq!(super::resume_position(1000, Some(0.99)), None);
+        assert_eq!(super::resume_position(1000, None), None);
+    }
+
+    #[test]
+    fn a_vod_seek_clamps_to_both_ends() {
+        assert_eq!(super::seek_target(10.0, -10.0, 100.0), Some(0.0));
+        assert_eq!(super::seek_target(3.0, -10.0, 100.0), Some(0.0));
+        assert_eq!(super::seek_target(95.0, 10.0, 100.0), Some(100.0));
+        assert_eq!(super::seek_target(50.0, 60.0, 100.0), Some(100.0));
+        assert_eq!(super::seek_target(50.0, 10.0, 100.0), Some(60.0));
+        assert_eq!(super::seek_target(50.0, -10.0, 100.0), Some(40.0));
+    }
+
+    #[test]
+    fn a_seek_without_a_length_does_nothing() {
+        // Live has no length to clamp against, so a nudge stays put.
+        assert_eq!(super::seek_target(0.0, -10.0, 0.0), None);
+        assert_eq!(super::seek_target(500.0, 10.0, 0.0), None);
+    }
+
+    #[test]
+    fn live_seek_back_stops_at_the_dvr_edge() {
+        // A window that is still filling, and the start of a full one.
+        assert_eq!(super::live_seek_target(false, None, 0.0), None);
+        assert_eq!(super::live_seek_target(true, Some(60.0), 120.0), None);
+        assert_eq!(super::live_seek_target(true, None, 120.0), Some(10.0));
+        assert_eq!(super::live_seek_target(true, Some(55.0), 120.0), Some(60.0));
+        // A proxy window shorter than the step caps the offset too.
+        assert_eq!(super::live_seek_target(true, Some(0.0), 6.0), Some(6.0));
+    }
+
+    #[test]
+    fn a_replay_refetches_after_a_jump() {
+        assert!(super::replay_needs_reset(false, 0.0, 0.0));
+        assert!(super::replay_needs_reset(true, 100.0, 90.0));
+        assert!(super::replay_needs_reset(true, 90.0, 100.0));
+        assert!(!super::replay_needs_reset(true, 93.9, 90.0));
+        assert!(!super::replay_needs_reset(true, 94.0, 90.0));
+    }
+
+    #[test]
+    fn a_replay_refuses_a_page_while_one_is_in_flight_or_after_the_end() {
+        use super::replay_fetch_allowed;
+
+        assert!(replay_fetch_allowed(false, false));
+        assert!(!replay_fetch_allowed(true, false));
+        assert!(!replay_fetch_allowed(false, true));
+        assert!(!replay_fetch_allowed(true, true));
+    }
+
+    #[test]
+    fn a_failed_replay_page_steps_back_once_at_the_very_end() {
+        use super::ReplayRetry::{Retry, SkipAhead, StepBack, Stop};
+
+        assert_eq!(super::replay_retry(0, true, 600.0, true), StepBack);
+        assert_eq!(super::replay_retry(1, true, 600.0, true), Stop);
+        assert_eq!(super::replay_retry(0, false, 600.0, true), Stop);
+        assert_eq!(super::replay_retry(0, true, 100.0, false), Retry);
+        assert_eq!(super::replay_retry(1, false, 100.0, false), Retry);
+        assert_eq!(super::replay_retry(2, false, 100.0, false), SkipAhead);
     }
 
     #[test]
