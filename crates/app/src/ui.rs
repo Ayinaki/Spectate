@@ -40,7 +40,7 @@ use spectate_twitch::{
 use crate::adaptive;
 use crate::auth::StoredAuth;
 use crate::channel_audio::resolve_audio;
-use crate::chat_style::{AuthorColors, ChatDensity};
+use crate::chat_style::{AuthorColors, ChatDensity, is_own_author, mention_ranges};
 use crate::icons;
 use crate::image_cache::{FrameTiming, ImageCache};
 use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shell_layout};
@@ -10142,10 +10142,13 @@ impl SpectateApp {
                     );
                 }),
             );
+        let viewer = self.auth.as_ref();
+        let own_row = viewer.is_some_and(|auth| is_own_author(&message.author.login, &auth.login));
         // The surface this row is painted on, so the author name can be kept
         // readable against it. A clicked row keeps a surface until another one
-        // takes it, so the copy target stays visible.
-        let row_background = if self.chat_highlight.matches(message) {
+        // takes it, so the copy target stays visible. The viewer's own rows
+        // keep the same stripe.
+        let row_background = if self.chat_highlight.matches(message) || own_row {
             SELECTED
         } else if focused {
             HOVER
@@ -10227,17 +10230,42 @@ impl SpectateApp {
             }
         };
         let mut previous_emote = false;
+        let text_span = |text: &str, color: u32| {
+            div()
+                .flex_shrink()
+                .min_w(px(0.0))
+                .text_color(rgb(color))
+                .child(SharedString::from(text.to_string()))
+        };
         for part in parts {
             match part {
                 ChatPart::Text(text) => {
                     previous_emote = false;
-                    row = row.child(
-                        div()
-                            .flex_shrink()
-                            .min_w(px(0.0))
-                            .text_color(rgb(TEXT))
-                            .child(SharedString::from(text.clone())),
-                    );
+                    // Another user naming the viewer gets the name in the
+                    // accent colour. The rest of the line keeps the normal
+                    // text colour.
+                    let login = viewer
+                        .filter(|_| !own_row)
+                        .map(|auth| auth.login.as_str())
+                        .filter(|login| !login.is_empty());
+                    let ranges = login
+                        .map(|login| mention_ranges(text, login))
+                        .unwrap_or_default();
+                    if ranges.is_empty() {
+                        row = row.child(text_span(text, TEXT));
+                    } else {
+                        let mut cursor = 0;
+                        for range in ranges {
+                            if cursor < range.start {
+                                row = row.child(text_span(&text[cursor..range.start], TEXT));
+                            }
+                            row = row.child(text_span(&text[range.start..range.end], ACCENT));
+                            cursor = range.end;
+                        }
+                        if cursor < text.len() {
+                            row = row.child(text_span(&text[cursor..], TEXT));
+                        }
+                    }
                 }
                 ChatPart::Emote { emote, key } => {
                     let key: &str = key;
