@@ -47,7 +47,9 @@ use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shel
 use crate::login_warning::{self, TokenConsent};
 use crate::placement::{self, PlacementMode};
 use crate::resume::{self, LaunchCheck};
-use crate::shortcuts::{PanelAction, TransportAction, panel_action, transport_action};
+use crate::shortcuts::{
+    PanelAction, TransportAction, panel_action, toggled_pause, transport_action_for,
+};
 use crate::time_display::{TimeDisplay, format_time_label};
 use crate::update::{self, UpdateInfo};
 use crate::wake;
@@ -4681,7 +4683,7 @@ impl SpectateApp {
                     cx.notify();
                 }
             }
-            "enter" => self.commit(cx),
+            "enter" => self.commit(window, cx),
             "escape" => {
                 if self.fill_window {
                     self.toggle_fill_window(window, cx);
@@ -4715,6 +4717,11 @@ impl SpectateApp {
             }
         }
         cx.stop_propagation();
+    }
+
+    /// True while a text field owns the keyboard, so transport keys stay with it.
+    fn text_field_focused(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window) || self.chat_focus.is_focused(window)
     }
 
     fn on_global_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -4951,6 +4958,7 @@ impl SpectateApp {
         }
 
         let keystroke = &event.keystroke;
+        let text_field_focused = self.text_field_focused(window);
         if keystroke.key.eq_ignore_ascii_case("f11") {
             self.toggle_fullscreen(window, cx);
             cx.stop_propagation();
@@ -5024,10 +5032,20 @@ impl SpectateApp {
             && !keystroke.modifiers.control
             && !keystroke.modifiers.alt
             && !keystroke.modifiers.platform
-            && let Some(action) = transport_action(&keystroke.key, keystroke.modifiers.shift)
+            && !text_field_focused
+            && let Some(action) = transport_action_for(
+                &keystroke.key,
+                keystroke.modifiers.shift,
+                text_field_focused,
+            )
         {
             match action {
-                TransportAction::TogglePause => self.toggle_pause(cx),
+                TransportAction::TogglePause => {
+                    self.toggle_pause(cx);
+                    if keystroke.key == " " || keystroke.key.eq_ignore_ascii_case("space") {
+                        self.note_space_pause(cx);
+                    }
+                }
                 TransportAction::Seek(delta) => {
                     if self.current_vod.is_some() {
                         self.nudge_seek(delta, cx);
@@ -5477,7 +5495,7 @@ impl SpectateApp {
         cx.notify();
     }
 
-    fn commit(&mut self, cx: &mut Context<Self>) {
+    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let channel = match spectate_twitch::normalize_channel(&self.channel_input) {
             Ok(channel) => channel,
             Err(_) => {
@@ -5492,6 +5510,9 @@ impl SpectateApp {
         };
 
         self.watch_channel(channel, cx);
+        // Playback is the player's now, so space pauses without a click and
+        // the channel field keeps every printable key once it is clicked.
+        self.screen_focus.focus(window);
     }
 
     fn watch_channel(&mut self, channel: String, cx: &mut Context<Self>) {
@@ -7281,10 +7302,23 @@ impl SpectateApp {
             .and_then(|mpv| mpv.stats().paused)
             .unwrap_or(false);
         if let Some(mpv) = self.mpv.as_mut()
-            && let Err(err) = mpv.set_paused(!paused)
+            && let Err(err) = mpv.set_paused(toggled_pause(paused))
         {
             tracing::warn!(error = %err, "could not toggle pause");
         }
+        cx.notify();
+    }
+
+    /// Tell the viewer once that space pauses and resumes. The status line is
+    /// the only hint surface the shell has, so the note reuses it.
+    fn note_space_pause(&mut self, cx: &mut Context<Self>) {
+        if self.settings.space_pause_hint_seen {
+            return;
+        }
+        self.settings.space_pause_hint_seen = true;
+        self.persist_settings("space pause hint");
+        self.status = SharedString::from("Space pauses and resumes playback.");
+        self.status_is_error = false;
         cx.notify();
     }
 
@@ -13386,7 +13420,9 @@ impl Render for SpectateApp {
                 div()
                     .id("watch-channel")
                     .flex_none()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.commit(cx)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.commit(window, cx);
+                    }))
                     .flex()
                     .items_center()
                     .h(px(CHANNEL_FIELD_HEIGHT))
@@ -13561,10 +13597,10 @@ impl Render for SpectateApp {
             sidebar_list = sidebar_list.child(
                 div()
                     .id("saved-channel")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         let saved = this.settings.channel.clone();
                         this.set_channel_input(saved);
-                        this.commit(cx);
+                        this.commit(window, cx);
                     }))
                     .px(px(8.0))
                     .py(px(8.0))
@@ -13891,7 +13927,10 @@ impl Render for SpectateApp {
             .justify_center()
             .gap(px(6.0))
             .bg(rgb(0x000000))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pause(cx)))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.screen_focus.focus(window);
+                this.toggle_pause(cx);
+            }))
             .child(
                 div()
                     .text_size(px(20.0))
