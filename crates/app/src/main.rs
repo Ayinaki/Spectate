@@ -16,6 +16,7 @@ mod shortcuts;
 mod time_display;
 mod ui;
 mod update;
+mod wake;
 mod win32;
 
 use std::path::Path;
