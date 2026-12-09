@@ -135,7 +135,7 @@ pub fn already_running_message() {
     unsafe {
         MessageBoxW(
             HWND::default(),
-            w!("Spectate is already running."),
+            w!("Spectate is already running. Switch to the open window."),
             w!("Spectate"),
             MB_OK | MB_ICONINFORMATION,
         );
