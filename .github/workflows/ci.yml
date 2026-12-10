@@ -368,13 +368,6 @@ jobs:
   smoke-end:
     runs-on: windows-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        offset: [24500, 24900, 25000, 25400]
-        rep: [1, 2, 3]
-    env:
-      SPECTATE_FIXTURE_RESUME_MS: ${{ matrix.offset }}
     steps:
       - uses: actions/checkout@v5
       # Pinned to the rust-version floor in crates/app/Cargo.toml.

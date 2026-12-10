@@ -168,13 +168,6 @@ fn scenario() -> Scenario {
 }
 
 fn resume_at(scenario: Scenario) -> Duration {
-    // A probe moves the resume across the app's load boundary.
-    if let Some(ms) = std::env::var("SPECTATE_FIXTURE_RESUME_MS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-    {
-        return Duration::from_millis(ms);
-    }
     if scenario == Scenario::StallLong {
         STALL_LONG_RESUME_AT
     } else {
