@@ -412,6 +412,8 @@ pub fn run(settings: Settings, settings_path: PathBuf, launch: crate::cli::Launc
                 ..Default::default()
             };
 
+            // Read before the launch value moves into the app.
+            let forced_size = launch.window_size;
             let opened = cx.open_window(options, |window, cx| {
                 // Closing the shell must end the app even when a helper popup
                 // (the channel search or the follow menu) still owns a handle
@@ -446,6 +448,20 @@ pub fn run(settings: Settings, settings_path: PathBuf, launch: crate::cli::Launc
                         })
                     {
                         tracing::warn!(error = %err, "could not show the window");
+                    }
+                    // A size on the command line is the outer size. GPUI sized
+                    // the client, and the placement above lands on the next
+                    // frame, so set the outer rectangle after both.
+                    if let Some((width, height)) = forced_size
+                        && let Err(err) = handle.update(cx, |_, window, _| {
+                            window.on_next_frame(move |window, _| {
+                                if let Some(hwnd) = win32::window_handle(window) {
+                                    win32::set_outer_size(hwnd, width, height);
+                                }
+                            });
+                        })
+                    {
+                        tracing::warn!(error = %err, "could not size the window");
                     }
                 }
                 Err(err) => {
@@ -3663,18 +3679,26 @@ impl SpectateApp {
                     "Twitch login ready"
                 );
 
-                let avatar_changed = self
-                    .settings
-                    .last_identity
-                    .as_ref()
-                    .is_none_or(|old| old.avatar_url != auth.avatar_url);
-                self.settings.last_identity = Some(LastIdentity {
-                    login: auth.login.clone(),
-                    display_name: auth.display_name.clone(),
-                    avatar_url: auth.avatar_url.clone(),
-                    created_at,
+                let known = self.settings.last_identity.as_ref();
+                let avatar_changed = known.is_none_or(|old| old.avatar_url != auth.avatar_url);
+                // The same account coming back changes nothing, and a launch
+                // that was told to open a channel or a size for this run must
+                // leave the settings file exactly as it found it. Only a new
+                // or different account queues a write here.
+                let identity_changed = known.is_none_or(|old| {
+                    old.login != auth.login
+                        || old.display_name != auth.display_name
+                        || old.avatar_url != auth.avatar_url
                 });
-                self.persist_settings("last account");
+                if identity_changed {
+                    self.settings.last_identity = Some(LastIdentity {
+                        login: auth.login.clone(),
+                        display_name: auth.display_name.clone(),
+                        avatar_url: auth.avatar_url.clone(),
+                        created_at,
+                    });
+                    self.persist_settings("last account");
+                }
                 if avatar_changed {
                     self.save_identity_avatar(auth.avatar_url.clone(), cx);
                 }
@@ -9362,6 +9386,10 @@ impl SpectateApp {
         if let Some(fatal) = status.fatal.clone() {
             tracing::warn!(error = %fatal, "local HLS proxy stopped; streaming directly");
             self.drop_proxy(cx);
+            // The direct start below is this attempt. A ladder retry that was
+            // already queued would fire a moment later and resolve over it, so
+            // it goes the way `retry_failure` clears one before its attempt.
+            self.recover_at = None;
             let Some((url, channel)) = self
                 .session
                 .as_ref()
