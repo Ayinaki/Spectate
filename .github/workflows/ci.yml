@@ -362,6 +362,200 @@ jobs:
             smoke-video-2.png
           if-no-files-found: ignore
 
+  # The keep-open path: a live stream that really ends and comes back. The
+  # fixture ends its playlist with ENDLIST, mpv reports eof, and the app must
+  # reload without a click. A separate job keeps it out of smoke's way.
+  smoke-end:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      # Pinned to the rust-version floor in crates/app/Cargo.toml.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.89.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build (debug)
+        run: cargo build -p spectate-app -p spectate-fixture
+      - name: Fetch mpv
+        shell: bash
+        run: bash scripts/fetch-mpv.sh
+      - name: Play through the end
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $log = Join-Path $env:APPDATA 'Spectate\spectate.log'
+          $fixtureOut = Join-Path $env:RUNNER_TEMP 'fixture-end.out'
+          $fixtureErr = Join-Path $env:RUNNER_TEMP 'fixture-end.err'
+          $fixture = $null
+          $app = $null
+          $failed = $false
+
+          function Count-Log {
+            param([string]$Pattern)
+            if (-not (Test-Path $log)) { return 0 }
+            return @(Select-String -Path $log -Pattern $Pattern -ErrorAction SilentlyContinue).Count
+          }
+
+          function Show-Log {
+            if (Test-Path $log) {
+              Write-Output '--- spectate.log tail ---'
+              Get-Content $log -Tail 60
+            } else {
+              Write-Output 'no spectate.log was written'
+            }
+            if (Test-Path $fixtureOut) {
+              Write-Output '--- fixture output ---'
+              Get-Content $fixtureOut -Tail 10
+            }
+            if (Test-Path $fixtureErr) {
+              Write-Output '--- fixture errors ---'
+              Get-Content $fixtureErr -Tail 10
+            }
+          }
+
+          try {
+            Remove-Item $log, $fixtureOut, $fixtureErr -ErrorAction SilentlyContinue
+
+            # The fixture ends its playlist 15 seconds after the first request
+            # and resumes 10 seconds later.
+            $env:SPECTATE_FIXTURE_MODE = 'end'
+            $fixture = Start-Process -FilePath '.\target\debug\spectate-fixture.exe' `
+              -RedirectStandardOutput $fixtureOut -RedirectStandardError $fixtureErr `
+              -NoNewWindow -PassThru
+
+            $url = $null
+            $deadline = (Get-Date).AddSeconds(30)
+            while (-not $url -and (Get-Date) -lt $deadline) {
+              if ($fixture.HasExited) {
+                Write-Output "the fixture exited with $($fixture.ExitCode)"
+                $failed = $true
+                break
+              }
+              if (Test-Path $fixtureOut) {
+                $match = Select-String -Path $fixtureOut -Pattern 'fixture url (http://\S+)' | Select-Object -First 1
+                if ($match) { $url = $match.Matches[0].Groups[1].Value }
+              }
+              if (-not $url) { Start-Sleep -Milliseconds 500 }
+            }
+            if (-not $url) {
+              Write-Output 'the fixture never printed a url'
+              $failed = $true
+            } else {
+              Write-Output "fixture url: $url"
+              $env:SPECTATE_FIXTURE_URL = $url
+              $env:SPECTATE_MPV = (Resolve-Path '.\tools\mpv\mpv.exe').Path
+              $env:RUST_LOG = 'spectate=debug'
+              $env:SPECTATE_WINDOW_PLACEMENT = 'saved'
+
+              $app = Start-Process -FilePath '.\target\debug\spectate.exe' -PassThru
+
+              $deadline = (Get-Date).AddSeconds(60)
+              while ((Count-Log 'playback started') -eq 0 -and (Get-Date) -lt $deadline) {
+                if ($app.HasExited) {
+                  Write-Output "the app exited with $($app.ExitCode) before playback started"
+                  $failed = $true
+                  break
+                }
+                Start-Sleep -Milliseconds 500
+              }
+              if (-not $failed -and (Count-Log 'playback started') -eq 0) {
+                Write-Output 'playback did not start within 60 seconds'
+                $failed = $true
+              }
+
+              # The stream must end on its own, about 15 seconds after the
+              # fixture's first playlist request.
+              $deadline = (Get-Date).AddSeconds(60)
+              while (-not $failed -and (Count-Log 'live stream ended; reconnecting') -eq 0 -and (Get-Date) -lt $deadline) {
+                if ($app.HasExited) {
+                  Write-Output "the app exited with $($app.ExitCode) before the stream ended"
+                  $failed = $true
+                  break
+                }
+                Start-Sleep -Milliseconds 500
+              }
+              if (-not $failed -and (Count-Log 'live stream ended; reconnecting') -eq 0) {
+                Write-Output 'the stream never ended'
+                $failed = $true
+              }
+              if (-not $failed) {
+                $ended = @(Select-String -Path $log -Pattern 'live stream ended; reconnecting') | Select-Object -First 1
+                Write-Output "the stream ended: $($ended.Line)"
+                if ($app.HasExited) {
+                  Write-Output "the app exited with $($app.ExitCode) after the stream ended"
+                  $failed = $true
+                } else {
+                  Write-Output 'the app stayed open after the stream ended'
+                }
+              }
+
+              # The fixture prints this when it starts serving the new window.
+              $deadline = (Get-Date).AddSeconds(60)
+              while (-not $failed -and (Get-Date) -lt $deadline) {
+                if ((Test-Path $fixtureOut) -and (Select-String -Path $fixtureOut -Pattern 'fixture resumed' -Quiet)) { break }
+                Start-Sleep -Milliseconds 500
+              }
+              $resumed = (Test-Path $fixtureOut) -and [bool](Select-String -Path $fixtureOut -Pattern 'fixture resumed' -Quiet)
+              if (-not $resumed) {
+                Write-Output 'the fixture never resumed'
+                $failed = $true
+              } else {
+                Write-Output 'the fixture resumed'
+              }
+
+              # A started line alone is not enough: an attempt against the ended
+              # playlist also starts, then dies. The picture has to last four
+              # seconds without another end.
+              if ($resumed -and -not $failed) {
+                $starts = Count-Log 'playback started'
+                $deadline = (Get-Date).AddSeconds(30)
+                $recovered = $false
+                while (-not $recovered -and (Get-Date) -lt $deadline) {
+                  if ($app.HasExited) { break }
+                  if ((Count-Log 'playback started') -gt $starts) {
+                    $endsNow = Count-Log 'live stream ended; reconnecting'
+                    Start-Sleep -Seconds 4
+                    if (-not $app.HasExited -and (Count-Log 'live stream ended; reconnecting') -eq $endsNow) {
+                      $recovered = $true
+                    } else {
+                      $starts = Count-Log 'playback started'
+                    }
+                  } else {
+                    Start-Sleep -Milliseconds 500
+                  }
+                }
+                if ($recovered) {
+                  Write-Output 'playback came back within 30 seconds of the resume and stayed up'
+                  $started = @(Select-String -Path $log -Pattern 'playback started') | Select-Object -Last 1
+                  Write-Output "playback restarted: $($started.Line)"
+                } else {
+                  Write-Output 'playback did not come back within 30 seconds of the resume'
+                  $failed = $true
+                }
+              }
+
+              if ($app.HasExited) {
+                Write-Output "the app exited with $($app.ExitCode)"
+                $failed = $true
+              }
+              $panic = Select-String -Path $log -Pattern 'panicked at|panic:' | Select-Object -First 3
+              if ($panic) {
+                Write-Output 'a panic reached the log'
+                $panic | ForEach-Object { Write-Output $_.Line }
+                $failed = $true
+              }
+            }
+          } finally {
+            if ($app -and -not $app.HasExited) { Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue }
+            if ($fixture -and -not $fixture.HasExited) { Stop-Process -Id $fixture.Id -Force -ErrorAction SilentlyContinue }
+            Start-Sleep -Milliseconds 500
+            Show-Log
+          }
+
+          if ($failed) { exit 1 }
+
   # A debug build compiles code a release build drops, so the workspace is
   # checked once more with release cfgs before a tag can reach a release.
   clippy-release:
