@@ -80,6 +80,8 @@ A followed channel that goes live while Spectate is in the background or minimis
 
 Right-click a followed channel for Add to favourites, Remove from favourites, and Open VODs. Favourites sort above the other channels in their group and wear a star in the brand purple.
 
+The History list above the followed channels scrolls through every kept entry, its filter box narrows the list by channel name ignoring case, and the small x on a row drops that one entry.
+
 ### Watch a VOD
 
 The History button opens the last 50 VODs you started, and the channel bar's VODs button opens that channel's archive. Previous VOD and Next VOD step through the open archive.

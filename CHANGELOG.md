@@ -15,6 +15,7 @@ What changed in each Spectate build, newest first.
 ### Sidebar
 
 - A folded History list above the followed channels shows each channel watched for 30 seconds or more, with how long ago and how long it played. A row click watches it again, Clear asks first, Settings, Playback has a Record watch history switch, and the newest 200 entries are kept in `settings.json` across restarts.
+- The History list scrolls through every kept entry, its filter box matches channel names ignoring case and keeps the scroll position when it clears, and the small x on a row removes that one entry and saves the rest.
 
 ### Chat
 

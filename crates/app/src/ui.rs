@@ -101,6 +101,9 @@ const HISTORY_ROWS: usize = 12;
 /// One history row: its 24 px box and the 1 px gap under it. The scroll box
 /// is this many rows tall.
 const HISTORY_ROW_STEP: f32 = 25.0;
+/// Letters the filter takes. A login is short, and a bound keeps one stuck key
+/// from filling the field.
+const HISTORY_FILTER_MAX: usize = 24;
 const PLAYER_BAR_PADDING: f32 = 12.0;
 /// The control row keeps every labelled action above this width.
 const PLAYER_BAR_FULL_WIDTH: f32 = 980.0;
@@ -1567,6 +1570,13 @@ struct SpectateApp {
     /// The sidebar history list's scroll position. Keeping it across renders
     /// stops the list from snapping back to the top while it is being read.
     history_scroll: ScrollHandle,
+    /// The sidebar history filter text. Not saved: a filter is a way to look at
+    /// the list, not a setting.
+    history_filter: String,
+    /// Keyboard focus for the filter field.
+    history_filter_focus: FocusHandle,
+    /// The list offset the filter started from, put back when it clears.
+    history_scroll_at: Option<Point<Pixels>>,
     /// Logins that were live at the last good refresh. `None` until one lands,
     /// so the first refresh of a session records and flashes nothing.
     live_logins: Option<BTreeSet<String>>,
@@ -3056,6 +3066,9 @@ impl SpectateApp {
             watch_started: None,
             history_open: false,
             history_scroll: ScrollHandle::new(),
+            history_filter: String::new(),
+            history_filter_focus: cx.focus_handle(),
+            history_scroll_at: None,
             live_logins: None,
             follow_scroll: UniformListScrollHandle::new(),
             follow_scroll_at: None,
@@ -6210,6 +6223,14 @@ impl SpectateApp {
         }
         let keystroke = &event.keystroke;
 
+        // The history filter keeps the typing keys while it has focus: a
+        // letter belongs in the field, not in the player shortcuts.
+        if self.history_filter_focus.is_focused(window) {
+            self.edit_history_filter(event, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         if keystroke.key.eq_ignore_ascii_case("f11") {
             self.toggle_fullscreen(window, cx);
             cx.stop_propagation();
@@ -7333,19 +7354,16 @@ impl SpectateApp {
         }
         let count = self.settings.watch_history.len();
         let open = self.history_open;
-        let entries: Vec<(String, u64, u64)> = self
-            .settings
-            .watch_history
-            .iter()
-            .map(|entry| (entry.channel.clone(), entry.started_at, entry.seconds))
-            .collect();
 
         // The fold lives on the title, not the header, so a Clear click does
         // not also fold the section.
         let title = div()
             .id("history-title")
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.history_open = !this.history_open;
+                if !this.history_open {
+                    this.reset_history_filter(window);
+                }
                 cx.notify();
             }))
             .h(px(26.0))
@@ -7407,64 +7425,228 @@ impl SpectateApp {
             .child(header);
 
         if open {
-            let now = unix_now().unwrap_or(0);
-            let rows: Vec<AnyElement> = entries
-                .into_iter()
-                .map(|(login, started_at, seconds)| {
-                    let target = login.clone();
+            let filter = self.history_filter.trim().to_string();
+            // The field paints its own text: this codebase has no text input
+            // widget, and the settings sheet's login field does the same.
+            let field = div()
+                .id("history-filter")
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.history_filter_focus.focus(window);
+                    cx.notify();
+                }))
+                .h(px(22.0))
+                .mb(px(3.0))
+                .flex()
+                .items_center()
+                .px(px(6.0))
+                .rounded(px(4.0))
+                .bg(rgb(BG))
+                .border_1()
+                .border_color(rgb(EDGE))
+                .text_size(px(10.5))
+                .overflow_hidden()
+                .child(if self.history_filter.is_empty() {
                     div()
-                        .id(ElementId::Name(format!("history-row-{login}").into()))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.play_history_entry(target.clone(), cx);
-                        }))
-                        .h(px(24.0))
-                        .px(px(6.0))
-                        .rounded(px(4.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(RAISED)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .truncate()
-                                .text_size(px(12.0))
-                                .text_color(rgb(TEXT))
-                                .child(login),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(9.5))
-                                .text_color(rgb(DIM))
-                                .child(history_ago(now, started_at)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(9.5))
-                                .text_color(rgb(MUTED))
-                                .child(history_played(seconds)),
-                        )
-                        .into_any_element()
+                        .truncate()
+                        .text_color(rgb(DIM))
+                        .child("Filter channels")
+                } else {
+                    div()
+                        .truncate()
+                        .text_color(rgb(TEXT))
+                        .child(SharedString::from(self.history_filter.clone()))
+                });
+
+            section = section.child(field);
+
+            let shown: Vec<(usize, String, u64, u64)> = self
+                .settings
+                .watch_history
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| history_matches(&entry.channel, &filter))
+                .map(|(index, entry)| {
+                    (
+                        index,
+                        entry.channel.clone(),
+                        entry.started_at,
+                        entry.seconds,
+                    )
                 })
                 .collect();
-            // Every recorded entry is in the list. The box is HISTORY_ROWS
-            // rows tall and scrolls for the rest, so a long history never
-            // squeezes the followed list out of the sidebar.
-            section = section
-                .child(
+
+            if shown.is_empty() {
+                section = section.child(
                     div()
-                        .id("history-list")
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.0))
-                        .max_h(px(HISTORY_ROWS as f32 * HISTORY_ROW_STEP))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.history_scroll),
-                )
-                .children(rows);
+                        .px(px(6.0))
+                        .py(px(6.0))
+                        .text_size(px(10.0))
+                        .text_color(rgb(DIM))
+                        .child("No channel matches."),
+                );
+            } else {
+                let now = unix_now().unwrap_or(0);
+                let rows: Vec<AnyElement> = shown
+                    .into_iter()
+                    .map(|(index, login, started_at, seconds)| {
+                        let target = login.clone();
+                        let removed = login.clone();
+                        div()
+                            .id(ElementId::Name(
+                                format!("history-row-{index}-{login}").into(),
+                            ))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.play_history_entry(target.clone(), cx);
+                            }))
+                            .h(px(24.0))
+                            .px(px(6.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(RAISED)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(TEXT))
+                                    .child(login.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(DIM))
+                                    .child(history_ago(now, started_at)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(MUTED))
+                                    .child(history_played(seconds)),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("history-remove-{index}-{login}").into(),
+                                    ))
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, window, cx| {
+                                            // The row opens the channel, so this
+                                            // click must not reach the row.
+                                            cx.stop_propagation();
+                                            if this.settings.remove_watch_entry(&removed) {
+                                                tracing::info!(
+                                                    channel = %removed,
+                                                    "removed a watch history entry"
+                                                );
+                                                this.persist_settings("watch history");
+                                                if this.settings.watch_history.is_empty() {
+                                                    this.reset_history_filter(window);
+                                                }
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .flex_none()
+                                    .rounded(px(3.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(MUTED))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                                    .child("x"),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+                // Every matching entry is in the list. The box is HISTORY_ROWS
+                // rows tall and scrolls for the rest, so a long history never
+                // squeezes the followed list out of the sidebar.
+                section = section
+                    .child(
+                        div()
+                            .id("history-list")
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .max_h(px(HISTORY_ROWS as f32 * HISTORY_ROW_STEP))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.history_scroll),
+                    )
+                    .children(rows);
+            }
         }
         Some(section.into_any_element())
+    }
+
+    /// Drop the filter text and its saved offset, and hand the keyboard back
+    /// when the field had it. The section can fold or empty under the pointer,
+    /// and a field nobody can see must not keep the keys.
+    fn reset_history_filter(&mut self, window: &mut Window) {
+        if self.history_filter.is_empty() && self.history_scroll_at.is_none() {
+            return;
+        }
+        self.history_filter.clear();
+        self.history_scroll_at = None;
+        if self.history_filter_focus.is_focused(window) {
+            self.focus_handle.focus(window);
+        }
+    }
+
+    /// The history filter takes the typing keys while it has focus, the way
+    /// the settings sheet's login field does. Esc clears the text instead of
+    /// closing the sidebar, because the field is the last thing clicked.
+    fn edit_history_filter(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        let mut changed = false;
+        if keystroke.key.eq_ignore_ascii_case("escape") {
+            if !self.history_filter.is_empty() {
+                self.history_filter.clear();
+                changed = true;
+            } else {
+                // A second Esc hands the keyboard back to the player, so the
+                // field never holds the arrow keys and space for good.
+                self.focus_handle.focus(window);
+                cx.notify();
+            }
+        } else if keystroke.key == "backspace" || keystroke.key == "delete" {
+            changed = self.history_filter.pop().is_some();
+        } else if !keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.platform
+            && let Some(text) = keystroke.key_char.as_deref()
+        {
+            for ch in text.chars() {
+                if ch.is_control() || self.history_filter.chars().count() >= HISTORY_FILTER_MAX {
+                    continue;
+                }
+                self.history_filter.push(ch);
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        if self.history_filter.is_empty() {
+            // A cleared filter puts the list back on the row the viewer left.
+            if let Some(saved) = self.history_scroll_at.take() {
+                self.history_scroll.set_offset(saved);
+            }
+        } else if self.history_scroll_at.is_none() {
+            self.history_scroll_at = Some(self.history_scroll.offset());
+        }
+        cx.notify();
     }
 
     /// Open a channel from the sidebar history. A click on the channel that
@@ -7981,6 +8163,8 @@ impl SpectateApp {
         let count = self.settings.watch_history.len();
         self.settings.clear_watch_history();
         self.history_open = false;
+        self.history_filter.clear();
+        self.history_scroll_at = None;
         self.persist_settings("watch history");
         tracing::info!(entries = count, "cleared the watch history");
         self.status = SharedString::from(format!(
@@ -24351,8 +24535,13 @@ fn format_duration(seconds: u64) -> String {
     crate::time_display::format_duration_label(seconds as f64)
 }
 
-/// The history entry a finished session leaves, or nothing when it was too
-/// short to count.
+/// Whether a history row survives the filter. An empty filter keeps every
+/// row, and the match ignores case because logins do.
+fn history_matches(login: &str, filter: &str) -> bool {
+    let filter = filter.trim();
+    filter.is_empty() || login.to_lowercase().contains(&filter.to_lowercase())
+}
+
 /// A history row that points at the channel already playing needs no reload.
 /// Twitch logins are case insensitive, and the saved name may differ in case
 /// from the one on screen.
@@ -24360,6 +24549,8 @@ fn history_row_is_running(playing: Option<&str>, channel: &str) -> bool {
     playing.is_some_and(|playing| playing.eq_ignore_ascii_case(channel))
 }
 
+/// The history entry a finished session leaves, or nothing when it was too
+/// short to count.
 fn watch_entry(
     started: &WatchStart,
     elapsed: Duration,
@@ -25493,6 +25684,14 @@ mod tests {
         assert!(super::history_row_is_running(Some("shroud"), "Shroud"));
         assert!(!super::history_row_is_running(Some("shroud"), "summit1g"));
         assert!(!super::history_row_is_running(None, "shroud"));
+    }
+
+    #[test]
+    fn history_filter_matches_ignoring_case() {
+        assert!(super::history_matches("hist01", ""));
+        assert!(super::history_matches("hist01", "  "));
+        assert!(super::history_matches("hist01", "HIS"));
+        assert!(!super::history_matches("hist01", "hist02"));
     }
 
     #[test]

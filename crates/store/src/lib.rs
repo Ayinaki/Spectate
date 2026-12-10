@@ -426,6 +426,23 @@ impl Settings {
         self.watch_history.clear();
     }
 
+    /// Drop the one entry for this channel. Logins are case insensitive, and a
+    /// channel watched twice has one entry per session, so this removes the
+    /// first match only and leaves every other row alone.
+    pub fn remove_watch_entry(&mut self, channel: &str) -> bool {
+        let found = self
+            .watch_history
+            .iter()
+            .position(|entry| entry.channel.eq_ignore_ascii_case(channel));
+        match found {
+            Some(index) => {
+                self.watch_history.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The map is unordered, so beyond the cap an entry with a zero or old
     /// stamp goes.
     /// The UI intentionally keeps a position after its history row is removed,
@@ -1685,6 +1702,29 @@ mod tests {
         assert!(settings.watch_history.is_empty());
         settings.record_watch(watch_entry("c", 3, 60));
         assert_eq!(settings.watch_history.len(), 1);
+    }
+
+    #[test]
+    fn removing_one_entry_leaves_the_others() {
+        let mut settings = Settings::default();
+        settings.record_watch(watch_entry("a", 1, 60));
+        settings.record_watch(watch_entry("b", 2, 90));
+        settings.record_watch(watch_entry("c", 3, 120));
+        let newest = settings.watch_history[0].clone();
+        let oldest = settings.watch_history[2].clone();
+
+        assert!(settings.remove_watch_entry("B"));
+
+        assert_eq!(settings.watch_history.len(), 2);
+        assert_eq!(settings.watch_history[0].channel, "c");
+        assert_eq!(settings.watch_history[0].started_at, newest.started_at);
+        assert_eq!(settings.watch_history[0].seconds, newest.seconds);
+        assert_eq!(settings.watch_history[1].channel, "a");
+        assert_eq!(settings.watch_history[1].started_at, oldest.started_at);
+        assert_eq!(settings.watch_history[1].seconds, oldest.seconds);
+
+        assert!(!settings.remove_watch_entry("b"));
+        assert_eq!(settings.watch_history.len(), 2);
     }
 
     #[test]
