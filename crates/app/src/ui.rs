@@ -10463,6 +10463,8 @@ impl SpectateApp {
                         fps = ?stats.fps,
                         codec = ?stats.video_codec,
                         bitrate = ?stats.video_bitrate_kbps,
+                        chat_rows = self.chat_rows.len(),
+                        chat_channels = self.chat_history.channels(),
                         "playback started"
                     );
                     if std::mem::take(&mut self.recovery_resume_pending) {

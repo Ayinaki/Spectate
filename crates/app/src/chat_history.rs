@@ -30,6 +30,11 @@ impl<T> ChatHistory<T> {
         }
     }
 
+    /// The number of channels currently held in the buffer.
+    pub(super) fn channels(&self) -> usize {
+        self.channels.len()
+    }
+
     /// Keep the rows a channel ended with. This replaces what the buffer held
     /// for it, and storing no rows forgets the channel, so the clear action
     /// leaves nothing behind.
@@ -118,6 +123,7 @@ mod tests {
             history.store(&format!("channel_{index}"), vec![message("m", "hi")]);
         }
 
+        assert_eq!(history.channels(), CHANNELS);
         assert_eq!(history.rows_of("channel_0"), None);
         assert_eq!(history.rows_of("channel_1"), Some(1));
         assert_eq!(history.rows_of("channel_10"), Some(1));
