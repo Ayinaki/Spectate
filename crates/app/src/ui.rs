@@ -184,9 +184,6 @@ const SETTINGS_RESET_SLOT: f32 = 44.0;
 const QUALITY_DRAWER_HEIGHT: f32 = 74.0;
 /// The note shown when the viewer session cannot unlock 2K.
 const QUALITY_HINT_HEIGHT: f32 = 20.0;
-/// The furthest back the live bar steps. Staying inside the proxy's window
-/// keeps a rewind from walking off its oldest segment.
-const MAX_REWIND_SECONDS: f64 = 60.0;
 const SCRUB_PREVIEW_WIDTH: f32 = 220.0;
 const SCRUB_PREVIEW_IMAGE_HEIGHT: f32 = 124.0;
 const SCRUB_PREVIEW_LABEL_HEIGHT: f32 = 32.0;
@@ -972,10 +969,10 @@ fn settings_control_slots(
         },
         SettingsSection::Playback => {
             // Painted top to bottom: the quality memory row, then hardware
-            // decode with its reset, then the proxy, then the startup switch,
-            // then the VOD resume switch, the taskbar flash, live toasts, and
-            // the stream end move. A reset that would change nothing is inert
-            // and so not a tab stop.
+            // decode with its reset, then the proxy, the DVR window, the
+            // startup switch, the VOD resume switch, the taskbar switch, the
+            // live notification switch, and the stream end move. A reset that
+            // would change nothing is inert and so not a tab stop.
             let mut slots = vec![0, 1];
             if SettingReset::HardwareDecode.changes(settings) {
                 slots.push(2);
@@ -986,6 +983,7 @@ fn settings_control_slots(
             slots.push(6);
             slots.push(7);
             slots.push(8);
+            slots.push(9);
             slots
         }
         SettingsSection::Chat => {
@@ -2820,7 +2818,7 @@ impl SpectateApp {
                 .iter()
                 .map(|_| cx.focus_handle())
                 .collect(),
-            settings_body_focus: (0..9).map(|_| cx.focus_handle()).collect(),
+            settings_body_focus: (0..10).map(|_| cx.focus_handle()).collect(),
             settings_close_focus: cx.focus_handle(),
             local_utc_offset: win32::local_utc_offset_seconds(),
             settings_scroll: ScrollHandle::new(),
@@ -7738,6 +7736,7 @@ impl SpectateApp {
         };
         let was_audio_only = self.settings.audio_only;
         let proxy_was = self.settings.hls_proxy;
+        let dvr_was = self.settings.dvr_window;
         self.settings = next;
         self.adopt_imported_settings();
         if self.playing_channel.is_none() {
@@ -7751,7 +7750,7 @@ impl SpectateApp {
         }
         // The proxy restarts live playback the way its switch does, so the new
         // choice is in force now rather than at the next tune.
-        if self.settings.hls_proxy != proxy_was
+        if (self.settings.hls_proxy != proxy_was || self.settings.dvr_window != dvr_was)
             && self.session.is_some()
             && self.current_vod.is_none()
         {
@@ -10152,7 +10151,7 @@ impl SpectateApp {
             .iter()
             .position(|variant| variant.id == selected.id)
             .unwrap_or(0);
-        let config = ProxyConfig::live(
+        let mut config = ProxyConfig::live(
             channel.to_string(),
             index,
             selected.clone(),
@@ -10162,6 +10161,7 @@ impl SpectateApp {
                 .as_ref()
                 .map(|auth| (auth.token.clone(), is_web_login(&auth.client_id))),
         );
+        config.window = Duration::from_secs(self.settings.dvr_window.into());
         // The fixture supplies its own clean session, so an ad-break check
         // never reaches Twitch. An ordinary launch keeps the live upstream.
         #[cfg(debug_assertions)]
@@ -14902,6 +14902,21 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// The proxy fixes its DVR window when it starts, so a live session that
+    /// uses it is restarted. A direct stream and a VOD take the next setting
+    /// naturally.
+    fn set_dvr_window(&mut self, seconds: u32, cx: &mut Context<Self>) {
+        if self.settings.dvr_window == seconds {
+            return;
+        }
+        self.settings.dvr_window = seconds;
+        self.persist_settings("DVR window");
+        if self.proxy.is_some() && self.session.is_some() && self.current_vod.is_none() {
+            self.go_live(cx);
+        }
+        cx.notify();
+    }
+
     /// Restore one setting to its documented default through the same setter
     /// its row uses, so the live state, the stored file, and playback stay in
     /// step. The default itself comes from the store, not from this call site.
@@ -16063,17 +16078,19 @@ impl SpectateApp {
         let remember = self.settings.remember_quality;
         let vod_resume = self.settings.vod_resume;
         let flash_live = self.settings.flash_live_follows;
+        let dvr = self.settings.dvr_window;
         let notify_live = self.settings.notify_live_toasts;
         let auto_next = self.settings.auto_next;
         let remember_focus = self.settings_body_focus[0].clone();
         let hardware_focus = self.settings_body_focus[1].clone();
         let hardware_reset_focus = self.settings_body_focus[2].clone();
         let proxy_focus = self.settings_body_focus[3].clone();
-        let resume_focus = self.settings_body_focus[4].clone();
-        let vod_resume_focus = self.settings_body_focus[5].clone();
-        let flash_focus = self.settings_body_focus[6].clone();
-        let notify_focus = self.settings_body_focus[7].clone();
-        let auto_next_focus = self.settings_body_focus[8].clone();
+        let dvr_focus = self.settings_body_focus[4].clone();
+        let resume_focus = self.settings_body_focus[5].clone();
+        let vod_resume_focus = self.settings_body_focus[6].clone();
+        let flash_focus = self.settings_body_focus[7].clone();
+        let notify_focus = self.settings_body_focus[8].clone();
+        let auto_next_focus = self.settings_body_focus[9].clone();
 
         let hardware_reset = settings_reset(
             SettingReset::HardwareDecode,
@@ -16119,6 +16136,48 @@ impl SpectateApp {
                 ))
                 .into_any_element()
         };
+
+        let dvr_row = div()
+            .w_full()
+            .px(px(8.0))
+            .py(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .border_1()
+            .border_color(rgba(0x00000000))
+            .child(setting_label(
+                "DVR window",
+                Some(
+                    "How far back live playback can go. All three choices share the same 64 MiB cache. Changing this restarts live playback.",
+                ),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.0))
+                    .child(settings_dvr_choice(
+                        60,
+                        "Short",
+                        "60 s back. 62.5 MiB cache. Seek reached 62 s.",
+                        dvr == 60,
+                        cx,
+                    ))
+                    .child(settings_dvr_choice(
+                        180,
+                        "Normal",
+                        "180 s back. 62.5 MiB cache. Seek reached 174 s.",
+                        dvr == 180,
+                        cx,
+                    ))
+                    .child(settings_dvr_choice(
+                        300,
+                        "Long",
+                        "300 s back. 62.6 MiB cache. Seek reached 294 s.",
+                        dvr == 300,
+                        cx,
+                    )),
+            );
 
         let remember_row = settings_focusable(
             setting_row(
@@ -16183,6 +16242,8 @@ impl SpectateApp {
                         &proxy_focus,
                     )
                     .into_any_element(),
+                    settings_focusable(dvr_row.id("settings-dvr-window"), &dvr_focus)
+                        .into_any_element(),
                 ],
             ))
             .child(settings_group(
@@ -20847,6 +20908,46 @@ fn settings_reset(
 
 /// The on/off control the sheet's toggles use, sized like the player bar's
 /// buttons rather than a form switch.
+fn settings_dvr_choice(
+    seconds: u32,
+    label: &'static str,
+    detail: &'static str,
+    selected: bool,
+    cx: &mut Context<SpectateApp>,
+) -> Stateful<Div> {
+    div()
+        .id(ElementId::Name(format!("settings-dvr-{seconds}").into()))
+        .flex_1()
+        .min_w(px(0.0))
+        .px(px(8.0))
+        .py(px(6.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(if selected {
+            rgb(ACCENT_MUTED)
+        } else {
+            rgb(EDGE)
+        })
+        .bg(rgb(if selected { SELECTED } else { PANEL }))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(RAISED)))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(if selected { TEXT } else { MUTED }))
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(px(9.5))
+                .text_color(rgb(MUTED))
+                .child(format!("{seconds} s")),
+        )
+        .child(div().text_size(px(8.5)).text_color(rgb(DIM)).child(detail))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_dvr_window(seconds, cx)))
+}
+
 fn settings_switch(on: bool) -> Div {
     div()
         .flex_none()
@@ -21191,20 +21292,16 @@ fn seek_target(position: f64, delta: f64, duration: f64) -> Option<f64> {
 }
 
 /// The DVR offset after one step back, or None when the proxy window cannot
-/// step back yet or the rewind cap is reached.
+/// step back yet or its oldest segment is reached.
 fn live_seek_target(seekable: bool, behind: Option<f64>, window_seconds: f64) -> Option<f64> {
-    if !seekable {
+    if !seekable || window_seconds <= 0.0 {
         return None;
     }
     let behind = behind.unwrap_or(0.0);
-    if behind >= MAX_REWIND_SECONDS {
+    if behind >= window_seconds {
         return None;
     }
-    Some(
-        (behind + 10.0)
-            .min(MAX_REWIND_SECONDS)
-            .min(window_seconds.max(0.0)),
-    )
+    Some((behind + 10.0).min(window_seconds))
 }
 
 /// A jump of more than a few seconds is a seek, so the replay restarts from
@@ -23916,9 +24013,19 @@ mod tests {
     fn live_seek_back_stops_at_the_dvr_edge() {
         // A window that is still filling, and the start of a full one.
         assert_eq!(super::live_seek_target(false, None, 0.0), None);
-        assert_eq!(super::live_seek_target(true, Some(60.0), 120.0), None);
         assert_eq!(super::live_seek_target(true, None, 120.0), Some(10.0));
-        assert_eq!(super::live_seek_target(true, Some(55.0), 120.0), Some(60.0));
+        assert_eq!(super::live_seek_target(true, Some(55.0), 120.0), Some(65.0));
+        // Each setting can use its whole window, not a fixed 60 seconds.
+        assert_eq!(super::live_seek_target(true, Some(60.0), 120.0), Some(70.0));
+        assert_eq!(
+            super::live_seek_target(true, Some(170.0), 180.0),
+            Some(180.0)
+        );
+        assert_eq!(
+            super::live_seek_target(true, Some(290.0), 300.0),
+            Some(300.0)
+        );
+        assert_eq!(super::live_seek_target(true, Some(120.0), 120.0), None);
         // A proxy window shorter than the step caps the offset too.
         assert_eq!(super::live_seek_target(true, Some(0.0), 6.0), Some(6.0));
     }
@@ -24766,15 +24873,16 @@ mod tests {
             [0, 2, 3, 4]
         );
 
-        // The quality memory row sits above decode and delivery, and the
-        // startup, VOD, taskbar, live notification, and stream end switches
-        // come last.
+        // The quality memory row sits above decode and delivery, the DVR row
+        // follows the proxy, and the startup, VOD, taskbar, live notification,
+        // and stream end switches come last.
         assert_painted_in_order(
             SettingsSection::Playback,
             &[
                 "settings-remember-quality",
                 "settings-hardware-decode",
                 "settings-hls-proxy",
+                "settings-dvr-window",
                 "settings-resume-channel",
                 "settings-vod-resume",
                 "settings-flash-live",
@@ -24786,6 +24894,7 @@ mod tests {
             "settings-remember-quality",
             "settings-hardware-decode",
             "settings-hls-proxy",
+            "settings-dvr-window",
             "settings-resume-channel",
             "settings-vod-resume",
             "settings-flash-live",
@@ -24800,13 +24909,13 @@ mod tests {
         );
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &settings, signed_in),
-            [0, 1, 3, 4, 5, 6, 7, 8]
+            [0, 1, 3, 4, 5, 6, 7, 8, 9]
         );
         let mut hardware_off = settings.clone();
         hardware_off.hardware_decode = !spectate_store::DEFAULT_HARDWARE_DECODE;
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &hardware_off, signed_in),
-            [0, 1, 2, 3, 4, 5, 6, 7, 8]
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
         );
         assert_tab_order_matches_paint(
             SettingsSection::Playback,
