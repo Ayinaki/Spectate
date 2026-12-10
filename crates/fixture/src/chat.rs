@@ -80,7 +80,7 @@ fn handle(line: &str, socket: &mut tungstenite::WebSocket<TcpStream>) {
         let _ = socket.send(Message::text(
             ":tmi.twitch.tv 376 justinfan12345 :> You are now connected.",
         ));
-    } else if line.contains(" JOIN ") {
+    } else if line.contains("JOIN ") {
         let channel = line.split_whitespace().last().unwrap_or("#fixture");
         let _ = socket.send(Message::text(format!(
             ":justinfan12345!justinfan12345@justinfan12345.tmi.twitch.tv JOIN {channel}"

@@ -678,7 +678,7 @@ jobs:
 
               $app = Start-Process -FilePath '.\target\debug\spectate.exe' -PassThru
 
-              $deadline = (Get-Date).AddSeconds(180)
+              $deadline = (Get-Date).AddSeconds(90)
               while ((Count-Log 'INFO spectate::ui: chat row') -lt 5 -and (Get-Date) -lt $deadline) {
                 if ($app.HasExited) {
                   Write-Output "the app exited with $($app.ExitCode)"
@@ -775,7 +775,7 @@ jobs:
                 $bmp.UnlockBits($data)
                 $bmp.Dispose()
                 Write-Output "captured $Path ${w}x${h} $((Get-Item $path).Length) bytes (PrintWindow=$printed) bright=$bright"
-                if ($bright -lt 300) {
+                if ($bright -lt 1500) {
                   Write-Output 'the chat column is nearly blank'
                   $failed = $true
                 }
