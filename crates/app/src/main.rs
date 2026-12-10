@@ -9,6 +9,7 @@ mod image_cache;
 mod image_decode;
 mod last_avatar;
 mod layout;
+mod live_notice;
 mod logging;
 mod login_warning;
 mod placement;
