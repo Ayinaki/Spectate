@@ -21,6 +21,12 @@ pub trait Upstream: Send + Sync + 'static {
 
     fn bytes(&self, url: &Url) -> Result<Vec<u8>, Error>;
 
+    /// Resolve the channel again and return a fresh media playlist URL for the
+    /// same rendition. The default keeps test fakes that do not model resolve.
+    fn resolve_url(&self, _channel: &str, _wanted: &Variant) -> Result<Url, Error> {
+        Err(Error::Upstream("no resolve in this upstream".to_string()))
+    }
+
     /// A fresh full-quality session at the wanted rendition. Ad decisions are
     /// per session, so every attempt opens a new one. Cancellation stops the
     /// retries and lets the proxy abandon a break that already ended.
@@ -91,6 +97,21 @@ impl Upstream for TwitchUpstream {
 
     fn bytes(&self, url: &Url) -> Result<Vec<u8>, Error> {
         self.media.bytes_once(url).map_err(upstream_error)
+    }
+
+    fn resolve_url(&self, channel: &str, wanted: &Variant) -> Result<Url, Error> {
+        let resolved = self
+            .resolve
+            .resolve_quality(channel, Some(&wanted.id))
+            .map_err(upstream_error)?;
+        if resolved.selected.id != wanted.id || resolved.selected.resolution != wanted.resolution {
+            return Err(Error::Upstream(format!(
+                "the channel no longer offers the {} rendition",
+                wanted.id
+            )));
+        }
+
+        Ok(resolved.selected.url)
     }
 
     fn clean_session(
