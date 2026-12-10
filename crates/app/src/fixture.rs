@@ -5,10 +5,15 @@
 //! rendition so `begin_session`, the player bar, and the player itself run
 //! unchanged. A release build does not compile this module.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use spectate_player::Url;
-use spectate_twitch::{MasterPlaylist, Resolved, TokenInfo, parse_master};
+use spectate_proxy::{CleanSession, Error, ProxyConfig, Upstream};
+use spectate_twitch::{
+    MasterPlaylist, MediaPlaylist, Resolved, TokenInfo, Variant, parse_master, parse_media,
+};
 
 /// The channel name the fixture session reports. It is not a Twitch login.
 pub const CHANNEL: &str = "fixture";
@@ -57,6 +62,85 @@ pub fn went_offline(url: &Url) -> bool {
         return false;
     };
     body.contains(OFFLINE_BODY)
+}
+
+/// The fixture server as the proxy's upstream. The clean session is the
+/// fixture's own `/clean.m3u8`, so an ad break needs no Twitch resolve. Only
+/// `SPECTATE_FIXTURE_URL` selects this; an ordinary launch keeps the live
+/// upstream.
+pub fn with_fixture_upstream(mut config: ProxyConfig) -> ProxyConfig {
+    config.upstream = Arc::new(FixtureUpstream {
+        clean: clean_url(&config.normal_url),
+    });
+    config
+}
+
+fn clean_url(normal: &Url) -> Url {
+    let mut clean = normal.clone();
+    clean.set_path("/clean.m3u8");
+    clean.set_query(None);
+    clean
+}
+
+struct FixtureUpstream {
+    clean: Url,
+}
+
+impl Upstream for FixtureUpstream {
+    fn media_playlist(&self, url: &Url) -> Result<MediaPlaylist, Error> {
+        let text = fetch(url)?;
+        parse_media(&text, url).map_err(|err| Error::Upstream(err.to_string()))
+    }
+
+    fn bytes(&self, url: &Url) -> Result<Vec<u8>, Error> {
+        let mut response = request(url)?;
+        response
+            .body_mut()
+            .read_to_vec()
+            .map_err(|err| Error::Upstream(err.to_string()))
+    }
+
+    fn clean_session(
+        &self,
+        _channel: &str,
+        wanted: &Variant,
+        _cancel: &Arc<AtomicBool>,
+    ) -> Result<CleanSession, Error> {
+        Ok(CleanSession {
+            variant: wanted.clone(),
+            url: self.clean.clone(),
+        })
+    }
+
+    fn preview_session(
+        &self,
+        _channel: &str,
+        _wanted: &Variant,
+        _cancel: &Arc<AtomicBool>,
+    ) -> Result<CleanSession, Error> {
+        Err(Error::Upstream(
+            "no preview session in the fixture".to_string(),
+        ))
+    }
+}
+
+fn request(url: &Url) -> Result<ureq::http::Response<ureq::Body>, Error> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(6)))
+        .build()
+        .into();
+    agent
+        .get(url.as_str())
+        .call()
+        .map_err(|err| Error::Upstream(err.to_string()))
+}
+
+fn fetch(url: &Url) -> Result<String, Error> {
+    let mut response = request(url)?;
+    response
+        .body_mut()
+        .read_to_string()
+        .map_err(|err| Error::Upstream(err.to_string()))
 }
 
 /// Build the session from one rendition, so the rest of the playback path runs
