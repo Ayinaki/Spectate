@@ -17088,7 +17088,7 @@ impl SpectateApp {
             .child(setting_label(
                 "DVR window",
                 Some(
-                    "How far back live playback can go. All three choices share the same 64 MiB cache. Changing this restarts live playback.",
+                    "How far back live playback can go. Each choice has its own cache: 64 MiB for Short, 192 MiB for Normal, 320 MiB for Long. Changing this restarts live playback.",
                 ),
             ))
             .child(
@@ -17098,21 +17098,21 @@ impl SpectateApp {
                     .child(settings_dvr_choice(
                         60,
                         "Short",
-                        "60 s back. 62.5 MiB cache. Seek reached 62 s.",
+                        "60 s back. Up to 64 MiB cache. Seek reached 58 s.",
                         dvr == 60,
                         cx,
                     ))
                     .child(settings_dvr_choice(
                         180,
                         "Normal",
-                        "180 s back. 62.5 MiB cache. Seek reached 174 s.",
+                        "180 s back. Up to 192 MiB cache. Seek reached 180 s.",
                         dvr == 180,
                         cx,
                     ))
                     .child(settings_dvr_choice(
                         300,
                         "Long",
-                        "300 s back. 62.6 MiB cache. Seek reached 294 s.",
+                        "300 s back. Up to 320 MiB cache. Seek reached 300 s.",
                         dvr == 300,
                         cx,
                     )),
