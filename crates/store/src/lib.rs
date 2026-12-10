@@ -33,6 +33,9 @@ pub const DEFAULT_CHAT_WIDTH: f32 = 300.0;
 /// restored with confidence.
 pub const DEFAULT_HARDWARE_DECODE: bool = true;
 pub const DEFAULT_CHAT_TIMESTAMPS: bool = false;
+/// The live DVR choices, in seconds from the live edge.
+pub const DVR_WINDOW_SECONDS: [u32; 3] = [60, 180, 300];
+pub const DEFAULT_DVR_WINDOW: u32 = 180;
 /// A followed channel that goes live flashes the taskbar button, because the
 /// window is often behind something else while the viewer waits.
 pub const DEFAULT_FLASH_LIVE_FOLLOWS: bool = true;
@@ -72,6 +75,10 @@ fn default_chat_width() -> f32 {
 
 fn default_flash_live_follows() -> bool {
     DEFAULT_FLASH_LIVE_FOLLOWS
+}
+
+fn default_dvr_window() -> u32 {
+    DEFAULT_DVR_WINDOW
 }
 
 fn default_notify_live_toasts() -> bool {
@@ -126,6 +133,9 @@ pub struct Settings {
     /// Run live playback through the local HLS proxy. Release builds
     /// default to on; a debug build can still opt in with the env var.
     pub hls_proxy: bool,
+    /// How far back the local proxy keeps live video, in seconds.
+    #[serde(default = "default_dvr_window")]
+    pub dvr_window: u32,
     /// Hide the video window and decode audio only, keeping chat visible.
     pub audio_only: bool,
     /// The public client id of the viewer's Twitch app. Not a secret.
@@ -235,6 +245,7 @@ impl Default for Settings {
             muted: false,
             hardware_decode: DEFAULT_HARDWARE_DECODE,
             hls_proxy: !cfg!(debug_assertions),
+            dvr_window: DEFAULT_DVR_WINDOW,
             audio_only: false,
             twitch_client_id: String::new(),
             last_identity: None,
@@ -282,6 +293,9 @@ impl Settings {
         }
         self.chat_density = sane_chat_density(self.chat_density);
         self.chat_width = sane_chat_width(self.chat_width);
+        if !DVR_WINDOW_SECONDS.contains(&self.dvr_window) {
+            self.dvr_window = DEFAULT_DVR_WINDOW;
+        }
         self.prune_vod_positions(None);
         self.prune_channel_prefs();
 
@@ -568,6 +582,7 @@ mod tests {
             muted: true,
             hardware_decode: false,
             hls_proxy: false,
+            dvr_window: 300,
             audio_only: true,
             twitch_client_id: "abc123".to_string(),
             last_identity: Some(LastIdentity {
@@ -668,6 +683,7 @@ mod tests {
         assert_eq!(settings.volume, 100.0);
         assert!(!settings.muted);
         assert!(settings.hardware_decode);
+        assert_eq!(settings.dvr_window, DEFAULT_DVR_WINDOW);
         assert!(settings.twitch_client_id.is_empty());
         assert!(!settings.sidebar_collapsed);
         assert!(settings.vod_positions.is_empty());
@@ -683,6 +699,21 @@ mod tests {
         assert!(settings.channel_prefs.is_empty());
         assert!(settings.remember_quality);
         assert!(settings.favorite_channels.is_empty());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A hand-edited or older DVR value that is not one of the three choices
+    /// falls back to the normal window instead of reaching the proxy.
+    #[test]
+    fn an_unknown_dvr_window_loads_as_normal() {
+        let dir = temp_dir("dvr-window");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"channel":"tarik","dvr_window":42}"#).unwrap();
+
+        let settings = load(&path).unwrap();
+        assert_eq!(settings.dvr_window, DEFAULT_DVR_WINDOW);
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1399,6 +1430,7 @@ mod tests {
             muted: true,
             hardware_decode: false,
             hls_proxy: false,
+            dvr_window: 300,
             audio_only: true,
             twitch_client_id: "abc123".to_string(),
             last_identity: Some(LastIdentity {
