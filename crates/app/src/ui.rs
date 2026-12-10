@@ -45,6 +45,7 @@ use crate::chat_style::{AuthorColors, ChatDensity, is_own_author, mention_ranges
 use crate::icons;
 use crate::image_cache::{FrameTiming, ImageCache};
 use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shell_layout};
+use crate::live_edge;
 use crate::live_notice::newly_live;
 use crate::login_warning::{self, TokenConsent};
 use crate::placement::{self, PlacementMode};
@@ -4795,7 +4796,7 @@ impl SpectateApp {
     ) {
         match control {
             PlayerBarControl::Pause => self.toggle_pause(cx),
-            PlayerBarControl::GoLive => self.go_live(cx),
+            PlayerBarControl::GoLive => self.jump_to_live(cx),
             PlayerBarControl::BackToLive => self.live_seek_back(cx),
             PlayerBarControl::SeekBack => self.nudge_seek(-10.0, cx),
             PlayerBarControl::SeekForward => self.nudge_seek(10.0, cx),
@@ -7839,6 +7840,52 @@ impl SpectateApp {
         self.live_behind = None;
         self.start_resolve_with_fallback(channel, Some(fallback), cx);
         cx.notify();
+    }
+
+    /// Return to the live edge inside the playlist mpv already has. Nothing is
+    /// re-resolved, no playlist is fetched, and chat keeps running. The seek
+    /// goes to the end of the seekable range, or forward by the offset the
+    /// rewind control recorded when mpv cannot report a range.
+    fn jump_to_live(&mut self, cx: &mut Context<Self>) {
+        if self.current_vod.is_some() || self.session.is_none() {
+            return;
+        }
+        let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
+        let behind = self.live_behind;
+        if live_edge::delay(stats.duration, stats.time_pos).is_none() && behind.is_none() {
+            if stats.duration.is_some() && stats.time_pos.is_some() {
+                // Measured, and the viewer is already at the edge.
+                return;
+            }
+            // No range to measure or seek inside, so the reload is the only
+            // way back. This is the one place the old path stays.
+            self.go_live(cx);
+            return;
+        }
+        let result = match self.mpv.as_mut() {
+            Some(mpv) => match (live_edge::target(stats.duration), behind) {
+                (Some(target), _) => Some(mpv.seek(target)),
+                (None, Some(behind)) => Some(mpv.seek_relative(behind)),
+                (None, None) => None,
+            },
+            None => None,
+        };
+        match result {
+            Some(Ok(())) => {
+                self.live_behind = None;
+                self.status = SharedString::from("Back at the live edge.");
+                self.status_is_error = false;
+                cx.notify();
+            }
+            Some(Err(err)) => {
+                // A range the playlist cannot seek inside is the one case for
+                // the full reload: a fresh resolve lands on the newest segment.
+                tracing::warn!(error = %err, "could not seek to the live edge; reloading");
+                self.live_behind = None;
+                self.go_live(cx);
+            }
+            None => {}
+        }
     }
 
     /// Hide the video window and drop its decoding, or restore both without
@@ -12607,13 +12654,36 @@ impl SpectateApp {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pause(cx))),
             );
         if !is_vod {
-            buttons = buttons.child(
-                player_button("Go live")
-                    .id("go-live")
-                    .track_focus(self.player_bar_handle(PlayerBarControl::GoLive))
-                    .focus(focus::style)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go_live(cx))),
-            );
+            // The gap comes from mpv: `duration` is the end of the seekable
+            // range and `time-pos` is the playhead. A paused player hides the
+            // number, because it would only stand still.
+            let live_delay = live_edge::delay(stats.duration, stats.time_pos);
+            let shown_delay = if paused { None } else { live_delay };
+            // With no range to measure the control cannot tell the edge from
+            // the gap, so it stays clickable and reloads, as it used to.
+            let range_known = stats.duration.is_some() && stats.time_pos.is_some();
+            let can_jump = live_delay.is_some() || self.live_behind.is_some() || !range_known;
+            let label = match shown_delay {
+                Some(seconds) => format!("Live {seconds}s"),
+                None => "Live".to_string(),
+            };
+            let mut live = player_button(label)
+                .id("go-live")
+                .track_focus(self.player_bar_handle(PlayerBarControl::GoLive))
+                .focus(focus::style);
+            if can_jump {
+                live = live
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.jump_to_live(cx)));
+            } else {
+                // At the edge the control is a label: it stays quiet and does
+                // not look like it would do anything.
+                live = live
+                    .text_color(rgb(MUTED))
+                    .cursor_default()
+                    .hover(|style| style.bg(rgb(RAISED)));
+            }
+            buttons = buttons.child(live);
             let seekable = self.proxy_seekable;
             if seekable {
                 let back = if tiny {
