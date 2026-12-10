@@ -166,7 +166,7 @@ fn media_playlist(started: Instant) -> String {
                 println!("fixture resumed");
                 let _ = io::stdout().flush();
             }
-            resumed_playlist()
+            resumed_playlist(first.elapsed())
         }
     }
 }
@@ -180,19 +180,17 @@ fn ended_playlist() -> String {
     )
 }
 
-/// A fresh window after the end: new sequence numbers, a discontinuity, and a
-/// timestamp an hour later, so nothing jumps backwards.
-fn resumed_playlist() -> String {
-    let mut text = format!(
-        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{RESUME_SEQUENCE}\n#EXT-X-DISCONTINUITY\n"
-    );
-    for entry in 0..SEGMENTS.len() as u64 {
-        text.push_str(&format!(
-            "#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:2.000,\nseg-{entry:02}.ts\n",
-            stamp_at(11 * 3_600, entry)
-        ));
-    }
-    text
+/// A fresh live window after the end: new sequence numbers, a discontinuity,
+/// and a timestamp an hour later, so nothing jumps backwards. It grows one
+/// segment every two seconds, the way the first window does.
+fn resumed_playlist(elapsed: Duration) -> String {
+    let last = SEGMENTS.len() as u64 - 1;
+    let index = ((elapsed.saturating_sub(RESUME_AT)).as_secs() / 2).min(last);
+    let sequence = RESUME_SEQUENCE + index;
+    format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{sequence}\n#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:2.000,\nseg-{index:02}.ts\n",
+        stamp_at(11 * 3_600, index)
+    )
 }
 
 /// A wall-clock stamp for one entry. The fixture only runs for minutes, so
@@ -355,14 +353,28 @@ mod tests {
 
     #[test]
     fn the_resume_playlist_starts_a_new_window() {
-        let text = resumed_playlist();
+        let text = resumed_playlist(Duration::from_secs(25));
 
-        assert_eq!(text.matches("#EXTINF").count(), 12);
+        assert_eq!(text.matches("#EXTINF").count(), 1);
         assert!(!text.contains("#EXT-X-ENDLIST"));
         assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:100"));
         assert!(text.contains("#EXT-X-DISCONTINUITY"));
         assert!(text.contains("2026-12-10T11:00:00.000Z"));
-        assert!(text.contains("seg-11.ts"));
+        assert!(text.contains("seg-00.ts"));
+    }
+
+    #[test]
+    fn the_resume_window_grows_like_live() {
+        let text = resumed_playlist(Duration::from_secs(29));
+
+        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:102"));
+        assert!(text.contains("seg-02.ts"));
+        assert!(text.contains("2026-12-10T11:00:04.000Z"));
+        assert!(!text.contains("#EXT-X-ENDLIST"));
+
+        let last = resumed_playlist(Duration::from_secs(600));
+        assert!(last.contains("#EXT-X-MEDIA-SEQUENCE:111"));
+        assert!(last.contains("seg-11.ts"));
     }
 
     #[test]
