@@ -5,7 +5,6 @@ mod auth;
 mod channel_audio;
 mod chat_history;
 mod chat_style;
-#[cfg(debug_assertions)]
 mod failure;
 #[cfg(debug_assertions)]
 mod fixture;
