@@ -16,6 +16,11 @@ pub fn toast_login() -> Option<String> {
     login("SPECTATE_FAKE_TOAST")
 }
 
+/// The login that the debug-only Windows toast hook treats as newly live.
+pub fn live_toast_login() -> Option<String> {
+    login("SPECTATE_FAKE_LIVE_TOAST")
+}
+
 /// One login from the named variable. A leading `#` is dropped, as the channel
 /// field does, and an empty value warns instead of adding a nameless row.
 fn login(variable: &str) -> Option<String> {
