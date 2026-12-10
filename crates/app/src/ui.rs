@@ -9583,6 +9583,8 @@ impl SpectateApp {
                 self.status_is_error = true;
                 let notice = if self.session.as_ref().is_some_and(|session| !session.vod) {
                     let delay = self.recovery_backoff.next_delay();
+                    self.recovery_attempt = self.recovery_backoff.attempt();
+                    self.recovery_delay = delay;
                     self.recover_at = Some(Instant::now() + delay);
                     failure::with_retry(failure::player_stopped(), delay.as_secs())
                 } else {
