@@ -10,7 +10,7 @@ use rand::Rng;
 use tungstenite::Message;
 use tungstenite::stream::MaybeTlsStream;
 
-use crate::{ChatMessage, Error, ParsedLine, RoomModes, parse_line};
+use crate::{ChatMessage, Error, ParsedLine, RaidNotice, RoomModes, parse_line};
 
 const IRC_URL: &str = "wss://irc-ws.chat.twitch.tv:443";
 /// The bound on one TCP connect. `tungstenite::connect` resolves and connects
@@ -75,6 +75,8 @@ pub enum ChatEvent {
         message_id: Option<String>,
         text: String,
     },
+    /// A raider sent viewers into this channel.
+    Raid(RaidNotice),
 }
 
 pub struct ChatConnection {
@@ -400,6 +402,11 @@ fn connect_once(
                         }
                         ParsedLine::ClearChat { target } => {
                             if !send_event(tx, ChatEvent::ClearChat(target)) {
+                                return Ok(());
+                            }
+                        }
+                        ParsedLine::Raid(raid) => {
+                            if !send_event(tx, ChatEvent::Raid(raid)) {
                                 return Ok(());
                             }
                         }
