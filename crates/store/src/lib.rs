@@ -203,6 +203,10 @@ pub struct Settings {
     /// list: live favourites first, then offline favourites.
     #[serde(default)]
     pub favorite_channels: BTreeSet<String>,
+    /// The viewer's own chords, keyed by the shortcut's action id. A missing id
+    /// uses the shipped chord. The app drops anything it cannot use on load.
+    #[serde(default)]
+    pub keys: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -267,6 +271,7 @@ impl Default for Settings {
             channel_clock: 0,
             remember_quality: DEFAULT_REMEMBER_QUALITY,
             favorite_channels: BTreeSet::new(),
+            keys: BTreeMap::new(),
         }
     }
 }
@@ -625,6 +630,7 @@ mod tests {
             channel_clock: 1,
             remember_quality: false,
             favorite_channels: BTreeSet::from(["Tarik".to_string()]),
+            keys: BTreeMap::from([("pause".to_string(), vec!["J".to_string()])]),
         };
 
         save(&path, &settings).unwrap();
@@ -1473,6 +1479,7 @@ mod tests {
             channel_clock: 1,
             remember_quality: false,
             favorite_channels: BTreeSet::from(["tarik".to_string()]),
+            keys: BTreeMap::from([("pause".to_string(), vec!["J".to_string()])]),
         }
     }
 
