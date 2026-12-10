@@ -112,6 +112,12 @@ With the proxy off, Spectate moves to one clean full-quality session for each br
 
 These numbers come from one machine on 10 December 2026: the same live channel, the same 1080p60 rendition, the same 1280x720 window in the same place, five minutes measured per run, alternating runs, medians of three runs each side, on a Ryzen 7 7800X3D with an RTX 5070.
 
+`tools/perf/measure.ps1` repeats the Spectate side of the table: a release build in a 1280x720 window, the first 30 seconds of playback discarded, then five minutes of samples. Run it once for each of the three runs:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/perf/measure.ps1 -Channel <login> -Seconds 300 -Output perf.csv
+```
+
 | | Spectate | Browser (Vivaldi) |
 |---|---|---|
 | CPU, percent of one core | 11.8 [11.7 - 14.0] | 36.0 [29.4 - 37.3] |

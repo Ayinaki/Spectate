@@ -15,7 +15,7 @@ mod splice;
 mod upstream;
 
 pub use master::{RewrittenMaster, rewrite_master};
-pub use server::{DEFAULT_POLL, DEFAULT_WINDOW, Proxy, ProxyConfig, ProxyStatus};
+pub use server::{DEFAULT_POLL, DEFAULT_WINDOW, Proxy, ProxyConfig, ProxyMetrics, ProxyStatus};
 pub use splice::{
     Append, Rendered, Source, Splicer, WINDOW_MAX, WINDOW_MIN, WindowInfo, clamp_window,
 };
