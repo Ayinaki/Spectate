@@ -949,6 +949,9 @@ struct SpectateApp {
     /// In-place reloads of the same proxy playlist, with the moment the count
     /// started. Two inside the window then the full recovery takes over.
     reload_window: Option<(Instant, u8)>,
+    /// Live ends since the last healthy stretch. A stream that keeps ending
+    /// without playing for `HEALTHY_PLAYBACK` stops after `LIVE_END_RETRIES`.
+    live_end_retries: u8,
     /// The retry ladder for recovery and mpv restarts.
     recovery_backoff: RecoveryBackoff,
     /// The network side of a wake, so a stopped stream is retried once when
@@ -2155,6 +2158,7 @@ impl SpectateApp {
             recovering: false,
             recover_at: None,
             reload_window: None,
+            live_end_retries: 0,
             recovery_backoff: RecoveryBackoff::default(),
             wake: wake::Watch::new(),
             wake_retry: false,
@@ -6907,6 +6911,11 @@ impl SpectateApp {
         // starts as a normal one; `wake_retry` marks the one wake attempt.
         self.recover_at = None;
         self.wake_retry = false;
+        // A manual start gets a fresh reconnect allowance. A recovery keeps
+        // the count, so a stream that keeps ending still gives up.
+        if !self.recovering {
+            live_end_reset(&mut self.live_end_retries);
+        }
         if let Some(cancel) = self.resolve_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -8672,6 +8681,50 @@ impl SpectateApp {
         true
     }
 
+    /// A live file that ends on its own is a dropped stream, not the end of
+    /// the broadcast. Keep the last frame up, reload the cheap local proxy
+    /// first, then recover the channel. The retries stop after
+    /// `LIVE_END_RETRIES`, so a stream that never comes back shows the error
+    /// state instead of a frozen frame.
+    fn live_end(&mut self, reason: &str, cx: &mut Context<Self>) {
+        if !next_live_end_attempt(&mut self.live_end_retries) {
+            tracing::warn!(
+                attempts = self.live_end_retries,
+                "live stream did not come back; stopping the reconnect"
+            );
+            self.video_ready = false;
+            self.video_started = false;
+            self.show_video(false);
+            self.recover_at = None;
+            self.status = SharedString::from("The stream did not start.");
+            self.status_is_error = true;
+            return;
+        }
+
+        tracing::warn!(
+            attempt = self.live_end_retries,
+            reason = %reason,
+            "live stream ended; reconnecting"
+        );
+        if reason == "eof" {
+            self.log_mpv_tail(reason);
+        }
+        self.video_ready = false;
+        self.capture_hold_frame();
+        if self.reload_in_place() {
+            self.status = SharedString::from("Reloading...");
+            self.status_is_error = false;
+            return;
+        }
+        self.status = if reason == "eof" {
+            SharedString::from("Reconnecting...")
+        } else {
+            SharedString::from(format!("Reconnecting after {reason}..."))
+        };
+        self.status_is_error = false;
+        self.schedule_recovery(cx);
+    }
+
     fn log_mpv_tail(&self, reason: &str) {
         let Some(mpv) = self.mpv.as_ref() else {
             return;
@@ -8953,6 +9006,7 @@ impl SpectateApp {
             {
                 self.loaded_at = None;
                 self.recovery_backoff.reset();
+                live_end_reset(&mut self.live_end_retries);
             }
         } else {
             self.loaded_at = None;
@@ -9172,41 +9226,26 @@ impl SpectateApp {
                             self.status = SharedString::from("VOD ended.");
                             self.status_is_error = false;
                         } else {
-                            // A live file that ends on its own is a dropped
-                            // stream, not the end of the broadcast; the resolve
-                            // that follows is what discovers an offline
-                            // channel. The held frame stays up only while a
-                            // retry waits for that resolve; a reload in place
-                            // hides the host, so the app's background shows
-                            // until the new file has a frame. Every other live
-                            // end is a real stop and hides it as before.
-                            if reason == "eof" {
-                                self.log_mpv_tail(&reason);
-                            }
-                            // Capture for any live end that keeps the window
-                            // up, not only eof: a decode error clears the same
-                            // way.
-                            self.capture_hold_frame();
-                            if self.reload_in_place() {
-                                self.status = SharedString::from("Reloading...");
-                                self.status_is_error = false;
-                                notify = true;
-                                continue;
-                            }
-                            self.status = if reason == "eof" {
-                                SharedString::from("Reconnecting...")
-                            } else {
-                                SharedString::from(format!("Reconnecting after {reason}..."))
-                            };
-                            self.status_is_error = false;
-                            self.schedule_recovery(cx);
+                            self.live_end(&reason, cx);
                         }
                     } else {
                         self.show_video(false);
                     }
                     notify = true;
                 }
-                Event::PropertyChange { name, .. } => {
+                Event::PropertyChange { name, value } => {
+                    // mpv with keep-open holds the file open and sends no
+                    // end-file, so this property is the only live end signal.
+                    if live_end_reached(
+                        &name,
+                        value.as_bool() == Some(true),
+                        self.session.as_ref().is_some_and(|session| session.vod),
+                        self.loading,
+                        self.video_ready,
+                    ) {
+                        self.live_end("eof", cx);
+                        notify = true;
+                    }
                     // A clock that moves means a frame is up. This covers a
                     // player that sends no playback restart.
                     if name == "time-pos" && self.video_ready && !self.video_started {
@@ -18957,6 +18996,40 @@ fn badge_label(name: &str) -> Option<&'static str> {
     }
 }
 
+/// How many live ends without a healthy stretch are retried before the
+/// stream is reported as stopped.
+const LIVE_END_RETRIES: u8 = 5;
+
+/// Count one live end. False means the allowance is spent and the caller
+/// shows the error state instead of reconnecting again.
+fn next_live_end_attempt(attempts: &mut u8) -> bool {
+    if *attempts >= LIVE_END_RETRIES {
+        return false;
+    }
+    *attempts = attempts.saturating_add(1);
+    true
+}
+
+/// A healthy stretch, or a manual start, gives the live end retries back.
+fn live_end_reset(attempts: &mut u8) {
+    *attempts = 0;
+}
+
+/// Whether an mpv property change is a live end of file. `eof-reached` is
+/// mpv's own signal when `--keep-open` holds the file open, and it never
+/// sends `end-file` in that mode. A VOD end and a load in flight do not
+/// reconnect: a VOD keeps its own end path, and a load already owns the
+/// attempt.
+fn live_end_reached(
+    name: &str,
+    reached: bool,
+    vod: bool,
+    loading: bool,
+    video_ready: bool,
+) -> bool {
+    !vod && !loading && video_ready && name == "eof-reached" && reached
+}
+
 /// The next in-place reload, or none when the allowance is spent: two inside
 /// thirty seconds, then the full recovery takes over.
 fn next_reload(window: Option<(Instant, u8)>, now: Instant) -> Option<(Instant, u8)> {
@@ -21999,6 +22072,68 @@ mod tests {
             super::next_reload(Some((now, 2)), later),
             Some((later, 1)),
             "a spent allowance refills after the window"
+        );
+    }
+
+    #[test]
+    fn a_live_end_of_file_asks_for_a_reconnect() {
+        let mut attempts = 0;
+
+        assert!(super::live_end_reached(
+            "eof-reached",
+            true,
+            false,
+            false,
+            true
+        ));
+        assert!(super::next_live_end_attempt(&mut attempts));
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn a_failed_reconnect_keeps_retrying_until_the_cap() {
+        let mut attempts = 0;
+
+        for expected in 1..=super::LIVE_END_RETRIES {
+            assert!(super::next_live_end_attempt(&mut attempts));
+            assert_eq!(attempts, expected);
+        }
+
+        assert!(
+            !super::next_live_end_attempt(&mut attempts),
+            "the attempt after the cap must give up"
+        );
+        assert_eq!(attempts, super::LIVE_END_RETRIES);
+    }
+
+    #[test]
+    fn a_healthy_stretch_gives_the_live_end_retries_back() {
+        let mut attempts = super::LIVE_END_RETRIES;
+
+        // The poll clears the count once playback has been healthy.
+        super::live_end_reset(&mut attempts);
+
+        assert!(super::next_live_end_attempt(&mut attempts));
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn a_vod_end_of_file_keeps_its_own_path() {
+        assert!(
+            !super::live_end_reached("eof-reached", true, true, false, true),
+            "a VOD must not take the live reconnect path"
+        );
+        assert!(
+            !super::live_end_reached("eof-reached", true, false, true, true),
+            "a load in flight already owns the attempt"
+        );
+        assert!(
+            !super::live_end_reached("eof-reached", false, false, false, true),
+            "only a true eof-reached is an end"
+        );
+        assert!(
+            !super::live_end_reached("pause", true, false, false, true),
+            "another property must not reconnect"
         );
     }
 

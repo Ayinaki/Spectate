@@ -2,6 +2,7 @@
 name = "spectate-app"
 version = "0.1.17"
 edition = "2024"
+rust-version = "1.89"
 
 [[bin]]
 name = "spectate"
