@@ -147,6 +147,95 @@ seg-{index:02}.ts
     text
 }
 
+/// Ten seconds of live content, then ten seconds of ad segments, then content
+/// from a media sequence six ahead of the last pre-ad one. The ads carry the
+/// tags Twitch uses: a discontinuity and `#EXT-X-CUE-OUT`, a hex title, then
+/// `#EXT-X-CUE-IN`. The proxy's splicer should never hand an ad segment to the
+/// player.
+const ADBREAK_PRE_TICKS: u64 = 5;
+const ADBREAK_AD_TICKS: u64 = 5;
+const ADBREAK_SEQUENCE: u64 = 200;
+const CLEAN_SEQUENCE: u64 = 500;
+
+fn adbreak_playlist(elapsed: Duration) -> String {
+    let tick = elapsed.as_secs() / 2;
+    let first = tick.saturating_sub(1);
+    let mut text = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n");
+    text.push_str(&format!(
+        "#EXT-X-MEDIA-SEQUENCE:{}\n",
+        ADBREAK_SEQUENCE + first
+    ));
+    let first_discontinuity = discontinuity_at(first);
+    if first_discontinuity > 0 {
+        text.push_str(&format!(
+            "#EXT-X-DISCONTINUITY-SEQUENCE:{first_discontinuity}\n"
+        ));
+    }
+    let mut previous = first_discontinuity;
+    for index in first..=tick {
+        let discontinuity = discontinuity_at(index);
+        if index > first && discontinuity > previous {
+            text.push_str("#EXT-X-DISCONTINUITY\n");
+        }
+        if index == ADBREAK_PRE_TICKS {
+            text.push_str("#EXT-X-CUE-OUT:10.000\n");
+        }
+        if index == ADBREAK_PRE_TICKS + ADBREAK_AD_TICKS {
+            text.push_str("#EXT-X-CUE-IN\n");
+        }
+        let in_ads = (ADBREAK_PRE_TICKS..ADBREAK_PRE_TICKS + ADBREAK_AD_TICKS).contains(&index);
+        let name = if in_ads {
+            format!("ad-{:02}.ts", index - ADBREAK_PRE_TICKS)
+        } else {
+            format!("seg-{:02}.ts", index % SEGMENTS.len() as u64)
+        };
+        let title = if in_ads {
+            format!("{:08x}", 0x0f3d_8c1a_u64 + index)
+        } else {
+            "live".to_string()
+        };
+        text.push_str(&format!(
+            "#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:2.000,{title}\n{name}\n",
+            stamp(index)
+        ));
+        previous = discontinuity;
+    }
+    text
+}
+
+/// The discontinuity a segment index belongs to: pre-ad content, the ads, then
+/// the content that returns ahead of the break.
+fn discontinuity_at(index: u64) -> u64 {
+    if index < ADBREAK_PRE_TICKS {
+        0
+    } else if index < ADBREAK_PRE_TICKS + ADBREAK_AD_TICKS {
+        1
+    } else {
+        2
+    }
+}
+
+/// The clean session's content while the normal list carries ads. Two entries,
+/// so a fetch that lands one tick late still joins on the first segment the
+/// break replaced.
+fn clean_playlist(elapsed: Duration) -> String {
+    let tick = elapsed.as_secs() / 2;
+    let first = tick.saturating_sub(1);
+    let mut text = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n");
+    text.push_str(&format!(
+        "#EXT-X-MEDIA-SEQUENCE:{}\n",
+        CLEAN_SEQUENCE + first
+    ));
+    for entry in first..=tick {
+        text.push_str(&format!(
+            "#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:2.000,live\nseg-{:02}.ts\n",
+            stamp(entry),
+            entry % SEGMENTS.len() as u64
+        ));
+    }
+    text
+}
+
 /// Where the end-mode timeline stands. The clock starts at the first playlist
 /// request, so the app's own start times the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +268,9 @@ enum Scenario {
     /// The stream goes offline after `END_AT` and every playlist request
     /// answers the usher's 404.
     Offline,
+    /// A normal session that runs an ad break, with a clean session the proxy
+    /// can splice in while the ads run.
+    AdBreak,
 }
 
 static SCENARIO: OnceLock<Scenario> = OnceLock::new();
@@ -211,6 +303,7 @@ fn scenario() -> Scenario {
         Ok(mode) if mode.trim() == "stall-long" => Scenario::StallLong,
         Ok(mode) if mode.trim() == "loop" => Scenario::Loop,
         Ok(mode) if mode.trim() == "offline" => Scenario::Offline,
+        Ok(mode) if mode.trim() == "adbreak" => Scenario::AdBreak,
         _ => Scenario::Live,
     })
 }
@@ -246,6 +339,9 @@ fn media_playlist(started: Instant) -> String {
     if scenario == Scenario::Loop {
         return loop_playlist(started.elapsed());
     }
+    if scenario == Scenario::AdBreak {
+        return adbreak_playlist(started.elapsed());
+    }
     let first = *FIRST_PLAYLIST.get_or_init(Instant::now);
     let elapsed = first.elapsed();
     let resume = resume_at(scenario);
@@ -266,6 +362,7 @@ fn media_playlist(started: Instant) -> String {
                 }
                 stalled_playlist()
             }
+            Scenario::AdBreak => adbreak_playlist(elapsed),
             Scenario::Live | Scenario::Loop | Scenario::Offline => live_playlist(elapsed),
         },
         Phase::Resumed => {
@@ -343,6 +440,11 @@ fn segment_index(path: &str) -> Option<usize> {
     name.parse().ok()
 }
 
+fn ad_index(path: &str) -> Option<usize> {
+    let name = path.strip_prefix("/ad-")?.strip_suffix(".ts")?;
+    name.parse().ok()
+}
+
 fn serve(mut stream: TcpStream, started: Instant) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -389,6 +491,13 @@ fn serve(mut stream: TcpStream, started: Instant) {
     };
 
     let path = target.split('?').next().unwrap_or(target);
+    if path.starts_with("/seg-") || path.starts_with("/ad-") {
+        println!(
+            "fixture segment {path} tick {}",
+            started.elapsed().as_secs() / 2
+        );
+        let _ = io::stdout().flush();
+    }
     let (status, content_type, body) = match path {
         "/master.m3u8" => (200, PLAYLIST_TYPE, MASTER.as_bytes().to_vec()),
         // The second stream never ends, so an auto-next run can play it.
@@ -408,9 +517,17 @@ fn serve(mut stream: TcpStream, started: Instant) {
                 (200, PLAYLIST_TYPE, media_playlist(started).into_bytes())
             }
         }
+        "/clean.m3u8" => (
+            200,
+            PLAYLIST_TYPE,
+            clean_playlist(started.elapsed()).into_bytes(),
+        ),
         _ => match segment_index(path) {
             Some(index) if index < SEGMENTS.len() => (200, "video/mp2t", SEGMENTS[index].to_vec()),
-            _ => (404, "text/plain", b"not found".to_vec()),
+            _ => match ad_index(path) {
+                Some(index) => (200, "video/mp2t", SEGMENTS[index % SEGMENTS.len()].to_vec()),
+                None => (404, "text/plain", b"not found".to_vec()),
+            },
         },
     };
     respond(&mut stream, status, content_type, &body, head_only);
@@ -438,8 +555,9 @@ fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8],
 #[cfg(test)]
 mod tests {
     use super::{
-        MASTER, Phase, RESUME_AT, STALL_LONG_RESUME_AT, Scenario, ended_playlist, live_playlist,
-        loop_playlist, phase, resume_at, resumed_playlist, segment_index, stalled_playlist, stamp,
+        MASTER, Phase, RESUME_AT, STALL_LONG_RESUME_AT, Scenario, ad_index, adbreak_playlist,
+        clean_playlist, ended_playlist, live_playlist, loop_playlist, phase, resume_at,
+        resumed_playlist, segment_index, stalled_playlist, stamp,
     };
     use std::time::Duration;
 
@@ -564,6 +682,51 @@ mod tests {
         assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:100"));
         assert!(text.contains("#EXT-X-DISCONTINUITY"));
         assert!(text.contains("seg-00.ts"));
+    }
+
+    #[test]
+    fn the_ad_break_runs_ads_then_returns_ahead() {
+        let pre = adbreak_playlist(Duration::ZERO);
+        assert!(pre.contains("#EXT-X-MEDIA-SEQUENCE:200"));
+        assert!(pre.contains("seg-00.ts"));
+        assert!(!pre.contains("#EXT-X-CUE-OUT"));
+        assert!(!pre.contains("#EXT-X-DISCONTINUITY-SEQUENCE"));
+
+        let first_ad = adbreak_playlist(Duration::from_secs(10));
+        assert!(first_ad.contains("#EXT-X-MEDIA-SEQUENCE:204"));
+        assert!(first_ad.contains("seg-04.ts"));
+        assert!(first_ad.contains("#EXT-X-DISCONTINUITY\n"));
+        assert!(first_ad.contains("#EXT-X-CUE-OUT:10.000"));
+        assert!(first_ad.contains("ad-00.ts"));
+
+        let post = adbreak_playlist(Duration::from_secs(20));
+        assert!(post.contains("#EXT-X-MEDIA-SEQUENCE:209"));
+        assert!(post.contains("#EXT-X-DISCONTINUITY-SEQUENCE:1"));
+        assert!(post.contains("#EXT-X-CUE-IN"));
+        assert!(post.contains("seg-10.ts"));
+        assert!(post.contains("10:00:20.000Z"));
+
+        let after = adbreak_playlist(Duration::from_secs(24));
+        assert!(after.contains("#EXT-X-MEDIA-SEQUENCE:211"));
+        assert!(after.contains("#EXT-X-DISCONTINUITY-SEQUENCE:2"));
+        assert!(!after.contains("#EXT-X-CUE"));
+    }
+
+    #[test]
+    fn the_clean_window_holds_the_content_the_break_replaced() {
+        let clean = clean_playlist(Duration::from_secs(10));
+        assert!(clean.contains("#EXT-X-MEDIA-SEQUENCE:504"));
+        assert!(clean.contains("seg-04.ts"));
+        assert!(clean.contains("seg-05.ts"));
+        assert!(!clean.contains("CUE"));
+        assert!(!clean.contains("ad-"));
+    }
+
+    #[test]
+    fn an_ad_segment_path_is_named_by_its_number() {
+        assert_eq!(ad_index("/ad-00.ts"), Some(0));
+        assert_eq!(ad_index("/ad-04.ts"), Some(4));
+        assert_eq!(ad_index("/seg-00.ts"), None);
     }
 
     #[test]
