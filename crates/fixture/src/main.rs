@@ -119,16 +119,27 @@ const RESUME_AT: Duration = Duration::from_secs(25);
 const END_SEQUENCE: u64 = 9;
 const RESUME_SEQUENCE: u64 = 100;
 
-static END_MODE: OnceLock<bool> = OnceLock::new();
+/// The scenario the job asked for. `live` is the plain window the smoke job
+/// uses, `end` ends the playlist with ENDLIST, and `stall` freezes the playlist
+/// without ENDLIST, which is what a dropped upstream looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    Live,
+    End,
+    Stall,
+}
+
+static SCENARIO: OnceLock<Scenario> = OnceLock::new();
 static FIRST_PLAYLIST: OnceLock<Instant> = OnceLock::new();
 static ENDED_ONCE: AtomicBool = AtomicBool::new(false);
+static STALLED_ONCE: AtomicBool = AtomicBool::new(false);
 static RESUMED_ONCE: AtomicBool = AtomicBool::new(false);
 
-/// `SPECTATE_FIXTURE_MODE=end` turns on the end and resume timeline. Any other
-/// value keeps the plain live window the smoke job uses.
-fn end_mode() -> bool {
-    *END_MODE.get_or_init(|| {
-        std::env::var("SPECTATE_FIXTURE_MODE").is_ok_and(|mode| mode.trim() == "end")
+fn scenario() -> Scenario {
+    *SCENARIO.get_or_init(|| match std::env::var("SPECTATE_FIXTURE_MODE") {
+        Ok(mode) if mode.trim() == "end" => Scenario::End,
+        Ok(mode) if mode.trim() == "stall" => Scenario::Stall,
+        _ => Scenario::Live,
     })
 }
 
@@ -148,36 +159,63 @@ fn phase(elapsed: Duration) -> Phase {
 /// the player report a real end of stream; a playlist that only stops growing
 /// looks like a stalled one.
 fn media_playlist(started: Instant) -> String {
-    if !end_mode() {
+    let scenario = scenario();
+    if scenario == Scenario::Live {
         return live_playlist(started.elapsed());
     }
     let first = *FIRST_PLAYLIST.get_or_init(Instant::now);
-    match phase(first.elapsed()) {
-        Phase::Live => live_playlist(first.elapsed()),
-        Phase::Ended => {
-            if !ENDED_ONCE.swap(true, Ordering::Relaxed) {
-                println!("fixture ended");
-                let _ = io::stdout().flush();
+    let elapsed = first.elapsed();
+    match phase(elapsed) {
+        Phase::Live => live_playlist(elapsed),
+        Phase::Ended => match scenario {
+            Scenario::End => {
+                if !ENDED_ONCE.swap(true, Ordering::Relaxed) {
+                    println!("fixture ended");
+                    let _ = io::stdout().flush();
+                }
+                ended_playlist()
             }
-            ended_playlist()
-        }
+            Scenario::Stall => {
+                if !STALLED_ONCE.swap(true, Ordering::Relaxed) {
+                    println!("fixture stalled");
+                    let _ = io::stdout().flush();
+                }
+                stalled_playlist()
+            }
+            Scenario::Live => live_playlist(elapsed),
+        },
         Phase::Resumed => {
             if !RESUMED_ONCE.swap(true, Ordering::Relaxed) {
                 println!("fixture resumed");
                 let _ = io::stdout().flush();
             }
-            resumed_playlist(first.elapsed())
+            resumed_playlist(elapsed)
         }
     }
 }
 
-/// The last live segment, frozen with `#EXT-X-ENDLIST`. A playlist that carries
-/// ENDLIST must not change, so the sequence stays at the one the clock reached.
-fn ended_playlist() -> String {
-    format!(
-        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{END_SEQUENCE}\n#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:2.000,\nseg-{END_SEQUENCE:02}.ts\n#EXT-X-ENDLIST\n",
+/// The last live segment frozen at the sequence the clock reached. `endlist`
+/// separates a real end from a stall: both stop the window, but only ENDLIST
+/// tells the player the file is over.
+fn freeze_playlist(endlist: bool) -> String {
+    let mut text = format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{END_SEQUENCE}\n#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:2.000,\nseg-{END_SEQUENCE:02}.ts\n",
         stamp(END_SEQUENCE)
-    )
+    );
+    if endlist {
+        text.push_str("#EXT-X-ENDLIST\n");
+    }
+    text
+}
+
+fn ended_playlist() -> String {
+    freeze_playlist(true)
+}
+
+/// The same window with no ENDLIST: the player sees the same segment again and
+/// waits, the way it does when a segment fetch dies upstream.
+fn stalled_playlist() -> String {
+    freeze_playlist(false)
 }
 
 /// A fresh live window after the end: new sequence numbers, a discontinuity,
@@ -293,7 +331,8 @@ fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8],
 #[cfg(test)]
 mod tests {
     use super::{
-        MASTER, Phase, ended_playlist, live_playlist, phase, resumed_playlist, segment_index, stamp,
+        MASTER, Phase, ended_playlist, live_playlist, phase, resumed_playlist, segment_index,
+        stalled_playlist, stamp,
     };
     use std::time::Duration;
 
@@ -346,6 +385,16 @@ mod tests {
         let text = ended_playlist();
 
         assert!(text.contains("#EXT-X-ENDLIST"));
+        assert_eq!(text.matches("#EXTINF").count(), 1);
+        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:9"));
+        assert!(text.contains("seg-09.ts"));
+    }
+
+    #[test]
+    fn the_stall_playlist_has_no_endlist() {
+        let text = stalled_playlist();
+
+        assert!(!text.contains("#EXT-X-ENDLIST"));
         assert_eq!(text.matches("#EXTINF").count(), 1);
         assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:9"));
         assert!(text.contains("seg-09.ts"));
