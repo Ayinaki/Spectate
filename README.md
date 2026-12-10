@@ -169,6 +169,8 @@ Hardware decode uses the graphics card for decoding; off uses the CPU.
 
 Local proxy runs live video through the local copy described above. Changing it restarts live playback.
 
+DVR window sets how far back live playback can go: Short 60 seconds, Normal 180, or Long 300. All three use the same 64 MiB segment cache, so Short does not lower memory; it only shortens the window. Changing it restarts live playback.
+
 Reopen the last channel and Resume VODs control what happens at launch and when a VOD reopens.
 
 ### Chat
