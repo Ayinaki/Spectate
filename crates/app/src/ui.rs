@@ -7693,6 +7693,10 @@ impl SpectateApp {
             match crate::fixture::resolved(url) {
                 Some(resolved) => {
                     tracing::info!(url = %resolved.selected.url, "fixture playback");
+                    // The real resolve clears this on its callback. The fixture
+                    // starts the session here, so it has to clear it too or a
+                    // second recovery waits on an attempt that already ran.
+                    self.recovering = false;
                     self.begin_session(resolved, None, cx);
                 }
                 None => {
