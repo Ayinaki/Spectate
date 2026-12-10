@@ -932,8 +932,9 @@ struct SpectateApp {
     quality_focus: Vec<FocusHandle>,
     /// The rendition the drawer's keyboard cursor is on.
     quality_cursor: usize,
-    /// The login panel's stops: the card, then its close control.
-    login_focus: Vec<FocusHandle>,
+    /// One handle per login card control, so the Tab order, the ring, and the
+    /// Enter and arrow keys share one source.
+    login_focus: Vec<(LoginControl, FocusHandle)>,
     /// Whether the shortcut panel is up, and the handle that holds its keys
     /// while it is.
     shortcuts_open: bool,
@@ -1435,6 +1436,98 @@ enum ShellControl {
     SendChat,
     Volume,
     CheckUpdates,
+}
+
+/// A control in the login card. The tab group is one stop: Left and Right
+/// change which tab is shown, and Tab moves to the next control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoginControl {
+    Method,
+    OpenTwitch,
+    Paste,
+    LogIn,
+    ChangeClientId,
+    OpenAppConsole,
+    SaveClientId,
+    UseToken,
+    UsePairing,
+    CopyCode,
+    Activate,
+    NewCode,
+    GetCode,
+    Cancel,
+    Close,
+}
+
+impl LoginControl {
+    const ALL: [LoginControl; 15] = [
+        LoginControl::Method,
+        LoginControl::OpenTwitch,
+        LoginControl::Paste,
+        LoginControl::LogIn,
+        LoginControl::ChangeClientId,
+        LoginControl::OpenAppConsole,
+        LoginControl::SaveClientId,
+        LoginControl::UseToken,
+        LoginControl::UsePairing,
+        LoginControl::CopyCode,
+        LoginControl::Activate,
+        LoginControl::NewCode,
+        LoginControl::GetCode,
+        LoginControl::Cancel,
+        LoginControl::Close,
+    ];
+}
+
+/// The login card's stops in paint order. The token card, the pairing card with
+/// no client id, the pairing card with a code, and the pairing card waiting for
+/// one all show different controls, so the stop list follows the branch.
+fn login_stops(method: LoginMethod, has_client_id: bool, has_device: bool) -> Vec<LoginControl> {
+    let mut stops = vec![LoginControl::Method];
+    if method == LoginMethod::Token {
+        stops.extend([
+            LoginControl::OpenTwitch,
+            LoginControl::Paste,
+            LoginControl::LogIn,
+            LoginControl::UsePairing,
+        ]);
+    } else if !has_client_id {
+        stops.extend([
+            LoginControl::OpenAppConsole,
+            LoginControl::Paste,
+            LoginControl::SaveClientId,
+            LoginControl::UseToken,
+        ]);
+    } else if has_device {
+        stops.extend([
+            LoginControl::CopyCode,
+            LoginControl::Activate,
+            LoginControl::NewCode,
+            LoginControl::ChangeClientId,
+        ]);
+    } else {
+        stops.extend([
+            LoginControl::GetCode,
+            LoginControl::UseToken,
+            LoginControl::ChangeClientId,
+        ]);
+    }
+    stops.push(LoginControl::Cancel);
+    stops.push(LoginControl::Close);
+    stops
+}
+
+/// Left and Right step the login tab group. With two tabs both directions
+/// move to the other one, so the pair wraps. Any other key leaves the choice
+/// alone.
+fn login_method_step(current: LoginMethod, key: &str) -> Option<LoginMethod> {
+    match key {
+        "left" | "right" => Some(match current {
+            LoginMethod::Pairing => LoginMethod::Token,
+            LoginMethod::Token => LoginMethod::Pairing,
+        }),
+        _ => None,
+    }
 }
 
 impl ShellControl {
@@ -2233,7 +2326,10 @@ impl SpectateApp {
             quality_toggle_focus: cx.focus_handle(),
             quality_focus: Vec::new(),
             quality_cursor: 0,
-            login_focus: (0..2).map(|_| cx.focus_handle()).collect(),
+            login_focus: LoginControl::ALL
+                .iter()
+                .map(|control| (*control, cx.focus_handle()))
+                .collect(),
             confirm_focus: (0..2).map(|_| cx.focus_handle()).collect(),
             shortcuts_open: false,
             shortcuts_focus: cx.focus_handle(),
@@ -3813,7 +3909,9 @@ impl SpectateApp {
         self.login_busy = false;
         self.login_error = false;
         self.show_video(false);
-        self.screen_focus.focus(window);
+        // The card's first control takes focus as the dialog opens, so a
+        // keyboard open and a click open reach the same stop.
+        self.login_handle(LoginControl::Method).focus(window);
         if self.settings.twitch_client_id.trim().is_empty() {
             self.login_status =
                 SharedString::from("Add the client id of your Twitch app to start.");
@@ -4891,6 +4989,30 @@ impl SpectateApp {
         self.sync_follow_cursor_card(window, cx);
     }
 
+    fn login_handle(&self, control: LoginControl) -> &FocusHandle {
+        self.login_focus
+            .iter()
+            .find(|(candidate, _)| *candidate == control)
+            .map(|(_, handle)| handle)
+            .unwrap_or(&self.screen_focus)
+    }
+
+    /// The login card's controls for the branch on screen.
+    fn login_stops_now(&self) -> Vec<LoginControl> {
+        login_stops(
+            self.login_method,
+            !self.settings.twitch_client_id.trim().is_empty(),
+            self.device_login.is_some(),
+        )
+    }
+
+    fn login_stop_handles(&self) -> Vec<FocusHandle> {
+        self.login_stops_now()
+            .iter()
+            .map(|control| self.login_handle(*control).clone())
+            .collect()
+    }
+
     /// The stop an open dialog has to give the keyboard back to.
     fn current_focus_stop(&self, window: &Window) -> FocusStop {
         if let Some(control) = self.focused_player_control(window) {
@@ -5281,10 +5403,27 @@ impl SpectateApp {
             match keystroke.key.as_str() {
                 "escape" => self.close_login(window, cx),
                 "tab" => {
-                    let handles = self.login_focus.clone();
+                    let handles = self.login_stop_handles();
                     self.advance_dialog_focus(&handles, event.keystroke.modifiers.shift, window, cx)
                 }
-                "enter" => self.submit_login(window, cx),
+                "left" | "right" => {
+                    if self.login_handle(LoginControl::Method).is_focused(window)
+                        && let Some(method) =
+                            login_method_step(self.login_method, keystroke.key.as_str())
+                    {
+                        self.set_login_method(method, cx);
+                        self.login_handle(LoginControl::Method).focus(window);
+                        cx.notify();
+                    }
+                }
+                "enter" => {
+                    // A focused control turns Enter into its own click. The tab
+                    // group has no action of its own, so Enter there runs the
+                    // card's main action for the tab in view.
+                    if self.login_handle(LoginControl::Method).is_focused(window) {
+                        self.submit_login(window, cx);
+                    }
+                }
                 "backspace" => {
                     if self.login_has_field() && self.active_login_field().pop().is_some() {
                         self.login_error = false;
@@ -16195,8 +16334,10 @@ impl Render for SpectateApp {
 
             let pairing_tab = div()
                 .id("pairing-tab")
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.set_login_method(LoginMethod::Pairing, cx)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.set_login_method(LoginMethod::Pairing, cx);
+                    this.login_handle(LoginControl::Method).focus(window);
+                    cx.notify();
                 }))
                 .h(px(30.0))
                 .px(px(12.0))
@@ -16206,7 +16347,18 @@ impl Render for SpectateApp {
                 .text_size(px(11.0))
                 .child("Pairing code");
             let pairing_tab = if pairing {
-                pairing_tab.bg(rgb(RAISED)).text_color(rgb(TEXT))
+                pairing_tab
+                    .bg(rgb(RAISED))
+                    .text_color(rgb(TEXT))
+                    .track_focus(self.login_handle(LoginControl::Method))
+                    .focus(focus::style)
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        drop_press_focus(
+                            self.login_handle(LoginControl::Method).clone(),
+                            self.focus_handle.clone(),
+                        ),
+                    )
             } else {
                 pairing_tab
                     .text_color(rgb(MUTED))
@@ -16215,8 +16367,10 @@ impl Render for SpectateApp {
 
             let token_tab = div()
                 .id("token-tab")
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.set_login_method(LoginMethod::Token, cx)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.set_login_method(LoginMethod::Token, cx);
+                    this.login_handle(LoginControl::Method).focus(window);
+                    cx.notify();
                 }))
                 .h(px(30.0))
                 .px(px(12.0))
@@ -16230,7 +16384,18 @@ impl Render for SpectateApp {
                     .text_color(rgb(MUTED))
                     .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
             } else {
-                token_tab.bg(rgb(RAISED)).text_color(rgb(TEXT))
+                token_tab
+                    .bg(rgb(RAISED))
+                    .text_color(rgb(TEXT))
+                    .track_focus(self.login_handle(LoginControl::Method))
+                    .focus(focus::style)
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        drop_press_focus(
+                            self.login_handle(LoginControl::Method).clone(),
+                            self.focus_handle.clone(),
+                        ),
+                    )
             };
 
             // Each branch builds in its own closure so the debug build does
@@ -16247,6 +16412,15 @@ impl Render for SpectateApp {
 
                 let mut login_button = div()
                     .id("submit-login")
+                    .track_focus(self.login_handle(LoginControl::LogIn))
+                    .focus(focus::style)
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        drop_press_focus(
+                            self.login_handle(LoginControl::LogIn).clone(),
+                            self.focus_handle.clone(),
+                        ),
+                    )
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.submit_login(window, cx)
                     }))
@@ -16290,6 +16464,15 @@ impl Render for SpectateApp {
                             .child(
                                 div()
                                     .id("open-twitch")
+                                    .track_focus(self.login_handle(LoginControl::OpenTwitch))
+                                    .focus(focus::style)
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        drop_press_focus(
+                                            self.login_handle(LoginControl::OpenTwitch).clone(),
+                                            self.focus_handle.clone(),
+                                        ),
+                                    )
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         if !win32::open_url("https://www.twitch.tv") {
                                             this.login_error = true;
@@ -16313,6 +16496,15 @@ impl Render for SpectateApp {
                             .child(
                                 div()
                                     .id("paste-login")
+                                    .track_focus(self.login_handle(LoginControl::Paste))
+                                    .focus(focus::style)
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        drop_press_focus(
+                                            self.login_handle(LoginControl::Paste).clone(),
+                                            self.focus_handle.clone(),
+                                        ),
+                                    )
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.paste_login(cx)
                                     }))
@@ -16422,8 +16614,19 @@ impl Render for SpectateApp {
                             .child(
                                 div()
                                     .id("use-pairing")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.set_login_method(LoginMethod::Pairing, cx)
+                                    .track_focus(self.login_handle(LoginControl::UsePairing))
+                                    .focus(focus::style)
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        drop_press_focus(
+                                            self.login_handle(LoginControl::UsePairing).clone(),
+                                            self.focus_handle.clone(),
+                                        ),
+                                    )
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.set_login_method(LoginMethod::Pairing, cx);
+                                        this.login_handle(LoginControl::Method).focus(window);
+                                        cx.notify();
                                     }))
                                     .h(px(34.0))
                                     .px(px(8.0))
@@ -16443,6 +16646,15 @@ impl Render for SpectateApp {
 
                 let save_button = div()
                     .id("save-client-id")
+                    .track_focus(self.login_handle(LoginControl::SaveClientId))
+                    .focus(focus::style)
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        drop_press_focus(
+                            self.login_handle(LoginControl::SaveClientId).clone(),
+                            self.focus_handle.clone(),
+                        ),
+                    )
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.save_client_id(cx)
                     }))
@@ -16487,6 +16699,15 @@ impl Render for SpectateApp {
                             .child(
                                 div()
                                     .id("open-app-console")
+                                    .track_focus(self.login_handle(LoginControl::OpenAppConsole))
+                                    .focus(focus::style)
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        drop_press_focus(
+                                            self.login_handle(LoginControl::OpenAppConsole).clone(),
+                                            self.focus_handle.clone(),
+                                        ),
+                                    )
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         if !win32::open_url("https://dev.twitch.tv/console/apps") {
                                             this.login_error = true;
@@ -16510,6 +16731,15 @@ impl Render for SpectateApp {
                             .child(
                                 div()
                                     .id("paste-client-id")
+                                    .track_focus(self.login_handle(LoginControl::Paste))
+                                    .focus(focus::style)
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        drop_press_focus(
+                                            self.login_handle(LoginControl::Paste).clone(),
+                                            self.focus_handle.clone(),
+                                        ),
+                                    )
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.paste_login(cx)
                                     }))
@@ -16586,8 +16816,19 @@ impl Render for SpectateApp {
                             .child(
                                 div()
                                     .id("setup-use-token")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.set_login_method(LoginMethod::Token, cx)
+                                    .track_focus(self.login_handle(LoginControl::UseToken))
+                                    .focus(focus::style)
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        drop_press_focus(
+                                            self.login_handle(LoginControl::UseToken).clone(),
+                                            self.focus_handle.clone(),
+                                        ),
+                                    )
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.set_login_method(LoginMethod::Token, cx);
+                                        this.login_handle(LoginControl::Method).focus(window);
+                                        cx.notify();
                                     }))
                                     .h(px(34.0))
                                     .px(px(8.0))
@@ -16644,6 +16885,15 @@ impl Render for SpectateApp {
                             .child(
                                 div()
                                     .id("copy-code")
+                                    .track_focus(self.login_handle(LoginControl::CopyCode))
+                                    .focus(focus::style)
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        drop_press_focus(
+                                            self.login_handle(LoginControl::CopyCode).clone(),
+                                            self.focus_handle.clone(),
+                                        ),
+                                    )
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         let Some(code) =
                                             this.device_login.as_ref().map(|device| device.user_code.clone())
@@ -16671,6 +16921,15 @@ impl Render for SpectateApp {
                             .child(
                                 div()
                                     .id("open-activate")
+                                    .track_focus(self.login_handle(LoginControl::Activate))
+                                    .focus(focus::style)
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        drop_press_focus(
+                                            self.login_handle(LoginControl::Activate).clone(),
+                                            self.focus_handle.clone(),
+                                        ),
+                                    )
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         if !win32::open_url(&activate_url) {
                                             this.login_error = true;
@@ -16709,6 +16968,15 @@ impl Render for SpectateApp {
                             .child(
                                 div()
                                     .id("new-code")
+                                    .track_focus(self.login_handle(LoginControl::NewCode))
+                                    .focus(focus::style)
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        drop_press_focus(
+                                            self.login_handle(LoginControl::NewCode).clone(),
+                                            self.focus_handle.clone(),
+                                        ),
+                                    )
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.start_device_login(cx)
                                     }))
@@ -16726,6 +16994,15 @@ impl Render for SpectateApp {
                             .child(
                                 div()
                                     .id("change-client-id")
+                                    .track_focus(self.login_handle(LoginControl::ChangeClientId))
+                                    .focus(focus::style)
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        drop_press_focus(
+                                            self.login_handle(LoginControl::ChangeClientId).clone(),
+                                            self.focus_handle.clone(),
+                                        ),
+                                    )
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.change_client_id(cx)
                                     }))
@@ -16745,6 +17022,15 @@ impl Render for SpectateApp {
                 (|| {
                 let mut get_code = div()
                     .id("get-pairing-code")
+                    .track_focus(self.login_handle(LoginControl::GetCode))
+                    .focus(focus::style)
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        drop_press_focus(
+                            self.login_handle(LoginControl::GetCode).clone(),
+                            self.focus_handle.clone(),
+                        ),
+                    )
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.start_device_login(cx)
                     }))
@@ -16788,8 +17074,19 @@ impl Render for SpectateApp {
                             .child(
                                 div()
                                     .id("idle-use-token")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.set_login_method(LoginMethod::Token, cx)
+                                    .track_focus(self.login_handle(LoginControl::UseToken))
+                                    .focus(focus::style)
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        drop_press_focus(
+                                            self.login_handle(LoginControl::UseToken).clone(),
+                                            self.focus_handle.clone(),
+                                        ),
+                                    )
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.set_login_method(LoginMethod::Token, cx);
+                                        this.login_handle(LoginControl::Method).focus(window);
+                                        cx.notify();
                                     }))
                                     .h(px(34.0))
                                     .px(px(8.0))
@@ -16819,6 +17116,15 @@ impl Render for SpectateApp {
                             .child(
                                 div()
                                     .id("idle-change-client-id")
+                                    .track_focus(self.login_handle(LoginControl::ChangeClientId))
+                                    .focus(focus::style)
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        drop_press_focus(
+                                            self.login_handle(LoginControl::ChangeClientId).clone(),
+                                            self.focus_handle.clone(),
+                                        ),
+                                    )
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.change_client_id(cx)
                                     }))
@@ -16835,8 +17141,6 @@ impl Render for SpectateApp {
             };
 
             let card = div()
-                .track_focus(&self.login_focus[0])
-                .focus(focus::style)
                 .w(px(480.0))
                 .flex()
                 .flex_col()
@@ -16860,8 +17164,15 @@ impl Render for SpectateApp {
                         .child(
                             div()
                                 .id("close-login")
-                                .track_focus(&self.login_focus[1])
+                                .track_focus(self.login_handle(LoginControl::Close))
                                 .focus(focus::style)
+                                .on_mouse_up_out(
+                                    MouseButton::Left,
+                                    drop_press_focus(
+                                        self.login_handle(LoginControl::Close).clone(),
+                                        self.focus_handle.clone(),
+                                    ),
+                                )
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.close_login(window, cx)
                                 }))
@@ -16907,6 +17218,15 @@ impl Render for SpectateApp {
                         .child(
                             div()
                                 .id("cancel-login")
+                                .track_focus(self.login_handle(LoginControl::Cancel))
+                                .focus(focus::style)
+                                .on_mouse_up_out(
+                                    MouseButton::Left,
+                                    drop_press_focus(
+                                        self.login_handle(LoginControl::Cancel).clone(),
+                                        self.focus_handle.clone(),
+                                    ),
+                                )
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.close_login(window, cx)
                                 }))
@@ -16969,9 +17289,10 @@ impl Render for SpectateApp {
         // cycles its own stops instead of the shell behind it.
         if self.login_open && !self.login_held {
             self.login_held = true;
-            if let Some(index) = modals::on_open(self.login_focus.len(), None) {
-                self.login_focus[index].focus(window);
-            }
+            // Opening from a key and opening from a click land here alike, so
+            // the first control is reachable without the pointer entering the
+            // card. The tab group is always the first stop.
+            self.login_handle(LoginControl::Method).focus(window);
         } else if !self.login_open && self.login_held {
             self.login_held = false;
         }
@@ -22392,6 +22713,98 @@ mod tests {
             focus_order(&[], false, 0, false, &[]),
             vec![FocusStop::Field]
         );
+    }
+
+    /// Every branch of the login card has its own controls, and each branch's
+    /// stop list holds each painted control once, starts on the tab group, and
+    /// ends on Close. A control from another branch is never a stop.
+    #[test]
+    fn the_login_card_stops_cover_every_visible_control_once() {
+        use super::{LoginControl, LoginMethod, login_method_step, login_stops};
+
+        let token = login_stops(LoginMethod::Token, true, false);
+        assert_eq!(
+            token,
+            vec![
+                LoginControl::Method,
+                LoginControl::OpenTwitch,
+                LoginControl::Paste,
+                LoginControl::LogIn,
+                LoginControl::UsePairing,
+                LoginControl::Cancel,
+                LoginControl::Close,
+            ]
+        );
+        assert!(!token.contains(&LoginControl::GetCode));
+        assert!(!token.contains(&LoginControl::CopyCode));
+
+        let setup = login_stops(LoginMethod::Pairing, false, false);
+        assert_eq!(
+            setup,
+            vec![
+                LoginControl::Method,
+                LoginControl::OpenAppConsole,
+                LoginControl::Paste,
+                LoginControl::SaveClientId,
+                LoginControl::UseToken,
+                LoginControl::Cancel,
+                LoginControl::Close,
+            ]
+        );
+        assert!(!setup.contains(&LoginControl::LogIn));
+
+        let code = login_stops(LoginMethod::Pairing, true, true);
+        assert_eq!(
+            code,
+            vec![
+                LoginControl::Method,
+                LoginControl::CopyCode,
+                LoginControl::Activate,
+                LoginControl::NewCode,
+                LoginControl::ChangeClientId,
+                LoginControl::Cancel,
+                LoginControl::Close,
+            ]
+        );
+
+        let waiting = login_stops(LoginMethod::Pairing, true, false);
+        assert_eq!(
+            waiting,
+            vec![
+                LoginControl::Method,
+                LoginControl::GetCode,
+                LoginControl::UseToken,
+                LoginControl::ChangeClientId,
+                LoginControl::Cancel,
+                LoginControl::Close,
+            ]
+        );
+
+        for stops in [token, setup, code, waiting] {
+            let mut seen = Vec::new();
+            for stop in &stops {
+                assert!(!seen.contains(stop), "{stop:?} appears twice");
+                seen.push(*stop);
+            }
+            assert_eq!(stops.first(), Some(&LoginControl::Method));
+            assert_eq!(stops.last(), Some(&LoginControl::Close));
+        }
+
+        // Left and Right change the tab, both ways round. Any other key
+        // leaves it alone.
+        assert_eq!(
+            login_method_step(LoginMethod::Pairing, "right"),
+            Some(LoginMethod::Token)
+        );
+        assert_eq!(
+            login_method_step(LoginMethod::Token, "left"),
+            Some(LoginMethod::Pairing)
+        );
+        assert_eq!(
+            login_method_step(LoginMethod::Pairing, "left"),
+            Some(LoginMethod::Token)
+        );
+        assert_eq!(login_method_step(LoginMethod::Token, "enter"), None);
     }
 
     /// One keyboard press on a slider, through the same edit a drag uses.
