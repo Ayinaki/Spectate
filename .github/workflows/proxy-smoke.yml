@@ -61,6 +61,9 @@ jobs:
       SPECTATE_CASE: ${{ matrix.case }}
       SPECTATE_BREAK_CASE: ${{ inputs.break_case }}
     steps:
+      # The app reads its assets relative to the checkout. The artifact adds
+      # the built exes and mpv over this tree.
+      - uses: actions/checkout@v5
       - name: Download the binaries
         uses: actions/download-artifact@v4
         with:
