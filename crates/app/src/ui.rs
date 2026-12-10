@@ -10192,6 +10192,7 @@ impl SpectateApp {
         }
         self.proxy_shown = Some(shown);
         self.status = if status.in_break && status.preview {
+            tracing::info!("low-quality preview is playing");
             SharedString::from("Ad break. Full quality unavailable; playing a low-quality preview.")
         } else if status.in_break {
             SharedString::from("Ad break. Playing a clean stream through the break.")
