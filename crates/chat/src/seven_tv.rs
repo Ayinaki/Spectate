@@ -46,22 +46,8 @@ impl SevenTv {
         }
 
         let text = self.get_text(&format!("{API_BASE}/users/twitch/{channel_id}"))?;
-        let lookup = parse_user_response(&text)?;
-        if let Some(set) = lookup.set {
-            return Ok(ChannelSet {
-                id: lookup.set_id,
-                set,
-            });
-        }
-
-        let Some(set_id) = lookup.set_id else {
-            return Err(Error::MissingEmoteSet);
-        };
-        let set = self.emote_set(&set_id)?;
-        Ok(ChannelSet {
-            id: Some(set_id),
-            set,
-        })
+        let lookup = parse_user_response(&text);
+        resolve_channel(lookup, |set_id| self.emote_set(set_id))
     }
 
     /// Fetch one emote set by id. The split user response uses it, and the
@@ -119,6 +105,31 @@ impl SevenTv {
             http::read_text_limited(response.body_mut().as_reader(), MAX_SET_BODY_BYTES)
         })
     }
+}
+
+/// Resolve a channel lookup into its set. An inline set needs no second
+/// request, an id without one runs the split fetch through `fetch_set`, and a
+/// response with neither is the error the app retries later.
+fn resolve_channel(
+    lookup: Result<EmoteLookup, Error>,
+    fetch_set: impl FnOnce(&str) -> Result<EmoteSet, Error>,
+) -> Result<ChannelSet, Error> {
+    let lookup = lookup?;
+    if let Some(set) = lookup.set {
+        return Ok(ChannelSet {
+            id: lookup.set_id,
+            set,
+        });
+    }
+
+    let Some(set_id) = lookup.set_id else {
+        return Err(Error::MissingEmoteSet);
+    };
+    let set = fetch_set(&set_id)?;
+    Ok(ChannelSet {
+        id: Some(set_id),
+        set,
+    })
 }
 
 /// A channel's resolved emote set. The id is the key the EventAPI subscribes
@@ -468,7 +479,11 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    use super::{Error, SevenTv, parse_emote_owner, parse_global, parse_set, parse_user_response};
+    use super::{
+        EmoteLookup, Error, SevenTv, parse_emote_owner, parse_global, parse_set,
+        parse_user_response, resolve_channel,
+    };
+    use crate::EmoteSet;
 
     const SET: &str = r#"{
         "emotes": [
@@ -728,5 +743,60 @@ mod tests {
         let text = format!(r#"{{"emote_set":{SET},"emote_set_id":"01SET"}}"#);
         let lookup = parse_user_response(&text).unwrap();
         assert_eq!(lookup.set.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_failed_channel_lookup_does_not_run_the_split_fetch() {
+        let result = resolve_channel(Err(Error::Http("offline".to_string())), |_| {
+            panic!("the split fetch must not run")
+        });
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_null_inline_set_fetches_the_set_by_id() {
+        let lookup = EmoteLookup {
+            set: None,
+            set_id: Some("01SET".to_string()),
+        };
+        let loaded = resolve_channel(Ok(lookup), |set_id| {
+            assert_eq!(set_id, "01SET");
+            parse_set(SET)
+        })
+        .expect("the split fetch succeeds");
+        assert_eq!(loaded.id.as_deref(), Some("01SET"));
+        assert_eq!(loaded.set.len(), 2);
+    }
+
+    #[test]
+    fn a_failed_split_fetch_is_an_error() {
+        let lookup = EmoteLookup {
+            set: None,
+            set_id: Some("01SET".to_string()),
+        };
+        let result = resolve_channel(Ok(lookup), |_| Err(Error::Http("offline".to_string())));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn an_empty_inline_set_needs_no_second_request() {
+        let lookup = EmoteLookup {
+            set: Some(EmoteSet::default()),
+            set_id: None,
+        };
+        let loaded = resolve_channel(Ok(lookup), |_| panic!("the split fetch must not run"))
+            .expect("the inline set is enough");
+        assert!(loaded.set.is_empty());
+        assert_eq!(loaded.id, None);
+    }
+
+    #[test]
+    fn a_lookup_with_neither_a_set_nor_an_id_is_an_error() {
+        let lookup = EmoteLookup {
+            set: None,
+            set_id: None,
+        };
+        let result = resolve_channel(Ok(lookup), |_| panic!("the split fetch must not run"));
+        assert!(matches!(result, Err(Error::MissingEmoteSet)));
     }
 }

@@ -29,7 +29,7 @@ use spectate_proxy::{Proxy, ProxyConfig};
 use spectate_store::{
     DEFAULT_CHAT_SCALE, DEFAULT_CHAT_TIMESTAMPS, DEFAULT_CHAT_WIDTH, DEFAULT_HARDWARE_DECODE,
     LastIdentity, MAX_CHAT_SCALE, MAX_CHAT_WIDTH, MAX_VOLUME, MIN_CHAT_SCALE, MIN_CHAT_WIDTH,
-    Settings, VodHistoryEntry, WindowSize,
+    Settings, VodHistoryEntry,
 };
 use spectate_twitch::{
     AccessToken, ChannelHit, ChannelProfile, Client, Credentials, DevicePoll, FollowedChannel,
@@ -40,16 +40,32 @@ use spectate_twitch::{
 use crate::adaptive;
 use crate::auth::StoredAuth;
 use crate::channel_audio::resolve_audio;
-use crate::chat_style::{AuthorColors, ChatDensity};
+use crate::chat_style::{AuthorColors, ChatDensity, is_own_author, mention_ranges};
 use crate::icons;
 use crate::image_cache::{FrameTiming, ImageCache};
 use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shell_layout};
 use crate::live_notice::newly_live;
+use crate::login_warning::{self, TokenConsent};
 use crate::placement::{self, PlacementMode};
-use crate::shortcuts::{PanelAction, TransportAction, panel_action, transport_action};
+use crate::resume::{self, LaunchCheck};
+use crate::shortcuts::{
+    PanelAction, TransportAction, panel_action, toggled_pause, transport_action_for,
+};
 use crate::time_display::{TimeDisplay, format_time_label};
 use crate::update::{self, UpdateInfo};
+use crate::wake;
 use crate::win32;
+
+mod channel_field;
+mod channel_search_keys;
+mod focus;
+mod follow_card_keys;
+mod follow_menu_keys;
+mod modals;
+mod player_bar_keys;
+mod quality_drawer;
+
+use player_bar_keys::PlayerBarControl;
 
 #[cfg(debug_assertions)]
 mod proxy_check;
@@ -229,12 +245,19 @@ const FOLLOW_CARD_IMAGE_HEIGHT: f32 = FOLLOW_CARD_WIDTH * 9.0 / 16.0;
 const FOLLOW_CARD_BODY_HEIGHT: f32 = 78.0;
 const FOLLOW_CARD_HEIGHT: f32 = FOLLOW_CARD_IMAGE_HEIGHT + FOLLOW_CARD_BODY_HEIGHT;
 const VOD_HISTORY_LIMIT: usize = 50;
+/// A saved playhead this close to either end is not worth resuming: the first
+/// ten seconds are the start, and the last thirty count as finished.
+const VOD_RESUME_LEADING_SECONDS: f64 = 10.0;
+const VOD_RESUME_TRAILING_SECONDS: f64 = 30.0;
 const FOLLOW_MENU_WIDTH: f32 = 210.0;
 /// The channel line and the two actions. The menu is kept inside the window
 /// with this height, so a click near the bottom edge still shows it whole.
 const FOLLOW_MENU_HEIGHT: f32 = 84.0;
 /// The reset action adds one row when the channel has its own preferences.
 const FOLLOW_MENU_RESET_ROW: f32 = 22.0;
+/// The chat copy menu: a name line over two actions.
+const CHAT_MENU_WIDTH: f32 = 190.0;
+const CHAT_MENU_HEIGHT: f32 = 84.0;
 
 // Warm graphite surfaces, a bone text ramp, and one accent. Every accent in the
 // shell reads ACCENT or a variant mixed from it, so the chrome moves as one
@@ -248,10 +271,16 @@ const HOVER: u32 = 0x212124;
 const SELECTED: u32 = 0x2a2926;
 const CHAT_ALT: u32 = 0x161618;
 const BORDER: u32 = 0x27272b;
+/// A boundary that carries meaning: the outline of a text field, which nothing
+/// else on the panel marks. It clears 3:1 on every surface a field sits on, so
+/// the box stays visible without a fill of its own. Dividers keep BORDER.
+const EDGE: u32 = 0x767068;
 const TRACK: u32 = 0x2d2c29;
 const TEXT: u32 = 0xf4f1ea;
 const MUTED: u32 = 0xb5aea4;
-const DIM: u32 = 0x8a837a;
+/// The third step of the bone ramp, for a timestamp, a hint, a note. It stays
+/// under MUTED and clears 4.5:1 on the chrome, hovered and selected rows too.
+const DIM: u32 = 0x9c9489;
 const INK: u32 = 0x121110;
 const ERROR: u32 = 0xf2877a;
 const FOCUS: u32 = 0x7f786d;
@@ -324,11 +353,13 @@ pub fn run(settings: Settings, settings_path: PathBuf) {
             let mode = placement::mode();
             let placed = placement::initial_bounds(cx, mode, settings.window);
             let (window_bounds, display_id) = match placed {
-                Some((bounds, display_id)) => {
-                    (Some(WindowBounds::Windowed(bounds)), Some(display_id))
-                }
+                Some((bounds, display_id)) => (Some(bounds), Some(display_id)),
                 None => (None, None),
             };
+
+            // A maximized restore fills its monitor already, and a work-area
+            // fit would move the size it returns to when unmaximized.
+            let restore_maximized = matches!(window_bounds, Some(WindowBounds::Maximized(_)));
 
             let options = WindowOptions {
                 window_bounds,
@@ -336,6 +367,11 @@ pub fn run(settings: Settings, settings_path: PathBuf) {
                 // A development run opens on the secondary display without taking
                 // focus from whatever the user is doing.
                 focus: mode == PlacementMode::Saved,
+                // A shipping launch shows the window only once it holds a frame,
+                // so the first thing on screen is the app's own background. GPUI
+                // shows a window before it has painted anything otherwise, and a
+                // window with no frame is a hole onto the desktop.
+                show: placement::visible_at_creation(mode),
                 window_min_size: Some(size(px(640.0), px(480.0))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Spectate".into()),
@@ -360,15 +396,25 @@ pub fn run(settings: Settings, settings_path: PathBuf) {
             match opened {
                 Ok(handle) => {
                     tracing::info!(?mode, "window opened");
-                    if mode == PlacementMode::Saved {
-                        if let Err(err) = handle.update(cx, |_, window, _| {
-                            if let Some(hwnd) = win32::window_handle(window) {
-                                win32::fit_window_to_work_area(hwnd);
+                    if mode == PlacementMode::Saved
+                        && let Err(err) = handle.update(cx, |_, window, _| {
+                            // This show is the first thing on screen, and the
+                            // window already holds the first painted frame. GPUI
+                            // applies the saved placement as it activates, so a
+                            // work-area fit here would be overwritten: run it on
+                            // the frame after the placement has landed.
+                            window.activate_window();
+                            if restore_maximized {
+                                return;
                             }
-                        }) {
-                            tracing::warn!(error = %err, "could not fit the window to the monitor");
-                        }
-                        cx.activate(true);
+                            window.on_next_frame(|window, _| {
+                                if let Some(hwnd) = win32::window_handle(window) {
+                                    win32::fit_window_to_work_area(hwnd);
+                                }
+                            });
+                        })
+                    {
+                        tracing::warn!(error = %err, "could not show the window");
                     }
                 }
                 Err(err) => {
@@ -641,7 +687,22 @@ fn should_remember_quality(remember: bool, vod: bool) -> bool {
     remember && !vod
 }
 
-/// An action that rewrites saved data, held until the viewer accepts it.
+/// The quality a playback starts on, or None for Auto. The memory is read once,
+/// when the rendition is resolved, so a session that is already playing is
+/// never re-pointed. A channel the viewer has not picked a quality for starts
+/// on Auto, and so does every channel while the memory is off.
+fn start_quality<'a>(remember: bool, settings: &'a Settings, channel: &str) -> Option<&'a str> {
+    if !remember {
+        return None;
+    }
+    settings
+        .channel_prefs
+        .get(&spectate_store::channel_key(channel))?
+        .quality
+        .as_deref()
+}
+
+/// An action that changes state, held until the viewer accepts it.
 enum Confirmation {
     /// An imported file, loaded and sanitized, waiting to replace the store.
     /// `replaced` names what the import changes, shown before it is applied.
@@ -652,6 +713,31 @@ enum Confirmation {
     },
     /// Remove every watch history entry. Saved playback positions stay.
     ClearHistory,
+    /// A pasted session token, waiting for the viewer to accept the access it
+    /// gives. Shown once per token.
+    SessionToken(AccessToken),
+    /// Put every setting back to the built-in default. Saved history and the
+    /// login stay.
+    ResetSettings,
+}
+
+/// The settings a reset answer keeps. Keeping is the cancel path and returns
+/// nothing, so the settings file is only reached when the viewer accepts.
+fn reset_answered(accepted: bool, current: &Settings) -> Option<Settings> {
+    accepted.then(|| {
+        let mut next = current.clone();
+        next.reset_to_defaults();
+        next
+    })
+}
+
+/// A VOD with a saved playhead, waiting for the viewer to resume it or start
+/// it over.
+struct VodResumePrompt {
+    vod: Vod,
+    position: f64,
+    /// Keyboard choice: false is Resume, true is Start over.
+    start_over: bool,
 }
 
 /// The left column of the settings sheet. Every entry here holds at least one
@@ -679,7 +765,7 @@ impl SettingsSection {
     fn blurb(self) -> &'static str {
         match self {
             Self::Account => "Your Twitch login and the settings file.",
-            Self::Playback => "Rendition, decoding, the local proxy, and taskbar alerts.",
+            Self::Playback => "Quality, decoding, startup, the local proxy, and taskbar alerts.",
             Self::Chat => "Text size, column width, and send times.",
             Self::Diagnostics => "Build, updates, and log files.",
         }
@@ -705,24 +791,52 @@ impl SettingsSection {
 }
 
 /// The body controls each section offers to the keyboard, by slot in
-/// `SpectateApp::settings_body_focus`. The account row's first two slots are
-/// the primary action (Log out, or Log in as the remembered name) and the
-/// switch-account action.
-const ACCOUNT_CONTROLS: [usize; 4] = [0, 1, 2, 3];
+/// `SpectateApp::settings_body_focus`, in the order the section paints them. A
+/// reset is folded in beside the control it restores, so it is the stop right
+/// after its own row.
 const DIAGNOSTICS_CONTROLS: [usize; 2] = [0, 1];
 
-fn settings_control_slots(section: SettingsSection, settings: &Settings) -> Vec<usize> {
+/// The account row the sheet paints: signed in, signed out with a remembered
+/// name, or signed out with none. The three rows put their actions in different
+/// slots, and the last one offers no switch-account action at all, so this
+/// decides the Account section's first tab stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccountRow {
+    SignedIn,
+    Remembered,
+    SignedOut,
+}
+
+/// `account` decides only the Account section's first stops; the other sections
+/// ignore it.
+fn settings_control_slots(
+    section: SettingsSection,
+    settings: &Settings,
+    account: AccountRow,
+) -> Vec<usize> {
     match section {
-        SettingsSection::Account => ACCOUNT_CONTROLS.to_vec(),
+        SettingsSection::Account => match account {
+            // The identity line paints Switch account first and Log out last,
+            // so the switch is the earlier stop.
+            AccountRow::SignedIn => vec![1, 0, 2, 3, 4],
+            AccountRow::Remembered => vec![0, 1, 2, 3, 4],
+            // With no remembered name there is only the one login button. The
+            // switch-account slot is not painted, so it is not a stop.
+            AccountRow::SignedOut => vec![0, 2, 3, 4],
+        },
         SettingsSection::Playback => {
-            // Each reset follows the control it restores, and a reset that
-            // would change nothing is inert and so not a tab stop.
-            let mut slots = vec![0];
+            // Painted top to bottom: the quality memory row, then hardware
+            // decode with its reset, then the proxy, then the startup switch,
+            // then the VOD resume switch. A reset that would change nothing is
+            // inert and so not a tab stop.
+            let mut slots = vec![0, 1];
             if SettingReset::HardwareDecode.changes(settings) {
                 slots.push(2);
             }
-            slots.push(1);
             slots.push(3);
+            slots.push(4);
+            slots.push(5);
+            slots.push(6);
             slots
         }
         SettingsSection::Chat => {
@@ -775,6 +889,29 @@ struct SpectateApp {
     resolve_generation: u64,
     focus_handle: FocusHandle,
     screen_focus: FocusHandle,
+    /// One keyboard handle per player bar control, so the Tab order and the
+    /// focus ring share one source.
+    player_focus: Vec<(PlayerBarControl, FocusHandle)>,
+    /// Keyboard focus for the player volume slider, so Home and End reach its
+    /// ends. A click on the track takes it; the slider stays out of the Tab
+    /// order.
+    volume_focus: FocusHandle,
+    /// The quality button in the channel bar, which opens the drawer.
+    quality_toggle_focus: FocusHandle,
+    /// The drawer's chip handles, grown to the rendition count on paint.
+    quality_focus: Vec<FocusHandle>,
+    /// The rendition the drawer's keyboard cursor is on.
+    quality_cursor: usize,
+    /// The login panel's stops: the card, then its close control.
+    login_focus: Vec<FocusHandle>,
+    /// The confirm dialog's stops: cancel, then accept.
+    confirm_focus: Vec<FocusHandle>,
+    /// The stop an open dialog gives the keyboard back to.
+    focus_return: FocusStop,
+    /// Whether a dialog held the keyboard on the last frame, so the shell
+    /// takes focus when it opens and gives it back when it closes.
+    confirm_held: bool,
+    login_held: bool,
     bounds_subscription: Option<Subscription>,
     mpv: Option<Mpv>,
     /// Increments whenever playback starts or stops, so a late MPV startup
@@ -790,6 +927,9 @@ struct SpectateApp {
     /// render that did not move the clip must not touch it again.
     video_fit: Option<VideoFit>,
     video_ready: bool,
+    /// Whether mpv has rendered a frame into the host. `FileLoaded` is too
+    /// early: the output window exists then, but it holds nothing.
+    video_started: bool,
     video_visible: bool,
     loading: bool,
     /// A load that never produces `FileLoaded` must not leave "Tuning" up
@@ -806,6 +946,12 @@ struct SpectateApp {
     reload_window: Option<(Instant, u8)>,
     /// The retry ladder for recovery and mpv restarts.
     recovery_backoff: RecoveryBackoff,
+    /// The network side of a wake, so a stopped stream is retried once when
+    /// its host answers again.
+    wake: wake::Watch,
+    /// Whether the resolve in flight is the one wake retry, which gets no
+    /// second automatic attempt.
+    wake_retry: bool,
     playing_channel: Option<String>,
     stream_info: Option<StreamMetadata>,
     stream_info_error: Option<SharedString>,
@@ -919,6 +1065,15 @@ struct SpectateApp {
     chat_wait_seconds: u64,
     chat_composer: Composer,
     chat_focus: FocusHandle,
+    /// The message the last click landed on, so Ctrl+C and the copy menu know
+    /// which row the user meant. Cleared with the rows.
+    chat_focused: Option<String>,
+    /// Whether the chat copy menu is open, and the popup window that shows it.
+    chat_menu: bool,
+    chat_menu_window: Option<WindowHandle<ChatMenuView>>,
+    /// The status line text a copy replaced, restored when the confirmation
+    /// clears so a copy does not leave the chat state hidden.
+    chat_status_flash: Option<SharedString>,
     chat_highlight: LocalHighlight,
     chat_budget: SendBudget,
     chat_pending: VecDeque<String>,
@@ -996,6 +1151,10 @@ struct SpectateApp {
     follow_menu: bool,
     /// The popup window that shows the menu, closed from the background poll.
     follow_menu_window: Option<WindowHandle<FollowMenuView>>,
+    /// The row a keyboard menu was opened for, and the entry it is on. A
+    /// pointer menu keeps both empty, so its look does not change.
+    follow_menu_login: Option<String>,
+    follow_menu_entry: Option<usize>,
     /// When this launch started, so the splash can hold and then fade.
     boot_at: Instant,
     /// When the first follow refresh settled, so the splash can wait for it.
@@ -1006,6 +1165,11 @@ struct SpectateApp {
     /// Video id whose history row has a context menu open.
     vod_menu: Option<String>,
     current_vod: Option<Vod>,
+    /// A VOD with a saved playhead, waiting for the viewer to resume or start
+    /// over.
+    vod_resume_prompt: Option<VodResumePrompt>,
+    /// A VOD the viewer chose to start over, until its session begins.
+    vod_start_over: Option<String>,
     /// Newest-first archive order for the playing VOD, so the player bar can
     /// step to the adjacent archive.
     vod_sequence: Vec<Vod>,
@@ -1027,7 +1191,9 @@ struct SpectateApp {
     seven_tv_events: Option<SevenTvEvents>,
     /// Debounced public channel search, hosted by its own dropdown window.
     channel_search: Vec<ChannelHit>,
-    channel_search_selected: usize,
+    /// The row the dropdown's keyboard highlight is on. It stays inactive
+    /// while the field is being typed into.
+    channel_search_highlight: channel_search_keys::Highlight,
     channel_search_generation: u64,
     /// The dropdown is open while the field holds a searchable query. It sits
     /// above the native video window and does not reserve shell space.
@@ -1042,7 +1208,7 @@ struct SpectateApp {
     /// Decode tasks that have not reported back yet. Kept here rather than
     /// derived from the cache because clearing a prefix drops cache entries
     /// while their tasks are still running.
-    image_loads: usize,
+    image_loads: crate::image_cache::DecodeSlots,
     /// Visible row requests drained at the end of paint and by the 250ms poll,
     /// so offscreen history never queues downloads and an evicted visible
     /// image reloads.
@@ -1063,6 +1229,8 @@ struct SpectateApp {
     device_login: Option<DeviceLogin>,
     login_generation: u64,
     token_input: String,
+    /// The session token the viewer already accepted. Stays in memory only.
+    token_consent: TokenConsent,
     client_id_input: String,
     login_busy: bool,
     login_error: bool,
@@ -1160,6 +1328,18 @@ struct EmoteCardView {
     /// already scheduled for it.
     frame_due: Option<Instant>,
     global: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A stop the Tab order can visit. A dialog remembers the stop it took focus
+/// from instead of a bare handle: a handle can outlive the control it belongs
+/// to, and focus would then land on nothing.
+enum FocusStop {
+    Field,
+    Player(PlayerBarControl),
+    QualityToggle,
+    Chip(usize),
+    Followed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1420,7 +1600,21 @@ struct FollowMenuView {
     favorite: bool,
     /// The channel has its own quality, volume, or mute to drop.
     overrides: bool,
+    /// The entry the keyboard is on, or None for a pointer menu.
+    selected: Option<usize>,
     app: Entity<SpectateApp>,
+}
+
+impl FollowMenuView {
+    /// Move the keyboard highlight. The menu window is non-activating, so the
+    /// shell owns the keys and pushes the highlighted row here.
+    fn select(&mut self, selected: Option<usize>) -> bool {
+        if self.selected == selected {
+            return false;
+        }
+        self.selected = selected;
+        true
+    }
 }
 
 impl Render for FollowMenuView {
@@ -1464,6 +1658,11 @@ impl Render for FollowMenuView {
                     .rounded(px(3.0))
                     .text_size(px(11.0))
                     .text_color(rgb(TEXT))
+                    .bg(rgb(if self.selected == Some(0) {
+                        SELECTED
+                    } else {
+                        RAISED
+                    }))
                     .hover(|style| style.bg(rgb(HOVER)))
                     .on_click(move |_, window, cx| {
                         favorite_app.update(cx, |app, cx| app.toggle_favorite(&favorite_login, cx));
@@ -1483,6 +1682,11 @@ impl Render for FollowMenuView {
                     .rounded(px(3.0))
                     .text_size(px(11.0))
                     .text_color(rgb(TEXT))
+                    .bg(rgb(if self.selected == Some(1) {
+                        SELECTED
+                    } else {
+                        RAISED
+                    }))
                     .hover(|style| style.bg(rgb(HOVER)))
                     .on_click(move |_, window, cx| {
                         vods_app.update(cx, |app, cx| app.open_vods_from_menu(&vods_login, cx));
@@ -1500,6 +1704,11 @@ impl Render for FollowMenuView {
                     .rounded(px(3.0))
                     .text_size(px(11.0))
                     .text_color(rgb(TEXT))
+                    .bg(rgb(if self.selected == Some(2) {
+                        SELECTED
+                    } else {
+                        RAISED
+                    }))
                     .hover(|style| style.bg(rgb(HOVER)))
                     .on_click(move |_, window, cx| {
                         reset_app.update(cx, |app, cx| app.reset_channel_prefs(&reset_login, cx));
@@ -1510,6 +1719,80 @@ impl Render for FollowMenuView {
     }
 }
 
+/// The chat copy menu. It is a pointer menu with no keyboard of its own, so it
+/// opens in its own window at the pointer, the way the follow menu does, and
+/// the shell keeps the focus it had.
+struct ChatMenuView {
+    message: ChatMessage,
+    app: Entity<SpectateApp>,
+}
+
+impl Render for ChatMenuView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let message_app = self.app.clone();
+        let name_app = self.app.clone();
+        let copy_message = self.message.clone();
+        let copy_name = self.message.clone();
+        let close_app = self.app.clone();
+
+        div()
+            .w_full()
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .rounded(px(4.0))
+            .bg(rgb(RAISED))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                close_app.update(cx, |app, cx| app.close_chat_menu(cx));
+                // The app cannot remove this window while this window is the
+                // one updating, so the menu closes itself instead.
+                window.remove_window();
+            })
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .text_size(px(9.0))
+                    .text_color(rgb(DIM))
+                    .truncate()
+                    .child(SharedString::from(self.message.author.name.clone())),
+            )
+            .child(
+                div()
+                    .id("chat-menu-copy-message")
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(3.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(TEXT))
+                    .hover(|style| style.bg(rgb(HOVER)))
+                    .on_click(move |_, window, cx| {
+                        message_app.update(cx, |app, cx| app.copy_chat_message(&copy_message, cx));
+                        window.remove_window();
+                    })
+                    .child("Copy message"),
+            )
+            .child(
+                div()
+                    .id("chat-menu-copy-username")
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(3.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(TEXT))
+                    .hover(|style| style.bg(rgb(HOVER)))
+                    .on_click(move |_, window, cx| {
+                        name_app.update(cx, |app, cx| app.copy_chat_username(&copy_name, cx));
+                        window.remove_window();
+                    })
+                    .child("Copy username"),
+            )
+    }
+}
+
 /// The channel search dropdown. It is a regular GPUI view hosted by a small
 /// non-activating window, because the main window cannot paint over the native
 /// mpv video window.
@@ -1517,14 +1800,20 @@ struct ChannelSearchView {
     app: Entity<SpectateApp>,
     hits: Vec<ChannelHit>,
     selected: usize,
+    /// The keyboard is in the list, so the selected row wears the focus mark.
+    active: bool,
     busy: bool,
 }
 
 impl ChannelSearchView {
-    fn sync(&mut self, hits: Vec<ChannelHit>, selected: usize, busy: bool) -> bool {
-        let changed = self.hits != hits || self.selected != selected || self.busy != busy;
+    fn sync(&mut self, hits: Vec<ChannelHit>, selected: usize, active: bool, busy: bool) -> bool {
+        let changed = self.hits != hits
+            || self.selected != selected
+            || self.active != active
+            || self.busy != busy;
         self.hits = hits;
         self.selected = selected;
+        self.active = active;
         self.busy = busy;
         changed
     }
@@ -1559,13 +1848,14 @@ impl Render for ChannelSearchView {
                     .child(if self.busy {
                         "Searching channels..."
                     } else {
-                        "No channels found."
+                        "No channels found. Check the spelling."
                     }),
             );
         }
 
         for (index, hit) in self.hits.iter().enumerate() {
             let selected = index == self.selected;
+            let marked = selected && self.active;
             let app = self.app.clone();
             let login = hit.login.clone();
             let enabled = !self.busy;
@@ -1614,7 +1904,7 @@ impl Render for ChannelSearchView {
                         .flex_none()
                         .size(px(6.0))
                         .rounded_full()
-                        .bg(if hit.live { rgb(LIVE) } else { rgb(DIM) }),
+                        .bg(if hit.live { rgb(LIVE_TEXT) } else { rgb(DIM) }),
                 )
                 .child(identity);
             if !detail.is_empty() {
@@ -1627,6 +1917,11 @@ impl Render for ChannelSearchView {
                         .text_color(rgb(MUTED))
                         .child(detail),
                 );
+            }
+            // The same mark the followed list puts on its keyboard row. The
+            // pointer still only changes the row's background on hover.
+            if marked {
+                row = row.border_1().border_color(rgb(ACCENT_RING));
             }
             panel = panel.child(row);
         }
@@ -1793,6 +2088,18 @@ impl SpectateApp {
             resolve_generation: 0,
             focus_handle: cx.focus_handle(),
             screen_focus: cx.focus_handle(),
+            player_focus: player_bar_keys::ALL
+                .iter()
+                .map(|control| (*control, cx.focus_handle()))
+                .collect(),
+            quality_toggle_focus: cx.focus_handle(),
+            quality_focus: Vec::new(),
+            quality_cursor: 0,
+            login_focus: (0..2).map(|_| cx.focus_handle()).collect(),
+            confirm_focus: (0..2).map(|_| cx.focus_handle()).collect(),
+            focus_return: FocusStop::Field,
+            confirm_held: false,
+            login_held: false,
             bounds_subscription: None,
             mpv: None,
             playback_generation: 0,
@@ -1803,6 +2110,7 @@ impl SpectateApp {
             video_fitted: false,
             video_fit: None,
             video_ready: false,
+            video_started: false,
             video_visible: false,
             loading: false,
             loading_since: None,
@@ -1811,6 +2119,8 @@ impl SpectateApp {
             recover_at: None,
             reload_window: None,
             recovery_backoff: RecoveryBackoff::default(),
+            wake: wake::Watch::new(),
+            wake_retry: false,
             playing_channel: None,
             stream_info: None,
             stream_info_error: None,
@@ -1871,7 +2181,7 @@ impl SpectateApp {
                 .iter()
                 .map(|_| cx.focus_handle())
                 .collect(),
-            settings_body_focus: (0..6).map(|_| cx.focus_handle()).collect(),
+            settings_body_focus: (0..7).map(|_| cx.focus_handle()).collect(),
             settings_close_focus: cx.focus_handle(),
             local_utc_offset: win32::local_utc_offset_seconds(),
             settings_scroll: ScrollHandle::new(),
@@ -1885,6 +2195,11 @@ impl SpectateApp {
             chat_wait_seconds: 0,
             chat_composer: Composer::default(),
             chat_focus: cx.focus_handle(),
+            volume_focus: cx.focus_handle(),
+            chat_focused: None,
+            chat_menu: false,
+            chat_menu_window: None,
+            chat_status_flash: None,
             chat_highlight: LocalHighlight::default(),
             chat_budget: SendBudget::new(20, Duration::from_secs(30)),
             chat_pending: VecDeque::new(),
@@ -1923,11 +2238,15 @@ impl SpectateApp {
             vods_anim: None,
             follow_menu: false,
             follow_menu_window: None,
+            follow_menu_login: None,
+            follow_menu_entry: None,
             boot_at: Instant::now(),
             boot_ready_at: None,
             boot_avatar_keys: Vec::new(),
             vod_menu: None,
             current_vod: None,
+            vod_resume_prompt: None,
+            vod_start_over: None,
             vod_sequence: Vec::new(),
             vod_sequence_channel: String::new(),
             vod_sequence_generation: 0,
@@ -1941,7 +2260,7 @@ impl SpectateApp {
             seven_tv_generation: 0,
             seven_tv_events: None,
             channel_search: Vec::new(),
-            channel_search_selected: 0,
+            channel_search_highlight: channel_search_keys::Highlight::default(),
             channel_search_generation: 0,
             channel_search_open: false,
             channel_search_busy: false,
@@ -1953,7 +2272,7 @@ impl SpectateApp {
                 IMAGE_CACHE_BYTES,
                 IMAGE_RETRY_AFTER,
             ),
-            image_loads: 0,
+            image_loads: crate::image_cache::DecodeSlots::new(IMAGE_LOADS),
             image_requests: RefCell::new(VecDeque::new()),
             deferred_images: VecDeque::new(),
             brand_mark,
@@ -1966,6 +2285,7 @@ impl SpectateApp {
             device_login: None,
             login_generation: 0,
             token_input: String::new(),
+            token_consent: TokenConsent::default(),
             client_id_input: String::new(),
             login_busy: false,
             login_error: false,
@@ -2037,11 +2357,18 @@ impl SpectateApp {
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
                     this.follow_menu = false;
                 }
+                if moved
+                    && this.chat_menu
+                    && let Some(handle) = this.chat_menu_window.take()
+                {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    this.chat_menu = false;
+                }
                 if moved && this.channel_search_open {
                     this.close_channel_search(cx);
                 }
-                if placement == PlacementMode::Saved && !window.is_fullscreen() {
-                    this.record_window_size(window);
+                if placement == PlacementMode::Saved {
+                    this.record_window(window);
                 }
                 this.fit_video();
             }));
@@ -2085,13 +2412,7 @@ impl SpectateApp {
         })
         .detach();
 
-        if std::env::var_os("SPECTATE_AUTOPLAY").is_some() {
-            let channel = app.settings.channel.clone();
-            if !channel.is_empty() {
-                app.status = SharedString::from(format!("Resolving {channel}..."));
-                app.start_resolve(channel, cx);
-            }
-        }
+        app.open_remembered_channel(cx);
 
         let bounds = window.bounds();
         tracing::info!(
@@ -2111,21 +2432,20 @@ impl SpectateApp {
         app
     }
 
-    fn record_window_size(&mut self, window: &Window) {
-        let bounds = window.bounds();
-        let Some(size) = (WindowSize {
-            width: bounds.size.width.into(),
-            height: bounds.size.height.into(),
-        })
-        .sane() else {
+    /// Save where the window is and how big it is. A maximized window saves the
+    /// rectangle it returns to, so unmaximizing keeps the size it had. The
+    /// rewrite only queues when something changed: a drag or a resize marks the
+    /// settings once per settled move, not once per pixel.
+    fn record_window(&mut self, window: &Window) {
+        let Some(saved) = placement::geometry(window.window_bounds()) else {
             return;
         };
 
-        if self.settings.window == Some(size) {
+        if !placement::saves_geometry(self.settings.window, saved) {
             return;
         }
 
-        self.settings.window = Some(size);
+        self.settings.window = Some(saved);
         self.persist_settings("window size");
     }
 
@@ -2216,7 +2536,8 @@ impl SpectateApp {
                     Err(err) => {
                         tracing::warn!(error = %err, "update check failed");
                         if manual {
-                            this.update_notice = SharedString::from("Check failed");
+                            this.update_notice =
+                                SharedString::from("Update check failed. Click to retry.");
                             this.update_notice_error = true;
                         }
                     }
@@ -2271,8 +2592,9 @@ impl SpectateApp {
                         Err(err) => {
                             tracing::warn!(error = %err, "could not start the update installer");
                             this.update = UpdateState::Failed(info);
-                            this.status =
-                                SharedString::from("Could not start the update installer.");
+                            this.status = SharedString::from(
+                                "Could not start the update installer. Try the update again.",
+                            );
                             this.status_is_error = true;
                             cx.notify();
                         }
@@ -2281,7 +2603,9 @@ impl SpectateApp {
                 Err(err) => {
                     tracing::warn!(error = %err, "update download failed");
                     this.update = UpdateState::Failed(info);
-                    this.status = SharedString::from("Could not download the update.");
+                    this.status = SharedString::from(
+                        "Could not download the update. Check your connection and try again.",
+                    );
                     this.status_is_error = true;
                     cx.notify();
                 }
@@ -2324,14 +2648,11 @@ impl SpectateApp {
     }
 
     fn chat_width_for(&self, width: f32) -> f32 {
-        if self.settings.chat_width.is_finite() {
-            self.settings
-                .chat_width
-                .clamp(MIN_CHAT_WIDTH, MAX_CHAT_WIDTH)
-        } else {
+        chat_column_width(
+            &self.settings,
             self.shell_layout(width, f32::from(self.window_bounds.size.height))
-                .chat_width
-        }
+                .chat_width,
+        )
     }
 
     /// Live always has chat; a VOD only when replay is on, and never while the
@@ -2762,7 +3083,11 @@ impl SpectateApp {
                                      again or use a pairing code."
                                         .to_string()
                                 }
-                                other => format!("Could not load followed channels: {other}"),
+                                other => {
+                                    tracing::warn!(error = %other, "could not load followed channels");
+                                    "Could not load your followed channels. Spectate retries on its own."
+                                        .to_string()
+                                }
                             })
                     } else {
                         // The login itself succeeded. The sidebar's empty
@@ -2914,7 +3239,13 @@ impl SpectateApp {
                         self.login_method = LoginMethod::Token;
                     }
                     self.login_error = true;
-                    self.login_status = SharedString::from(format!("{failure}"));
+                    self.login_status = SharedString::from(match &failure {
+                        AuthFailure::Other(_) => {
+                            "Could not sign in to Twitch. Check your connection and try again."
+                                .to_string()
+                        }
+                        other => other.to_string(),
+                    });
                 } else {
                     match failure {
                         AuthFailure::Revoked => {
@@ -2945,7 +3276,7 @@ impl SpectateApp {
                             self.chat_budget.reset();
                             self.reconnect_chat(cx);
                         }
-                        AuthFailure::Other(err) => {
+                        AuthFailure::Other(_) => {
                             // A refresh can rotate the pair and save it, then
                             // fail on a later step. Adopt it, or the next poll
                             // retries a token Twitch already replaced.
@@ -2959,9 +3290,9 @@ impl SpectateApp {
                             }
                             // Keep the login already in memory so the follow
                             // poll can retry when the network returns.
-                            self.followed_error = Some(SharedString::from(format!(
-                                "Could not load followed channels: {err}"
-                            )));
+                            self.followed_error = Some(SharedString::from(
+                                "Could not load your followed channels. Spectate retries on its own.",
+                            ));
                         }
                     }
                 }
@@ -3006,7 +3337,7 @@ impl SpectateApp {
         if client_id.chars().count() < 10 {
             self.login_error = true;
             self.login_status =
-                SharedString::from("That client id looks too short. Paste the whole value.");
+                SharedString::from("The client id is too short. Paste the whole value.");
             cx.notify();
             return;
         }
@@ -3081,7 +3412,9 @@ impl SpectateApp {
                     this.update(cx, |this, cx| {
                         this.finish_device_login(
                             generation,
-                            SharedString::from(format!("{err}")),
+                            SharedString::from(
+                                "Could not get a pairing code. Check your connection and try again.",
+                            ),
                             cx,
                         );
                     })
@@ -3189,7 +3522,7 @@ impl SpectateApp {
                         this.update(cx, |this, cx| {
                             this.finish_device_login(
                                 generation,
-                                SharedString::from("Login was denied on Twitch."),
+                                SharedString::from("Login was denied on Twitch. Get a new code to try again."),
                                 cx,
                             );
                         })
@@ -3201,7 +3534,9 @@ impl SpectateApp {
                         this.update(cx, |this, cx| {
                             this.finish_device_login(
                                 generation,
-                                SharedString::from(format!("{err}")),
+                                SharedString::from(
+                                    "Lost contact with Twitch while waiting. Get a new code and try again.",
+                                ),
                                 cx,
                             );
                         })
@@ -3251,11 +3586,19 @@ impl SpectateApp {
         let token = AccessToken::new(&self.token_input);
         if token.is_empty() {
             self.login_error = true;
-            self.login_status = SharedString::from("Paste a token first.");
+            self.login_status = SharedString::from(
+                "The token field is empty. Paste a Twitch session token to log in.",
+            );
             cx.notify();
             return;
         }
         if self.login_busy {
+            return;
+        }
+
+        if self.token_consent.needs_confirmation(&token) {
+            self.confirm = Some(Confirmation::SessionToken(token));
+            cx.notify();
             return;
         }
 
@@ -3272,7 +3615,9 @@ impl SpectateApp {
 
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             self.login_error = true;
-            self.login_status = SharedString::from("The clipboard is empty.");
+            self.login_status = SharedString::from(
+                "The clipboard is empty. Copy the token or client id, then paste again.",
+            );
             cx.notify();
             return;
         };
@@ -3287,7 +3632,9 @@ impl SpectateApp {
 
         if value.is_empty() {
             self.login_error = true;
-            self.login_status = SharedString::from("The clipboard did not contain a value.");
+            self.login_status = SharedString::from(
+                "The clipboard has nothing usable. Copy the token or client id, then paste again.",
+            );
             cx.notify();
             return;
         }
@@ -3312,6 +3659,7 @@ impl SpectateApp {
         self.close_channel_search(cx);
         self.login_open = true;
         self.login_method = LoginMethod::Pairing;
+        self.focus_return = self.current_focus_stop(window);
         self.token_input.clear();
         self.client_id_input.clear();
         self.device_login = None;
@@ -3360,6 +3708,7 @@ impl SpectateApp {
         // Reopening during the close animation carries on from where the card
         // is instead of snapping back to the start.
         self.settings_anim = Some((Instant::now(), self.settings_amount));
+        self.focus_return = self.current_focus_stop(window);
         self.settings_focus = section.nav_index();
         self.show_video(false);
         self.focus_settings_target(window);
@@ -3406,7 +3755,7 @@ impl SpectateApp {
     }
 
     fn restore_video(&mut self) {
-        if !self.video_ready || self.login_open || self.settings.audio_only {
+        if !self.video_started || self.login_open || self.settings.audio_only {
             return;
         }
         if let (Some(owner), Some(video)) = (self.hwnd, self.video_hwnd)
@@ -3533,9 +3882,9 @@ impl SpectateApp {
                 tracing::warn!("the saved Twitch login expired");
             }
             Err(err) => {
-                self.followed_error = Some(SharedString::from(format!(
-                    "Could not refresh followed channels: {err}"
-                )));
+                self.followed_error = Some(SharedString::from(
+                    "Could not refresh your followed channels. Spectate retries on its own.",
+                ));
                 tracing::warn!(error = %err, "could not refresh followed channels");
             }
         }
@@ -3616,7 +3965,7 @@ impl SpectateApp {
     fn queue_channel_search(&mut self, cx: &mut Context<Self>) {
         self.channel_search_generation += 1;
         let generation = self.channel_search_generation;
-        self.channel_search_selected = 0;
+        self.channel_search_highlight.clear();
         if let Some(cancel) = self.channel_search_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -3657,7 +4006,7 @@ impl SpectateApp {
                 match result {
                     Ok(hits) => {
                         this.channel_search = hits;
-                        this.channel_search_selected = 0;
+                        this.channel_search_highlight.clear();
                     }
                     Err(spectate_twitch::Error::InvalidSearch) => {
                         this.channel_search.clear();
@@ -3683,7 +4032,7 @@ impl SpectateApp {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         self.channel_search.clear();
-        self.channel_search_selected = 0;
+        self.channel_search_highlight.clear();
         self.channel_search_generation += 1;
         self.channel_search_open = false;
         self.channel_search_busy = false;
@@ -3697,13 +4046,14 @@ impl SpectateApp {
             return;
         }
         let hits = self.channel_search.clone();
-        let selected = self.channel_search_selected;
+        let selected = self.channel_search_highlight.index();
+        let active = self.channel_search_highlight.active();
         let busy = self.channel_search_busy;
         let height = channel_search_popup_height(self.channel_search.len());
         if let Some(handle) = self.channel_search_window.as_ref() {
             let update = handle
                 .update(cx, |view, window, cx| {
-                    if view.sync(hits, selected, busy) {
+                    if view.sync(hits, selected, active, busy) {
                         cx.notify();
                     }
                     let hwnd = win32::window_handle(window);
@@ -3796,7 +4146,8 @@ impl SpectateApp {
         };
 
         let hits = self.channel_search.clone();
-        let selected = self.channel_search_selected;
+        let selected = self.channel_search_highlight.index();
+        let active = self.channel_search_highlight.active();
         let busy = self.channel_search_busy;
         let app = cx.entity();
         let previous_foreground = win32::foreground_window();
@@ -3808,6 +4159,7 @@ impl SpectateApp {
                 app,
                 hits,
                 selected,
+                active,
                 busy,
             })
         });
@@ -3947,11 +4299,11 @@ impl SpectateApp {
         self.channel_anchor = None;
         self.channel_error = if truncated {
             Some(SharedString::from(
-                "Channel names are at most 25 characters.",
+                "Channel names are at most 25 characters. Use a shorter one.",
             ))
         } else if dropped {
             Some(SharedString::from(
-                "Channel names use letters, numbers, or underscores.",
+                "A channel name uses only letters, numbers, and underscores. Remove any other character.",
             ))
         } else {
             None
@@ -4020,16 +4372,70 @@ impl SpectateApp {
         true
     }
 
+    /// Ctrl+C in the chat copies the message under the click, or the newest
+    /// message when nothing was clicked.
+    fn copy_focused_chat_message(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(message) =
+            chat_copy_target(&self.chat_messages, self.chat_focused.as_deref()).cloned()
+        else {
+            return false;
+        };
+        self.copy_chat_message(&message, cx);
+        true
+    }
+
+    fn copy_chat_message(&mut self, message: &ChatMessage, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(chat_copy_text(
+            message,
+            self.settings.chat_timestamps,
+            self.local_utc_offset,
+        )));
+        self.flash_chat_status("Message copied", cx);
+    }
+
+    fn copy_chat_username(&mut self, message: &ChatMessage, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(chat_copy_username(message)));
+        self.flash_chat_status("Username copied", cx);
+    }
+
+    /// Shows a copy confirmation in the chat status line for two seconds. The
+    /// line it replaced comes back only if no other status took it first.
+    fn flash_chat_status(&mut self, text: &'static str, cx: &mut Context<Self>) {
+        if self.chat_status_flash.is_none() {
+            self.chat_status_flash = Some(self.chat_status.clone());
+        }
+        let flash = SharedString::from(text);
+        self.chat_status = flash.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            this.update(cx, |this, cx| {
+                let previous = this.chat_status_flash.take();
+                if this.chat_status != flash {
+                    return;
+                }
+                if let Some(previous) = previous {
+                    this.chat_status = previous;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn paste_channel(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            self.channel_error = Some(SharedString::from("Clipboard is empty."));
+            self.channel_error = Some(SharedString::from(
+                "The clipboard is empty. Copy a channel name or link first.",
+            ));
             cx.notify();
             return true;
         };
         let (channel, dropped) = channel_from_clipboard(&text);
         if channel.is_empty() {
             self.channel_error = Some(SharedString::from(
-                "Clipboard does not contain a channel name.",
+                "The clipboard has no channel name. Copy a Twitch link or a name.",
             ));
             cx.notify();
             return true;
@@ -4052,7 +4458,229 @@ impl SpectateApp {
         channel_validation_message(&self.channel_input).map(SharedString::from)
     }
 
+    /// The shape the bar is painting, so the Tab order is the same set of
+    /// controls the viewer can see.
+    fn player_bar_shape(&self, window: &Window) -> player_bar_keys::PlayerBarShape {
+        player_bar_keys::PlayerBarShape {
+            is_vod: self.current_vod.is_some(),
+            dvr_seekable: self.proxy_seekable,
+            dvr_pending: self.proxy.is_some() && !self.proxy_seekable,
+            tiny: player_bar_layout(self.video_pane_width(window)) == PlayerBarLayout::Tiny,
+            fullscreen: self.fullscreen,
+            fullscreen_chat_available: self.chat_available(),
+        }
+    }
+
+    /// The handle for one bar control, keyed by the control so a hidden control
+    /// cannot shift another one's focus.
+    fn player_bar_handle(&self, control: PlayerBarControl) -> &FocusHandle {
+        self.player_focus
+            .iter()
+            .find(|(candidate, _)| *candidate == control)
+            .map(|(_, handle)| handle)
+            .unwrap_or(&self.screen_focus)
+    }
+
+    fn focused_player_control(&self, window: &Window) -> Option<PlayerBarControl> {
+        self.player_focus
+            .iter()
+            .find(|(_, handle)| handle.is_focused(window))
+            .map(|(control, _)| *control)
+    }
+
+    /// Every stop the Tab order visits, in paint order. A surface that is not
+    /// on screen is left out, so Tab never lands on something hidden.
+    fn keyboard_stops(&self, window: &Window) -> Vec<(FocusStop, FocusHandle)> {
+        let mut stops = vec![(FocusStop::Field, self.focus_handle.clone())];
+        for control in player_bar_keys::controls(self.player_bar_shape(window)) {
+            stops.push((
+                FocusStop::Player(control),
+                self.player_bar_handle(control).clone(),
+            ));
+        }
+        if self.session.is_some() {
+            stops.push((FocusStop::QualityToggle, self.quality_toggle_focus.clone()));
+        }
+        if self.quality_open {
+            for (index, handle) in self.quality_focus.iter().enumerate() {
+                stops.push((FocusStop::Chip(index), handle.clone()));
+            }
+        }
+        if self.auth.is_some() && !self.followed.is_empty() {
+            stops.push((FocusStop::Followed, self.follow_focus.clone()));
+        }
+        stops
+    }
+
+    /// Move focus one stop. The field, the player bar, the quality drawer, and
+    /// the followed list share one order, and the ends wrap, so Tab never
+    /// leaves the viewer without a way back.
+    fn step_keyboard_focus(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let stops = self.keyboard_stops(window);
+        let current = stops
+            .iter()
+            .position(|(_, handle)| handle.is_focused(window));
+        let next = match current {
+            Some(index) if back => (index + stops.len() - 1) % stops.len(),
+            Some(index) => (index + 1) % stops.len(),
+            None if back => stops.len() - 1,
+            None => 0,
+        };
+        let (stop, handle) = stops
+            .into_iter()
+            .nth(next)
+            .expect("the stop list always holds the channel field");
+        match stop {
+            FocusStop::Chip(index) => {
+                self.quality_cursor = index;
+                handle.focus(window);
+                cx.notify();
+            }
+            FocusStop::Followed => self.focus_followed(window, cx),
+            _ => handle.focus(window),
+        }
+        // Tab into the list opens the card on its row, and Tab out hides it.
+        self.sync_follow_cursor_card(window, cx);
+    }
+
+    /// The stop an open dialog has to give the keyboard back to.
+    fn current_focus_stop(&self, window: &Window) -> FocusStop {
+        if let Some(control) = self.focused_player_control(window) {
+            return FocusStop::Player(control);
+        }
+        if self.quality_toggle_focus.is_focused(window) {
+            return FocusStop::QualityToggle;
+        }
+        FocusStop::Field
+    }
+
+    fn restore_focus(&self, window: &mut Window) {
+        match self.focus_return {
+            FocusStop::Player(control) => self.player_bar_handle(control).focus(window),
+            FocusStop::QualityToggle => self.quality_toggle_focus.focus(window),
+            FocusStop::Field | FocusStop::Chip(_) | FocusStop::Followed => {
+                self.focus_handle.focus(window)
+            }
+        }
+    }
+
+    /// Tab inside an open dialog. The list is the dialog's own stops, so focus
+    /// can never reach the shell behind it.
+    fn advance_dialog_focus(
+        &mut self,
+        handles: &[FocusHandle],
+        back: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = handles.iter().position(|handle| handle.is_focused(window));
+        if let Some(index) = modals::step(handles.len(), current, back) {
+            handles[index].focus(window);
+            cx.notify();
+        }
+    }
+
+    /// Run the action behind one bar control. Every control the bar can paint
+    /// has a case here, so a focused control always does something.
+    fn activate_player_control(
+        &mut self,
+        control: PlayerBarControl,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match control {
+            PlayerBarControl::Pause => self.toggle_pause(cx),
+            PlayerBarControl::GoLive => self.go_live(cx),
+            PlayerBarControl::BackToLive => self.live_seek_back(cx),
+            PlayerBarControl::SeekBack => self.nudge_seek(-10.0, cx),
+            PlayerBarControl::SeekForward => self.nudge_seek(10.0, cx),
+            PlayerBarControl::Speed => self.cycle_vod_speed(cx),
+            PlayerBarControl::SkipMuted => self.toggle_skip_muted(cx),
+            PlayerBarControl::Replay => self.toggle_vod_chat(cx),
+            PlayerBarControl::Mute => self.toggle_mute(cx),
+            PlayerBarControl::Fullscreen => self.toggle_fullscreen(window, cx),
+            PlayerBarControl::Fill => self.toggle_fill_window(window, cx),
+            PlayerBarControl::Chat => self.toggle_fullscreen_chat(cx),
+        }
+    }
+
+    /// The renditions the drawer shows, in paint order.
+    fn quality_ids(&self) -> Vec<String> {
+        self.session
+            .as_ref()
+            .map(|session| {
+                session
+                    .quality_chips()
+                    .iter()
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn focus_quality_cursor(&self, window: &mut Window) {
+        if let Some(handle) = self.quality_focus.get(self.quality_cursor) {
+            handle.focus(window);
+        }
+    }
+
+    /// Open or close the drawer from its button. Opening puts the cursor on the
+    /// rendition that is playing; closing hands the keyboard back to the button.
+    fn toggle_quality_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quality_open {
+            self.close_quality_drawer(window, cx);
+            return;
+        }
+        let Some(selected) = self
+            .session
+            .as_ref()
+            .map(|session| session.selected.clone())
+        else {
+            return;
+        };
+        self.quality_cursor =
+            quality_drawer::opening_cursor(&self.quality_ids(), Some(selected.as_str()));
+        let count = self.quality_ids().len();
+        while self.quality_focus.len() < count {
+            self.quality_focus.push(cx.focus_handle());
+        }
+        self.set_quality_open(true, cx);
+        self.stats_open = false;
+        self.focus_quality_cursor(window);
+        cx.notify();
+    }
+
+    fn close_quality_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_quality_open(false, cx);
+        self.quality_toggle_focus.focus(window);
+        cx.notify();
+    }
+
+    fn move_quality_cursor(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.quality_cursor =
+            quality_drawer::step(self.quality_ids().len(), self.quality_cursor, back);
+        self.focus_quality_cursor(window);
+        cx.notify();
+    }
+
+    fn choose_quality_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.quality_ids().get(self.quality_cursor).cloned() {
+            self.select_quality(id, cx);
+        }
+        self.focus_quality_cursor(window);
+        cx.notify();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Tab is the one key the field hands back to the shell, so focus can
+        // leave it in both directions without a mouse.
+        if let channel_field::FieldRoute::Leave { back } =
+            channel_field::route(&event.keystroke.key, event.keystroke.modifiers.shift)
+        {
+            self.step_keyboard_focus(back, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.login_open || self.settings_open {
             return;
         }
@@ -4073,7 +4701,12 @@ impl SpectateApp {
             match keystroke.key.to_ascii_lowercase().as_str() {
                 "a" => self.select_channel_all(),
                 "c" => {
-                    self.copy_channel_selection(cx, false);
+                    // The field keeps its copy while it holds a selection.
+                    // Otherwise Ctrl+C copies the message a click made current,
+                    // or the newest one when nothing was clicked.
+                    if !self.copy_channel_selection(cx, false) {
+                        self.copy_focused_chat_message(cx);
+                    }
                 }
                 "x" => {
                     self.copy_channel_selection(cx, true);
@@ -4090,10 +4723,17 @@ impl SpectateApp {
             return;
         }
 
-        // Esc closes only the dropdown while it is open, so the query stays
-        // for another try. A second Esc reaches the field reset below.
+        // Esc clears the highlight first: the query and the popup stay, and
+        // the field keeps every typed key. A second Esc closes the dropdown,
+        // so a third reaches the field reset below.
         if self.channel_search_open && keystroke.key.eq_ignore_ascii_case("escape") {
-            self.close_channel_search(cx);
+            if self.channel_search_highlight.active() {
+                self.channel_search_highlight.clear();
+                self.focus_handle.focus(window);
+                self.sync_channel_search_window(cx);
+            } else {
+                self.close_channel_search(cx);
+            }
             cx.notify();
             cx.stop_propagation();
             return;
@@ -4101,17 +4741,11 @@ impl SpectateApp {
 
         if !self.channel_search.is_empty() {
             match keystroke.key.to_ascii_lowercase().as_str() {
-                "down" => {
-                    self.channel_search_selected =
-                        (self.channel_search_selected + 1) % self.channel_search.len();
-                    self.sync_channel_search_window(cx);
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                "up" => {
-                    let len = self.channel_search.len();
-                    self.channel_search_selected = (self.channel_search_selected + len - 1) % len;
+                "down" | "up" => {
+                    self.channel_search_highlight.step(
+                        keystroke.key.eq_ignore_ascii_case("up"),
+                        self.channel_search.len(),
+                    );
                     self.sync_channel_search_window(cx);
                     cx.notify();
                     cx.stop_propagation();
@@ -4120,7 +4754,7 @@ impl SpectateApp {
                 "enter" if !self.channel_search_busy => {
                     if let Some(login) = self
                         .channel_search
-                        .get(self.channel_search_selected)
+                        .get(self.channel_search_highlight.index())
                         .map(|hit| hit.login.clone())
                     {
                         self.watch_channel(login, cx);
@@ -4150,7 +4784,7 @@ impl SpectateApp {
                     cx.notify();
                 }
             }
-            "enter" => self.commit(cx),
+            "enter" => self.commit(window, cx),
             "escape" => {
                 if self.fill_window {
                     self.toggle_fill_window(window, cx);
@@ -4174,7 +4808,7 @@ impl SpectateApp {
                 let Some(text) = keystroke.key_char.as_deref() else {
                     return;
                 };
-                if text.chars().any(char::is_control) {
+                if !channel_field::accepts_text(text) {
                     return;
                 }
                 if self.insert_channel_text(text) {
@@ -4186,11 +4820,55 @@ impl SpectateApp {
         cx.stop_propagation();
     }
 
+    /// True while a text field owns the keyboard, so transport keys stay with it.
+    fn text_field_focused(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window) || self.chat_focus.is_focused(window)
+    }
+
     fn on_global_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vod_resume_prompt.is_some() {
+            let keystroke = &event.keystroke;
+            match keystroke.key.as_str() {
+                "escape" => self.choose_vod_resume(false, cx),
+                "enter" => {
+                    let resume = self
+                        .vod_resume_prompt
+                        .as_ref()
+                        .is_some_and(|prompt| !prompt.start_over);
+                    self.choose_vod_resume(resume, cx);
+                }
+                "tab" => {
+                    if let Some(prompt) = self.vod_resume_prompt.as_mut() {
+                        prompt.start_over = !prompt.start_over;
+                        cx.notify();
+                    }
+                }
+                "left" | "right" => {
+                    if let Some(prompt) = self.vod_resume_prompt.as_mut() {
+                        prompt.start_over = keystroke.key == "left";
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         if self.confirm.is_some() {
             match event.keystroke.key.as_str() {
                 "escape" => self.cancel_confirmation(cx),
-                "enter" => self.confirm_pending(cx),
+                "tab" => {
+                    let handles = self.confirm_focus.clone();
+                    self.advance_dialog_focus(&handles, event.keystroke.modifiers.shift, window, cx)
+                }
+                "enter" => {
+                    if self.confirm_focus[1].is_focused(window) {
+                        self.confirm_pending(cx);
+                    } else {
+                        self.cancel_confirmation(cx);
+                    }
+                }
                 _ => {}
             }
             cx.stop_propagation();
@@ -4220,6 +4898,10 @@ impl SpectateApp {
             let keystroke = &event.keystroke;
             match keystroke.key.as_str() {
                 "escape" => self.close_login(window, cx),
+                "tab" => {
+                    let handles = self.login_focus.clone();
+                    self.advance_dialog_focus(&handles, event.keystroke.modifiers.shift, window, cx)
+                }
                 "enter" => self.submit_login(window, cx),
                 "backspace" => {
                     if self.login_has_field() && self.active_login_field().pop().is_some() {
@@ -4254,13 +4936,159 @@ impl SpectateApp {
             return;
         }
 
-        if event.keystroke.key == "escape" && self.follow_menu {
-            self.close_follow_menu(cx);
+        // A focused bar control, drawer chip, or the quality button owns Enter,
+        // Space, Tab, and its own arrows. The dialogs returned above, so this
+        // only runs in the shell.
+        let focused = &event.keystroke;
+        if let Some(control) = self.focused_player_control(window) {
+            if player_bar_keys::activates(&focused.key) {
+                self.activate_player_control(control, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if focused.key.eq_ignore_ascii_case("tab") {
+                self.step_keyboard_focus(focused.modifiers.shift, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if focused.key.eq_ignore_ascii_case("escape") {
+                if self.quality_open {
+                    self.close_quality_drawer(window, cx);
+                } else {
+                    self.focus_handle.focus(window);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if self.quality_toggle_focus.is_focused(window) {
+            if quality_drawer::opens(&focused.key) {
+                self.toggle_quality_drawer(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if focused.key.eq_ignore_ascii_case("tab") {
+                self.step_keyboard_focus(focused.modifiers.shift, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if self.quality_open
+            && let Some(index) = self
+                .quality_focus
+                .iter()
+                .position(|handle| handle.is_focused(window))
+        {
+            self.quality_cursor = index;
+            let action = if quality_drawer::opens(&focused.key) {
+                quality_drawer::DrawerKey::Choose
+            } else {
+                quality_drawer::key(&focused.key)
+            };
+            let handled = match action {
+                quality_drawer::DrawerKey::Previous => {
+                    self.move_quality_cursor(true, window, cx);
+                    true
+                }
+                quality_drawer::DrawerKey::Next => {
+                    self.move_quality_cursor(false, window, cx);
+                    true
+                }
+                quality_drawer::DrawerKey::Choose => {
+                    self.choose_quality_cursor(window, cx);
+                    true
+                }
+                quality_drawer::DrawerKey::Close => {
+                    self.close_quality_drawer(window, cx);
+                    true
+                }
+                quality_drawer::DrawerKey::Ignore if focused.key.eq_ignore_ascii_case("tab") => {
+                    self.step_keyboard_focus(focused.modifiers.shift, window, cx);
+                    true
+                }
+                quality_drawer::DrawerKey::Ignore => false,
+            };
+            if handled {
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        // The followed list keeps its own arrows, but Tab belongs to the shell
+        // order, so a viewer can leave it without a mouse.
+        if self.follow_focus.is_focused(window) && focused.key.eq_ignore_ascii_case("tab") {
+            self.step_keyboard_focus(focused.modifiers.shift, window, cx);
             cx.stop_propagation();
             return;
         }
 
+        // An open keyboard menu owns its four keys. It sits in a non-activating
+        // window, so focus never left the followed list, and Escape hands the
+        // keyboard straight back to it. A pointer menu keeps only Escape, as it
+        // always did.
+        if self.follow_menu {
+            let overrides = self.follow_menu_login.as_deref().is_some_and(|login| {
+                self.settings
+                    .channel_prefs
+                    .contains_key(&spectate_store::channel_key(login))
+            });
+            let len = follow_menu_keys::entries(overrides);
+            match event.keystroke.key.to_ascii_lowercase().as_str() {
+                "escape" => {
+                    let keyboard = self.follow_menu_entry.is_some();
+                    self.close_follow_menu(cx);
+                    if keyboard {
+                        self.focus_followed(window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "up" | "down" if self.follow_menu_entry.is_some() => {
+                    let current = self.follow_menu_entry.unwrap_or(0);
+                    let next = follow_menu_keys::step(
+                        len,
+                        current,
+                        event.keystroke.key.eq_ignore_ascii_case("up"),
+                    );
+                    self.follow_menu_entry = Some(next);
+                    if let Some(handle) = self.follow_menu_window.as_ref() {
+                        let _ = handle.update(cx, |view, _, cx| {
+                            if view.select(Some(next)) {
+                                cx.notify();
+                            }
+                        });
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" if self.follow_menu_entry.is_some() => {
+                    if let (Some(login), Some(index)) =
+                        (self.follow_menu_login.clone(), self.follow_menu_entry)
+                    {
+                        match follow_menu_keys::entry(index, overrides) {
+                            Some(follow_menu_keys::Entry::Favorite) => {
+                                self.toggle_favorite(&login, cx)
+                            }
+                            Some(follow_menu_keys::Entry::Vods) => {
+                                self.open_vods_from_menu(&login, cx)
+                            }
+                            Some(follow_menu_keys::Entry::Reset) => {
+                                self.reset_channel_prefs(&login, cx)
+                            }
+                            None => {}
+                        }
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         let keystroke = &event.keystroke;
+        let text_field_focused = self.text_field_focused(window);
         if keystroke.key.eq_ignore_ascii_case("f11") {
             self.toggle_fullscreen(window, cx);
             cx.stop_propagation();
@@ -4268,6 +5096,9 @@ impl SpectateApp {
             || (keystroke.key == "escape" && self.fill_window)
         {
             self.toggle_fill_window(window, cx);
+            cx.stop_propagation();
+        } else if keystroke.key == "escape" && self.quality_open {
+            self.close_quality_drawer(window, cx);
             cx.stop_propagation();
         } else if keystroke.key == "escape" && self.fullscreen {
             self.toggle_fullscreen(window, cx);
@@ -4314,6 +5145,14 @@ impl SpectateApp {
                 }
             }
             cx.stop_propagation();
+        } else if self.volume_focus.is_focused(window)
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.platform
+            && let Some(target) = volume_end(&keystroke.key)
+        {
+            self.set_volume(target, cx);
+            cx.stop_propagation();
         } else if self.mpv.is_some()
             && !self.follow_menu
             && self.vod_menu.is_none()
@@ -4323,10 +5162,20 @@ impl SpectateApp {
             && !keystroke.modifiers.control
             && !keystroke.modifiers.alt
             && !keystroke.modifiers.platform
-            && let Some(action) = transport_action(&keystroke.key, keystroke.modifiers.shift)
+            && !text_field_focused
+            && let Some(action) = transport_action_for(
+                &keystroke.key,
+                keystroke.modifiers.shift,
+                text_field_focused,
+            )
         {
             match action {
-                TransportAction::TogglePause => self.toggle_pause(cx),
+                TransportAction::TogglePause => {
+                    self.toggle_pause(cx);
+                    if keystroke.key == " " || keystroke.key.eq_ignore_ascii_case("space") {
+                        self.note_space_pause(cx);
+                    }
+                }
                 TransportAction::Seek(delta) => {
                     if self.current_vod.is_some() {
                         self.nudge_seek(delta, cx);
@@ -4366,6 +5215,68 @@ impl SpectateApp {
             .position(|channel| channel.login == cursor)
     }
 
+    /// The window-space top of one followed row, so a keyboard menu or card
+    /// sits where the pointer would put it. The uniform list keeps the measured
+    /// row height and the scroll offset between paints.
+    fn follow_row_top(&self, index: usize) -> f32 {
+        let state = self.follow_scroll.0.borrow();
+        let row = state
+            .last_item_size
+            .map(|size| f32::from(size.item.height))
+            .unwrap_or(40.0);
+        f32::from(state.base_handle.bounds().origin.y + state.base_handle.offset().y)
+            + index as f32 * row
+    }
+
+    /// Show the hover card on the row the keyboard is on, and hide it when the
+    /// list no longer has the keyboard. It reuses the hover card and its
+    /// placement, so the pointer and the keyboard show the same thing.
+    fn sync_follow_cursor_card(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let index = self.follow_cursor_index();
+        let live = index.is_some_and(|index| self.followed[index].live);
+        if !follow_card_keys::shows(
+            self.follow_focus.is_focused(window),
+            index,
+            live,
+            self.follow_menu,
+        ) {
+            // Only the card this rule opened is dropped. A pointer hover that
+            // is still waiting to promote keeps its own state.
+            if self.follow_card.is_some() {
+                self.follow_hover = None;
+                self.close_follow_card(cx);
+                cx.notify();
+            }
+            return;
+        }
+        let Some(index) = index else {
+            return;
+        };
+        let login = self.followed[index].login.clone();
+        if self
+            .follow_hover
+            .as_ref()
+            .is_some_and(|hover| hover.login == login)
+            && self.follow_card.is_some()
+        {
+            return;
+        }
+        let y = self.follow_row_top(index);
+        // `shown` marks this as the open card, so the poll's preview loader and
+        // its image update treat it the same as the hover path.
+        self.follow_hover = Some(FollowHover {
+            login,
+            y,
+            since: Instant::now(),
+            shown: true,
+        });
+        if let Some((key, url)) = self.hovered_preview() {
+            self.ensure_image(key, url, cx);
+        }
+        let channel = self.followed[index].clone();
+        self.open_follow_card(&channel, y, cx);
+    }
+
     /// Hand the keyboard to the followed list. The cursor starts on the
     /// channel the shell is playing, so the arrows move from there.
     fn focus_followed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4386,10 +5297,11 @@ impl SpectateApp {
             self.follow_scroll
                 .scroll_to_item(index, ScrollStrategy::Center);
         }
+        self.sync_follow_cursor_card(window, cx);
         cx.notify();
     }
 
-    fn move_follow_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn move_follow_cursor(&mut self, delta: isize, window: &Window, cx: &mut Context<Self>) {
         let Some(index) = next_follow_index(self.follow_cursor_index(), delta, self.followed.len())
         else {
             return;
@@ -4397,25 +5309,27 @@ impl SpectateApp {
         self.follow_cursor = Some(self.followed[index].login.clone());
         self.follow_scroll
             .scroll_to_item(index, ScrollStrategy::Center);
+        self.sync_follow_cursor_card(window, cx);
         cx.notify();
     }
 
     /// The keys the followed list owns once it has the keyboard. The arrows
     /// move its cursor instead of the volume, Enter opens the row the way a
-    /// click does, and Shift+F10 or the menu key runs the favourite action
-    /// the row menu offers.
+    /// click does, and Shift+F10 or the menu key opens the row's menu on its
+    /// first entry.
     fn on_follow_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The open menu owns the arrows and Escape, so the list must not move
+        // behind it. Its keys are handled by the shell's handler above it.
+        if self.follow_menu {
+            return;
+        }
         let keystroke = &event.keystroke;
-        let context_menu = (keystroke.key.eq_ignore_ascii_case("f10") && keystroke.modifiers.shift)
-            || matches!(
-                keystroke.key.to_ascii_lowercase().as_str(),
-                "menu" | "apps" | "contextmenu"
-            );
+        let context_menu = follow_menu_keys::opens(&keystroke.key, keystroke.modifiers.shift);
         if keystroke.key.eq_ignore_ascii_case("up") {
-            self.move_follow_cursor(-1, cx);
+            self.move_follow_cursor(-1, window, cx);
             cx.stop_propagation();
         } else if keystroke.key.eq_ignore_ascii_case("down") {
-            self.move_follow_cursor(1, cx);
+            self.move_follow_cursor(1, window, cx);
             cx.stop_propagation();
         } else if keystroke.key.eq_ignore_ascii_case("enter") {
             if let Some(index) = self.follow_cursor_index() {
@@ -4431,12 +5345,15 @@ impl SpectateApp {
         } else if context_menu {
             if let Some(index) = self.follow_cursor_index() {
                 let login = self.followed[index].login.clone();
-                self.toggle_favorite(&login, cx);
+                let name = self.followed[index].name.clone();
+                let y = self.follow_row_top(index);
+                self.open_follow_menu(&login, &name, y, Some(0), window, cx);
                 cx.stop_propagation();
             }
         } else if keystroke.key.eq_ignore_ascii_case("escape") {
             self.follow_cursor = None;
             self.focus_handle.focus(window);
+            self.sync_follow_cursor_card(window, cx);
             cx.notify();
             cx.stop_propagation();
         }
@@ -4708,7 +5625,7 @@ impl SpectateApp {
         cx.notify();
     }
 
-    fn commit(&mut self, cx: &mut Context<Self>) {
+    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let channel = match spectate_twitch::normalize_channel(&self.channel_input) {
             Ok(channel) => channel,
             Err(_) => {
@@ -4723,6 +5640,9 @@ impl SpectateApp {
         };
 
         self.watch_channel(channel, cx);
+        // Playback is the player's now, so space pauses without a click and
+        // the channel field keeps every printable key once it is clicked.
+        self.screen_focus.focus(window);
     }
 
     fn watch_channel(&mut self, channel: String, cx: &mut Context<Self>) {
@@ -4759,7 +5679,41 @@ impl SpectateApp {
         self.watch_channel(channel, cx);
     }
 
+    /// A VOD opened from a list. A saved playhead asks one question first;
+    /// every other VOD starts right away.
     fn play_vod(&mut self, vod: Vod, cx: &mut Context<Self>) {
+        if self.vod_resume_prompt.is_none()
+            && self.vod_start_over.as_deref() != Some(vod.id.as_str())
+            && let Some(position) = resume_position(
+                vod.length_seconds,
+                self.settings.vod_positions.get(&vod.id).copied(),
+                self.settings.vod_resume,
+            )
+        {
+            self.vod_resume_prompt = Some(VodResumePrompt {
+                vod,
+                position,
+                start_over: false,
+            });
+            cx.notify();
+            return;
+        }
+        self.start_vod(vod, cx);
+    }
+
+    /// Finish the resume question. Start over is remembered for the session
+    /// that is about to begin, so its playhead is not restored.
+    fn choose_vod_resume(&mut self, resume: bool, cx: &mut Context<Self>) {
+        let Some(prompt) = self.vod_resume_prompt.take() else {
+            return;
+        };
+        if !resume {
+            self.vod_start_over = Some(prompt.vod.id.clone());
+        }
+        self.start_vod(prompt.vod, cx);
+    }
+
+    fn start_vod(&mut self, vod: Vod, cx: &mut Context<Self>) {
         let channel = if self.vods_channel.is_empty() {
             self.playing_channel
                 .clone()
@@ -4835,7 +5789,8 @@ impl SpectateApp {
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "could not resolve VOD");
-                        this.status = SharedString::from(format!("Could not resolve VOD: {err}"));
+                        this.status =
+                            SharedString::from("Could not start this VOD. Try another one.");
                         this.status_is_error = true;
                         this.chat_status = SharedString::from("Chat offline");
                     }
@@ -4989,8 +5944,9 @@ impl SpectateApp {
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "could not load VODs");
-                        this.vods_error =
-                            Some(SharedString::from(format!("Could not load VODs: {err}")));
+                        this.vods_error = Some(SharedString::from(
+                            "Could not load the VOD list. Reopen it to try again.",
+                        ));
                     }
                 }
 
@@ -5202,8 +6158,9 @@ impl SpectateApp {
                 let imported = match imported {
                     Ok(settings) => settings,
                     Err(err) => {
+                        tracing::warn!(error = %err, "could not import settings");
                         this.status = SharedString::from(format!(
-                            "Could not import {}: {err}",
+                            "Could not import {}. The file is not valid Spectate settings.",
                             path.display()
                         ));
                         this.status_is_error = true;
@@ -5254,8 +6211,10 @@ impl SpectateApp {
                 let copy = match written {
                     Ok(copy) => copy,
                     Err(err) => {
-                        this.status =
-                            SharedString::from(format!("Could not import settings: {err}"));
+                        tracing::warn!(error = %err, "could not write imported settings");
+                        this.status = SharedString::from(
+                            "Could not import the settings. The current settings are unchanged.",
+                        );
                         this.status_is_error = true;
                         cx.notify();
                         return;
@@ -5307,6 +6266,40 @@ impl SpectateApp {
         }
     }
 
+    /// Put every setting back to the store's default through the same writer
+    /// the rows use. The debounced save writes the file, and the running app
+    /// adopts what can change without a restart.
+    fn reset_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(next) = reset_answered(true, &self.settings) else {
+            return;
+        };
+        let was_audio_only = self.settings.audio_only;
+        let proxy_was = self.settings.hls_proxy;
+        self.settings = next;
+        self.adopt_imported_settings();
+        if self.playing_channel.is_none() {
+            self.last_volume = self.settings.sane_volume();
+            self.muted = self.settings.muted;
+            self.sync_player_volume();
+        }
+        if was_audio_only && !self.settings.audio_only {
+            self.apply_audio_only(false);
+            self.fit_video();
+        }
+        // The proxy restarts live playback the way its switch does, so the new
+        // choice is in force now rather than at the next tune.
+        if self.settings.hls_proxy != proxy_was
+            && self.session.is_some()
+            && self.current_vod.is_none()
+        {
+            self.go_live(cx);
+        }
+        self.persist_settings("reset");
+        self.status = SharedString::from("Settings are back to their defaults.");
+        self.status_is_error = false;
+        cx.notify();
+    }
+
     fn cancel_confirmation(&mut self, cx: &mut Context<Self>) {
         if self.confirm.take().is_some() {
             cx.notify();
@@ -5318,6 +6311,12 @@ impl SpectateApp {
             Some(Confirmation::ClearHistory) => self.apply_clear_history(cx),
             Some(Confirmation::Import { path, settings, .. }) => {
                 self.apply_import(path, *settings, cx)
+            }
+            Some(Confirmation::ResetSettings) => self.reset_settings(cx),
+            Some(Confirmation::SessionToken(token)) => {
+                self.token_consent.acknowledge(&token);
+                tracing::info!("checking a pasted Twitch token");
+                self.authenticate(token, None, true, cx);
             }
             None => {}
         }
@@ -5380,6 +6379,7 @@ impl SpectateApp {
             match resume_position(
                 vod.length_seconds,
                 self.settings.vod_positions.get(&id).copied(),
+                self.settings.vod_resume,
             ) {
                 Some(position) => {
                     format!("Resume {}  ·  {channel}", format_duration(position as u64))
@@ -5685,6 +6685,58 @@ impl SpectateApp {
         panel
     }
 
+    /// Look up the channel from the last session once, off the UI thread, and
+    /// open it only when it is live. The window and the channel field are up
+    /// before this runs, and a channel the viewer opens first wins.
+    fn open_remembered_channel(&mut self, cx: &mut Context<Self>) {
+        let enabled =
+            self.settings.resume_last_channel || std::env::var_os("SPECTATE_AUTOPLAY").is_some();
+        let Some(channel) = resume::launch_channel(&self.settings.channel, enabled) else {
+            return;
+        };
+        // Opening any channel or VOD bumps this, so a lookup that lands late
+        // cannot replace what the viewer chose.
+        let generation = self.resolve_generation;
+
+        let lookup = channel.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { Client::for_metadata().stream_metadata(&lookup) })
+                .await;
+
+            this.update(cx, |this, cx| {
+                if this.resolve_generation != generation {
+                    return;
+                }
+
+                let check = resume::launch_check(result.as_ref().ok());
+                tracing::debug!(channel = %channel, ?check, "remembered channel checked");
+                match check {
+                    LaunchCheck::Live => this.watch_channel(channel.clone(), cx),
+                    LaunchCheck::Offline => {
+                        // One line, no retry: the field is ready for another
+                        // channel and Watch still works.
+                        this.status = SharedString::from(resume::offline_status(&channel));
+                        cx.notify();
+                    }
+                    LaunchCheck::Missing => {
+                        // The name is gone for good, so the next launch has
+                        // nothing to look up and nothing to say.
+                        this.settings.channel.clear();
+                        this.persist_settings("channel");
+                        this.set_channel_input(String::new());
+                        this.status = SharedString::from(resume::missing_status(&channel));
+                        cx.notify();
+                    }
+                    LaunchCheck::Unknown => {}
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn start_metadata(&mut self, channel: String, cx: &mut Context<Self>) {
         self.stream_info_generation += 1;
         let generation = self.stream_info_generation;
@@ -5800,8 +6852,10 @@ impl SpectateApp {
     ) {
         self.resolve_generation += 1;
         let generation = self.resolve_generation;
-        // A manual resolve supersedes any scheduled recovery.
+        // A manual resolve supersedes any scheduled recovery, and a resolve
+        // starts as a normal one; `wake_retry` marks the one wake attempt.
         self.recover_at = None;
+        self.wake_retry = false;
         if let Some(cancel) = self.resolve_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -5843,23 +6897,36 @@ impl SpectateApp {
                             "channel resolved"
                         );
                         this.recover_at = None;
+                        this.wake_retry = false;
                         this.begin_session(resolved, None, cx);
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "could not resolve channel");
+                        let woke = std::mem::take(&mut this.wake_retry);
                         if let Some(url) = fallback {
                             this.load_url(&url, "Returning to live...", false, cx);
                             return;
                         }
-                        if was_recovering {
+                        if woke {
+                            // One quiet attempt per wake. A second automatic
+                            // one would repeat the same failure, so say what
+                            // happened and leave Watch as the way back.
+                            this.recover_at = None;
+                            this.recovery_backoff.reset();
+                            let failure = wake::wake_failure(&err);
+                            this.status = SharedString::from(failure.status(&err));
+                            this.status_is_error = true;
+                        } else if was_recovering {
                             let delay = this.recovery_backoff.next_delay();
                             this.recover_at = Some(Instant::now() + delay);
                             this.status = SharedString::from(format!(
-                                "Could not resolve: {err}. Retrying in {}s.",
+                                "Could not start the stream. Retrying in {}s.",
                                 delay.as_secs()
                             ));
                         } else {
-                            this.status = SharedString::from(format!("Could not resolve: {err}"));
+                            this.status = SharedString::from(
+                                "Could not start the stream. Press Watch to try again.",
+                            );
                         }
                         this.status_is_error = true;
                     }
@@ -5920,6 +6987,7 @@ impl SpectateApp {
         login: &str,
         name: &str,
         y: f32,
+        selected: Option<usize>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -5928,6 +6996,8 @@ impl SpectateApp {
         self.close_follow_card(cx);
         self.vod_menu = None;
         self.follow_menu = true;
+        self.follow_menu_login = Some(login.to_string());
+        self.follow_menu_entry = selected;
 
         // A menu drawn in the shell is cut off where the video's window starts,
         // so it opens in its own window above the video instead. It sits beside
@@ -5998,6 +7068,7 @@ impl SpectateApp {
                 name: menu_name,
                 favorite,
                 overrides,
+                selected,
                 app,
             })
         });
@@ -6018,7 +7089,7 @@ impl SpectateApp {
             }
             Err(err) => {
                 tracing::warn!(error = %err, "could not open the follow menu");
-                self.follow_menu = false;
+                self.close_follow_menu(cx);
             }
         }
         cx.notify();
@@ -6028,7 +7099,101 @@ impl SpectateApp {
     /// is safe from the menu's own click handlers.
     fn close_follow_menu(&mut self, cx: &mut Context<Self>) {
         self.follow_menu = false;
+        self.follow_menu_login = None;
+        self.follow_menu_entry = None;
         if let Some(handle) = self.follow_menu_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        cx.notify();
+    }
+
+    /// Opens the chat copy menu at a pointer position, in its own window so the
+    /// chat column and the video window cannot clip it.
+    fn open_chat_menu(
+        &mut self,
+        message: ChatMessage,
+        x: f32,
+        y: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_chat_menu(cx);
+        self.close_follow_menu(cx);
+        self.chat_focused = Some(message.id.clone());
+        self.chat_menu = true;
+
+        let origin = window.bounds().origin;
+        let mut left = f32::from(origin.x) + x;
+        let mut top = f32::from(origin.y) + y;
+        let display = cx.displays().into_iter().find(|display| {
+            let bounds = display.bounds();
+            origin.x >= bounds.origin.x
+                && origin.x < bounds.origin.x + bounds.size.width
+                && origin.y >= bounds.origin.y
+                && origin.y < bounds.origin.y + bounds.size.height
+        });
+        let display_id = display.as_ref().map(|display| display.id());
+        if let Some(bounds) = display.map(|display| display.bounds()) {
+            let min_left = f32::from(bounds.origin.x) + 4.0;
+            let max_left =
+                f32::from(bounds.origin.x) + f32::from(bounds.size.width) - CHAT_MENU_WIDTH - 4.0;
+            left = left.clamp(min_left, max_left.max(min_left));
+            let min_top = f32::from(bounds.origin.y) + 4.0;
+            let max_top =
+                f32::from(bounds.origin.y) + f32::from(bounds.size.height) - CHAT_MENU_HEIGHT - 4.0;
+            top = top.clamp(min_top, max_top.max(min_top));
+        }
+
+        let bounds = Bounds {
+            origin: point(px(left), px(top)),
+            size: size(px(CHAT_MENU_WIDTH), px(CHAT_MENU_HEIGHT)),
+        };
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
+            kind: WindowKind::PopUp,
+            window_background: WindowBackgroundAppearance::Transparent,
+            titlebar: None,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        };
+
+        let app = cx.entity();
+        let previous_foreground = win32::foreground_window();
+        let opened = cx.open_window(options, move |window, cx| {
+            if let Some(hwnd) = win32::window_handle(window) {
+                win32::make_preview_window(hwnd);
+            }
+            cx.new(|_| ChatMenuView { message, app })
+        });
+
+        match opened {
+            Ok(handle) => {
+                if let Some(previous) = previous_foreground {
+                    win32::restore_foreground_window(previous);
+                }
+                if let Some(hwnd) = handle
+                    .update(cx, |_, window, _| win32::window_handle(window))
+                    .ok()
+                    .flatten()
+                {
+                    win32::raise_preview_window(hwnd);
+                }
+                self.chat_menu_window = Some(handle);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not open the chat copy menu");
+                self.close_chat_menu(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn close_chat_menu(&mut self, cx: &mut Context<Self>) {
+        self.chat_menu = false;
+        if let Some(handle) = self.chat_menu_window.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         cx.notify();
@@ -6337,10 +7502,24 @@ impl SpectateApp {
             .and_then(|mpv| mpv.stats().paused)
             .unwrap_or(false);
         if let Some(mpv) = self.mpv.as_mut()
-            && let Err(err) = mpv.set_paused(!paused)
+            && let Err(err) = mpv.set_paused(toggled_pause(paused))
         {
             tracing::warn!(error = %err, "could not toggle pause");
         }
+        cx.notify();
+    }
+
+    /// Tell the viewer once that space pauses and resumes. The status line is
+    /// the only hint surface the shell has, so the note reuses it. It lives in
+    /// the channel bar, a sibling of the sidebar, so a rail cannot hide it.
+    fn note_space_pause(&mut self, cx: &mut Context<Self>) {
+        if self.settings.space_pause_hint_seen {
+            return;
+        }
+        self.settings.space_pause_hint_seen = true;
+        self.persist_settings("space pause hint");
+        self.status = SharedString::from("Space pauses and resumes playback.");
+        self.status_is_error = false;
         cx.notify();
     }
 
@@ -6375,6 +7554,11 @@ impl SpectateApp {
         {
             tracing::warn!(error = %err, "could not change audio-only mode");
         }
+        if !audio_only && self.video_ready {
+            // Video comes back on the frame mpv already has; it sends no new
+            // playback restart for it.
+            self.video_started = true;
+        }
         self.show_video(!audio_only);
     }
 
@@ -6384,33 +7568,30 @@ impl SpectateApp {
         if self.current_vod.is_some() {
             return;
         }
-        let seekable = self.proxy_seekable;
-        if !seekable {
-            self.status = SharedString::from("The DVR window is still filling.");
+        let Some(behind) = live_seek_target(
+            self.proxy_seekable,
+            self.live_behind,
+            self.proxy_window_seconds,
+        ) else {
+            self.status = SharedString::from(if self.proxy_seekable {
+                "This is the oldest point you can rewind to."
+            } else {
+                "Rewind is not ready yet. It fills as the stream plays."
+            });
             self.status_is_error = false;
             cx.notify();
             return;
-        }
-        let behind = self.live_behind.unwrap_or(0.0);
-        if behind >= MAX_REWIND_SECONDS {
-            self.status = SharedString::from("At the start of the DVR window.");
-            self.status_is_error = false;
-            cx.notify();
-            return;
-        }
+        };
         let result = self.mpv.as_mut().map(|mpv| mpv.seek_relative(-10.0));
         match result {
             Some(Ok(())) => {
-                let behind = (behind + 10.0)
-                    .min(MAX_REWIND_SECONDS)
-                    .min(self.proxy_window_seconds.max(0.0));
                 self.live_behind = Some(behind);
-                self.status = SharedString::from("Playing behind live in the proxy window.");
+                self.status = SharedString::from("Playing behind live.");
                 self.status_is_error = false;
             }
             Some(Err(err)) => {
                 tracing::warn!(error = %err, "could not step back in the proxy window");
-                self.status = SharedString::from("Could not step back in the proxy window.");
+                self.status = SharedString::from("Could not step back. Try again.");
                 self.status_is_error = true;
             }
             None => {}
@@ -6634,11 +7815,7 @@ impl SpectateApp {
     }
 
     fn quality_for(&self, channel: &str) -> Option<String> {
-        self.settings
-            .channel_prefs
-            .get(&spectate_store::channel_key(channel))
-            .and_then(|prefs| prefs.quality.clone())
-            .or_else(|| self.settings.quality.clone())
+        start_quality(self.settings.remember_quality, &self.settings, channel).map(str::to_string)
     }
 
     fn remember_channel_quality(&mut self, channel: &str, quality: &str) {
@@ -6669,9 +7846,13 @@ impl SpectateApp {
     }
 
     fn vod_resume_position(&self, vod: &Vod) -> Option<f64> {
+        if self.vod_start_over.as_deref() == Some(vod.id.as_str()) {
+            return None;
+        }
         resume_position(
             vod.length_seconds,
             self.settings.vod_positions.get(&vod.id).copied(),
+            self.settings.vod_resume,
         )
     }
 
@@ -6732,6 +7913,7 @@ impl SpectateApp {
             "playback session starting"
         );
         let resume_at = vod.as_ref().and_then(|vod| self.vod_resume_position(vod));
+        self.vod_start_over = None;
         self.apply_channel_volume(&channel);
         if let Some(vod) = vod.as_ref() {
             remember_vod(
@@ -6996,7 +8178,8 @@ impl SpectateApp {
             };
             self.start_playback(&url, &channel, cx);
             self.watch_ads(cx);
-            self.status = SharedString::from("Ad proxy stopped; streaming directly.");
+            self.status =
+                SharedString::from("The ad-free stream stopped. Playing the live stream instead.");
             self.status_is_error = false;
             return true;
         }
@@ -7009,7 +8192,7 @@ impl SpectateApp {
         self.status = if status.in_break && status.preview {
             SharedString::from("Ad break. Full quality unavailable; playing a low-quality preview.")
         } else if status.in_break {
-            SharedString::from("Ad break. Splicing a clean session through the local proxy.")
+            SharedString::from("Ad break. Playing a clean stream through the break.")
         } else {
             SharedString::from("Ad break over.")
         };
@@ -7033,6 +8216,7 @@ impl SpectateApp {
         };
         self.status_is_error = false;
         self.video_ready = false;
+        self.video_started = false;
         self.arm_load_watchdog();
         self.muted_skip_at = None;
         self.live_behind = None;
@@ -7043,7 +8227,7 @@ impl SpectateApp {
         self.show_video(false);
 
         if self.hwnd.is_none() {
-            self.status = SharedString::from("No native window handle for video.");
+            self.status = SharedString::from("Could not show the video. Restart Spectate.");
             self.status_is_error = true;
             self.loading = false;
             self.loading_since = None;
@@ -7052,7 +8236,7 @@ impl SpectateApp {
         }
 
         let Some(video) = self.ensure_video_window() else {
-            self.status = SharedString::from("Could not create the video window.");
+            self.status = SharedString::from("Could not show the video. Restart Spectate.");
             self.status_is_error = true;
             self.loading = false;
             self.loading_since = None;
@@ -7060,10 +8244,10 @@ impl SpectateApp {
             return;
         };
 
-        // Show the host before mpv creates its child. An embedded video that
-        // is created in a hidden host does not paint until the host resizes.
+        // The host stays hidden until mpv reports its first frame. Shown
+        // before that, it carries mpv's output window with nothing in it, and
+        // an unpainted window is a hole onto the desktop.
         self.fit_video();
-        self.show_video(!self.settings.audio_only);
 
         // MPV startup connects to named pipes and can wait seconds. Keep the
         // native host setup here, but start the process on a worker and carry
@@ -7081,9 +8265,7 @@ impl SpectateApp {
         }
         self.muted_badge = false;
 
-        let mut options = MpvOptions::new(self.mpv_path.clone());
-        options.wid = Some(video as u64);
-        options.hardware_decode = self.settings.hardware_decode;
+        let options = playback_options(self.mpv_path.clone(), video as u64, &self.settings);
         let url = url.clone();
         let volume = if self.muted {
             0.0
@@ -7156,11 +8338,13 @@ impl SpectateApp {
                     let delay = self.recovery_backoff.next_delay();
                     self.recover_at = Some(Instant::now() + delay);
                     self.status = SharedString::from(format!(
-                        "Could not start the player: {err}. Retrying in {}s.",
+                        "The video player did not start. Retrying in {}s.",
                         delay.as_secs()
                     ));
                 } else {
-                    self.status = SharedString::from(format!("Could not start mpv: {err}"));
+                    self.status = SharedString::from(
+                        "The video player did not start. Open the VOD again to retry.",
+                    );
                 }
             }
         }
@@ -7222,6 +8406,7 @@ impl SpectateApp {
         self.video_fitted = false;
         self.video_fit = None;
         self.video_ready = false;
+        self.video_started = false;
         self.loading = false;
         self.loading_since = None;
         self.show_video(false);
@@ -7237,6 +8422,11 @@ impl SpectateApp {
         if let Some(mpv) = self.mpv.as_mut() {
             match mpv.load(url, start_paused) {
                 Ok(()) => {
+                    // The new file tears the old output window down. Keep the
+                    // host hidden until the new frame is up.
+                    self.video_started = false;
+                    self.video_ready = false;
+                    self.show_video(false);
                     self.arm_load_watchdog();
                     self.status = SharedString::from(label.to_string());
                     self.status_is_error = false;
@@ -7245,7 +8435,7 @@ impl SpectateApp {
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "could not switch playlist");
-                    self.status = SharedString::from(format!("Could not switch playlist: {err}"));
+                    self.status = SharedString::from("Could not switch streams. Try again.");
                     self.status_is_error = true;
                     cx.notify();
                     false
@@ -7273,11 +8463,47 @@ impl SpectateApp {
         Some(video)
     }
 
+    /// Bring the host back once mpv has a frame. A host shown before that
+    /// carries mpv's output window with nothing in it, and an unpainted window
+    /// is a hole onto the desktop.
+    fn show_video_first_frame(&mut self) {
+        if self.settings.audio_only {
+            return;
+        }
+        let was_visible = self.video_visible;
+        self.video_started = true;
+        self.fit_video();
+        self.show_video(true);
+        if !was_visible
+            && self.video_visible
+            && let Some(video) = self.video_hwnd
+        {
+            // A same-size show can leave mpv's output unpainted.
+            win32::refresh_video_window(video);
+        }
+    }
+
     fn show_video(&mut self, show: bool) {
+        // Nothing to show before mpv's first frame.
+        if show && !self.video_started {
+            return;
+        }
         // The sheet has to cover the app, and the video is its own window above
         // the shell. A playback restart behind the sheet stays hidden until it
         // closes.
         if show && self.settings_open {
+            return;
+        }
+        // The login panel is drawn inside the shell, so the video window above
+        // the shell would cover it. A playback restart behind the panel stays
+        // hidden; close_login's restore_video brings the frame back, and it
+        // needs video_started, which the first-frame path sets first.
+        if show && self.login_open {
+            return;
+        }
+        // A wake retry can start while the app is minimized. The video window
+        // waits for its owner, the same way the poll keeps it hidden there.
+        if show && self.hwnd.is_some_and(win32::is_window_minimized) {
             return;
         }
         if self.video_visible == show {
@@ -7301,7 +8527,7 @@ impl SpectateApp {
     /// Take a copy of the last frame mpv is showing before the player is
     /// replaced. mpv holds its own last frame after an `end-file` (keep-open),
     /// so there is a picture to take; the host window paints it from the kill
-    /// until the next session's first frame.
+    /// until the next load starts.
     fn capture_hold_frame(&mut self) {
         let (Some(mpv), Some(video)) = (self.mpv.as_mut(), self.video_hwnd) else {
             return;
@@ -7361,6 +8587,9 @@ impl SpectateApp {
             return false;
         }
 
+        self.video_started = false;
+        self.video_ready = false;
+        self.show_video(false);
         self.arm_load_watchdog();
         self.reload_window = Some(next);
         tracing::info!(attempt = next.1, "reloading the same proxy playlist");
@@ -7493,9 +8722,11 @@ impl SpectateApp {
             self.loading = false;
             self.loading_since = None;
             self.video_ready = false;
+            self.video_started = false;
             self.show_video(false);
             if self.session.as_ref().is_some_and(|session| session.vod) {
-                self.status = SharedString::from("The VOD player stopped.");
+                self.status =
+                    SharedString::from("The VOD stopped. Open it again to keep watching.");
                 self.status_is_error = true;
                 self.session = None;
                 self.stop_playback(cx);
@@ -7519,13 +8750,15 @@ impl SpectateApp {
             self.loading = false;
             self.loading_since = None;
             self.video_ready = false;
+            self.video_started = false;
 
             if self.session.as_ref().is_some_and(|session| session.vod) {
                 if let Some(mpv) = self.mpv.take() {
                     self.retire_mpv(mpv, cx);
                 }
                 self.show_video(false);
-                self.status = SharedString::from("The VOD player stopped.");
+                self.status =
+                    SharedString::from("The VOD stopped. Open it again to keep watching.");
                 self.status_is_error = true;
                 self.session = None;
                 self.stop_playback(cx);
@@ -7538,6 +8771,41 @@ impl SpectateApp {
                 self.schedule_recovery(cx);
             }
             notify = true;
+        }
+
+        // A system resume and a network return are the two cases where the app
+        // can see why the stream stopped, so it retries once by itself.
+        if win32::take_resume() {
+            self.wake_retry(wake::Wake::Resume, cx);
+            notify = true;
+        }
+        if self
+            .wake
+            .probe_due(Instant::now(), self.wake_probe_wanted())
+        {
+            match self.wake_probe_target() {
+                Some((host, port)) => {
+                    cx.spawn(async move |this, cx| {
+                        let up = cx
+                            .background_executor()
+                            .spawn(async move { wake::reachable(&host, port) })
+                            .await;
+                        this.update(cx, |this, cx| {
+                            if this.wake.probed(up) {
+                                this.wake_retry(wake::Wake::NetworkBack, cx);
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    })
+                    .detach();
+                }
+                // No URL to probe: clear the mark so a later tick can try.
+                None => {
+                    let online = self.wake.online();
+                    self.wake.probed(online);
+                }
+            }
         }
 
         // A failed 7TV lookup is retried on a stable chat socket. Without
@@ -7701,7 +8969,7 @@ impl SpectateApp {
                 notify = true;
             } else if !minimized
                 && !self.login_open
-                && self.video_ready
+                && self.video_started
                 && !self.video_visible
                 && !self.settings.audio_only
             {
@@ -7713,6 +8981,14 @@ impl SpectateApp {
         }
 
         for event in events {
+            match host_change(&event) {
+                HostChange::Hide => {
+                    self.video_started = false;
+                    self.show_video(false);
+                }
+                HostChange::Show => self.show_video_first_frame(),
+                HostChange::Keep => {}
+            }
             match event {
                 Event::FileLoaded => {
                     self.loading = false;
@@ -7741,30 +9017,24 @@ impl SpectateApp {
                         "playback started"
                     );
 
-                    // The new session has its first frame, so the held picture
-                    // has done its job and the reload allowance resets.
-                    if let Some(video) = self.video_hwnd {
-                        win32::clear_video_frame(video);
-                    }
                     self.reload_window = None;
                     self.video_ready = true;
                     self.last_vod_save = Instant::now();
                     self.fit_video();
-                    if let Some(seconds) = self.pending_seek.take()
-                        && let Some(mpv) = self.mpv.as_mut()
-                    {
-                        match mpv.seek(seconds) {
-                            Ok(()) => tracing::info!(seconds, "resuming VOD"),
-                            Err(err) => tracing::warn!(error = %err, "could not resume VOD"),
-                        }
+                    if let Some(seconds) = self.pending_seek.take() {
+                        // A resume is a seek like any other, so it lands inside
+                        // the VOD through the same clamp.
+                        tracing::info!(seconds, "resuming VOD");
+                        self.commit_seek(seconds, cx);
                     }
-                    if let (Some(owner), Some(video)) = (self.hwnd, self.video_hwnd)
-                        && !win32::is_window_minimized(owner)
-                        && !self.login_open
-                        && !self.settings.audio_only
-                    {
-                        self.show_video(true);
-                        win32::refresh_video_window(video);
+                    notify = true;
+                }
+                Event::PlaybackRestart => {
+                    // mpv starts playback only after the first frame is
+                    // rendered, so the host has a picture to show now.
+                    self.show_video_first_frame();
+                    if let Some(video) = self.video_hwnd {
+                        win32::clear_video_frame(video);
                     }
                     notify = true;
                 }
@@ -7776,6 +9046,7 @@ impl SpectateApp {
                     self.loading = false;
                     self.loading_since = None;
                     self.video_ready = false;
+                    self.video_started = false;
 
                     if reason != "stop" && reason != "quit" {
                         tracing::warn!(reason = %reason, "mpv ended the file");
@@ -7796,10 +9067,11 @@ impl SpectateApp {
                             // A live file that ends on its own is a dropped
                             // stream, not the end of the broadcast; the resolve
                             // that follows is what discovers an offline
-                            // channel. The video window stays up with its last
-                            // frame, so a reconnect is a freeze rather than a
-                            // black gap. Every other live end is a real stop
-                            // and hides it as before.
+                            // channel. The held frame stays up only while a
+                            // retry waits for that resolve; a reload in place
+                            // hides the host, so the app's background shows
+                            // until the new file has a frame. Every other live
+                            // end is a real stop and hides it as before.
                             if reason == "eof" {
                                 self.log_mpv_tail(&reason);
                             }
@@ -7827,6 +9099,11 @@ impl SpectateApp {
                     notify = true;
                 }
                 Event::PropertyChange { name, .. } => {
+                    // A clock that moves means a frame is up. This covers a
+                    // player that sends no playback restart.
+                    if name == "time-pos" && self.video_ready && !self.video_started {
+                        self.show_video_first_frame();
+                    }
                     if name == "pause"
                         || name == "volume"
                         || self.stats_open
@@ -7859,14 +9136,15 @@ impl SpectateApp {
                     notify = true;
                 }
                 ChatEvent::Disconnected(reason) => {
+                    tracing::debug!(reason = %reason, "chat disconnected");
                     let dropped = std::mem::take(&mut self.chat_dropped);
                     self.chat_status = if dropped > 0 {
                         SharedString::from(format!(
-                            "{dropped} message{} not sent. Reconnecting: {reason}",
+                            "{dropped} message{} not sent. Reconnecting now.",
                             if dropped == 1 { "" } else { "s" }
                         ))
                     } else {
-                        SharedString::from(format!("Reconnecting: {reason}"))
+                        SharedString::from("Chat disconnected. Reconnecting now.")
                     };
                     notify = true;
                 }
@@ -7905,7 +9183,7 @@ impl SpectateApp {
                     }
                     if count > 0 {
                         self.chat_status = SharedString::from(format!(
-                            "{count} message{} not sent. Reconnecting...",
+                            "{count} message{} not sent. Reconnecting now.",
                             if count == 1 { "" } else { "s" }
                         ));
                     }
@@ -7963,7 +9241,7 @@ impl SpectateApp {
                 // arrives is another failed attempt, not an immediate retry.
                 self.schedule_recovery(cx);
             } else {
-                self.status = SharedString::from("The VOD did not start.");
+                self.status = SharedString::from("The VOD did not start. Open it again to retry.");
                 self.status_is_error = true;
             }
             notify = true;
@@ -8096,6 +9374,58 @@ impl SpectateApp {
         self.start_resolve(channel, cx);
     }
 
+    /// Try a stopped live stream once more after a system resume or a network
+    /// return. The resolve asks Twitch for a fresh playback token, so a URL
+    /// that expired while the machine slept is not reused. One attempt per
+    /// wake: a failure reports plainly and leaves Watch ready.
+    fn wake_retry(&mut self, wake: wake::Wake, cx: &mut Context<Self>) {
+        let playing = wake::was_playing(
+            self.session.as_ref().is_some_and(|session| !session.vod),
+            self.playing_channel.is_some(),
+            self.video_ready,
+            self.mpv.as_ref().and_then(|mpv| mpv.stats().paused) == Some(true),
+        );
+        let busy = self.recovering || self.playback_cancel.is_some() || self.loading;
+        if wake::wake_step(playing, busy) == wake::WakeStep::Idle {
+            return;
+        }
+        let Some(channel) = self.session.as_ref().map(|session| session.channel.clone()) else {
+            return;
+        };
+
+        // A pending ladder attempt is replaced, not joined, so only one
+        // attempt can run.
+        self.recover_at = None;
+        self.recover(cx);
+        if !self.recovering {
+            return;
+        }
+        self.wake_retry = true;
+        self.status = SharedString::from(match wake {
+            wake::Wake::Resume => format!("Back from sleep. Reconnecting {channel}..."),
+            wake::Wake::NetworkBack => "The network is back. Reconnecting...".to_string(),
+        });
+        self.status_is_error = false;
+        cx.notify();
+    }
+
+    /// A stopped live session is the only state a probe helps. While the
+    /// picture plays, or a player starts, there is nothing to wait for.
+    fn wake_probe_wanted(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| !session.vod)
+            && !self.video_ready
+            && !self.loading
+            && self.playback_cancel.is_none()
+            && !self.recovering
+    }
+
+    /// The host the last stream played from. Reachability of that host is what
+    /// a recovery needs, and the session keeps its URL while it retries.
+    fn wake_probe_target(&self) -> Option<(String, u16)> {
+        let url = &self.session.as_ref()?.normal_url;
+        Some((url.host_str()?.to_string(), url.port_or_known_default()?))
+    }
+
     fn reconnect_chat(&mut self, cx: &mut Context<Self>) {
         if let Some(channel) = self.chat_channel.clone() {
             self.stop_chat(cx);
@@ -8134,8 +9464,9 @@ impl SpectateApp {
                 // update tick tries again once this pause has passed.
                 let delay = Duration::from_secs(5);
                 self.chat_retry_at = Some(Instant::now() + delay);
+                tracing::warn!(error = %err, "chat connect failed");
                 self.chat_status = SharedString::from(format!(
-                    "Chat unavailable: {err}. Retrying in {}s.",
+                    "Chat did not connect. Retrying in {}s.",
                     delay.as_secs()
                 ));
             }
@@ -8147,7 +9478,9 @@ impl SpectateApp {
     /// Clears the retained chat and everything the rows owned: resolved
     /// fragments, image reference counts, queued downloads, and the list's
     /// item count. Callers set the status and notify.
-    fn clear_chat_rows(&mut self, _cx: &mut Context<Self>) {
+    fn clear_chat_rows(&mut self, cx: &mut Context<Self>) {
+        self.chat_focused = None;
+        self.close_chat_menu(cx);
         self.chat_messages.clear();
         self.chat_fragments.clear();
         self.chat_image_refs.clear();
@@ -8298,6 +9631,7 @@ impl SpectateApp {
                 id: format!("local:{}", self.chat_sequence),
                 author: spectate_chat::Author {
                     name,
+                    login: auth.login.clone(),
                     color: None,
                     badges: Vec::new(),
                 },
@@ -8311,7 +9645,8 @@ impl SpectateApp {
             }
             self.push_chat_message(message, cx);
         } else {
-            self.chat_status = SharedString::from("Send failed. Reconnect chat and try again.");
+            self.chat_status =
+                SharedString::from("Message not sent. Chat is offline and reconnecting.");
         }
         cx.notify();
     }
@@ -8395,7 +9730,7 @@ impl SpectateApp {
             return false;
         };
 
-        let reset = !replay.started || (position - replay.position).abs() > REPLAY_SEEK_THRESHOLD;
+        let reset = replay_needs_reset(replay.started, position, replay.position);
         if reset {
             replay.started = true;
             replay.position = position;
@@ -8425,8 +9760,7 @@ impl SpectateApp {
         }
 
         let need_more = replay.queue.len() < REPLAY_QUEUE_MIN
-            && !replay.exhausted
-            && !replay.fetching
+            && replay_fetch_allowed(replay.fetching, replay.exhausted)
             && replay.retry_at.is_none_or(|at| at <= Instant::now());
         let next_offset = replay.last_offset.floor() as u64;
 
@@ -8447,7 +9781,7 @@ impl SpectateApp {
         let Some(replay) = self.vod_replay.as_mut() else {
             return;
         };
-        if replay.fetching || replay.exhausted {
+        if !replay_fetch_allowed(replay.fetching, replay.exhausted) {
             return;
         }
         let video_id = replay.video_id.clone();
@@ -8540,26 +9874,28 @@ impl SpectateApp {
             }
             Err(err) => {
                 let near_end = replay.length > 0.0 && replay.last_offset + 30.0 >= replay.length;
-                if near_end {
+                let at_start = (replay.position - replay.last_offset).abs() < 0.01;
+                match replay_retry(replay.errors, at_start, replay.last_offset, near_end) {
                     // Twitch can reject the very end of a VOD even though a
-                    // nearby page works. Step back once on a fresh start, then
-                    // treat a failure at the end as the end.
-                    let at_start = (replay.position - replay.last_offset).abs() < 0.01;
-                    if replay.errors == 0 && at_start && replay.last_offset > 60.0 {
+                    // nearby page works, so the one retry steps back there.
+                    ReplayRetry::StepBack => {
                         replay.errors = 1;
                         replay.last_offset -= 60.0;
                         replay.retry_at = Some(Instant::now() + Duration::from_secs(5));
-                    } else {
+                    }
+                    ReplayRetry::Stop => {
                         replay.exhausted = true;
                         replay.retry_at = None;
                     }
-                } else if replay.errors < 2 {
-                    replay.errors += 1;
-                    replay.retry_at = Some(Instant::now() + Duration::from_secs(10));
-                } else {
-                    replay.errors = 0;
-                    replay.last_offset += 60.0;
-                    replay.retry_at = Some(Instant::now() + Duration::from_secs(10));
+                    ReplayRetry::Retry => {
+                        replay.errors += 1;
+                        replay.retry_at = Some(Instant::now() + Duration::from_secs(10));
+                    }
+                    ReplayRetry::SkipAhead => {
+                        replay.errors = 0;
+                        replay.last_offset += 60.0;
+                        replay.retry_at = Some(Instant::now() + Duration::from_secs(10));
+                    }
                 }
                 tracing::warn!(error = %err, "could not load VOD chat");
             }
@@ -8921,6 +10257,7 @@ impl SpectateApp {
         let mut emote_ordinal = 0usize;
         let density = self.chat_density;
         let mut row = div()
+            .id(SharedString::from(format!("chat-row:{sequence}")))
             .flex()
             .flex_none()
             .flex_wrap()
@@ -8932,10 +10269,39 @@ impl SpectateApp {
             .pb(px(CHAT_ROW_GAP))
             .text_size(px(density.font_size()))
             .line_height(px(density.line_height()));
+        let focused = self.chat_focused.as_deref() == Some(message.id.as_str());
+        let focus_id = message.id.clone();
+        let menu_message = message.clone();
+        row = row
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if this.chat_focused.as_deref() != Some(focus_id.as_str()) {
+                    this.chat_focused = Some(focus_id.clone());
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.open_chat_menu(
+                        menu_message.clone(),
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        window,
+                        cx,
+                    );
+                }),
+            );
+        let viewer = self.auth.as_ref();
+        let own_row = viewer.is_some_and(|auth| is_own_author(&message.author.login, &auth.login));
         // The surface this row is painted on, so the author name can be kept
-        // readable against it. An even row paints nothing and shows the panel.
-        let row_background = if self.chat_highlight.matches(message) {
+        // readable against it. A clicked row keeps a surface until another one
+        // takes it, so the copy target stays visible. The viewer's own rows
+        // keep the same stripe.
+        let row_background = if self.chat_highlight.matches(message) || own_row {
             SELECTED
+        } else if focused {
+            HOVER
         } else if sequence % 2 == 1 {
             CHAT_ALT
         } else {
@@ -8963,18 +10329,17 @@ impl SpectateApp {
 
         // The send time is the server's, not the arrival time: a slow paint
         // or a reconnect cannot relabel a message.
-        if self.settings.chat_timestamps
-            && let Some(sent_at) = message.sent_at
-        {
+        if let Some(clock) = chat_send_time(
+            self.settings.chat_timestamps,
+            message.sent_at,
+            self.local_utc_offset,
+        ) {
             row = row.child(
                 div()
                     .flex_none()
                     .text_size(px((density.font_size() - 1.5).max(8.0)))
                     .text_color(rgb(DIM))
-                    .child(SharedString::from(chat_clock(
-                        sent_at,
-                        self.local_utc_offset,
-                    ))),
+                    .child(SharedString::from(clock)),
             );
         }
 
@@ -9015,17 +10380,42 @@ impl SpectateApp {
             }
         };
         let mut previous_emote = false;
+        let text_span = |text: &str, color: u32| {
+            div()
+                .flex_shrink()
+                .min_w(px(0.0))
+                .text_color(rgb(color))
+                .child(SharedString::from(text.to_string()))
+        };
         for part in parts {
             match part {
                 ChatPart::Text(text) => {
                     previous_emote = false;
-                    row = row.child(
-                        div()
-                            .flex_shrink()
-                            .min_w(px(0.0))
-                            .text_color(rgb(TEXT))
-                            .child(SharedString::from(text.clone())),
-                    );
+                    // Another user naming the viewer gets the name in the
+                    // accent colour. The rest of the line keeps the normal
+                    // text colour.
+                    let login = viewer
+                        .filter(|_| !own_row)
+                        .map(|auth| auth.login.as_str())
+                        .filter(|login| !login.is_empty());
+                    let ranges = login
+                        .map(|login| mention_ranges(text, login))
+                        .unwrap_or_default();
+                    if ranges.is_empty() {
+                        row = row.child(text_span(text, TEXT));
+                    } else {
+                        let mut cursor = 0;
+                        for range in ranges {
+                            if cursor < range.start {
+                                row = row.child(text_span(&text[cursor..range.start], TEXT));
+                            }
+                            row = row.child(text_span(&text[range.start..range.end], ACCENT));
+                            cursor = range.end;
+                        }
+                        if cursor < text.len() {
+                            row = row.child(text_span(&text[cursor..], TEXT));
+                        }
+                    }
                 }
                 ChatPart::Emote { emote, key } => {
                     let key: &str = key;
@@ -9231,7 +10621,7 @@ impl SpectateApp {
 
     fn load_requested_images(&mut self, cx: &mut Context<Self>) {
         loop {
-            if self.image_loads >= IMAGE_LOADS {
+            if self.image_loads.is_full() {
                 break;
             }
             let Some((key, url)) = self.image_requests.borrow_mut().pop_front() else {
@@ -9280,7 +10670,7 @@ impl SpectateApp {
         if self.images.get(&key).is_some() || self.images.is_loading(&key) {
             return;
         }
-        if self.image_loads >= IMAGE_LOADS || self.deferred_images.len() >= DEFERRED_IMAGES_LIMIT {
+        if self.image_loads.is_full() || self.deferred_images.len() >= DEFERRED_IMAGES_LIMIT {
             if !self
                 .deferred_images
                 .iter()
@@ -9301,7 +10691,13 @@ impl SpectateApp {
         if !self.images.begin_load(key.clone()) {
             return;
         }
-        self.image_loads += 1;
+        if !self.image_loads.acquire() {
+            // The slot check above makes this unreachable on the UI thread. A
+            // reservation without a slot would still keep the key loading
+            // forever, so give it back.
+            let _ = self.images.remove(&key);
+            return;
+        }
         let max_dimension = if key.starts_with("storyboard:") {
             crate::image_decode::MAX_STORYBOARD_DIMENSION
         } else {
@@ -9322,7 +10718,7 @@ impl SpectateApp {
                 .await;
 
             this.update(cx, |this, cx| {
-                this.image_loads = this.image_loads.saturating_sub(1);
+                this.image_loads.release();
                 let card = card_id.is_some();
                 let visible_chat =
                     !card && key.starts_with("emote:") && this.images.is_protected(&key);
@@ -9392,7 +10788,7 @@ impl SpectateApp {
     }
 
     fn start_deferred_image(&mut self, cx: &mut Context<Self>) {
-        while self.image_loads < IMAGE_LOADS {
+        while !self.image_loads.is_full() {
             let Some((key, url)) = self.deferred_images.pop_front() else {
                 break;
             };
@@ -9639,7 +11035,7 @@ impl SpectateApp {
         self.status = SharedString::from(if preview_active {
             "Ad break. Trying to restore full quality..."
         } else {
-            "Ad break. Checking fresh full-quality sessions..."
+            "Ad break. Looking for a full-quality stream."
         });
         let auth = self.auth.as_ref().map(|auth| auth.token.clone());
         let web_login = self
@@ -9874,17 +11270,26 @@ impl SpectateApp {
             );
         }
         let chips_list = self.session.as_ref().map(PlaybackSession::quality_chips);
+        let chip_count = chips_list.as_ref().map_or(0, |chips| chips.len());
+        while self.quality_focus.len() < chip_count {
+            self.quality_focus.push(cx.focus_handle());
+        }
         let selected = self
             .session
             .as_ref()
             .map(|session| session.selected.clone())
             .unwrap_or_default();
-        for (variant_id, label) in chips_list.iter().flat_map(|chips| chips.iter()) {
-            let is_selected = variant_id == &selected;
+        for (index, (variant_id, label)) in
+            chips_list.iter().flat_map(|chips| chips.iter()).enumerate()
+        {
+            let is_selected = quality_drawer::is_current(variant_id, Some(selected.as_str()));
             let variant_id = variant_id.clone();
             let chip_id = SharedString::from(format!("{id_prefix}-{variant_id}"));
+            let chip_focus = self.quality_focus[index].clone();
             let mut chip = div()
                 .id(chip_id)
+                .track_focus(&chip_focus)
+                .focus(focus::style)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.select_quality(variant_id.clone(), cx)
                 }))
@@ -9896,7 +11301,7 @@ impl SpectateApp {
                 .px(px(9.0))
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(rgb(if is_selected { ACCENT_MUTED } else { BORDER }))
+                .border_color(rgb(if is_selected { ACCENT_RING } else { BORDER }))
                 .bg(if is_selected {
                     rgba(ACCENT_SELECTION)
                 } else {
@@ -9928,7 +11333,7 @@ impl SpectateApp {
                     .h(px(4.0))
                     .rounded(px(2.0))
                     .bg(if is_selected {
-                        rgb(ACCENT)
+                        rgb(ACCENT_RING)
                     } else {
                         rgba(0x00000000)
                     }),
@@ -10011,7 +11416,6 @@ impl SpectateApp {
         // A VOD rendition is not this channel's live preference. Saving it
         // here would silently change the quality the next live join picks.
         if should_remember_quality(remember, vod) {
-            self.settings.quality = Some(variant.id.clone());
             self.remember_channel_quality(&channel, &variant.id);
             self.persist_settings("quality");
         }
@@ -10057,7 +11461,8 @@ impl SpectateApp {
                 session.normal_url = previous_url;
             }
             if vod {
-                self.status = SharedString::from("Could not switch the VOD quality.");
+                self.status =
+                    SharedString::from("Could not switch the VOD quality. Pick another quality.");
                 self.status_is_error = true;
             } else {
                 self.recover(cx);
@@ -10265,6 +11670,17 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// The memory applies to the next playback that starts, so this setter
+    /// never touches the stream that is playing.
+    fn set_remember_quality(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.settings.remember_quality == on {
+            return;
+        }
+        self.settings.remember_quality = on;
+        self.persist_settings("quality memory");
+        cx.notify();
+    }
+
     fn set_hardware_decode(&mut self, on: bool, cx: &mut Context<Self>) {
         if self.settings.hardware_decode == on {
             return;
@@ -10327,6 +11743,15 @@ impl SpectateApp {
         {
             tracing::warn!(error = %err, "could not change VOD speed");
         }
+        cx.notify();
+    }
+
+    /// Flip the VOD muted-range skip. The bar button and the keyboard both
+    /// come through here, so the setting is written once.
+    fn toggle_skip_muted(&mut self, cx: &mut Context<Self>) {
+        self.settings.vod_skip_muted = !self.settings.vod_skip_muted;
+        self.persist_settings("skip muted");
+        self.sync_muted_badge();
         cx.notify();
     }
 
@@ -10406,7 +11831,7 @@ impl SpectateApp {
 
     fn commit_seek(&mut self, target: f64, cx: &mut Context<Self>) {
         self.pending_seek = None;
-        let target = target.clamp(0.0, self.duration_seconds().max(0.0));
+        let target = clamp_seek_target(target, self.duration_seconds());
         if let Some(mpv) = self.mpv.as_mut()
             && let Err(err) = mpv.seek(target)
         {
@@ -10416,16 +11841,14 @@ impl SpectateApp {
     }
 
     fn nudge_seek(&mut self, delta: f64, cx: &mut Context<Self>) {
-        let duration = self.duration_seconds();
-        if duration <= 0.0 {
-            return;
-        }
         let position = self
             .mpv
             .as_ref()
             .and_then(|mpv| mpv.stats().time_pos)
             .unwrap_or(0.0);
-        self.commit_seek((position + delta).clamp(0.0, duration), cx);
+        if let Some(target) = seek_target(position, delta, self.duration_seconds()) {
+            self.commit_seek(target, cx);
+        }
     }
 
     fn render_player_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -10606,12 +12029,16 @@ impl SpectateApp {
             .child(
                 player_icon_button(if paused { icons::PLAY } else { icons::PAUSE })
                     .id("toggle-pause")
+                    .track_focus(self.player_bar_handle(PlayerBarControl::Pause))
+                    .focus(focus::style)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pause(cx))),
             );
         if !is_vod {
             buttons = buttons.child(
                 player_button("Go live")
                     .id("go-live")
+                    .track_focus(self.player_bar_handle(PlayerBarControl::GoLive))
+                    .focus(focus::style)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go_live(cx))),
             );
             let seekable = self.proxy_seekable;
@@ -10621,10 +12048,14 @@ impl SpectateApp {
                 } else {
                     player_icon_label_button(icons::REWIND, "-10s")
                 };
-                buttons =
-                    buttons.child(back.id("live-back").on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.live_seek_back(cx)),
-                    ));
+                buttons = buttons.child(
+                    back.id("live-back")
+                        .track_focus(self.player_bar_handle(PlayerBarControl::BackToLive))
+                        .focus(focus::style)
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.live_seek_back(cx)),
+                        ),
+                );
             } else if self.proxy.is_some() {
                 // The proxy is up but its playlist is still filling; keep the
                 // control visible so the DVR window can be found before it is
@@ -10632,6 +12063,8 @@ impl SpectateApp {
                 buttons = buttons.child(
                     player_button("DVR")
                         .id("live-back")
+                        .track_focus(self.player_bar_handle(PlayerBarControl::BackToLive))
+                        .focus(focus::style)
                         .bg(rgb(RAISED))
                         .on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.live_seek_back(cx)),
@@ -10652,16 +12085,30 @@ impl SpectateApp {
                 player_icon_label_button(icons::FORWARD, "+10")
             };
             buttons = buttons
-                .child(seek_back.id("seek-back").on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(-10.0, cx)),
-                ))
-                .child(seek_forward.id("seek-forward").on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(10.0, cx)),
-                ));
+                .child(
+                    seek_back
+                        .id("seek-back")
+                        .track_focus(self.player_bar_handle(PlayerBarControl::SeekBack))
+                        .focus(focus::style)
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(-10.0, cx)),
+                        ),
+                )
+                .child(
+                    seek_forward
+                        .id("seek-forward")
+                        .track_focus(self.player_bar_handle(PlayerBarControl::SeekForward))
+                        .focus(focus::style)
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.nudge_seek(10.0, cx)),
+                        ),
+                );
             if !tiny {
                 buttons = buttons.child(
                     player_button(compact_label(self.vod_speed))
                         .id("vod-speed")
+                        .track_focus(self.player_bar_handle(PlayerBarControl::Speed))
+                        .focus(focus::style)
                         .on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.cycle_vod_speed(cx)),
                         ),
@@ -10671,6 +12118,8 @@ impl SpectateApp {
             buttons = buttons.child(
                 player_button(if short { "Skip" } else { "Skip muted" })
                     .id("toggle-skip-muted")
+                    .track_focus(self.player_bar_handle(PlayerBarControl::SkipMuted))
+                    .focus(focus::style)
                     .bg(if self.settings.vod_skip_muted {
                         rgb(SELECTED)
                     } else {
@@ -10686,6 +12135,8 @@ impl SpectateApp {
             buttons = buttons.child(
                 player_button(if short { "Replay" } else { "Chat replay" })
                     .id("toggle-vod-chat")
+                    .track_focus(self.player_bar_handle(PlayerBarControl::Replay))
+                    .focus(focus::style)
                     .bg(if self.settings.vod_chat {
                         rgb(SELECTED)
                     } else {
@@ -10698,21 +12149,25 @@ impl SpectateApp {
         buttons = buttons.child(
             player_icon_button(volume_icon(shown_volume, muted))
                 .id("toggle-mute")
+                .track_focus(self.player_bar_handle(PlayerBarControl::Mute))
+                .focus(focus::style)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_mute(cx))),
         );
         if !tiny {
             // The mute button still works at the narrowest width. Dropping
             // the slider and percentage keeps the fullscreen Chat button and
             // the transport controls inside the pane.
-            buttons = buttons.child(volume_slider(shown_volume, cx)).child(
-                div()
-                    .w(px(34.0))
-                    .flex_none()
-                    .text_size(px(10.0))
-                    .text_color(rgb(MUTED))
-                    .text_center()
-                    .child(SharedString::from(format!("{shown_volume:.0}%"))),
-            );
+            buttons = buttons
+                .child(volume_slider(shown_volume, self.volume_focus.clone(), cx))
+                .child(
+                    div()
+                        .w(px(34.0))
+                        .flex_none()
+                        .text_size(px(10.0))
+                        .text_color(rgb(MUTED))
+                        .text_center()
+                        .child(SharedString::from(format!("{shown_volume:.0}%"))),
+                );
         }
         buttons = buttons.child(div().flex_1());
         if let Some(resolution) = resolution {
@@ -10780,6 +12235,8 @@ impl SpectateApp {
                 )
             })
             .id("fullscreen")
+            .track_focus(self.player_bar_handle(PlayerBarControl::Fullscreen))
+            .focus(focus::style)
             .on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_fullscreen(window, cx)),
             ),
@@ -10788,6 +12245,8 @@ impl SpectateApp {
             buttons = buttons.child(
                 player_button("Chat")
                     .id("toggle-fullscreen-chat")
+                    .track_focus(self.player_bar_handle(PlayerBarControl::Chat))
+                    .focus(focus::style)
                     .bg(if self.fullscreen_chat {
                         rgb(SELECTED)
                     } else {
@@ -10807,9 +12266,15 @@ impl SpectateApp {
             Some(label) => player_icon_label_button(fill_icon, label),
             None => player_icon_button(fill_icon),
         };
-        buttons = buttons.child(fill_button.id("fill-window").on_click(
-            cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_fill_window(window, cx)),
-        ));
+        buttons = buttons.child(
+            fill_button
+                .id("fill-window")
+                .track_focus(self.player_bar_handle(PlayerBarControl::Fill))
+                .focus(focus::style)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.toggle_fill_window(window, cx)
+                })),
+        );
 
         // The bar slides under the pointer during the fill transition. Its hover
         // handling together with the mpv window resize stalls the compositor,
@@ -11044,6 +12509,7 @@ impl SpectateApp {
         let switch_focus = self.settings_body_focus[1].clone();
         let export_focus = self.settings_body_focus[2].clone();
         let import_focus = self.settings_body_focus[3].clone();
+        let reset_focus = self.settings_body_focus[4].clone();
 
         let mut rows: Vec<AnyElement> = Vec::new();
         if let Some(auth) = self.auth.clone() {
@@ -11234,7 +12700,7 @@ impl SpectateApp {
             .child(setting_label(
                 "Move settings to another PC",
                 Some(
-                    "Export writes a settings.json to copy across. Import reads one through the same validation as launch, and copies the current file to settings.json.bak first.",
+                    "Export saves your settings as a file you can copy to another PC. Import reads one back, and keeps a backup of the file it replaces.",
                 ),
             ))
             .child(
@@ -11263,21 +12729,46 @@ impl SpectateApp {
             )
             .into_any_element();
 
+        let reset_row = settings_focusable(
+            setting_row(
+                "Reset settings",
+                Some(RESET_SETTINGS_LINE),
+                settings_control(None, bar_button("Reset", false).id("settings-reset-button")),
+            )
+            .id("settings-reset-settings")
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(RAISED)))
+            .active(|style| style.bg(rgb(HOVER)))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.confirm = Some(Confirmation::ResetSettings);
+                cx.notify();
+            })),
+            &reset_focus,
+        )
+        .into_any_element();
+
         div()
             .flex()
             .flex_col()
             .child(settings_group("TWITCH", rows))
             .child(settings_group("SETTINGS FILE", vec![export_row]))
+            .child(settings_group("RESET", vec![reset_row]))
     }
 
     fn settings_playback(&mut self, cx: &mut Context<Self>) -> Div {
         let hardware = self.settings.hardware_decode;
         let hls_proxy = self.settings.hls_proxy;
+        let resume = self.settings.resume_last_channel;
+        let remember = self.settings.remember_quality;
+        let vod_resume = self.settings.vod_resume;
         let flash_live = self.settings.flash_live_follows;
-        let hardware_focus = self.settings_body_focus[0].clone();
-        let proxy_focus = self.settings_body_focus[1].clone();
+        let remember_focus = self.settings_body_focus[0].clone();
+        let hardware_focus = self.settings_body_focus[1].clone();
         let hardware_reset_focus = self.settings_body_focus[2].clone();
-        let flash_focus = self.settings_body_focus[3].clone();
+        let proxy_focus = self.settings_body_focus[3].clone();
+        let resume_focus = self.settings_body_focus[4].clone();
+        let vod_resume_focus = self.settings_body_focus[5].clone();
+        let flash_focus = self.settings_body_focus[6].clone();
 
         let hardware_reset = settings_reset(
             SettingReset::HardwareDecode,
@@ -11285,7 +12776,11 @@ impl SpectateApp {
             self.settings_reset_press,
             settings_slot_keyboard_focus(
                 self.settings_focus,
-                &settings_control_slots(SettingsSection::Playback, &self.settings),
+                &settings_control_slots(
+                    SettingsSection::Playback,
+                    &self.settings,
+                    self.account_row(),
+                ),
                 2,
             ),
             &hardware_reset_focus,
@@ -11320,17 +12815,34 @@ impl SpectateApp {
                 .into_any_element()
         };
 
+        let remember_row = settings_focusable(
+            setting_row(
+                "Remember channel quality",
+                Some("Start a channel on the quality you last picked there. Off starts on Auto."),
+                settings_control(None, settings_switch(remember)),
+            )
+            .id("settings-remember-quality")
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(RAISED)))
+            .active(|style| style.bg(rgb(HOVER)))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.set_remember_quality(!this.settings.remember_quality, cx);
+            })),
+            &remember_focus,
+        )
+        .into_any_element();
+
         div()
             .flex()
             .flex_col()
-            .child(settings_group("QUALITY", vec![quality]))
+            .child(settings_group("QUALITY", vec![quality, remember_row]))
             .child(settings_group(
                 "DECODE AND DELIVERY",
                 vec![
                     settings_focusable(
                         setting_row(
                             "Hardware decode",
-                            Some("Ask mpv for hardware decoding. Off forces software decode."),
+                            Some("Uses the graphics card to decode video. Off uses the CPU."),
                             settings_control(Some(hardware_reset), settings_switch(hardware)),
                         )
                         .id("settings-hardware-decode")
@@ -11345,9 +12857,9 @@ impl SpectateApp {
                     .into_any_element(),
                     settings_focusable(
                         setting_row(
-                            "HLS proxy",
+                            "Local proxy",
                             Some(
-                                "Runs live playback through the local proxy for the DVR window and clean ad splices. Changing this restarts live playback.",
+                                "Runs live video through a local copy, which gives a short rewind buffer and a clean switch when an ad break starts. Changing this restarts live playback.",
                             ),
                             settings_control(None, settings_switch(hls_proxy)),
                         )
@@ -11364,6 +12876,52 @@ impl SpectateApp {
                             cx.notify();
                         })),
                         &proxy_focus,
+                    )
+                    .into_any_element(),
+                ],
+            ))
+            .child(settings_group(
+                "STARTUP",
+                vec![
+                    settings_focusable(
+                        setting_row(
+                            "Reopen the last channel",
+                            Some("Opens the channel you watched last when Spectate starts."),
+                            settings_control(None, settings_switch(resume)),
+                        )
+                        .id("settings-resume-channel")
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(RAISED)))
+                        .active(|style| style.bg(rgb(HOVER)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.settings.resume_last_channel = !this.settings.resume_last_channel;
+                            this.persist_settings("reopen last channel");
+                            cx.notify();
+                        })),
+                        &resume_focus,
+                    )
+                    .into_any_element(),
+                ],
+            ))
+            .child(settings_group(
+                "VODS",
+                vec![
+                    settings_focusable(
+                        setting_row(
+                            "Resume VODs",
+                            Some("Reopening a VOD asks whether to continue from the saved position."),
+                            settings_control(None, settings_switch(vod_resume)),
+                        )
+                        .id("settings-vod-resume")
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(RAISED)))
+                        .active(|style| style.bg(rgb(HOVER)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.settings.vod_resume = !this.settings.vod_resume;
+                            this.persist_settings("VOD resume");
+                            cx.notify();
+                        })),
+                        &vod_resume_focus,
                     )
                     .into_any_element(),
                 ],
@@ -11406,7 +12964,8 @@ impl SpectateApp {
         let width_reset_focus = self.settings_body_focus[4].clone();
         let timestamps_reset_focus = self.settings_body_focus[5].clone();
 
-        let slots = settings_control_slots(SettingsSection::Chat, &self.settings);
+        let slots =
+            settings_control_slots(SettingsSection::Chat, &self.settings, self.account_row());
         let text_reset = settings_reset(
             SettingReset::ChatText,
             &self.settings,
@@ -11467,8 +13026,8 @@ impl SpectateApp {
                 "LAYOUT",
                 vec![
                     setting_row(
-                        "Panel width",
-                        Some("The chat column's width while the window has room for it."),
+                        "Chat panel width",
+                        Some("The width of the chat column, while the window has room for it."),
                         settings_control(
                             Some(width_reset),
                             div()
@@ -11624,12 +13183,27 @@ impl SpectateApp {
             ))
     }
 
+    /// Which account row the sheet paints, from the same two conditions
+    /// `settings_account` branches on. The row's actions decide the Account
+    /// section's first tab stops, so the paint and the tab list read one state.
+    fn account_row(&self) -> AccountRow {
+        if self.auth.is_some() {
+            AccountRow::SignedIn
+        } else if self.settings.last_identity.is_some() {
+            AccountRow::Remembered
+        } else {
+            AccountRow::SignedOut
+        }
+    }
+
     /// The sheet's tab stops, in order: the section list, the close button,
     /// then the chosen section's controls. Tab and Shift+Tab walk this list.
     fn settings_focus_targets(&self) -> Vec<FocusHandle> {
         let mut targets: Vec<FocusHandle> = self.settings_nav_focus.to_vec();
         targets.push(self.settings_close_focus.clone());
-        for slot in settings_control_slots(self.settings_section, &self.settings) {
+        for slot in
+            settings_control_slots(self.settings_section, &self.settings, self.account_row())
+        {
             if let Some(handle) = self.settings_body_focus.get(slot) {
                 targets.push(handle.clone());
             }
@@ -11677,9 +13251,10 @@ impl SpectateApp {
         None
     }
 
-    /// Move the focused settings slider one key press. The key is read here,
-    /// not in each slider, so every slider shares the pointer path's single
-    /// writer and the sheet keeps one keyboard cursor.
+    /// Move the focused settings slider one key press. Home and End reach the
+    /// ends of the range. The key is read here, not in each slider, so every
+    /// slider shares the pointer path's single writer and the sheet keeps one
+    /// keyboard cursor.
     fn adjust_settings_slider(
         &mut self,
         key: &str,
@@ -11687,21 +13262,10 @@ impl SpectateApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(kind) = self.focused_settings_slider(window) else {
+        let Some((kind, action)) =
+            slider_key_move(self.focused_settings_slider(window), key, large)
+        else {
             return;
-        };
-        let action = match key {
-            "left" => SliderAction::Step {
-                forward: false,
-                large,
-            },
-            "right" => SliderAction::Step {
-                forward: true,
-                large,
-            },
-            "home" => SliderAction::Min,
-            "end" => SliderAction::Max,
-            _ => return,
         };
         let fraction = slider_key_fraction(kind, &self.settings, action);
         apply_settings_slider(self, kind, fraction, cx);
@@ -12137,7 +13701,7 @@ impl Render for SpectateApp {
                 .px(px(if compact { 8.0 } else { 12.0 }))
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(rgb(ACCENT_MUTED))
+                .border_color(rgb(ACCENT_RING))
                 .bg(rgb(PANEL))
                 .text_size(px(11.0))
                 .font_weight(FontWeight::BOLD)
@@ -12187,6 +13751,10 @@ impl Render for SpectateApp {
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
                             this.focus_handle.focus(window);
+                            // The field takes the keyboard from the list, so
+                            // the card the list was wearing goes with it.
+                            this.follow_hover = None;
+                            this.close_follow_card(cx);
                             this.channel_drag = None;
                             if event.click_count >= 2 {
                                 this.select_channel_all();
@@ -12217,7 +13785,7 @@ impl Render for SpectateApp {
                     } else if focused {
                         rgb(FOCUS)
                     } else {
-                        rgb(BORDER)
+                        rgb(EDGE)
                     })
                     .bg(rgb(BG))
                     .child(field)
@@ -12238,7 +13806,9 @@ impl Render for SpectateApp {
                 div()
                     .id("watch-channel")
                     .flex_none()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.commit(cx)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.commit(window, cx);
+                    }))
                     .flex()
                     .items_center()
                     .h(px(CHANNEL_FIELD_HEIGHT))
@@ -12294,9 +13864,8 @@ impl Render for SpectateApp {
                                     .child("Followed channels need the full login"),
                             )
                             .child(div().text_size(px(10.0)).text_color(rgb(MUTED)).child(
-                                "Your current login does not carry the user:read:follows \
-                                         scope, so Twitch will not list your follows. A \
-                                         pairing-code login asks for it.",
+                                "This login cannot read your follows, so the list stays empty. \
+                                 Use a pairing code to grant access.",
                             ))
                             .child(
                                 div()
@@ -12328,7 +13897,7 @@ impl Render for SpectateApp {
                             .child(if self.followed_loading {
                                 "Loading followed channels..."
                             } else {
-                                "No followed channels yet."
+                                "No followed channels yet. Follow some on Twitch to see them here."
                             }),
                     );
                 }
@@ -12414,10 +13983,10 @@ impl Render for SpectateApp {
             sidebar_list = sidebar_list.child(
                 div()
                     .id("saved-channel")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         let saved = this.settings.channel.clone();
                         this.set_channel_input(saved);
-                        this.commit(cx);
+                        this.commit(window, cx);
                     }))
                     .px(px(8.0))
                     .py(px(8.0))
@@ -12589,7 +14158,7 @@ impl Render for SpectateApp {
                     div()
                         .text_size(px(9.0))
                         .text_color(rgb(DIM))
-                        .child("Follows need a Twitch login."),
+                        .child("Log in with Twitch to see your followed channels."),
                 )
                 .child(
                     div()
@@ -12744,7 +14313,10 @@ impl Render for SpectateApp {
             .justify_center()
             .gap(px(6.0))
             .bg(rgb(0x000000))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pause(cx)))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.screen_focus.focus(window);
+                this.toggle_pause(cx);
+            }))
             .child(
                 div()
                     .text_size(px(20.0))
@@ -12830,6 +14402,8 @@ impl Render for SpectateApp {
             channel_actions = channel_actions.child(
                 bar_button(SharedString::from(quality_label), self.quality_open)
                     .id("toggle-quality")
+                    .track_focus(&self.quality_toggle_focus)
+                    .focus(focus::style)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.set_quality_open(!this.quality_open, cx);
                         this.stats_open = false;
@@ -13287,7 +14861,7 @@ impl Render for SpectateApp {
                     } else if self.vod_replay.is_some() {
                         "Waiting for replay chat..."
                     } else {
-                        "Chat is not connected."
+                        "Chat is not connected. Open a live channel to join."
                     },
                 ))
                 .child(div().text_size(px(10.0)).text_color(rgb(DIM)).child(
@@ -13316,7 +14890,7 @@ impl Render for SpectateApp {
         let composer = if self.current_vod.is_some() {
             chat_composer_note("Chat replay is read-only.")
         } else if self.chat.is_none() {
-            chat_composer_note("Chat is not connected.")
+            chat_composer_note("Chat is not connected. Open a live channel to chat.")
         } else if self.auth.as_ref().is_some_and(|auth| auth.can_chat) {
             let mut input = div()
                 .id("chat-composer")
@@ -13356,7 +14930,7 @@ impl Render for SpectateApp {
                 .id("send-chat")
                 .flex_none()
                 .px(px(9.0))
-                .py(px(4.0))
+                .py(px(6.0))
                 .rounded(px(3.0))
                 .child("Send");
             let send = if wait.is_some() {
@@ -13380,7 +14954,7 @@ impl Render for SpectateApp {
                 .rounded(px(4.0))
                 .bg(rgb(BG))
                 .border_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(EDGE))
                 .text_size(px(11.0))
                 .child(input);
             if let Some(wait) = wait {
@@ -13668,12 +15242,6 @@ impl Render for SpectateApp {
                     .gap(px(10.0))
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(MUTED))
-                            .child("Use the token from a signed-in Twitch session. It is encrypted on this PC and only sent to Twitch."),
-                    )
-                    .child(
-                        div()
                             .flex()
                             .flex_col()
                             .gap(px(3.0))
@@ -13694,8 +15262,9 @@ impl Render for SpectateApp {
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         if !win32::open_url("https://www.twitch.tv") {
                                             this.login_error = true;
-                                            this.login_status =
-                                                SharedString::from("Could not open the browser.");
+                                            this.login_status = SharedString::from(
+                                                "Could not open the browser. Open twitch.tv yourself and paste the token.",
+                                            );
                                             cx.notify();
                                         }
                                     }))
@@ -13733,6 +15302,39 @@ impl Render for SpectateApp {
                             .flex()
                             .flex_col()
                             .gap(px(5.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .p(px(10.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(RAISED))
+                                    .border_1()
+                                    .border_color(rgb(EDGE))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(TEXT))
+                                            .child(login_warning::FIELD_HEADLINE),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.0))
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(MUTED))
+                                            .children(login_warning::FIELD_LINES),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(DIM))
+                                            .child(login_warning::FIELD_FOOTNOTE),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .text_size(px(10.0))
@@ -13857,8 +15459,9 @@ impl Render for SpectateApp {
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         if !win32::open_url("https://dev.twitch.tv/console/apps") {
                                             this.login_error = true;
-                                            this.login_status =
-                                                SharedString::from("Could not open the browser.");
+                                            this.login_status = SharedString::from(
+                                                "Could not open the browser. Open dev.twitch.tv/console/apps yourself.",
+                                            );
                                             cx.notify();
                                         }
                                     }))
@@ -14040,8 +15643,9 @@ impl Render for SpectateApp {
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         if !win32::open_url(&activate_url) {
                                             this.login_error = true;
-                                            this.login_status =
-                                                SharedString::from("Could not open the browser.");
+                                            this.login_status = SharedString::from(
+                                                "Could not open the browser. Open twitch.tv/activate yourself and enter the code.",
+                                            );
                                             cx.notify();
                                         }
                                     }))
@@ -14200,6 +15804,8 @@ impl Render for SpectateApp {
             };
 
             let card = div()
+                .track_focus(&self.login_focus[0])
+                .focus(focus::style)
                 .w(px(480.0))
                 .flex()
                 .flex_col()
@@ -14223,6 +15829,8 @@ impl Render for SpectateApp {
                         .child(
                             div()
                                 .id("close-login")
+                                .track_focus(&self.login_focus[1])
+                                .focus(focus::style)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.close_login(window, cx)
                                 }))
@@ -14308,14 +15916,39 @@ impl Render for SpectateApp {
             (self.settings_open || self.settings_anim.is_some() || self.settings_amount > 0.0)
                 .then(|| self.settings_modal(window, cx));
 
+        // The confirm dialog takes the keyboard when it opens and gives it back
+        // when it closes, so Escape and Tab always have a place to start.
+        if self.confirm.is_some() && !self.confirm_held {
+            self.confirm_held = true;
+            self.focus_return = self.current_focus_stop(window);
+            if let Some(index) = modals::on_open(self.confirm_focus.len(), None) {
+                self.confirm_focus[index].focus(window);
+            }
+        } else if self.confirm.is_none() && self.confirm_held {
+            self.confirm_held = false;
+            self.restore_focus(window);
+        }
+
+        // The login panel takes focus into the card for the same reason: Tab
+        // cycles its own stops instead of the shell behind it.
+        if self.login_open && !self.login_held {
+            self.login_held = true;
+            if let Some(index) = modals::on_open(self.login_focus.len(), None) {
+                self.login_focus[index].focus(window);
+            }
+        } else if !self.login_open && self.login_held {
+            self.login_held = false;
+        }
+
         let confirm_modal = self.confirm.as_ref().map(|confirmation| {
-            let (title, body, accept_label) = match confirmation {
+            let (title, body, cancel_label, accept_label) = match confirmation {
                 Confirmation::ClearHistory => (
                     "Clear watch history",
                     format!(
                         "Remove {} from the watch history? Saved playback positions stay.",
                         counted(self.settings.vod_history.len(), "entry")
                     ),
+                    "Cancel",
                     "Clear history",
                 ),
                 Confirmation::Import { path, replaced, .. } => (
@@ -14324,7 +15957,24 @@ impl Render for SpectateApp {
                         "{} replaces: {replaced}. The current settings.json is copied beside it first, as settings.json.bak.",
                         path.display()
                     ),
+                    "Cancel",
                     "Import",
+                ),
+                Confirmation::SessionToken(_) => (
+                    login_warning::CONFIRM_TITLE,
+                    format!(
+                        "{} Paste it only if you trust this app on this computer.",
+                        login_warning::CONFIRM_BODY
+                    ),
+                    "Cancel",
+                    "Use the token",
+                ),
+                Confirmation::ResetSettings => (
+                    "Reset settings",
+                    RESET_CONFIRM_BODY
+                        .to_string(),
+                    "Keep",
+                    "Reset",
                 ),
             };
 
@@ -14371,6 +16021,8 @@ impl Render for SpectateApp {
                                 .child(
                                     div()
                                         .id("confirm-cancel")
+                                        .track_focus(&self.confirm_focus[0])
+                                        .focus(focus::style)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.cancel_confirmation(cx)
                                         }))
@@ -14385,11 +16037,13 @@ impl Render for SpectateApp {
                                         .hover(|style| {
                                             style.bg(rgb(HOVER)).text_color(rgb(TEXT))
                                         })
-                                        .child("Cancel"),
+                                        .child(cancel_label),
                                 )
                                 .child(
                                     div()
                                         .id("confirm-accept")
+                                        .track_focus(&self.confirm_focus[1])
+                                        .focus(focus::style)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.confirm_pending(cx)
                                         }))
@@ -14403,6 +16057,122 @@ impl Render for SpectateApp {
                                         .text_color(rgb(TEXT))
                                         .hover(|style| style.bg(rgb(HOVER)))
                                         .child(accept_label),
+                                ),
+                        ),
+                )
+        });
+
+        let resume_modal = self.vod_resume_prompt.as_ref().map(|prompt| {
+            let position = format_duration(prompt.position as u64);
+            let start_over_selected = prompt.start_over;
+            div()
+                .id("vod-resume-backdrop")
+                .occlude()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(BG))
+                .child(
+                    div()
+                        .w(px(420.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .p(px(20.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(PANEL))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .child(
+                            div()
+                                .text_size(px(16.0))
+                                .font_weight(FontWeight::BOLD)
+                                .child("Resume this VOD?"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(MUTED))
+                                .child(SharedString::from(format!(
+                                    "You stopped at {position}. Continue from there, or start from the beginning?"
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(DIM))
+                                        .child("Tab to switch. Esc starts over."),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .id("vod-resume-start-over")
+                                                .on_click(cx.listener(
+                                                    |this, _: &ClickEvent, _, cx| {
+                                                        this.choose_vod_resume(false, cx)
+                                                    },
+                                                ))
+                                                .h(px(28.0))
+                                                .px(px(10.0))
+                                                .rounded(px(4.0))
+                                                .border_1()
+                                                .border_color(rgb(if start_over_selected {
+                                                    ACCENT_RING
+                                                } else {
+                                                    BORDER
+                                                }))
+                                                .flex()
+                                                .items_center()
+                                                .bg(rgb(RAISED))
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(if start_over_selected {
+                                                    TEXT
+                                                } else {
+                                                    MUTED
+                                                }))
+                                                .hover(|style| {
+                                                    style.bg(rgb(HOVER)).text_color(rgb(TEXT))
+                                                })
+                                                .child("Start over"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("vod-resume-accept")
+                                                .on_click(cx.listener(
+                                                    |this, _: &ClickEvent, _, cx| {
+                                                        this.choose_vod_resume(true, cx)
+                                                    },
+                                                ))
+                                                .h(px(28.0))
+                                                .px(px(10.0))
+                                                .rounded(px(4.0))
+                                                .border_1()
+                                                .border_color(rgb(if start_over_selected {
+                                                    BORDER
+                                                } else {
+                                                    ACCENT_RING
+                                                }))
+                                                .flex()
+                                                .items_center()
+                                                .bg(rgb(SELECTED))
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(TEXT))
+                                                .hover(|style| style.bg(rgb(HOVER)))
+                                                .child("Resume"),
+                                        ),
                                 ),
                         ),
                 )
@@ -14509,6 +16279,9 @@ impl Render for SpectateApp {
             root = root.child(modal);
         }
         if let Some(modal) = confirm_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = resume_modal {
             root = root.child(modal);
         }
         if let Some(splash) = boot_splash {
@@ -14856,7 +16629,7 @@ fn login_method_choice() -> Div {
             LoginMethod::Token,
             "2K (1440p) playback. This token is effectively your whole Twitch session, so treat \
              it like a password. If it is invalidated, your other signed-in places can be logged \
-             out too. It often lacks user:read:follows, so followed channels may not load.",
+             out too. It often cannot read your followed channels, so that list may stay empty.",
         ))
 }
 
@@ -14883,9 +16656,7 @@ fn login_method_line(mode: LoginMethod, detail: &'static str) -> Div {
 /// Give an element the sheet's focus ring: a 1px signal border that is only
 /// painted while the element holds keyboard focus.
 fn settings_focusable<E: InteractiveElement>(element: E, handle: &FocusHandle) -> E {
-    element
-        .track_focus(handle)
-        .focus(|style| style.border_color(rgb(ACCENT_RING)))
+    element.track_focus(handle).focus(focus::style)
 }
 
 fn settings_slider_frame(
@@ -14909,7 +16680,16 @@ fn settings_slider_frame(
 /// The reset's box, the same in every state and under the pointer. A press may
 /// change its colours and nothing else, so the row cannot move under the hand.
 const SETTINGS_RESET_WIDTH: f32 = 42.0;
-const SETTINGS_RESET_HEIGHT: f32 = 20.0;
+const SETTINGS_RESET_HEIGHT: f32 = 24.0;
+
+/// The body of the Reset settings confirmation. It names the same four groups
+/// as the row's line, and the test holds both to the store.
+const RESET_CONFIRM_BODY: &str = "Put every setting back to its default? Your login, channels, history, and saved VOD positions stay.";
+
+/// The line under the Reset settings row. It names the groups a reset keeps,
+/// and `the_reset_line_names_what_a_reset_keeps` holds it to the store.
+const RESET_SETTINGS_LINE: &str =
+    "Back to the shipped defaults. Your login, channels, history, and saved VOD positions stay.";
 
 /// The way back to a setting's default, at the end of the row's control
 /// column. The box is one fixed size in every state; the press is tracked here
@@ -15034,12 +16814,56 @@ fn settings_switch(on: bool) -> Div {
         )
 }
 
+/// The send time a chat row shows in front of a message: only while the
+/// Timestamps row is on, and only for a message that carries a server time.
+fn chat_send_time(
+    chat_timestamps: bool,
+    sent_at: Option<u64>,
+    local_utc_offset: i64,
+) -> Option<String> {
+    if !chat_timestamps {
+        return None;
+    }
+    sent_at.map(|sent_at| chat_clock(sent_at, local_utc_offset))
+}
+
 /// A live message's send time as a wall clock, using the local offset sampled
 /// at launch.
 fn chat_clock(epoch_millis: u64, offset_seconds: i64) -> String {
     let seconds = (epoch_millis / 1000) as i64 + offset_seconds;
     let day = seconds.rem_euclid(86_400);
     format!("{:02}:{:02}", day / 3_600, (day % 3_600) / 60)
+}
+
+/// The text a copy puts on the clipboard: the name and text the row shows,
+/// with the clock only when the chat already lists one for that message.
+fn chat_copy_text(message: &ChatMessage, timestamps: bool, offset_seconds: i64) -> String {
+    match message.sent_at {
+        Some(sent_at) if timestamps => format!(
+            "{} {}: {}",
+            chat_clock(sent_at, offset_seconds),
+            message.author.name,
+            message.text
+        ),
+        _ => format!("{}: {}", message.author.name, message.text),
+    }
+}
+
+/// A username copy is the login, because that is the name a command or a
+/// mention needs. The row shows the display name.
+fn chat_copy_username(message: &ChatMessage) -> String {
+    message.author.login.clone()
+}
+
+/// The message a copy takes: the one the user clicked, else the newest. A
+/// clicked row that has left the retained list falls back to the newest.
+fn chat_copy_target<'a>(
+    messages: &'a VecDeque<ChatMessage>,
+    focused: Option<&str>,
+) -> Option<&'a ChatMessage> {
+    focused
+        .and_then(|id| messages.iter().find(|message| message.id == id))
+        .or_else(|| messages.back())
 }
 
 fn stat_row(label: &'static str, value: String) -> impl IntoElement {
@@ -15063,9 +16887,6 @@ fn replaced_settings(current: &Settings, imported: &Settings) -> String {
     if current.channel != imported.channel {
         changed.push("channel".to_string());
     }
-    if current.quality != imported.quality {
-        changed.push("quality".to_string());
-    }
     if current.volume != imported.volume || current.muted != imported.muted {
         changed.push("volume".to_string());
     }
@@ -15086,6 +16907,9 @@ fn replaced_settings(current: &Settings, imported: &Settings) -> String {
     }
     if current.vod_history != imported.vod_history {
         changed.push(counted(imported.vod_history.len(), "history entry"));
+    }
+    if current.vod_resume != imported.vod_resume {
+        changed.push("VOD resume".to_string());
     }
     if current.vod_skip_muted != imported.vod_skip_muted {
         changed.push("skip muted".to_string());
@@ -15266,14 +17090,84 @@ fn rejected_send_notice(id: &str) -> bool {
     )
 }
 
-fn resume_position(length_seconds: u64, saved: Option<f64>) -> Option<f64> {
+/// The position a transport nudge seeks to. A live edge has no length to
+/// clamp against, so a nudge there does nothing.
+fn seek_target(position: f64, delta: f64, duration: f64) -> Option<f64> {
+    if duration <= 0.0 {
+        return None;
+    }
+    Some((position + delta).clamp(0.0, duration))
+}
+
+/// The DVR offset after one step back, or None when the proxy window cannot
+/// step back yet or the rewind cap is reached.
+fn live_seek_target(seekable: bool, behind: Option<f64>, window_seconds: f64) -> Option<f64> {
+    if !seekable {
+        return None;
+    }
+    let behind = behind.unwrap_or(0.0);
+    if behind >= MAX_REWIND_SECONDS {
+        return None;
+    }
+    Some(
+        (behind + 10.0)
+            .min(MAX_REWIND_SECONDS)
+            .min(window_seconds.max(0.0)),
+    )
+}
+
+/// A jump of more than a few seconds is a seek, so the replay restarts from
+/// the new position instead of following its queue.
+fn replay_needs_reset(started: bool, position: f64, last_position: f64) -> bool {
+    !started || (position - last_position).abs() > REPLAY_SEEK_THRESHOLD
+}
+
+/// A page request is refused while one is in flight, and after the replay has
+/// run out of comments.
+fn replay_fetch_allowed(fetching: bool, exhausted: bool) -> bool {
+    !fetching && !exhausted
+}
+
+/// What a failed replay page does next.
+#[derive(Debug, PartialEq, Eq)]
+enum ReplayRetry {
+    StepBack,
+    Retry,
+    SkipAhead,
+    Stop,
+}
+
+/// A failure at the very end of a VOD can come from Twitch rejecting that
+/// exact offset, so a fresh failure there steps back once before the replay
+/// treats the end as the end. Elsewhere it retries twice, then skips a minute.
+fn replay_retry(errors: u8, at_start: bool, last_offset: f64, near_end: bool) -> ReplayRetry {
+    if near_end {
+        if errors == 0 && at_start && last_offset > 60.0 {
+            ReplayRetry::StepBack
+        } else {
+            ReplayRetry::Stop
+        }
+    } else if errors < 2 {
+        ReplayRetry::Retry
+    } else {
+        ReplayRetry::SkipAhead
+    }
+}
+
+/// The saved position to resume a VOD at, or None to start from the beginning.
+/// The first ten seconds are still the start, and the last thirty count as
+/// finished, so neither asks a question.
+fn resume_position(length_seconds: u64, saved: Option<f64>, enabled: bool) -> Option<f64> {
+    if !enabled {
+        return None;
+    }
     let position = saved?;
-    if !position.is_finite() || position < 1.0 {
+    if !position.is_finite() || position < VOD_RESUME_LEADING_SECONDS {
         return None;
     }
 
     let duration = length_seconds as f64;
-    if duration > 0.0 && position >= duration - 10.0 {
+    if duration > 0.0 && position >= duration - VOD_RESUME_TRAILING_SECONDS {
         return None;
     }
 
@@ -15488,7 +17382,13 @@ fn player_icon_label_button(path: &'static str, label: &'static str) -> Div {
         .child(label)
 }
 
-fn volume_slider(shown_volume: f32, cx: &mut Context<SpectateApp>) -> Stateful<Div> {
+/// The player volume track. A click takes keyboard focus, so Home and End
+/// reach the ends of the range through `set_volume`.
+fn volume_slider(
+    shown_volume: f32,
+    focus: FocusHandle,
+    cx: &mut Context<SpectateApp>,
+) -> Stateful<Div> {
     let volume_fraction = volume_slider_fraction(shown_volume);
     let volume_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
     let volume_down = volume_bounds.clone();
@@ -15500,11 +17400,12 @@ fn volume_slider(shown_volume: f32, cx: &mut Context<SpectateApp>) -> Stateful<D
         .relative()
         .flex_none()
         .w(px(VOLUME_TRACK_WIDTH))
-        .h(px(18.0))
+        .h(px(24.0))
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                focus.focus(window);
                 if let Some(bounds) = volume_down.get() {
                     this.set_volume(
                         volume_at(
@@ -15536,7 +17437,7 @@ fn volume_slider(shown_volume: f32, cx: &mut Context<SpectateApp>) -> Stateful<D
                 .absolute()
                 .left(px(0.0))
                 .right(px(0.0))
-                .top(px(7.0))
+                .top(px(10.0))
                 .h(px(4.0))
                 .rounded(px(2.0))
                 .bg(rgb(TRACK)),
@@ -15545,7 +17446,7 @@ fn volume_slider(shown_volume: f32, cx: &mut Context<SpectateApp>) -> Stateful<D
             div()
                 .absolute()
                 .left(px(0.0))
-                .top(px(7.0))
+                .top(px(10.0))
                 .h(px(4.0))
                 .w(px(VOLUME_TRACK_WIDTH * volume_fraction))
                 .rounded(px(2.0))
@@ -15555,7 +17456,7 @@ fn volume_slider(shown_volume: f32, cx: &mut Context<SpectateApp>) -> Stateful<D
             div()
                 .absolute()
                 .left(px((VOLUME_TRACK_WIDTH * volume_fraction - 5.0).max(0.0)))
-                .top(px(4.0))
+                .top(px(7.0))
                 .w(px(10.0))
                 .h(px(10.0))
                 .rounded(px(5.0))
@@ -15695,6 +17596,33 @@ fn slider_step(kind: SettingsSlider, large: bool) -> f32 {
     }
 }
 
+/// The move a key asks for on a slider, or None for a key that moves nothing.
+fn slider_action(key: &str, large: bool) -> Option<SliderAction> {
+    match key {
+        "left" => Some(SliderAction::Step {
+            forward: false,
+            large,
+        }),
+        "right" => Some(SliderAction::Step {
+            forward: true,
+            large,
+        }),
+        "home" => Some(SliderAction::Min),
+        "end" => Some(SliderAction::Max),
+        _ => None,
+    }
+}
+
+/// The slider a key moves, and that move. A key reaches only the slider that
+/// holds focus, so Home and End on any other row do nothing.
+fn slider_key_move(
+    focused: Option<SettingsSlider>,
+    key: &str,
+    large: bool,
+) -> Option<(SettingsSlider, SliderAction)> {
+    Some((focused?, slider_action(key, large)?))
+}
+
 /// The value a keyboard press asks for, in the units its row reads. A stored
 /// value from an older build can sit off a whole pixel, so a step starts from
 /// the rounded number the row shows.
@@ -15802,7 +17730,7 @@ fn settings_slider(
         .relative()
         .flex_none()
         .w(px(track_width))
-        .h(px(18.0))
+        .h(px(24.0))
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
@@ -15864,7 +17792,7 @@ fn settings_slider(
                 .absolute()
                 .left(px(0.0))
                 .right(px(0.0))
-                .top(px(7.0))
+                .top(px(10.0))
                 .h(px(4.0))
                 .rounded(px(2.0))
                 .bg(rgb(TRACK)),
@@ -15873,7 +17801,7 @@ fn settings_slider(
             div()
                 .absolute()
                 .left(px(0.0))
-                .top(px(7.0))
+                .top(px(10.0))
                 .h(px(4.0))
                 .w(px(track_width * fraction))
                 .rounded(px(2.0))
@@ -15883,7 +17811,7 @@ fn settings_slider(
             div()
                 .absolute()
                 .left(px((track_width * fraction - 5.0).max(0.0)))
-                .top(px(4.0))
+                .top(px(7.0))
                 .w(px(10.0))
                 .h(px(10.0))
                 .rounded(px(5.0))
@@ -15922,6 +17850,16 @@ fn volume_at(pointer_x: f32, track_left: f32, track_width: f32) -> f32 {
     (seek_fraction(pointer_x, track_left, track_width) * VOLUME_MAX).round()
 }
 
+/// The volume a Home or End press asks for. Only the two ends move: any other
+/// key leaves the volume where it is.
+fn volume_end(key: &str) -> Option<f32> {
+    match key {
+        "home" => Some(0.0),
+        "end" => Some(VOLUME_MAX),
+        _ => None,
+    }
+}
+
 /// Mark the settings for the debounced writer. Nothing here reaches the disk:
 /// a store save serializes the settings, writes a temp file, fsyncs it, and
 /// renames it.
@@ -15937,12 +17875,14 @@ fn settings_save_due(dirty: bool, saving: bool, idle: Duration, delay: Duration)
 fn channel_validation_message(input: &str) -> Option<&'static str> {
     let count = input.chars().count();
     if count > CHANNEL_MAX_LEN {
-        Some("Channel names are at most 25 characters.")
+        Some("Channel names are at most 25 characters. Use a shorter one.")
     } else if input
         .chars()
         .any(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'))
     {
-        Some("Channel names use letters, numbers, or underscores.")
+        Some(
+            "A channel name uses only letters, numbers, and underscores. Remove any other character.",
+        )
     } else {
         None
     }
@@ -15965,19 +17905,50 @@ fn sanitize_channel_text(raw: &str) -> (String, bool) {
     (cleaned, dropped)
 }
 
+/// Twitch path segments that address a site page, not a channel login. A link
+/// that opens with one of these has no channel to paste.
+const TWITCH_PAGE_SEGMENTS: [&str; 16] = [
+    "activate",
+    "clip",
+    "clips",
+    "directory",
+    "downloads",
+    "drops",
+    "following",
+    "friends",
+    "inventory",
+    "login",
+    "search",
+    "settings",
+    "signup",
+    "subscriptions",
+    "videos",
+    "wallet",
+];
+
 fn channel_from_clipboard(raw: &str) -> (String, bool) {
     let trimmed = raw.trim();
-    let path = trimmed
-        .split_once("twitch.tv/")
-        .map(|(_, rest)| rest)
-        .unwrap_or(trimmed);
+    // A link host is not part of the channel, and only the first path segment
+    // after it can be the login. Everything later is a page on the channel.
+    let (path, is_link) = match trimmed.split_once("twitch.tv") {
+        Some((_, rest)) => (rest.trim_start_matches('/'), true),
+        None => (trimmed, false),
+    };
     let candidate = path
         .trim_start_matches('#')
-        .split(['?', '#', ' ', '\n', '\r', '\t'])
+        .split(['/', '?', '#', ' ', '\n', '\r', '\t'])
         .next()
-        .unwrap_or(path)
-        .trim_matches('/');
+        .unwrap_or_default();
+    if is_link && TWITCH_PAGE_SEGMENTS.contains(&candidate.to_ascii_lowercase().as_str()) {
+        return (String::new(), false);
+    }
     sanitize_channel_text(candidate)
+}
+
+/// Keep a seek inside the loaded file. A scrub release and a saved playhead use
+/// the same bound, so a resume can never ask for a spot the bar cannot reach.
+fn clamp_seek_target(target: f64, duration: f64) -> f64 {
+    target.clamp(0.0, duration.max(0.0))
 }
 
 fn seek_fraction(pointer_x: f32, track_left: f32, track_width: f32) -> f32 {
@@ -16233,6 +18204,7 @@ fn follow_row(
                         &menu_login,
                         &menu_name,
                         f32::from(event.position.y),
+                        None,
                         window,
                         cx,
                     );
@@ -16285,6 +18257,7 @@ fn follow_row(
                     &menu_login,
                     &menu_name,
                     f32::from(event.position.y),
+                    None,
                     window,
                     cx,
                 );
@@ -16372,7 +18345,13 @@ fn follow_row(
                         .text_color(rgb(MUTED))
                         .child(SharedString::from(format_viewers(channel.viewers))),
                 )
-                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(rgb(LIVE)))
+                .child(
+                    div()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(LIVE_TEXT)),
+                )
         } else {
             div()
                 .text_size(px(9.0))
@@ -16476,7 +18455,13 @@ fn follow_card(channel: &FollowedChannel, preview: Option<Arc<RenderImage>>) -> 
                                 .flex()
                                 .items_center()
                                 .gap(px(3.0))
-                                .child(div().w(px(4.0)).h(px(4.0)).rounded(px(2.0)).bg(rgb(LIVE)))
+                                .child(
+                                    div()
+                                        .w(px(4.0))
+                                        .h(px(4.0))
+                                        .rounded(px(2.0))
+                                        .bg(rgb(LIVE_TEXT)),
+                                )
                                 .child(
                                     div()
                                         .text_size(px(10.0))
@@ -16779,12 +18764,50 @@ fn clear_emote_owners(owners: &mut HashMap<String, Option<String>>) {
     owners.clear();
 }
 
+/// What an mpv event means for the video host. A file that is loaded has an
+/// output window but no frame in it yet, so the host hides; playback restart
+/// means the first frame is rendered, so the host can come back. Every other
+/// event leaves the host as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostChange {
+    Hide,
+    Show,
+    Keep,
+}
+
+fn host_change(event: &Event) -> HostChange {
+    match event {
+        Event::FileLoaded => HostChange::Hide,
+        Event::PlaybackRestart => HostChange::Show,
+        _ => HostChange::Keep,
+    }
+}
+
 /// A unique PNG in the temp folder for the held frame. The process id keeps two
 /// Spectate runs apart, the counter two reconnects in the same run.
 fn hold_frame_path() -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let next = NEXT.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!("spectate-hold-{}-{next}.png", std::process::id()))
+}
+
+/// The width of the chat column: the Chat panel width row, held inside the
+/// column's range. A non-finite value falls back to the layout's own width.
+fn chat_column_width(settings: &Settings, fallback: f32) -> f32 {
+    if settings.chat_width.is_finite() {
+        settings.chat_width.clamp(MIN_CHAT_WIDTH, MAX_CHAT_WIDTH)
+    } else {
+        fallback
+    }
+}
+
+/// The options every playback start uses. Hardware decode is the one setting
+/// mpv reads before it spawns; the rest are set on the running player.
+fn playback_options(path: PathBuf, wid: u64, settings: &Settings) -> MpvOptions {
+    let mut options = MpvOptions::new(path);
+    options.wid = Some(wid);
+    options.hardware_decode = settings.hardware_decode;
+    options
 }
 
 /// The local HLS proxy runs by default in release builds. A debug build keeps
@@ -16928,6 +18951,132 @@ mod tests {
         }
     }
 
+    /// Every foreground the shell paints, on each surface it lands on, at the
+    /// floor its job earns: 4.5:1 for text a viewer reads, 3:1 for a mark, a
+    /// dot, or a boundary that only has to be seen. The pairs read the same
+    /// constants the paint code reads, so a palette change cannot drift below
+    /// the floor in silence.
+    #[test]
+    fn every_painted_pair_clears_its_floor() {
+        let check = |label: &str, ink: u32, surface: u32, floor: f32| {
+            let ratio = contrast(unpack(ink), unpack(surface));
+            assert!(
+                ratio >= floor,
+                "{label} is {ratio:.2}:1, under {floor:.1}:1"
+            );
+        };
+        let surfaces = [
+            ("the app background", super::BG),
+            ("a panel", super::PANEL),
+            ("a raised panel", super::RAISED),
+            ("a hovered row", super::HOVER),
+            ("a selected row", super::SELECTED),
+            ("an alternate chat row", super::CHAT_ALT),
+        ];
+
+        // Body text, secondary text, the hint and disabled ramp, and errors,
+        // everywhere a row or a panel can paint them.
+        for (surface_label, surface) in surfaces {
+            for (ink_label, ink) in [
+                ("body text", super::TEXT),
+                ("secondary text", super::MUTED),
+                ("a hint, a timestamp, a disabled label", super::DIM),
+                ("error text", super::ERROR),
+            ] {
+                check(
+                    &format!("{ink_label} on {surface_label}"),
+                    ink,
+                    surface,
+                    MIN_CONTRAST,
+                );
+            }
+        }
+
+        // Accent text, where the shell paints it. A selected row wears the
+        // accent as the focus ring and the star only, which are marks below.
+        for (surface_label, surface) in [
+            ("the app background", super::BG),
+            ("a panel", super::PANEL),
+            ("a raised panel", super::RAISED),
+            ("a hovered row", super::HOVER),
+            ("an alternate chat row", super::CHAT_ALT),
+        ] {
+            check(
+                &format!("accent text on {surface_label}"),
+                super::ACCENT_ON_DARK,
+                surface,
+                MIN_CONTRAST,
+            );
+        }
+
+        // Marks and boundaries that only have to be seen.
+        const MARK: f32 = 3.0;
+        for (surface_label, surface) in [
+            ("the app background", super::BG),
+            ("a panel", super::PANEL),
+            ("a raised panel", super::RAISED),
+            ("a hovered row", super::HOVER),
+            ("a selected row", super::SELECTED),
+            ("an alternate chat row", super::CHAT_ALT),
+            ("a slider track", super::TRACK),
+            ("the muted accent wash", super::ACCENT_MUTED),
+            ("the hover accent wash", super::ACCENT_HOVER),
+            ("the pressed accent wash", super::ACCENT_ACTIVE),
+        ] {
+            check(
+                &format!("the focus ring on {surface_label}"),
+                super::ACCENT_RING,
+                surface,
+                MARK,
+            );
+            // The live dot stays red and stays visible on an active row.
+            check(
+                &format!("the live dot on {surface_label}"),
+                super::LIVE_TEXT,
+                surface,
+                MARK,
+            );
+        }
+
+        for (surface_label, surface) in [
+            ("the app background", super::BG),
+            ("a panel", super::PANEL),
+            ("a raised panel", super::RAISED),
+            ("a hovered row", super::HOVER),
+        ] {
+            check(
+                &format!("a text field outline on {surface_label}"),
+                super::EDGE,
+                surface,
+                MARK,
+            );
+            check(
+                &format!("a focused field outline on {surface_label}"),
+                super::FOCUS,
+                surface,
+                MARK,
+            );
+        }
+
+        // The current rendition's marker sits on its own wash, and a switch
+        // reads by its knob in both states.
+        check(
+            "the rendition marker on its chip",
+            super::ACCENT_RING,
+            super::ACCENT_MUTED,
+            MARK,
+        );
+        check("the off knob on its track", super::DIM, super::TRACK, MARK);
+        check(
+            "the on knob on its wash",
+            super::ACCENT_ON_DARK,
+            super::ACCENT_MUTED,
+            MARK,
+        );
+        // The brand accent itself does not move to pass a contrast check.
+        assert_eq!(super::ACCENT, 0x9146ff, "the brand accent moved");
+    }
+
     /// The retired vermilion is gone and stays gone: a literal copy in any
     /// source the accent touched fails here rather than reaching a build. The
     /// plan's theme sentence is scanned too, so the docs cannot keep claiming a
@@ -16984,20 +19133,23 @@ mod tests {
         let mut imported = current.clone();
         assert_eq!(super::replaced_settings(&current, &imported), "");
 
-        imported.quality = Some("720p60".to_string());
-        imported
-            .channel_prefs
-            .insert("tarik".to_string(), spectate_store::ChannelPrefs::default());
+        imported.channel_prefs.insert(
+            "tarik".to_string(),
+            spectate_store::ChannelPrefs {
+                quality: Some("720p60".to_string()),
+                ..Default::default()
+            },
+        );
         assert_eq!(
             super::replaced_settings(&current, &imported),
-            "quality, 1 channel override"
+            "1 channel override"
         );
 
         imported.muted = true;
         imported.favorite_channels.insert("tarik".to_string());
         assert_eq!(
             super::replaced_settings(&current, &imported),
-            "quality, volume, 1 channel override, 1 favourite"
+            "volume, 1 channel override, 1 favourite"
         );
     }
 
@@ -17151,6 +19303,112 @@ mod tests {
             frame_rate,
             url: super::Url::parse("https://video-edge.example/variant.m3u8").unwrap(),
         }
+    }
+
+    /// Settings with one channel's picked quality, normalized the way the app
+    /// keys channel prefs.
+    fn channel_quality_settings(channel: &str, quality: &str) -> super::Settings {
+        let mut settings = super::Settings::default();
+        settings
+            .channel_prefs
+            .entry(spectate_store::channel_key(channel))
+            .or_default()
+            .quality = Some(quality.to_string());
+        settings
+    }
+
+    fn quality_master() -> super::MasterPlaylist {
+        super::MasterPlaylist {
+            variants: vec![
+                quality_variant("chunked", 9000, Some((2560, 1440)), Some(60.0)),
+                quality_variant("1080p60", 6000, Some((1920, 1080)), Some(60.0)),
+                quality_variant("720p60", 3000, Some((1280, 720)), Some(60.0)),
+                quality_variant("480p", 1200, Some((854, 480)), Some(30.0)),
+            ],
+        }
+    }
+
+    fn picked(master: &super::MasterPlaylist, saved: Option<&str>) -> Option<String> {
+        spectate_twitch::pick_variant(master, saved).map(|variant| variant.id.clone())
+    }
+
+    /// A quality picked on a channel is the one the next playback there starts
+    /// on, whatever case the channel name arrives in.
+    #[test]
+    fn a_picked_quality_is_the_next_start_for_that_channel() {
+        let settings = channel_quality_settings("Tarik", "720p60");
+        let master = quality_master();
+
+        let saved = super::start_quality(settings.remember_quality, &settings, "tarik");
+
+        assert_eq!(saved, Some("720p60"));
+        assert_eq!(picked(&master, saved).as_deref(), Some("720p60"));
+    }
+
+    /// A channel with no choice of its own starts on Auto, even when another
+    /// channel has a pick stored.
+    #[test]
+    fn a_channel_never_picked_starts_on_auto() {
+        let settings = channel_quality_settings("tarik", "720p60");
+        let master = quality_master();
+
+        let saved = super::start_quality(settings.remember_quality, &settings, "shroud");
+
+        assert_eq!(saved, None, "another channel's pick leaked into this one");
+        assert_eq!(picked(&master, saved).as_deref(), Some("chunked"));
+    }
+
+    /// The stream changed resolution since the pick, so the saved id is gone.
+    /// The closest rendition plays and no warning is raised on the way.
+    #[test]
+    fn a_remembered_rendition_that_is_gone_falls_back_to_the_closest() {
+        let settings = channel_quality_settings("tarik", "720p60");
+        let master = super::MasterPlaylist {
+            variants: vec![
+                quality_variant("1080p60", 6000, Some((1920, 1080)), Some(60.0)),
+                quality_variant("480p", 1200, Some((854, 480)), Some(30.0)),
+            ],
+        };
+        let saved = super::start_quality(settings.remember_quality, &settings, "tarik");
+
+        assert_eq!(saved, Some("720p60"));
+        assert_eq!(picked(&master, saved).as_deref(), Some("480p"));
+    }
+
+    /// With the memory off every channel starts on Auto, including one that has
+    /// a quality stored.
+    #[test]
+    fn the_memory_off_starts_every_channel_on_auto() {
+        let settings = channel_quality_settings("tarik", "720p60");
+
+        assert_eq!(super::start_quality(false, &settings, "tarik"), None);
+        assert_eq!(
+            super::start_quality(settings.remember_quality, &settings, "tarik"),
+            Some("720p60")
+        );
+    }
+
+    /// Only a resolve reads the memory, so a running session is never
+    /// re-pointed at a saved value: `start_quality` takes settings and nothing
+    /// about the session. An automatic rendition step takes the not-remembered
+    /// path (see `a_vod_pick_is_not_saved_as_the_live_quality`), so it cannot
+    /// rewrite what the next start reads either. This is the strongest check
+    /// available without constructing a GPUI app.
+    #[test]
+    fn the_memory_never_touches_a_running_session() {
+        let settings = channel_quality_settings("tarik", "720p60");
+
+        assert_eq!(
+            super::start_quality(settings.remember_quality, &settings, "tarik"),
+            Some("720p60")
+        );
+        // Turning the memory off asks no running stream to move, and it keeps
+        // the stored picks for when the memory comes back on.
+        assert_eq!(super::start_quality(false, &settings, "tarik"), None);
+        assert_eq!(
+            settings.channel_prefs["tarik"].quality.as_deref(),
+            Some("720p60")
+        );
     }
 
     #[test]
@@ -17331,12 +19589,88 @@ mod tests {
     }
 
     #[test]
-    fn resume_position_skips_the_start_and_the_end() {
-        assert_eq!(super::resume_position(1000, Some(500.0)), Some(500.0));
-        assert_eq!(super::resume_position(1000, Some(0.5)), None);
-        assert_eq!(super::resume_position(1000, Some(995.0)), None);
-        assert_eq!(super::resume_position(1000, Some(f64::NAN)), None);
-        assert_eq!(super::resume_position(0, Some(30.0)), Some(0.0));
+    fn a_saved_position_resumes_only_inside_the_watchable_span() {
+        // A middle position resumes.
+        assert_eq!(super::resume_position(1000, Some(500.0), true), Some(500.0));
+        // The first ten seconds are the start.
+        assert_eq!(super::resume_position(1000, Some(5.0), true), None);
+        assert_eq!(super::resume_position(1000, Some(9.9), true), None);
+        // The last thirty seconds count as finished, from the boundary inward.
+        assert_eq!(super::resume_position(1000, Some(999.0), true), None);
+        assert_eq!(super::resume_position(1000, Some(970.0), true), None);
+        assert_eq!(super::resume_position(1000, Some(969.0), true), Some(969.0));
+        assert_eq!(super::resume_position(1000, Some(f64::NAN), true), None);
+        // With the setting off every position starts from the beginning.
+        assert_eq!(super::resume_position(1000, Some(500.0), false), None);
+        assert_eq!(super::resume_position(1000, None, true), None);
+        assert_eq!(super::resume_position(0, Some(30.0), true), Some(0.0));
+    }
+
+    #[test]
+    fn a_resumed_position_goes_through_the_seek_clamp() {
+        assert_eq!(super::clamp_seek_target(750.0, 600.0), 600.0);
+        assert_eq!(super::clamp_seek_target(-4.0, 600.0), 0.0);
+        let resumed = super::resume_position(1000, Some(620.0), true).expect("a middle position");
+        assert_eq!(super::clamp_seek_target(resumed, 600.0), 600.0);
+    }
+
+    #[test]
+    fn a_vod_seek_clamps_to_both_ends() {
+        assert_eq!(super::seek_target(10.0, -10.0, 100.0), Some(0.0));
+        assert_eq!(super::seek_target(3.0, -10.0, 100.0), Some(0.0));
+        assert_eq!(super::seek_target(95.0, 10.0, 100.0), Some(100.0));
+        assert_eq!(super::seek_target(50.0, 60.0, 100.0), Some(100.0));
+        assert_eq!(super::seek_target(50.0, 10.0, 100.0), Some(60.0));
+        assert_eq!(super::seek_target(50.0, -10.0, 100.0), Some(40.0));
+    }
+
+    #[test]
+    fn a_seek_without_a_length_does_nothing() {
+        // Live has no length to clamp against, so a nudge stays put.
+        assert_eq!(super::seek_target(0.0, -10.0, 0.0), None);
+        assert_eq!(super::seek_target(500.0, 10.0, 0.0), None);
+    }
+
+    #[test]
+    fn live_seek_back_stops_at_the_dvr_edge() {
+        // A window that is still filling, and the start of a full one.
+        assert_eq!(super::live_seek_target(false, None, 0.0), None);
+        assert_eq!(super::live_seek_target(true, Some(60.0), 120.0), None);
+        assert_eq!(super::live_seek_target(true, None, 120.0), Some(10.0));
+        assert_eq!(super::live_seek_target(true, Some(55.0), 120.0), Some(60.0));
+        // A proxy window shorter than the step caps the offset too.
+        assert_eq!(super::live_seek_target(true, Some(0.0), 6.0), Some(6.0));
+    }
+
+    #[test]
+    fn a_replay_refetches_after_a_jump() {
+        assert!(super::replay_needs_reset(false, 0.0, 0.0));
+        assert!(super::replay_needs_reset(true, 100.0, 90.0));
+        assert!(super::replay_needs_reset(true, 90.0, 100.0));
+        assert!(!super::replay_needs_reset(true, 93.9, 90.0));
+        assert!(!super::replay_needs_reset(true, 94.0, 90.0));
+    }
+
+    #[test]
+    fn a_replay_refuses_a_page_while_one_is_in_flight_or_after_the_end() {
+        use super::replay_fetch_allowed;
+
+        assert!(replay_fetch_allowed(false, false));
+        assert!(!replay_fetch_allowed(true, false));
+        assert!(!replay_fetch_allowed(false, true));
+        assert!(!replay_fetch_allowed(true, true));
+    }
+
+    #[test]
+    fn a_failed_replay_page_steps_back_once_at_the_very_end() {
+        use super::ReplayRetry::{Retry, SkipAhead, StepBack, Stop};
+
+        assert_eq!(super::replay_retry(0, true, 600.0, true), StepBack);
+        assert_eq!(super::replay_retry(1, true, 600.0, true), Stop);
+        assert_eq!(super::replay_retry(0, false, 600.0, true), Stop);
+        assert_eq!(super::replay_retry(0, true, 100.0, false), Retry);
+        assert_eq!(super::replay_retry(1, false, 100.0, false), Retry);
+        assert_eq!(super::replay_retry(2, false, 100.0, false), SkipAhead);
     }
 
     #[test]
@@ -17505,10 +19839,282 @@ mod tests {
     }
 
     #[test]
+    fn channel_paste_accepts_a_bare_name() {
+        assert_eq!(
+            super::channel_from_clipboard("  shroud \n"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_reads_the_path_of_a_www_link() {
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/shroud"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_reads_the_path_of_an_m_link() {
+        assert_eq!(
+            super::channel_from_clipboard("https://m.twitch.tv/shroud"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_drops_a_query_string() {
+        assert_eq!(
+            super::channel_from_clipboard("https://m.twitch.tv/shroud?tt_content=channel"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_drops_an_anchor() {
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/shroud#videos"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_finds_a_link_inside_prose() {
+        assert_eq!(
+            super::channel_from_clipboard("watch https://www.twitch.tv/shroud tonight"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_keeps_a_pasted_hashtag() {
+        assert_eq!(
+            super::channel_from_clipboard("  #Shroud "),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_stops_before_a_videos_segment() {
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/shroud/videos"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_stops_before_a_clip_segment() {
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/shroud/clip/GloriousClipSlug"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_ignores_a_trailing_slash() {
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/shroud/"),
+            ("shroud".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn channel_paste_rejects_a_page_link_that_holds_no_channel() {
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/videos/1234567890"),
+            (String::new(), false)
+        );
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv/directory"),
+            (String::new(), false)
+        );
+        assert_eq!(
+            super::channel_from_clipboard("https://www.twitch.tv"),
+            (String::new(), false)
+        );
+    }
+
+    #[test]
     fn channel_validation_explains_what_is_wrong() {
         assert_eq!(super::channel_validation_message("good_name"), None);
         assert!(super::channel_validation_message("bad name").is_some());
         assert!(super::channel_validation_message(&"a".repeat(26)).is_some());
+    }
+
+    /// A link from a phone, a watch page with a query or an anchor, a trailing
+    /// slash, or a link picked out of prose all leave the login in the field,
+    /// not the address around it.
+    #[test]
+    fn a_pasted_twitch_link_leaves_only_the_channel_name() {
+        for (paste, expected) in [
+            ("https://m.twitch.tv/Shroud", "shroud"),
+            ("  twitch.tv/shroud/  ", "shroud"),
+            ("Watch https://www.twitch.tv/shroud?x=1 now", "shroud"),
+            ("https://twitch.tv/shroud#chat", "shroud"),
+        ] {
+            assert_eq!(
+                super::channel_from_clipboard(paste),
+                (expected.to_string(), false),
+                "{paste}"
+            );
+        }
+
+        assert_eq!(
+            super::channel_from_clipboard("   "),
+            (String::new(), false),
+            "an empty paste must not invent a channel"
+        );
+    }
+
+    /// A pasted slug longer than a Twitch login is cut to 25 characters and the
+    /// field reports that it changed the text, instead of silently failing.
+    #[test]
+    fn a_long_paste_is_cut_to_a_usable_channel_name() {
+        assert_eq!(
+            super::channel_from_clipboard(&"a".repeat(10_000)),
+            ("a".repeat(25), true)
+        );
+        assert_eq!(
+            super::channel_from_clipboard(&"b".repeat(26)),
+            ("b".repeat(25), true)
+        );
+        assert_eq!(
+            super::channel_from_clipboard(&"c".repeat(25)),
+            ("c".repeat(25), false),
+            "a login that fits must not report a cut"
+        );
+    }
+
+    /// Keys typed into the channel field are lowercased and stop at the login
+    /// length. A space is dropped quietly; any other unusable character is
+    /// reported, so the viewer knows the field changed the name.
+    #[test]
+    fn a_typed_channel_is_lowercased_and_stops_at_twenty_five() {
+        assert_eq!(
+            super::sanitize_channel_text("Twitch_TV"),
+            ("twitch_tv".to_string(), false)
+        );
+        assert_eq!(
+            super::sanitize_channel_text(&"A".repeat(30)),
+            ("a".repeat(25), true)
+        );
+        assert_eq!(
+            super::sanitize_channel_text("a b"),
+            ("ab".to_string(), false)
+        );
+        assert_eq!(
+            super::sanitize_channel_text("a-b"),
+            ("ab".to_string(), true),
+            "a hyphen cannot reach Twitch, so the field must say it dropped it"
+        );
+    }
+
+    /// The 25 character limit is one message for one extra character, and a
+    /// login with a hyphen gets the other message. An empty field is not an
+    /// error: it is what the field shows before the viewer types.
+    #[test]
+    fn the_channel_limit_is_explained_at_the_first_extra_character() {
+        assert_eq!(super::channel_validation_message(&"a".repeat(25)), None);
+        assert_eq!(
+            super::channel_validation_message(&"a".repeat(26)),
+            Some("Channel names are at most 25 characters. Use a shorter one.")
+        );
+        assert_eq!(super::channel_validation_message(""), None);
+        assert_eq!(
+            super::channel_validation_message("has-hyphen"),
+            Some(
+                "A channel name uses only letters, numbers, and underscores. Remove any other character."
+            )
+        );
+    }
+
+    /// A saved playhead in the last thirty seconds restarts the VOD, and one
+    /// just inside that window still resumes. A stored playhead in the first
+    /// ten seconds is the start of the video, not a place to resume from.
+    #[test]
+    fn a_saved_position_at_the_end_of_a_vod_restarts_from_the_beginning() {
+        assert_eq!(super::resume_position(1000, Some(970.0), true), None);
+        assert_eq!(super::resume_position(1000, Some(969.9), true), Some(969.9));
+        assert_eq!(super::resume_position(1000, Some(10.0), true), Some(10.0));
+        assert_eq!(super::resume_position(1000, Some(9.99), true), None);
+    }
+
+    /// The panel width row writes whole pixels, so the readout, the stored value
+    /// and the laid-out column always agree, and a broken fraction falls back to
+    /// the documented default instead of a NaN width.
+    #[test]
+    fn the_panel_width_slider_commits_whole_pixels() {
+        for fraction in [0.0, 0.1, 0.33, 0.5, 0.9, 1.0] {
+            let width = super::chat_width_from_fraction(fraction);
+            assert_eq!(width, width.round(), "{fraction} produced {width}");
+            assert!(
+                (spectate_store::MIN_CHAT_WIDTH..=spectate_store::MAX_CHAT_WIDTH).contains(&width),
+                "{fraction} produced {width}"
+            );
+        }
+        assert_eq!(super::chat_width_from_fraction(0.5), 330.0);
+        assert_eq!(
+            super::chat_width_from_fraction(f32::NAN),
+            spectate_store::DEFAULT_CHAT_WIDTH
+        );
+    }
+
+    /// An older settings file can hold a value between whole pixels. A keyboard
+    /// step starts from the number the row shows, so one press moves one step
+    /// and does not write a fraction back into the store.
+    #[test]
+    fn an_off_grid_saved_value_steps_from_the_number_on_screen() {
+        use super::{SettingsSlider, SliderAction};
+
+        let right = SliderAction::Step {
+            forward: true,
+            large: false,
+        };
+        let left = SliderAction::Step {
+            forward: false,
+            large: false,
+        };
+
+        let mut settings = spectate_store::Settings {
+            chat_density: 12.4,
+            ..spectate_store::Settings::default()
+        };
+        let width = settings.chat_width;
+
+        press_slider(SettingsSlider::ChatText, &mut settings, right);
+        assert_eq!(settings.chat_density, 13.0);
+        assert_eq!(settings.chat_width, width);
+
+        settings.chat_width = 300.4;
+        press_slider(SettingsSlider::ChatWidth, &mut settings, right);
+        assert_eq!(settings.chat_width, 305.0);
+        press_slider(SettingsSlider::ChatWidth, &mut settings, left);
+        assert_eq!(settings.chat_width, 300.0);
+    }
+
+    /// Mute wins over the level, and the three speaker levels meet at their
+    /// documented boundaries, so a muted stream never shows a full speaker.
+    #[test]
+    fn the_volume_icon_reports_mute_before_any_level() {
+        use crate::icons;
+
+        assert_eq!(super::volume_icon(80.0, true), icons::SOUND_OFF);
+        assert_eq!(super::volume_icon(0.0, false), icons::SOUND_OFF);
+        assert_eq!(super::volume_icon(35.0, false), icons::SOUND_MIN);
+        assert_eq!(super::volume_icon(35.1, false), icons::SOUND_LOW);
+        assert_eq!(super::volume_icon(75.0, false), icons::SOUND_LOW);
+        assert_eq!(super::volume_icon(75.1, false), icons::SOUND_HIGH);
+    }
+
+    /// Viewer counts stay whole below a thousand, then read as K, then as M.
+    #[test]
+    fn viewer_counts_switch_units_only_at_a_thousand_and_a_million() {
+        assert_eq!(super::format_viewers(0), "0");
+        assert_eq!(super::format_viewers(999), "999");
+        assert_eq!(super::format_viewers(1_000), "1.0K");
+        assert_eq!(super::format_viewers(1_500), "1.5K");
+        assert_eq!(super::format_viewers(1_000_000), "1.0M");
+        assert_eq!(super::format_viewers(2_450_000), "2.5M");
     }
 
     #[test]
@@ -17648,25 +20254,328 @@ mod tests {
         assert_eq!(ids.len(), SettingsSection::ALL.len());
     }
 
+    /// The sheet's Tab order is the order it paints its rows in, top to bottom.
+    /// A focused row carries one id, and its focus handle comes from one body
+    /// slot. This reads the paint functions' source: the ids' positions there
+    /// are the painted order, and the `settings_body_focus[slot]` line a row's
+    /// handle comes from ties that row to the slot the tab list walks. A merge
+    /// that moves a row without moving its slot, or renumbers a slot, fails.
+    #[test]
+    fn the_tab_order_follows_the_painted_order_in_every_settings_section() {
+        use super::{AccountRow, SettingsSection, settings_control_slots};
+        use spectate_store::{DEFAULT_CHAT_TIMESTAMPS, DEFAULT_CHAT_WIDTH, MAX_CHAT_SCALE};
+
+        fn paint_fn_name(section: SettingsSection) -> &'static str {
+            match section {
+                SettingsSection::Account => "fn settings_account",
+                SettingsSection::Playback => "fn settings_playback",
+                SettingsSection::Chat => "fn settings_chat",
+                SettingsSection::Diagnostics => "fn settings_diagnostics",
+            }
+        }
+
+        /// A section's paint function, from its signature to the next method.
+        fn paint_body(section: SettingsSection) -> &'static str {
+            let source = include_str!("ui.rs");
+            let start = source
+                .find(paint_fn_name(section))
+                .expect("the paint function is gone");
+            let body = &source[start..];
+            let end = body[1..]
+                .find("\n    fn ")
+                .map_or(body.len(), |offset| offset + 1);
+            &body[..end]
+        }
+
+        /// Where each of these rows sits in its paint function. A later
+        /// position paints lower on screen.
+        fn painted(section: SettingsSection, ids: &[&str]) -> Vec<usize> {
+            let body = paint_body(section);
+            ids.iter()
+                .map(|id| {
+                    body.find(&format!("\"{id}\""))
+                        .unwrap_or_else(|| panic!("{} does not paint {id}", section.label()))
+                })
+                .collect()
+        }
+
+        /// Assert that the rows named here are painted in the order given, top
+        /// to bottom.
+        fn assert_painted_in_order(section: SettingsSection, ids: &[&str]) {
+            let positions = painted(section, ids);
+            assert!(
+                positions.windows(2).all(|pair| pair[0] < pair[1]),
+                "{} paints these rows in another order: {ids:?}",
+                section.label()
+            );
+        }
+
+        /// The body slot each focus handle in a paint function comes from, by
+        /// the handle's variable name.
+        fn handle_slots(section: SettingsSection) -> Vec<(String, usize)> {
+            const FROM: &str = "self.settings_body_focus[";
+            let body = paint_body(section);
+            let mut slots = Vec::new();
+            let mut rest = body;
+            while let Some(index) = rest.find(FROM) {
+                let after = &rest[index + FROM.len()..];
+                let close = after.find(']').expect("a slot index without a close");
+                let slot = after[..close].parse().expect("a slot that is not a number");
+                let before = &rest[..index];
+                let name = before
+                    .rfind("let ")
+                    .map(|start| &before[start + "let ".len()..])
+                    .and_then(|line| line.split_whitespace().next())
+                    .expect("a slot without a handle");
+                slots.push((name.to_string(), slot));
+                rest = &after[close..];
+            }
+            slots
+        }
+
+        /// The slot of the handle a painted row takes focus with: the nearest
+        /// focus handle after the row's id.
+        fn row_slot(section: SettingsSection, id: &str, handles: &[(String, usize)]) -> usize {
+            let body = paint_body(section);
+            let row = body
+                .find(&format!("\"{id}\""))
+                .unwrap_or_else(|| panic!("{} does not paint {id}", section.label()));
+            handles
+                .iter()
+                .filter_map(|(name, slot)| {
+                    body[row..].find(&format!("&{name}")).map(|at| (at, *slot))
+                })
+                .min()
+                .map(|(_, slot)| slot)
+                .unwrap_or_else(|| panic!("{id} takes no focus handle"))
+        }
+
+        /// The tab list and the painted rows name the same controls in the same
+        /// order. A reset folds in beside its row, so its slot is left out here
+        /// and pinned by the slot vectors below.
+        fn assert_tab_order_matches_paint(
+            section: SettingsSection,
+            settings: &spectate_store::Settings,
+            account: AccountRow,
+            rows: &[&str],
+        ) {
+            let handles = handle_slots(section);
+            let paint_order: Vec<usize> = rows
+                .iter()
+                .map(|id| row_slot(section, id, &handles))
+                .collect();
+            let resets: Vec<usize> = handles
+                .iter()
+                .filter(|(name, _)| name.ends_with("_reset_focus"))
+                .map(|(_, slot)| *slot)
+                .collect();
+            let walked: Vec<usize> = settings_control_slots(section, settings, account)
+                .into_iter()
+                .filter(|slot| !resets.contains(slot))
+                .collect();
+            assert_eq!(
+                walked,
+                paint_order,
+                "{} walks {walked:?} but paints {rows:?}",
+                section.label()
+            );
+        }
+
+        /// No control is reachable twice.
+        fn assert_no_repeat(slots: &[usize]) {
+            let mut sorted = slots.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(
+                sorted.len(),
+                slots.len(),
+                "{slots:?} visits a control twice"
+            );
+        }
+
+        let settings = spectate_store::Settings::default();
+        let signed_in = AccountRow::SignedIn;
+
+        // The identity line paints Switch account before Log out, and the
+        // signed-out row paints one login button and no switch.
+        assert_painted_in_order(
+            SettingsSection::Account,
+            &[
+                "settings-switch",
+                "settings-logout",
+                "settings-login-as",
+                "settings-login-other",
+                "settings-login",
+                "settings-export",
+                "settings-import",
+                "settings-reset-settings",
+            ],
+        );
+        for (account, rows) in [
+            (
+                AccountRow::SignedIn,
+                &[
+                    "settings-switch",
+                    "settings-logout",
+                    "settings-export",
+                    "settings-import",
+                    "settings-reset-settings",
+                ][..],
+            ),
+            (
+                AccountRow::Remembered,
+                &[
+                    "settings-login-as",
+                    "settings-login-other",
+                    "settings-export",
+                    "settings-import",
+                    "settings-reset-settings",
+                ][..],
+            ),
+            (
+                AccountRow::SignedOut,
+                &[
+                    "settings-login",
+                    "settings-export",
+                    "settings-import",
+                    "settings-reset-settings",
+                ][..],
+            ),
+        ] {
+            assert_tab_order_matches_paint(SettingsSection::Account, &settings, account, rows);
+        }
+        assert_eq!(
+            settings_control_slots(SettingsSection::Account, &settings, AccountRow::SignedIn),
+            [1, 0, 2, 3, 4]
+        );
+        assert_eq!(
+            settings_control_slots(SettingsSection::Account, &settings, AccountRow::Remembered),
+            [0, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            settings_control_slots(SettingsSection::Account, &settings, AccountRow::SignedOut),
+            [0, 2, 3, 4]
+        );
+
+        // The quality memory row sits above decode and delivery, and the
+        // startup, VOD, and taskbar switches come last.
+        assert_painted_in_order(
+            SettingsSection::Playback,
+            &[
+                "settings-remember-quality",
+                "settings-hardware-decode",
+                "settings-hls-proxy",
+                "settings-resume-channel",
+                "settings-vod-resume",
+                "settings-flash-live",
+            ],
+        );
+        let playback_rows = [
+            "settings-remember-quality",
+            "settings-hardware-decode",
+            "settings-hls-proxy",
+            "settings-resume-channel",
+            "settings-vod-resume",
+            "settings-flash-live",
+        ];
+        assert_tab_order_matches_paint(
+            SettingsSection::Playback,
+            &settings,
+            signed_in,
+            &playback_rows,
+        );
+        assert_eq!(
+            settings_control_slots(SettingsSection::Playback, &settings, signed_in),
+            [0, 1, 3, 4, 5, 6]
+        );
+        let mut hardware_off = settings.clone();
+        hardware_off.hardware_decode = !spectate_store::DEFAULT_HARDWARE_DECODE;
+        assert_eq!(
+            settings_control_slots(SettingsSection::Playback, &hardware_off, signed_in),
+            [0, 1, 2, 3, 4, 5, 6]
+        );
+        assert_tab_order_matches_paint(
+            SettingsSection::Playback,
+            &hardware_off,
+            signed_in,
+            &playback_rows,
+        );
+
+        // Chat paints text, then width, then the timestamps switch.
+        assert_painted_in_order(
+            SettingsSection::Chat,
+            &[
+                "settings-chat-text-slider",
+                "settings-chat-width-slider",
+                "settings-timestamps",
+            ],
+        );
+        let chat_rows = [
+            "settings-chat-text-slider",
+            "settings-chat-width-slider",
+            "settings-timestamps",
+        ];
+        assert_tab_order_matches_paint(SettingsSection::Chat, &settings, signed_in, &chat_rows);
+        assert_eq!(
+            settings_control_slots(SettingsSection::Chat, &settings, signed_in),
+            [0, 1, 2]
+        );
+        let mut chat_changed = settings.clone();
+        chat_changed.chat_density = MAX_CHAT_SCALE;
+        chat_changed.chat_width = DEFAULT_CHAT_WIDTH + 60.0;
+        chat_changed.chat_timestamps = !DEFAULT_CHAT_TIMESTAMPS;
+        assert_eq!(
+            settings_control_slots(SettingsSection::Chat, &chat_changed, signed_in),
+            [0, 3, 1, 4, 2, 5]
+        );
+        assert_tab_order_matches_paint(SettingsSection::Chat, &chat_changed, signed_in, &chat_rows);
+
+        // Diagnostics paints the update button above the log folder button.
+        assert_painted_in_order(
+            SettingsSection::Diagnostics,
+            &["settings-check-updates", "settings-open-log"],
+        );
+        assert_eq!(
+            settings_control_slots(SettingsSection::Diagnostics, &settings, signed_in),
+            [0, 1]
+        );
+        assert_tab_order_matches_paint(
+            SettingsSection::Diagnostics,
+            &settings,
+            signed_in,
+            &["settings-check-updates", "settings-open-log"],
+        );
+
+        for section in SettingsSection::ALL {
+            for account in [
+                AccountRow::SignedIn,
+                AccountRow::Remembered,
+                AccountRow::SignedOut,
+            ] {
+                assert_no_repeat(&settings_control_slots(section, &settings, account));
+            }
+        }
+    }
+
     #[test]
     fn every_settings_section_has_a_real_control() {
-        use super::{SettingsSection, settings_control_slots};
+        use super::{AccountRow, SettingsSection, settings_control_slots};
         let settings = spectate_store::Settings::default();
         for section in SettingsSection::ALL {
             assert!(
-                !settings_control_slots(section, &settings).is_empty(),
+                !settings_control_slots(section, &settings, AccountRow::SignedIn).is_empty(),
                 "{} has no control",
                 section.label()
             );
         }
-        // The account row always offers its primary action, the switch-account
-        // action, then the settings file pair.
+        // The signed-in identity line paints the switch-account action before
+        // Log out, then the settings file pair.
         assert_eq!(
-            settings_control_slots(SettingsSection::Account, &settings),
-            [0, 1, 2, 3]
+            settings_control_slots(SettingsSection::Account, &settings, AccountRow::SignedIn),
+            [1, 0, 2, 3, 4]
         );
         assert_eq!(
-            settings_control_slots(SettingsSection::Chat, &settings),
+            settings_control_slots(SettingsSection::Chat, &settings, AccountRow::SignedIn),
             [0, 1, 2]
         );
 
@@ -17675,7 +20584,7 @@ mod tests {
         changed.chat_density = spectate_store::MAX_CHAT_SCALE;
         changed.chat_width = spectate_store::DEFAULT_CHAT_WIDTH + 60.0;
         assert_eq!(
-            settings_control_slots(SettingsSection::Chat, &changed),
+            settings_control_slots(SettingsSection::Chat, &changed, AccountRow::SignedIn),
             [0, 3, 1, 4, 2]
         );
     }
@@ -17720,7 +20629,7 @@ mod tests {
     #[test]
     fn the_keyboard_cursor_is_the_only_thing_that_rings_a_row_control() {
         use super::{
-            SETTINGS_LEADING_TARGETS, SettingsSection, settings_control_slots,
+            AccountRow, SETTINGS_LEADING_TARGETS, SettingsSection, settings_control_slots,
             settings_slot_keyboard_focus,
         };
 
@@ -17733,7 +20642,7 @@ mod tests {
         );
 
         let settings = spectate_store::Settings::default();
-        let slots = settings_control_slots(SettingsSection::Chat, &settings);
+        let slots = settings_control_slots(SettingsSection::Chat, &settings, AccountRow::SignedIn);
         assert_eq!(slots, [0, 1, 2]);
         assert!(settings_slot_keyboard_focus(
             SETTINGS_LEADING_TARGETS,
@@ -17764,7 +20673,7 @@ mod tests {
         // A reset joins the order right after the control it restores.
         let mut changed = settings.clone();
         changed.chat_density = spectate_store::MAX_CHAT_SCALE;
-        let slots = settings_control_slots(SettingsSection::Chat, &changed);
+        let slots = settings_control_slots(SettingsSection::Chat, &changed, AccountRow::SignedIn);
         assert_eq!(slots, [0, 3, 1, 2]);
         assert!(settings_slot_keyboard_focus(
             SETTINGS_LEADING_TARGETS + 1,
@@ -17924,6 +20833,107 @@ mod tests {
         assert_eq!(settings.chat_density, spectate_store::MAX_CHAT_SCALE);
         assert_eq!(settings.chat_width, 330.0);
         assert_ne!(settings.chat_width, width);
+    }
+
+    /// Keep is the answer that writes nothing, so the saved file is byte for
+    /// byte what it was. Accept returns the store's defaults.
+    #[test]
+    fn keeping_a_reset_leaves_the_saved_file_untouched() {
+        use spectate_store::{Settings, load, save};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("spectate-reset-ui-{nanos}"));
+        let path = dir.join("settings.json");
+        let saved = Settings {
+            volume: 25.0,
+            chat_density: 15.0,
+            hardware_decode: false,
+            ..Settings::default()
+        };
+        save(&path, &saved).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        assert!(super::reset_answered(false, &saved).is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(load(&path).unwrap(), saved);
+
+        let next = super::reset_answered(true, &saved).unwrap();
+        assert_eq!(next.volume, Settings::default().volume);
+        assert_eq!(next.chat_density, Settings::default().chat_density);
+        assert!(next.hardware_decode);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The row's line and the dialog body are the promise a reset must keep. This resets a profile
+    /// that has every record, then checks each kept group and the word the
+    /// line uses for it against the same answer.
+    #[test]
+    fn the_reset_line_names_what_a_reset_keeps() {
+        use spectate_store::{ChannelPrefs, LastIdentity, Settings, VodHistoryEntry};
+
+        let mut before = Settings {
+            channel: "Tarik".to_string(),
+            twitch_client_id: "abc123".to_string(),
+            volume: 25.0,
+            ..Settings::default()
+        };
+        before.last_identity = Some(LastIdentity {
+            login: "viewer".to_string(),
+            display_name: "Viewer".to_string(),
+            avatar_url: "https://example.test/avatar.png".to_string(),
+            created_at: "2014-09-12T01:23:45Z".to_string(),
+        });
+        before.favorite_channels.insert("tarik".to_string());
+        before.channel_prefs.insert(
+            "tarik".to_string(),
+            ChannelPrefs {
+                quality: Some("720p60".to_string()),
+                volume: Some(40.0),
+                muted: Some(false),
+            },
+        );
+        before
+            .vod_positions
+            .insert("2943617316".to_string(), 1800.0);
+        before.vod_history.push(VodHistoryEntry {
+            id: "2943617316".to_string(),
+            channel: "shroud".to_string(),
+            title: "Late night raid".to_string(),
+            length_seconds: 7200,
+            published_at: "2026-11-20T02:00:00Z".to_string(),
+            thumbnail_url: "https://example.test/thumb.jpg".to_string(),
+            game: None,
+        });
+
+        let kept = super::reset_answered(true, &before).unwrap();
+
+        for (stays, word) in [
+            (
+                kept.last_identity == before.last_identity
+                    && kept.twitch_client_id == before.twitch_client_id,
+                "login",
+            ),
+            (
+                kept.channel == before.channel
+                    && kept.favorite_channels == before.favorite_channels
+                    && kept.channel_prefs == before.channel_prefs,
+                "channels",
+            ),
+            (kept.vod_history == before.vod_history, "history"),
+            (kept.vod_positions == before.vod_positions, "VOD positions"),
+        ] {
+            assert!(stays, "the reset dropped what the line promises: {word}");
+            assert!(
+                super::RESET_SETTINGS_LINE.contains(word)
+                    && super::RESET_CONFIRM_BODY.contains(word),
+                "the row line or the dialog does not name {word}"
+            );
+        }
+        assert_eq!(kept.volume, spectate_store::MAX_VOLUME);
     }
 
     /// Every reset lands on the value the store documents, changes only its
@@ -18201,6 +21211,131 @@ mod tests {
         );
     }
 
+    /// One keyboard press read through the sheet's own routing, so the test
+    /// covers the key the window sees and not only the action it becomes.
+    fn press_key(kind: super::SettingsSlider, settings: &mut spectate_store::Settings, key: &str) {
+        let Some((kind, action)) = super::slider_key_move(Some(kind), key, false) else {
+            panic!("{key} must move its own slider");
+        };
+        press_slider(kind, settings, action);
+    }
+
+    /// Home and End land on the ends of the row that holds the keyboard, and
+    /// leave the other row where it was.
+    #[test]
+    fn home_and_end_reach_the_ends_of_both_sliders() {
+        use super::SettingsSlider;
+        use spectate_store::{MAX_CHAT_SCALE, MAX_CHAT_WIDTH, MIN_CHAT_SCALE, MIN_CHAT_WIDTH};
+
+        let mut settings = spectate_store::Settings::default();
+        let width = settings.chat_width;
+
+        press_key(SettingsSlider::ChatText, &mut settings, "home");
+        assert_eq!(settings.chat_density, MIN_CHAT_SCALE);
+        assert_eq!(
+            settings.chat_width, width,
+            "a text press moved the panel width"
+        );
+
+        press_key(SettingsSlider::ChatText, &mut settings, "end");
+        assert_eq!(settings.chat_density, MAX_CHAT_SCALE);
+        assert_eq!(
+            settings.chat_width, width,
+            "a text press moved the panel width"
+        );
+
+        let text = settings.chat_density;
+        press_key(SettingsSlider::ChatWidth, &mut settings, "home");
+        assert_eq!(settings.chat_width, MIN_CHAT_WIDTH);
+        assert_eq!(
+            settings.chat_density, text,
+            "a width press moved the text size"
+        );
+
+        press_key(SettingsSlider::ChatWidth, &mut settings, "end");
+        assert_eq!(settings.chat_width, MAX_CHAT_WIDTH);
+        assert_eq!(
+            settings.chat_density, text,
+            "a width press moved the text size"
+        );
+    }
+
+    /// The key reaches the focused slider only. With no slider holding the
+    /// keyboard, Home and End move nothing.
+    #[test]
+    fn home_and_end_do_nothing_on_a_slider_that_is_not_focused() {
+        use super::{SettingsSlider, SliderAction, slider_key_move};
+
+        for key in ["home", "end", "left", "right", "pageup"] {
+            assert!(
+                slider_key_move(None, key, false).is_none(),
+                "{key} moved an unfocused slider"
+            );
+            assert!(
+                slider_key_move(None, key, true).is_none(),
+                "{key} moved an unfocused slider"
+            );
+        }
+
+        // The guard lets a key through to the slider it names, so the test
+        // would catch a guard that refused every press.
+        assert!(matches!(
+            slider_key_move(Some(SettingsSlider::ChatWidth), "home", false),
+            Some((SettingsSlider::ChatWidth, SliderAction::Min))
+        ));
+        assert!(matches!(
+            slider_key_move(Some(SettingsSlider::ChatWidth), "end", true),
+            Some((SettingsSlider::ChatWidth, SliderAction::Max))
+        ));
+    }
+
+    /// A stored value from an older build can sit outside the range. Home and
+    /// End still write the clamped end of the row.
+    #[test]
+    fn a_home_or_end_press_writes_the_clamped_value() {
+        use super::SettingsSlider;
+        use spectate_store::{MAX_CHAT_SCALE, MAX_CHAT_WIDTH, MIN_CHAT_SCALE, MIN_CHAT_WIDTH};
+
+        let mut settings = spectate_store::Settings {
+            chat_width: MAX_CHAT_WIDTH + 50.0,
+            ..Default::default()
+        };
+        press_key(SettingsSlider::ChatWidth, &mut settings, "end");
+        assert_eq!(settings.chat_width, MAX_CHAT_WIDTH);
+
+        settings.chat_density = MIN_CHAT_SCALE - 3.0;
+        press_key(SettingsSlider::ChatText, &mut settings, "home");
+        assert_eq!(settings.chat_density, MIN_CHAT_SCALE);
+
+        settings.chat_density = MAX_CHAT_SCALE + 3.0;
+        press_key(SettingsSlider::ChatText, &mut settings, "end");
+        assert_eq!(settings.chat_density, MAX_CHAT_SCALE);
+
+        settings.chat_width = MIN_CHAT_WIDTH - 50.0;
+        press_key(SettingsSlider::ChatWidth, &mut settings, "home");
+        assert_eq!(settings.chat_width, MIN_CHAT_WIDTH);
+    }
+
+    /// The player volume slider reads 0 to 100, so Home and End land on the
+    /// ends of the track and every other key leaves it alone.
+    #[test]
+    fn the_volume_slider_end_keys_are_the_two_ends() {
+        assert_eq!(super::volume_end("home"), Some(0.0));
+        assert_eq!(super::volume_end("end"), Some(super::VOLUME_MAX));
+        assert_eq!(super::volume_end("up"), None);
+        assert_eq!(super::volume_end("left"), None);
+        assert_eq!(super::volume_end("m"), None);
+
+        assert_eq!(
+            super::volume_slider_fraction(super::volume_end("end").unwrap()),
+            1.0
+        );
+        assert_eq!(
+            super::volume_slider_fraction(super::volume_end("home").unwrap()),
+            0.0
+        );
+    }
+
     #[test]
     fn chat_send_times_read_as_a_local_clock() {
         assert_eq!(super::chat_clock(0, 0), "00:00");
@@ -18252,6 +21387,63 @@ mod tests {
             std::time::Duration::from_millis(500),
             delay
         ));
+    }
+
+    /// A drag changes the rectangle on every pixel. Each change marks the
+    /// settings, and the debounce writes the file once, after the window stops.
+    #[test]
+    fn a_window_drag_writes_once_when_it_settles() {
+        use crate::placement;
+        use spectate_store::WindowSize;
+
+        let start = WindowSize {
+            width: 1200.0,
+            height: 800.0,
+            x: Some(0.0),
+            y: Some(0.0),
+            maximized: false,
+        };
+        let mut saved = Some(start);
+        let mut dirty = false;
+        let mut dirty_at = Instant::now();
+        let mut writes = 0;
+
+        for step in 1..=400 {
+            let next = WindowSize {
+                width: 1200.0 + step as f32,
+                ..start
+            };
+            if placement::saves_geometry(saved, next) {
+                saved = Some(next);
+                super::mark_settings_dirty(&mut dirty, &mut dirty_at);
+            }
+            // The 250ms poll runs while the window is still moving, so the
+            // write is never due in the middle of the drag.
+            if super::settings_save_due(
+                dirty,
+                false,
+                Duration::from_millis(250),
+                super::SETTINGS_SAVE_DELAY,
+            ) {
+                writes += 1;
+                dirty = false;
+            }
+        }
+
+        assert_eq!(writes, 0);
+        assert!(super::settings_save_due(
+            dirty,
+            false,
+            super::SETTINGS_SAVE_DELAY,
+            super::SETTINGS_SAVE_DELAY,
+        ));
+        writes += 1;
+        dirty = false;
+
+        // Recording the settled rectangle again queues no second write.
+        assert!(!placement::saves_geometry(saved, saved.unwrap()));
+        assert!(!dirty);
+        assert_eq!(writes, 1);
     }
 
     fn stream_info(live: bool, started_at: Option<u64>) -> super::StreamMetadata {
@@ -18482,6 +21674,20 @@ mod tests {
     }
 
     #[test]
+    fn the_channel_identity_keeps_its_minimum_width_in_either_sidebar_state() {
+        // 640 is the narrowest window, and chat is off below 900, so the
+        // channel bar row is the window less the sidebar. The row's padding,
+        // avatar, and gaps are fixed next to the identity's own minimum.
+        for sidebar in [super::SIDEBAR_COLLAPSED_WIDTH, super::SIDEBAR_WIDTH] {
+            let identity = 640.0 - sidebar - 2.0 * 18.0 - 46.0 - 2.0 * 14.0;
+            assert!(
+                identity >= super::CHANNEL_BAR_IDENTITY_MIN_WIDTH,
+                "sidebar {sidebar} left the identity {identity}"
+            );
+        }
+    }
+
+    #[test]
     fn chat_follows_only_at_the_end_of_the_list() {
         assert!(super::chat_is_at_bottom(10, 10));
         assert!(!super::chat_is_at_bottom(9, 10));
@@ -18594,6 +21800,193 @@ mod tests {
                 .to_string_lossy()
                 .contains(&std::process::id().to_string()),
             "two runs must not share a file"
+        );
+    }
+
+    fn copy_message(
+        name: &str,
+        login: &str,
+        text: &str,
+        sent_at: Option<u64>,
+    ) -> super::ChatMessage {
+        super::ChatMessage {
+            id: format!("{login}:{text}"),
+            author: spectate_chat::Author {
+                name: name.to_string(),
+                login: login.to_string(),
+                color: None,
+                badges: Vec::new(),
+            },
+            text: text.to_string(),
+            emotes: Vec::new(),
+            sent_at,
+        }
+    }
+
+    #[test]
+    fn a_copied_message_carries_the_name_and_text() {
+        let message = copy_message("TheUser", "theuser", "Kappa Hello", Some(1_760_000_000_000));
+
+        assert_eq!(
+            super::chat_copy_text(&message, false, 0),
+            "TheUser: Kappa Hello"
+        );
+    }
+
+    #[test]
+    fn a_timestamp_joins_the_copy_only_when_the_chat_shows_one() {
+        let message = copy_message("TheUser", "theuser", "Kappa Hello", Some(1_760_000_000_000));
+
+        assert_eq!(
+            super::chat_copy_text(&message, true, 0),
+            "08:53 TheUser: Kappa Hello"
+        );
+
+        let no_time = copy_message("TheUser", "theuser", "Kappa Hello", None);
+        assert_eq!(
+            super::chat_copy_text(&no_time, true, 0),
+            "TheUser: Kappa Hello"
+        );
+    }
+
+    #[test]
+    fn a_copied_username_is_the_login_not_the_display_name() {
+        let message = copy_message("TheUser", "theuser", "hello", None);
+
+        assert_eq!(super::chat_copy_username(&message), "theuser");
+    }
+
+    #[test]
+    fn the_copy_target_is_the_clicked_message_or_the_newest() {
+        let mut messages = std::collections::VecDeque::new();
+        messages.push_back(copy_message("A", "a", "first", None));
+        messages.push_back(copy_message("B", "b", "second", None));
+        messages.push_back(copy_message("C", "c", "third", None));
+
+        let focused = super::chat_copy_target(&messages, Some("b:second")).expect("clicked row");
+        assert_eq!(focused.text, "second");
+
+        let newest = super::chat_copy_target(&messages, None).expect("newest row");
+        assert_eq!(newest.text, "third");
+
+        let gone = super::chat_copy_target(&messages, Some("missing")).expect("newest row");
+        assert_eq!(gone.text, "third");
+
+        assert!(super::chat_copy_target(&std::collections::VecDeque::new(), None).is_none());
+    }
+
+    /// The Hardware decode row reaches the player through the options every
+    /// start uses.
+    #[test]
+    fn the_hardware_decode_row_sets_the_player_option() {
+        let mut settings = spectate_store::Settings::default();
+        let path = std::path::PathBuf::from("mpv.exe");
+
+        settings.hardware_decode = false;
+        let options = super::playback_options(path.clone(), 7, &settings);
+        assert!(!options.hardware_decode);
+        assert_eq!(options.wid, Some(7));
+
+        settings.hardware_decode = true;
+        assert!(super::playback_options(path, 7, &settings).hardware_decode);
+    }
+
+    /// The Local proxy row decides whether a live start opens the proxy. A
+    /// debug run can also be opted in with the environment variable, so the
+    /// off case is only asserted without it.
+    #[test]
+    fn the_local_proxy_row_decides_whether_the_proxy_starts() {
+        let on = spectate_store::Settings {
+            hls_proxy: true,
+            ..Default::default()
+        };
+        assert!(super::hls_proxy_enabled(&on));
+
+        let off = spectate_store::Settings {
+            hls_proxy: false,
+            ..Default::default()
+        };
+        if std::env::var_os("SPECTATE_HLS_PROXY").is_none() {
+            assert!(!super::hls_proxy_enabled(&off));
+        }
+    }
+
+    /// The Chat text size row is the scale the chat renders its text at.
+    #[test]
+    fn the_chat_text_row_sets_the_rendered_text_size() {
+        let mut settings = spectate_store::Settings::default();
+
+        for scale in [11.0, 13.0, 15.0] {
+            settings.chat_density = scale;
+            assert_eq!(
+                super::ChatDensity::new(settings.chat_density).font_size(),
+                scale
+            );
+        }
+    }
+
+    /// The Chat panel width row is the width of the chat column, held inside
+    /// the column's own range.
+    #[test]
+    fn the_chat_width_row_sets_the_chat_column_width() {
+        let stored = spectate_store::Settings {
+            chat_width: 360.0,
+            ..Default::default()
+        };
+        assert_eq!(super::chat_column_width(&stored, 300.0), 360.0);
+
+        let wide = spectate_store::Settings {
+            chat_width: 900.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::chat_column_width(&wide, 300.0),
+            spectate_store::MAX_CHAT_WIDTH
+        );
+
+        let broken = spectate_store::Settings {
+            chat_width: f32::NAN,
+            ..Default::default()
+        };
+        assert_eq!(super::chat_column_width(&broken, 280.0), 280.0);
+    }
+
+    /// The host is a window with mpv's output inside it. Before the first
+    /// frame that output is an unpainted window, so a loaded file hides the
+    /// host and only a playback restart may show it again.
+    #[test]
+    fn the_host_hides_until_mpv_has_a_frame() {
+        assert_eq!(
+            super::host_change(&super::Event::FileLoaded),
+            super::HostChange::Hide
+        );
+        assert_eq!(
+            super::host_change(&super::Event::PlaybackRestart),
+            super::HostChange::Show
+        );
+        assert_eq!(
+            super::host_change(&super::Event::EndFile {
+                reason: "eof".to_string()
+            }),
+            super::HostChange::Keep
+        );
+        assert_eq!(
+            super::host_change(&super::Event::Other("seek".to_string())),
+            super::HostChange::Keep
+        );
+    }
+
+    /// The Timestamps row is what puts a send time in front of a message, and
+    /// a message with no server time never gets one.
+    #[test]
+    fn the_timestamps_row_is_what_shows_a_send_time() {
+        let sent_at = 1_700_000_000_000;
+
+        assert_eq!(super::chat_send_time(false, Some(sent_at), 0), None);
+        assert_eq!(super::chat_send_time(true, None, 0), None);
+        assert_eq!(
+            super::chat_send_time(true, Some(sent_at), 0),
+            Some(super::chat_clock(sent_at, 0))
         );
     }
 }

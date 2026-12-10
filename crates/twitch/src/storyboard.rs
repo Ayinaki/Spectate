@@ -62,7 +62,10 @@ impl Storyboard {
             return None;
         }
 
-        let per_image = self.cols * self.rows;
+        // The grid comes from the info JSON. Two large dimensions multiply
+        // past usize, which panics in a debug build, so a grid that does not
+        // fit has no tile.
+        let per_image = self.cols.checked_mul(self.rows)?;
         if per_image == 0 {
             return None;
         }
@@ -274,5 +277,36 @@ mod tests {
     fn rejects_an_empty_storyboard() {
         let info_url = Url::parse("https://example.test/1-info.json").unwrap();
         assert!(parse_storyboard_info("[]", &info_url).is_err());
+    }
+
+    #[test]
+    fn a_tile_grid_that_overflows_has_no_tile() {
+        let storyboard = super::Storyboard {
+            interval: 1.0,
+            count: 10,
+            cols: usize::MAX,
+            rows: 2,
+            tile_width: 1.0,
+            tile_height: 1.0,
+            images: vec![Url::parse("https://example.test/1.jpg").unwrap()],
+        };
+
+        assert_eq!(storyboard.tile_at(0.0), None);
+    }
+
+    #[test]
+    fn a_storyboard_with_no_interval_has_no_tile() {
+        let storyboard = super::Storyboard {
+            interval: 0.0,
+            count: 10,
+            cols: 1,
+            rows: 1,
+            tile_width: 1.0,
+            tile_height: 1.0,
+            images: vec![Url::parse("https://example.test/1.jpg").unwrap()],
+        };
+
+        assert_eq!(storyboard.tile_at(0.0), None);
+        assert_eq!(storyboard.tile_at(5.0), None);
     }
 }

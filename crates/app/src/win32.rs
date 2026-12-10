@@ -135,7 +135,7 @@ pub fn already_running_message() {
     unsafe {
         MessageBoxW(
             HWND::default(),
-            w!("Spectate is already running."),
+            w!("Spectate is already running. Switch to the open window."),
             w!("Spectate"),
             MB_OK | MB_ICONINFORMATION,
         );
@@ -211,6 +211,34 @@ static MOVE_TIMER_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 #[cfg(windows)]
 static MOVE_TIMER_PAINT_ONCE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// Windows sends this broadcast to every top-level window when the machine
+/// leaves sleep.
+#[cfg(windows)]
+const WM_POWERBROADCAST: u32 = 0x0218;
+/// The machine woke on its own, the case a disconnected stream waits for.
+#[cfg(windows)]
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+/// The viewer woke the machine from a suspend they asked for.
+#[cfg(windows)]
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+
+/// Set by the window procedure on a resume, taken once by the app's poll.
+#[cfg(windows)]
+static RESUMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Take the resume mark. True once per wake from sleep.
+#[cfg(windows)]
+pub fn take_resume() -> bool {
+    use std::sync::atomic::Ordering;
+
+    RESUMED.swap(false, Ordering::SeqCst)
+}
+
+#[cfg(not(windows))]
+pub fn take_resume() -> bool {
+    false
+}
 
 /// OBS only checks the window style while it scans for a fullscreen game.
 #[cfg(windows)]
@@ -313,6 +341,15 @@ unsafe extern "system" fn guard_window_proc(
         // whole window, so fullscreen has no gap; the style bits stay for
         // OBS.
         return LRESULT(0);
+    }
+
+    if msg == WM_POWERBROADCAST {
+        // A resume is the one power event the app acts on. The message still
+        // goes down the chain, so the shell handles it as before.
+        if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND {
+            RESUMED.store(true, Ordering::SeqCst);
+        }
+        return unsafe { call_previous(hwnd, msg, wparam, lparam) };
     }
 
     if msg == WM_STYLECHANGING {
