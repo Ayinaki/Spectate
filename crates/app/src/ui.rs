@@ -51,6 +51,9 @@ use crate::live_edge;
 use crate::live_notice::newly_live;
 use crate::login_warning::{self, TokenConsent};
 use crate::notify::LiveNotifications;
+use crate::person_actions::{self, Action};
+use crate::person_avatar::{self, AvatarState};
+use crate::person_card::{self, PersonCard};
 use crate::placement::{self, PlacementMode};
 use crate::resume::{self, LaunchCheck};
 use crate::shortcuts::{PanelAction, TransportAction, live_neighbour, toggled_pause};
@@ -1358,6 +1361,18 @@ struct SpectateApp {
     /// Whether the chat copy menu is open, and the popup window that shows it.
     chat_menu: bool,
     chat_menu_window: Option<WindowHandle<ChatMenuView>>,
+    /// The one open person card. It is built from the row, so it opens without
+    /// waiting for a profile lookup.
+    person_card: Option<PersonCard>,
+    /// The action the card's keyboard is on.
+    person_card_selected: usize,
+    /// The card takes focus only when the viewer asks for the keyboard, and
+    /// hands it back to this handle when it closes.
+    person_card_focus: FocusHandle,
+    person_card_return_focus: Option<FocusHandle>,
+    /// Avatar state per login. A failed fetch stays failed for the session, so
+    /// reopening a card does not retry a dead request.
+    person_avatars: HashMap<String, AvatarState>,
     /// The status line text a copy replaced, restored when the confirmation
     /// clears so a copy does not leave the chat state hidden.
     chat_status_flash: Option<SharedString>,
@@ -1597,6 +1612,9 @@ struct SpectateApp {
     /// chat adds them once. A release build has no such input.
     #[cfg(debug_assertions)]
     fake_input_done: bool,
+    /// True once the debug-only person card demo started.
+    #[cfg(debug_assertions)]
+    person_card_demo_done: bool,
     /// True once the debug fixture chat sent its scripted composer line.
     #[cfg(debug_assertions)]
     fixture_chat_sent: bool,
@@ -2948,6 +2966,11 @@ impl SpectateApp {
             chat_focused: None,
             chat_menu: false,
             chat_menu_window: None,
+            person_card: None,
+            person_card_selected: 0,
+            person_card_focus: cx.focus_handle(),
+            person_card_return_focus: None,
+            person_avatars: HashMap::new(),
             chat_status_flash: None,
             chat_highlight: LocalHighlight::default(),
             chat_budget: SendBudget::new(20, Duration::from_secs(30)),
@@ -3072,6 +3095,8 @@ impl SpectateApp {
             live_notifications: LiveNotifications::new(),
             #[cfg(debug_assertions)]
             fake_input_done: false,
+            #[cfg(debug_assertions)]
+            person_card_demo_done: false,
             #[cfg(debug_assertions)]
             fixture_chat_sent: false,
             #[cfg(debug_assertions)]
@@ -5055,6 +5080,7 @@ impl SpectateApp {
     ) {
         self.close_channel_search(cx);
         self.close_follow_menu(cx);
+        self.close_person_card("settings opened", cx);
         self.set_quality_open(false, cx);
         self.stats_open = false;
         self.settings_section = section;
@@ -6359,6 +6385,26 @@ impl SpectateApp {
     }
 
     fn on_global_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The card closes on Escape and takes the keyboard only on Tab, so the
+        // composer keeps the caret until the viewer asks for the card.
+        if self.person_card.is_some() {
+            match event.keystroke.key.to_ascii_lowercase().as_str() {
+                "escape" => {
+                    self.close_person_card("escape", cx);
+                    if let Some(focus) = self.person_card_return_focus.take() {
+                        focus.focus(window);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "tab" => {
+                    self.focus_person_card(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.vod_resume_prompt.is_some() {
             let keystroke = &event.keystroke;
             match keystroke.key.as_str() {
@@ -9225,6 +9271,364 @@ impl SpectateApp {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         cx.notify();
+    }
+
+    /// Open the one person card for a row. The card is built from the row, so
+    /// it opens without waiting for the network; the avatar fills in later.
+    /// Opening does not take focus and does not touch the mention tint or the
+    /// unread count, so a card opened from a mention marks nothing read.
+    fn open_person_card(
+        &mut self,
+        message: &ChatMessage,
+        mention: bool,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let scroll_ix = self.chat_list.logical_scroll_top().item_ix;
+        let card = person_card::from_message(message, &message.id, mention, x, y, scroll_ix);
+        self.close_chat_menu(cx);
+        self.close_follow_menu(cx);
+        self.person_card_selected = 0;
+        self.person_card_return_focus = None;
+        tracing::info!(login = %card.login, mention, "person card opened");
+        self.request_person_avatar(&card.login, cx);
+        self.person_card = Some(card);
+        cx.notify();
+    }
+
+    fn close_person_card(&mut self, reason: &str, cx: &mut Context<Self>) {
+        if let Some(card) = self.person_card.take() {
+            tracing::info!(login = %card.login, reason, "person card closed");
+            cx.notify();
+        }
+    }
+
+    /// Ask the public profile endpoint for one avatar. The card already shows
+    /// the name's initial, so a slow or failed lookup changes nothing else.
+    fn request_person_avatar(&mut self, login: &str, cx: &mut Context<Self>) {
+        if self.person_avatars.contains_key(login) {
+            return;
+        }
+        self.person_avatars
+            .insert(login.to_string(), AvatarState::Loading);
+        let lookup = login.to_string();
+        cx.spawn(async move |this, cx| {
+            let channel = lookup.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { Client::for_metadata().channel_profile(&channel) })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(profile) if !profile.avatar_url.is_empty() => {
+                        let url = person_avatar::avatar_url(&profile.avatar_url);
+                        this.ensure_image(person_avatar::avatar_key(&lookup), url.clone(), cx);
+                        this.person_avatars
+                            .insert(lookup.clone(), AvatarState::Ready(url));
+                    }
+                    Ok(_) => {
+                        this.person_avatars
+                            .insert(lookup.clone(), AvatarState::Failed);
+                    }
+                    Err(err) => {
+                        tracing::debug!(login = %lookup, error = %err, "person card avatar unavailable");
+                        this.person_avatars
+                            .insert(lookup.clone(), AvatarState::Failed);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Give the card the keyboard. Only Tab asks for this, so opening a card
+    /// never pulls the caret out of the composer.
+    fn focus_person_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.person_card.is_none() {
+            return;
+        }
+        let return_focus = if self.chat_focus.is_focused(window) {
+            self.chat_focus.clone()
+        } else {
+            self.screen_focus.clone()
+        };
+        self.person_card_return_focus = Some(return_focus);
+        self.person_card_focus.focus(window);
+        cx.notify();
+    }
+
+    fn on_person_card_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.to_ascii_lowercase();
+        match key.as_str() {
+            "escape" => {
+                self.close_person_card("escape", cx);
+                if let Some(focus) = self.person_card_return_focus.take() {
+                    focus.focus(window);
+                }
+            }
+            "tab" | "down" | "right" => {
+                self.person_card_selected = person_card::step(
+                    self.person_card_selected,
+                    event.keystroke.modifiers.shift,
+                    Action::ALL.len(),
+                );
+                cx.notify();
+            }
+            "up" | "left" => {
+                self.person_card_selected =
+                    person_card::step(self.person_card_selected, true, Action::ALL.len());
+                cx.notify();
+            }
+            "enter" | "space" => {
+                if let Some(action) = Action::ALL.get(self.person_card_selected).copied() {
+                    self.run_person_card_action(action, Some(window), cx);
+                }
+            }
+            _ => {}
+        }
+        cx.stop_propagation();
+    }
+
+    fn run_person_card_action(
+        &mut self,
+        action: Action,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(card) = self.person_card.clone() else {
+            return;
+        };
+        tracing::info!(login = %card.login, action = action.id(), "person card action");
+        match action {
+            Action::OpenChannel => {
+                self.close_person_card("open channel", cx);
+                self.watch_channel(card.login.clone(), cx);
+            }
+            Action::CopyName => {
+                cx.write_to_clipboard(ClipboardItem::new_string(card.name.clone()));
+                self.flash_chat_status("Name copied", cx);
+                self.close_person_card("copy name", cx);
+            }
+            Action::Reply => {
+                let text = person_actions::reply_text(&card.login);
+                if !text.is_empty() {
+                    self.chat_composer.input(&text);
+                    self.keep_chat_composer_in_view();
+                }
+                self.close_person_card("reply", cx);
+                // Reply is the one action that asks for the composer, so the
+                // viewer can keep typing the message.
+                if let Some(window) = window {
+                    self.chat_focus.focus(window);
+                }
+                cx.notify();
+            }
+            Action::Hide => {
+                let filters = &mut self.settings.chat_filters;
+                let already = person_actions::hidden_list_has(&filters.logins, &card.login);
+                if let Some(next) = person_actions::hidden_list_with(
+                    &filters.logins,
+                    &card.login,
+                    CHAT_HIDDEN_LOGINS_MAX,
+                ) {
+                    filters.logins = next;
+                }
+                filters.hide_logins = true;
+                if already {
+                    tracing::info!(login = %card.login, "person card login already hidden");
+                }
+                // The same path the settings switch uses, so the header count
+                // and the saved list stay in step.
+                self.chat_filter_changed("chat login filter", cx);
+                self.close_person_card("hide login", cx);
+            }
+        }
+    }
+
+    /// The card and its dismiss layer. It is painted in the shell above the
+    /// chat column, which keeps it clear of the native video window.
+    fn render_person_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let card = self.person_card.as_ref()?;
+        let window_width = f32::from(self.window_bounds.size.width);
+        let window_height = f32::from(self.window_bounds.size.height);
+        let right_width = self.right_panel_width_for(window_width);
+        let (left, top) = person_card::position(
+            card.x,
+            card.y,
+            window_width,
+            window_height,
+            window_width - right_width,
+            window_width,
+        );
+        let avatar = self
+            .person_avatars
+            .get(&card.login)
+            .unwrap_or(&AvatarState::Missing);
+        let avatar_image = person_avatar::cache_url(avatar).and_then(|_| {
+            self.images
+                .peek(&person_avatar::avatar_key(&card.login))
+                .cloned()
+        });
+        let role = if card.broadcaster {
+            "Broadcaster"
+        } else if card.moderator {
+            "Moderator"
+        } else {
+            "Viewer"
+        };
+
+        let mut badges = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(3.0))
+            .max_h(px(34.0))
+            .overflow_hidden();
+        for badge in &card.badges {
+            badges = badges.child(
+                div()
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(SELECTED))
+                    .text_size(px(8.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(MUTED))
+                    .child(SharedString::from(
+                        badge_label(badge).unwrap_or(badge.as_str()).to_string(),
+                    )),
+            );
+        }
+
+        let mut actions = div().flex().flex_col().gap(px(2.0));
+        for (index, action) in Action::ALL.iter().copied().enumerate() {
+            let selected = index == self.person_card_selected;
+            actions = actions.child(
+                div()
+                    .id(SharedString::from(format!("person-card-{}", action.id())))
+                    .cursor_pointer()
+                    .px(px(7.0))
+                    .py(px(5.0))
+                    .rounded(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(TEXT))
+                    .bg(rgb(if selected { SELECTED } else { RAISED }))
+                    .hover(|style| style.bg(rgb(HOVER)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.run_person_card_action(action, Some(window), cx);
+                    }))
+                    .child(SharedString::from(action.label(&card.login))),
+            );
+        }
+
+        let avatar = match avatar_image {
+            Some(image) => div()
+                .size(px(34.0))
+                .flex_none()
+                .rounded(px(17.0))
+                .overflow_hidden()
+                .child(
+                    img(ImageSource::Render(image))
+                        .object_fit(ObjectFit::Cover)
+                        .w_full()
+                        .h_full(),
+                ),
+            None => div()
+                .size(px(34.0))
+                .flex_none()
+                .rounded(px(17.0))
+                .bg(rgb(SELECTED))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(14.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(TEXT))
+                .child(SharedString::from(person_avatar::initial(&card.name))),
+        };
+
+        let panel = div()
+            .id("person-card")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(person_card::CARD_WIDTH))
+            .h(px(person_card::CARD_HEIGHT))
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .bg(rgb(RAISED))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .occlude()
+            .track_focus(&self.person_card_focus)
+            .on_key_down(cx.listener(Self::on_person_card_key))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(avatar)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(SharedString::from(card.name.clone())),
+                            )
+                            .child(div().text_size(px(9.0)).text_color(rgb(MUTED)).child(role)),
+                    ),
+            )
+            .child(badges)
+            .child(actions);
+
+        let backdrop = div()
+            .id("person-card-backdrop")
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    this.close_person_card("click outside", cx);
+                    if let Some(focus) = this.person_card_return_focus.take() {
+                        focus.focus(window);
+                    }
+                    cx.stop_propagation();
+                }),
+            );
+
+        Some(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .child(backdrop)
+                .child(panel)
+                .into_any_element(),
+        )
     }
 
     fn open_vods_from_menu(&mut self, login: &str, cx: &mut Context<Self>) {
@@ -12530,6 +12934,16 @@ impl SpectateApp {
         self.load_requested_images(cx);
         #[cfg(debug_assertions)]
         proxy_check::tick(self, cx);
+        // The card demo waits for a live room, so its rows are not cleared by
+        // the chat connect that follows the first resolve.
+        #[cfg(debug_assertions)]
+        if crate::fake_input::person_card_demo()
+            && !self.person_card_demo_done
+            && self.chat.is_some()
+            && self.playing_channel.is_some()
+        {
+            self.start_person_card_demo(cx);
+        }
 
         let mut events = Vec::new();
         if let Some(mpv) = self.mpv.as_ref() {
@@ -12580,6 +12994,32 @@ impl SpectateApp {
             self.close_emote_card(cx);
             self.emote_hover = None;
             notify = true;
+        }
+        // The card belongs to one row. Once that row leaves the viewport, the
+        // card has nothing to point at and closes.
+        if let Some(card) = self.person_card.as_ref() {
+            let row_ix = self.chat_rows.iter().position(|row| {
+                row.message()
+                    .is_some_and(|message| message.id == card.message_id)
+            });
+            // While the list is pinned to the bottom its logical top is the
+            // item count, not a row, so only a paused list has a real top to
+            // compare against. A trimmed row is gone either way.
+            let gone = match row_ix {
+                None => true,
+                Some(_) if self.chat_follow => false,
+                Some(ix) => {
+                    let top = self.chat_list.logical_scroll_top().item_ix;
+                    let visible = (f32::from(self.window_bounds.size.height)
+                        / self.chat_density.line_height())
+                    .max(1.0) as usize;
+                    person_card::row_scrolled_away(ix, top, self.chat_rows.len(), visible)
+                }
+            };
+            if gone {
+                self.close_person_card("row scrolled away", cx);
+                notify = true;
+            }
         }
         if self
             .emote_hover
@@ -13317,6 +13757,7 @@ impl SpectateApp {
     fn clear_chat_rows(&mut self, cx: &mut Context<Self>) {
         self.chat_focused = None;
         self.close_chat_menu(cx);
+        self.close_person_card("chat cleared", cx);
         self.chat_rows.clear();
         self.chat_hidden_recent.clear();
         self.chat_fragments.clear();
@@ -13383,6 +13824,23 @@ impl SpectateApp {
 
     fn on_chat_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
+        // A card over the composer closes first, so Escape does not also wipe
+        // the message being typed.
+        if self.person_card.is_some() {
+            match keystroke.key.to_ascii_lowercase().as_str() {
+                "escape" => {
+                    self.close_person_card("escape", cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "tab" => {
+                    self.focus_person_card(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if keystroke.modifiers.control
             && !keystroke.modifiers.alt
             && !keystroke.modifiers.platform
@@ -13874,6 +14332,10 @@ impl SpectateApp {
             tracing::info!(login = %login, "fake live card added");
         }
 
+        if crate::fake_input::person_card_demo() {
+            self.start_person_card_demo(cx);
+        }
+
         if crate::fake_input::chat_filter_demo() {
             self.inject_chat_filter_rows("on", cx);
             // The second batch lands after the first screenshot, with the two
@@ -13894,6 +14356,212 @@ impl SpectateApp {
             })
             .detach();
         }
+    }
+
+    /// The debug-only person card run. It adds a plain, a moderator, a mention,
+    /// and a broadcaster row, then opens the card and runs each action on a
+    /// timer. Each step logs one line, so a capture script can wait for the
+    /// step it needs instead of guessing at a delay.
+    #[cfg(debug_assertions)]
+    fn start_person_card_demo(&mut self, cx: &mut Context<Self>) {
+        if self.person_card_demo_done {
+            return;
+        }
+        self.person_card_demo_done = true;
+        // The composer paints only for a signed-in viewer. The demo profile is
+        // signed out, so it borrows a local identity for the reply shot. Nothing
+        // is saved and no message is sent.
+        if self.auth.is_none() {
+            self.auth = Some(AuthState {
+                token: AccessToken::new(""),
+                refresh_token: None,
+                client_id: String::new(),
+                user_id: String::new(),
+                login: "ayinaki".to_string(),
+                display_name: "ayinaki".to_string(),
+                avatar_url: String::new(),
+                scopes: Vec::new(),
+                can_follow: false,
+                can_chat: true,
+            });
+        }
+        let viewer = self
+            .auth
+            .as_ref()
+            .map(|auth| auth.login.clone())
+            .unwrap_or_default();
+        let now = unix_now().map(|seconds| seconds * 1_000);
+        let rows: [(&str, String, Vec<&str>); 3] = [
+            ("plainviewer", "hello chat".to_string(), Vec::new()),
+            ("modperson", "!rules".to_string(), vec!["moderator"]),
+            (
+                "mentioner",
+                format!(
+                    "@{} hello",
+                    if viewer.is_empty() {
+                        "ayinaki"
+                    } else {
+                        &viewer
+                    }
+                ),
+                Vec::new(),
+            ),
+        ];
+        let mut messages = Vec::new();
+        for (index, (login, text, badges)) in rows.into_iter().enumerate() {
+            let message = ChatMessage {
+                id: format!("fake-card:{index}"),
+                author: spectate_chat::Author {
+                    name: login.to_string(),
+                    login: login.to_string(),
+                    color: None,
+                    badges: badges
+                        .iter()
+                        .map(|name| spectate_chat::Badge {
+                            name: (*name).to_string(),
+                            version: "1".to_string(),
+                        })
+                        .collect(),
+                },
+                text,
+                emotes: Vec::new(),
+                sent_at: now,
+            };
+            self.push_chat_message(message.clone(), cx);
+            messages.push(message);
+        }
+        let channel = self
+            .playing_channel
+            .clone()
+            .unwrap_or_else(|| self.settings.channel.clone());
+        let channel_row = ChatMessage {
+            id: "fake-card:channel".to_string(),
+            author: spectate_chat::Author {
+                name: channel.clone(),
+                login: channel.clone(),
+                color: None,
+                badges: vec![spectate_chat::Badge {
+                    name: "broadcaster".to_string(),
+                    version: "1".to_string(),
+                }],
+            },
+            text: "welcome".to_string(),
+            emotes: Vec::new(),
+            sent_at: now,
+        };
+        self.push_chat_message(channel_row.clone(), cx);
+        self.scroll_chat_to_bottom();
+        let width = f32::from(self.window_bounds.size.width);
+        let chat_left = width - self.right_panel_width_for(width);
+        let x = chat_left + 24.0;
+        let y = 220.0;
+        let normal = messages[0].clone();
+        let moderator = messages[1].clone();
+        let mention = messages[2].clone();
+        cx.spawn(async move |this, cx| {
+            let pause = Duration::from_secs(10);
+            cx.background_executor().timer(pause).await;
+            this.update(cx, |this, cx| {
+                this.open_person_card(&normal, false, x, y, cx);
+                tracing::info!("person card demo step=\"normal\"");
+            })
+            .ok();
+            cx.background_executor().timer(pause).await;
+            this.update(cx, |this, cx| {
+                this.run_person_card_action(Action::CopyName, None, cx);
+                this.open_person_card(&moderator, false, x, y, cx);
+                tracing::info!("person card demo step=\"mod\"");
+            })
+            .ok();
+            cx.background_executor().timer(pause).await;
+            this.update(cx, |this, cx| {
+                this.run_person_card_action(Action::Reply, None, cx);
+                tracing::info!(
+                    text = %this.chat_composer.text(),
+                    "person card demo step=\"reply\""
+                );
+            })
+            .ok();
+            cx.background_executor().timer(pause).await;
+            this.update(cx, |this, cx| {
+                this.open_person_card(&mention, true, x, y, cx);
+                tracing::info!("person card demo step=\"mention\"");
+            })
+            .ok();
+            cx.background_executor().timer(pause).await;
+            this.update(cx, |this, cx| {
+                this.open_person_card(&normal, false, x, y, cx);
+                this.run_person_card_action(Action::Hide, None, cx);
+                let again = ChatMessage {
+                    id: "fake-card:hidden".to_string(),
+                    author: normal.author.clone(),
+                    text: "another hello".to_string(),
+                    emotes: Vec::new(),
+                    sent_at: now,
+                };
+                this.push_filtered_chat_message(again, cx);
+                tracing::info!(
+                    hidden = this.chat_hidden_last_minute(),
+                    "person card demo step=\"hide\""
+                );
+            })
+            .ok();
+            cx.background_executor().timer(pause).await;
+            this.update(cx, |this, cx| {
+                this.settings_section = SettingsSection::Chat;
+                this.settings_open = true;
+                this.settings_amount = 1.0;
+                this.settings_anim = None;
+                this.settings_focus = SettingsSection::Chat.nav_index();
+                this.show_video(false);
+                // The login list sits under the switches; scroll the sheet so
+                // the shot shows the list the Hide action wrote.
+                this.settings_scroll.set_offset(point(px(0.0), px(-600.0)));
+                // The first offset lands before the body has its height, so a
+                // second one after a frame scrolls the list into view.
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(800))
+                        .await;
+                    this.update(cx, |this, cx| {
+                        this.settings_scroll.set_offset(point(px(0.0), px(-600.0)));
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+                cx.notify();
+                tracing::info!("person card demo step=\"settings\"");
+            })
+            .ok();
+            cx.background_executor().timer(pause).await;
+            this.update(cx, |this, cx| {
+                this.set_chat_hide_logins(false, cx);
+                tracing::info!(
+                    logins = %this.settings.chat_filters.logins,
+                    "person card demo step=\"unhide\""
+                );
+            })
+            .ok();
+            cx.background_executor().timer(pause).await;
+            this.update(cx, |this, cx| {
+                this.settings_open = false;
+                this.settings_amount = 0.0;
+                this.settings_anim = None;
+                this.show_video(true);
+                this.open_person_card(&channel_row, false, x, y, cx);
+                cx.notify();
+                tracing::info!("person card demo step=\"open-channel\"");
+            })
+            .ok();
+            cx.background_executor().timer(pause).await;
+            this.update(cx, |this, cx| {
+                this.run_person_card_action(Action::OpenChannel, None, cx);
+                tracing::info!("person card demo done");
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The rows the chat filter demo adds. They go through the real filter path,
@@ -14490,6 +15158,7 @@ impl SpectateApp {
             .and_then(|color| self.author_colors.get(color, row_background))
             .unwrap_or(TEXT);
         let author = message.author.name.clone();
+        let card_message = message.clone();
         row = row.child(
             div()
                 .id(SharedString::from(format!("chat-author:{sequence}")))
@@ -14498,9 +15167,24 @@ impl SpectateApp {
                 .font_weight(FontWeight::BOLD)
                 .hover(|style| style.text_color(rgb(TEXT)))
                 .child(SharedString::from(format!("{}:", message.author.name)))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.toggle_chat_highlight(&author, cx);
-                })),
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        // A plain click opens the person card. Ctrl keeps the
+                        // older highlight, which dims every other author.
+                        if event.modifiers.control {
+                            this.toggle_chat_highlight(&author, cx);
+                            return;
+                        }
+                        this.open_person_card(
+                            &card_message,
+                            mentioned,
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            cx,
+                        );
+                    }),
+                ),
         );
 
         let built;
@@ -21775,6 +22459,9 @@ impl Render for SpectateApp {
             self.window_title = Some(title);
         }
         root = root.child(content);
+        if let Some(card) = self.render_person_card(cx) {
+            root = root.child(card);
+        }
         if self.channel_search_open {
             // The first press outside the dropdown only dismisses it, like the
             // followed-channel menu, so a hidden row cannot be watched.

@@ -62,7 +62,7 @@ Each pane keeps its own channel, quality, volume, and mute, saved per channel th
 
 ### Read and send chat
 
-Chat shows badges, colours, native Twitch emotes, and the 7TV, FFZ, and BTTV channel and global sets. Rest on a 7TV emote and a card opens with the emote's image, name, and uploader. Native Twitch emotes have no card.
+Chat shows badges, colours, native Twitch emotes, and the 7TV, FFZ, and BTTV channel and global sets. Rest on a 7TV emote and a card opens with the emote's image, name, and uploader. Native Twitch emotes have no card. Click a name in a chat row to open a person card with Open channel, Copy name, Reply, and Hide @login.
 
 The list keeps the newest 200 messages. Scroll up and the follow pauses behind a pill that counts the new messages; scroll back down or press the return button to follow again.
 
