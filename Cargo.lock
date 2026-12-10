@@ -5016,6 +5016,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "spectate-fixture"
+version = "0.1.0"
+
+[[package]]
 name = "spectate-player"
 version = "0.1.0"
 dependencies = [

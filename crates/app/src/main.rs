@@ -7,6 +7,8 @@ mod chat_history;
 mod chat_style;
 mod cli;
 mod failure;
+#[cfg(debug_assertions)]
+mod fixture;
 mod icons;
 mod image_cache;
 mod image_decode;
