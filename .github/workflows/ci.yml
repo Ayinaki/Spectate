@@ -556,6 +556,329 @@ jobs:
 
           if ($failed) { exit 1 }
 
+  # A stalled stream, not an end: the playlist stops growing with no ENDLIST
+  # for ten seconds, then grows again. The app must recover, or its stall
+  # watchdog must say so, and the picture must not stay frozen.
+  smoke-stall:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      # Pinned to the rust-version floor in crates/app/Cargo.toml.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.89.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build (debug)
+        run: cargo build -p spectate-app -p spectate-fixture
+      - name: Fetch mpv
+        shell: bash
+        run: bash scripts/fetch-mpv.sh
+      - name: Play through the stall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.Drawing
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public class StallCapture {
+            [StructLayout(LayoutKind.Sequential)]
+            public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+            public delegate bool EnumProc(IntPtr hwnd, IntPtr lParam);
+            [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc proc, IntPtr lParam);
+            [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc proc, IntPtr lParam);
+            [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+            [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
+            [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+
+            public static IntPtr VideoHost(IntPtr owner) {
+              IntPtr found = IntPtr.Zero;
+              EnumWindows((hwnd, l) => {
+                if (GetWindow(hwnd, 4) == owner) {
+                  RECT r; GetWindowRect(hwnd, out r);
+                  if (IsWindowVisible(hwnd) && r.Right > r.Left && r.Bottom > r.Top) {
+                    found = hwnd;
+                    return false;
+                  }
+                }
+                return true;
+              }, IntPtr.Zero);
+              return found;
+            }
+
+            public static IntPtr VideoChild(IntPtr host) {
+              IntPtr found = IntPtr.Zero;
+              long best = 0;
+              EnumChildWindows(host, (hwnd, l) => {
+                RECT r; GetWindowRect(hwnd, out r);
+                long area = (long)(r.Right - r.Left) * (r.Bottom - r.Top);
+                if (IsWindowVisible(hwnd) && area > best) { best = area; found = hwnd; }
+                return true;
+              }, IntPtr.Zero);
+              return found;
+            }
+
+            public static int CentreDiff(byte[] a, int strideA, byte[] b, int strideB, int w, int h) {
+              int diff = 0;
+              for (int y = h / 4; y < h * 3 / 4; y++) {
+                for (int x = w / 4; x < w * 3 / 4; x++) {
+                  int i = y * strideA + x * 4;
+                  int j = y * strideB + x * 4;
+                  int d = Math.Abs(a[i] - b[j]) + Math.Abs(a[i + 1] - b[j + 1]) + Math.Abs(a[i + 2] - b[j + 2]);
+                  if (d > 30) diff++;
+                }
+              }
+              return diff;
+            }
+          }
+          '@
+
+          function Save-VideoCapture {
+            param([int]$AppId, [string]$Path)
+            $bitmap = $null
+            try {
+              $window = Get-Process -Id $AppId -ErrorAction Stop
+              $hwnd = $window.MainWindowHandle
+              if ($hwnd -eq [IntPtr]::Zero) { Write-Output 'warning: the app has no main window handle'; return }
+              [StallCapture]::SetProcessDPIAware() | Out-Null
+              $hostWindow = [StallCapture]::VideoHost($hwnd)
+              if ($hostWindow -eq [IntPtr]::Zero) { Write-Output 'warning: no video host window was found'; return }
+              $video = [StallCapture]::VideoChild($hostWindow)
+              if ($video -eq [IntPtr]::Zero) { $video = $hostWindow }
+              $rect = New-Object StallCapture+RECT
+              if (-not [StallCapture]::GetWindowRect($video, [ref]$rect)) { Write-Output 'warning: GetWindowRect failed on the video window'; return }
+              $width = $rect.Right - $rect.Left
+              $height = $rect.Bottom - $rect.Top
+              if ($width -le 0 -or $height -le 0) { Write-Output 'warning: the video window has no size'; return }
+              $bitmap = New-Object System.Drawing.Bitmap($width, $height)
+              $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+              $hdc = $graphics.GetHdc()
+              $printed = [StallCapture]::PrintWindow($video, $hdc, 2)
+              if (-not $printed) { $printed = [StallCapture]::PrintWindow($video, $hdc, 0) }
+              $graphics.ReleaseHdc($hdc)
+              $graphics.Dispose()
+              $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+              Write-Output "captured $Path ${width}x${height} $((Get-Item $Path).Length) bytes (PrintWindow=$printed)"
+            } catch {
+              Write-Output "warning: video capture failed: $($_.Exception.Message)"
+            } finally {
+              if ($null -ne $bitmap) { $bitmap.Dispose() }
+            }
+          }
+
+          function Read-FramePixels {
+            param([string]$Path)
+            $image = [System.Drawing.Bitmap]::FromFile($Path)
+            try {
+              $rect = [System.Drawing.Rectangle]::new(0, 0, $image.Width, $image.Height)
+              $data = $image.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+              try {
+                $bytes = New-Object byte[] ($data.Stride * $image.Height)
+                [System.Runtime.InteropServices.Marshal]::Copy($data.Scan0, $bytes, 0, $bytes.Length)
+              } finally {
+                $image.UnlockBits($data)
+              }
+              return @{ Bytes = $bytes; Stride = $data.Stride; Width = $image.Width; Height = $image.Height }
+            } finally {
+              $image.Dispose()
+            }
+          }
+
+          $log = Join-Path $env:APPDATA 'Spectate\spectate.log'
+          $fixtureOut = Join-Path $env:RUNNER_TEMP 'fixture-stall.out'
+          $fixtureErr = Join-Path $env:RUNNER_TEMP 'fixture-stall.err'
+          $fixture = $null
+          $app = $null
+          $failed = $false
+
+          function Count-Log {
+            param([string]$Pattern)
+            if (-not (Test-Path $log)) { return 0 }
+            return @(Select-String -Path $log -Pattern $Pattern -ErrorAction SilentlyContinue).Count
+          }
+
+          function Show-Log {
+            if (Test-Path $log) {
+              Write-Output '--- spectate.log tail ---'
+              Get-Content $log -Tail 60
+            } else {
+              Write-Output 'no spectate.log was written'
+            }
+            if (Test-Path $fixtureOut) {
+              Write-Output '--- fixture output ---'
+              Get-Content $fixtureOut -Tail 10
+            }
+            if (Test-Path $fixtureErr) {
+              Write-Output '--- fixture errors ---'
+              Get-Content $fixtureErr -Tail 10
+            }
+          }
+
+          try {
+            Remove-Item $log, $fixtureOut, $fixtureErr -ErrorAction SilentlyContinue
+
+            # The fixture stalls the playlist for 10 seconds after 15 seconds of
+            # live, then grows it again.
+            $env:SPECTATE_FIXTURE_MODE = 'stall'
+            $fixture = Start-Process -FilePath '.\target\debug\spectate-fixture.exe' `
+              -RedirectStandardOutput $fixtureOut -RedirectStandardError $fixtureErr `
+              -NoNewWindow -PassThru
+
+            $url = $null
+            $deadline = (Get-Date).AddSeconds(30)
+            while (-not $url -and (Get-Date) -lt $deadline) {
+              if ($fixture.HasExited) {
+                Write-Output "the fixture exited with $($fixture.ExitCode)"
+                $failed = $true
+                break
+              }
+              if (Test-Path $fixtureOut) {
+                $match = Select-String -Path $fixtureOut -Pattern 'fixture url (http://\S+)' | Select-Object -First 1
+                if ($match) { $url = $match.Matches[0].Groups[1].Value }
+              }
+              if (-not $url) { Start-Sleep -Milliseconds 500 }
+            }
+            if (-not $url) {
+              Write-Output 'the fixture never printed a url'
+              $failed = $true
+            } else {
+              Write-Output "fixture url: $url"
+              $env:SPECTATE_FIXTURE_URL = $url
+              $env:SPECTATE_MPV = (Resolve-Path '.\tools\mpv\mpv.exe').Path
+              $env:RUST_LOG = 'spectate=debug'
+              $env:SPECTATE_WINDOW_PLACEMENT = 'saved'
+
+              $app = Start-Process -FilePath '.\target\debug\spectate.exe' -PassThru
+
+              $deadline = (Get-Date).AddSeconds(60)
+              while ((Count-Log 'playback started') -eq 0 -and (Get-Date) -lt $deadline) {
+                if ($app.HasExited) {
+                  Write-Output "the app exited with $($app.ExitCode) before playback started"
+                  $failed = $true
+                  break
+                }
+                Start-Sleep -Milliseconds 500
+              }
+              if (-not $failed -and (Count-Log 'playback started') -eq 0) {
+                Write-Output 'playback did not start within 60 seconds'
+                $failed = $true
+              }
+
+              # The playlist stops growing at 15 seconds after its first
+              # request, so allow a minute for the notice.
+              $deadline = (Get-Date).AddSeconds(60)
+              while (-not $failed -and (Get-Date) -lt $deadline) {
+                if ((Test-Path $fixtureOut) -and (Select-String -Path $fixtureOut -Pattern 'fixture stalled' -Quiet)) { break }
+                if ($app.HasExited) { break }
+                Start-Sleep -Milliseconds 500
+              }
+              $stalled = (Test-Path $fixtureOut) -and [bool](Select-String -Path $fixtureOut -Pattern 'fixture stalled' -Quiet)
+              if (-not $stalled) {
+                Write-Output 'the fixture never stalled'
+                $failed = $true
+              } else {
+                Write-Output 'the fixture stalled'
+                $root = (Resolve-Path '.').Path
+                Save-VideoCapture -AppId $app.Id -Path (Join-Path $root 'stall-frame.png')
+              }
+
+              # The fixture prints this when it starts serving the new window.
+              $deadline = (Get-Date).AddSeconds(60)
+              while (-not $failed -and (Get-Date) -lt $deadline) {
+                if ((Test-Path $fixtureOut) -and (Select-String -Path $fixtureOut -Pattern 'fixture resumed' -Quiet)) { break }
+                if ($app.HasExited) { break }
+                Start-Sleep -Milliseconds 500
+              }
+              $resumed = (Test-Path $fixtureOut) -and [bool](Select-String -Path $fixtureOut -Pattern 'fixture resumed' -Quiet)
+              if (-not $resumed) {
+                Write-Output 'the fixture never resumed'
+                $failed = $true
+              } else {
+                Write-Output 'the fixture resumed'
+              }
+
+              # A start alone is not proof: a load that hits the stalled window
+              # starts and then freezes. The picture must last four seconds, or
+              # the app's own stall watchdog must have spoken.
+              if ($resumed -and -not $failed) {
+                $starts = Count-Log 'playback started'
+                $watchdogBefore = Count-Log 'the player stopped reporting; recovering'
+                $deadline = (Get-Date).AddSeconds(30)
+                $reaction = ''
+                while (-not $reaction -and (Get-Date) -lt $deadline) {
+                  if ($app.HasExited) { break }
+                  if ((Count-Log 'playback started') -gt $starts) {
+                    $endsNow = Count-Log 'live stream ended; reconnecting'
+                    Start-Sleep -Seconds 4
+                    if (-not $app.HasExited -and (Count-Log 'live stream ended; reconnecting') -eq $endsNow) {
+                      $reaction = 'playback'
+                    } else {
+                      $starts = Count-Log 'playback started'
+                    }
+                  } elseif ((Count-Log 'the player stopped reporting; recovering') -gt $watchdogBefore) {
+                    $reaction = 'watchdog'
+                  } else {
+                    Start-Sleep -Milliseconds 500
+                  }
+                }
+                if ($reaction) {
+                  Write-Output "the app reacted: $reaction"
+                  $started = @(Select-String -Path $log -Pattern 'playback started') | Select-Object -Last 1
+                  Write-Output "last playback start: $($started.Line)"
+                  $watch = @(Select-String -Path $log -Pattern 'the player stopped reporting; recovering') | Select-Object -Last 1
+                  if ($watch) { Write-Output "stall watchdog: $($watch.Line)" }
+                } else {
+                  Write-Output 'the app did not react within 30 seconds of the resume'
+                  $failed = $true
+                }
+              }
+
+              # The still frames prove the picture moved, not just the log.
+              if (-not $failed) {
+                Start-Sleep -Seconds 3
+                Save-VideoCapture -AppId $app.Id -Path (Join-Path $root 'stall-frame-2.png')
+                $firstPath = Join-Path $root 'stall-frame.png'
+                $secondPath = Join-Path $root 'stall-frame-2.png'
+                if (-not (Test-Path $firstPath) -or -not (Test-Path $secondPath)) {
+                  Write-Output 'a stall frame is missing: the picture check cannot run'
+                  $failed = $true
+                } else {
+                  $a = Read-FramePixels $firstPath
+                  $b = Read-FramePixels $secondPath
+                  $w = [Math]::Min($a.Width, $b.Width)
+                  $h = [Math]::Min($a.Height, $b.Height)
+                  $diff = [StallCapture]::CentreDiff($a.Bytes, $a.Stride, $b.Bytes, $b.Stride, $w, $h)
+                  Write-Output "stall frames differ in $diff pixels of the centre half"
+                  if ($diff -eq 0) {
+                    Write-Output 'the video is still frozen: the two frames are identical'
+                    $failed = $true
+                  }
+                }
+              }
+
+              if ($app.HasExited) {
+                Write-Output "the app exited with $($app.ExitCode)"
+                $failed = $true
+              }
+              $panic = Select-String -Path $log -Pattern 'panicked at|panic:' | Select-Object -First 3
+              if ($panic) {
+                Write-Output 'a panic reached the log'
+                $panic | ForEach-Object { Write-Output $_.Line }
+                $failed = $true
+              }
+            }
+          } finally {
+            if ($app -and -not $app.HasExited) { Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue }
+            if ($fixture -and -not $fixture.HasExited) { Stop-Process -Id $fixture.Id -Force -ErrorAction SilentlyContinue }
+            Start-Sleep -Milliseconds 500
+            Show-Log
+          }
+
+          if ($failed) { exit 1 }
+
   # A debug build compiles code a release build drops, so the workspace is
   # checked once more with release cfgs before a tag can reach a release.
   clippy-release:
