@@ -51,18 +51,98 @@ jobs:
           Add-Type -AssemblyName System.Drawing
           Add-Type -TypeDefinition @'
           using System;
+          using System.Text;
           using System.Runtime.InteropServices;
           public class SmokeCapture {
             [StructLayout(LayoutKind.Sequential)]
             public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+            public delegate bool EnumProc(IntPtr hwnd, IntPtr lParam);
+            [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc proc, IntPtr lParam);
+            [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc proc, IntPtr lParam);
+            [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
             [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
             [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
             [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+
+            // The video host is an owned popup, not a child of the app window,
+            // so it is found among the top level windows first.
+            public static IntPtr VideoHost(IntPtr owner) {
+              IntPtr found = IntPtr.Zero;
+              EnumWindows((hwnd, l) => {
+                if (GetWindow(hwnd, 4) == owner) {
+                  RECT r; GetWindowRect(hwnd, out r);
+                  if (IsWindowVisible(hwnd) && r.Right > r.Left && r.Bottom > r.Top) {
+                    found = hwnd;
+                    return false;
+                  }
+                }
+                return true;
+              }, IntPtr.Zero);
+              return found;
+            }
+
+            // mpv draws into a child of the host. The largest visible child is
+            // the video surface.
+            public static IntPtr VideoChild(IntPtr host) {
+              IntPtr found = IntPtr.Zero;
+              long best = 0;
+              EnumChildWindows(host, (hwnd, l) => {
+                RECT r; GetWindowRect(hwnd, out r);
+                long area = (long)(r.Right - r.Left) * (r.Bottom - r.Top);
+                if (IsWindowVisible(hwnd) && area > best) { best = area; found = hwnd; }
+                return true;
+              }, IntPtr.Zero);
+              return found;
+            }
           }
           '@
 
-          # Saves the app window and its bottom strip as PNGs. A capture problem
-          # is a warning, never a job failure: the smoke check comes first.
+          # Saves the app window and its bottom strip as PNGs, then the mpv
+          # video surface. A capture problem is a warning, never a job failure:
+          # the smoke check comes first.
+          # Captures the mpv child and reports whether the middle is a flat
+          # colour, which is the cheap black frame check.
+          function Save-VideoCapture {
+            param([int]$AppId, [string]$Path)
+            $bitmap = $null
+            try {
+              $window = Get-Process -Id $AppId -ErrorAction Stop
+              $hwnd = $window.MainWindowHandle
+              if ($hwnd -eq [IntPtr]::Zero) { Write-Output 'warning: the app has no main window handle'; return }
+              $hostWindow = [SmokeCapture]::VideoHost($hwnd)
+              if ($hostWindow -eq [IntPtr]::Zero) { Write-Output 'warning: no video host window was found'; return }
+              $video = [SmokeCapture]::VideoChild($hostWindow)
+              if ($video -eq [IntPtr]::Zero) { $video = $hostWindow }
+              $rect = New-Object SmokeCapture+RECT
+              if (-not [SmokeCapture]::GetWindowRect($video, [ref]$rect)) { Write-Output 'warning: GetWindowRect failed on the video window'; return }
+              $width = $rect.Right - $rect.Left
+              $height = $rect.Bottom - $rect.Top
+              if ($width -le 0 -or $height -le 0) { Write-Output 'warning: the video window has no size'; return }
+              $bitmap = New-Object System.Drawing.Bitmap($width, $height)
+              $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+              $hdc = $graphics.GetHdc()
+              $printed = [SmokeCapture]::PrintWindow($video, $hdc, 2)
+              if (-not $printed) { $printed = [SmokeCapture]::PrintWindow($video, $hdc, 0) }
+              $graphics.ReleaseHdc($hdc)
+              $graphics.Dispose()
+              $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+              $centre = $bitmap.GetPixel([int]($width / 2), [int]($height / 2))
+              $colors = @{}
+              for ($x = [int]($width / 2) - 4; $x -le [int]($width / 2) + 4; $x += 2) {
+                for ($y = [int]($height / 2) - 4; $y -le [int]($height / 2) + 4; $y += 2) {
+                  $colors[$bitmap.GetPixel($x, $y).ToArgb()] = 1
+                }
+              }
+              $flat = ($colors.Count -eq 1)
+              Write-Output "captured $Path ${width}x${height} $((Get-Item $Path).Length) bytes (PrintWindow=$printed) centre=$($centre.R),$($centre.G),$($centre.B) flatCentre=$flat"
+            } catch {
+              Write-Output "warning: video capture failed: $($_.Exception.Message)"
+            } finally {
+              if ($null -ne $bitmap) { $bitmap.Dispose() }
+            }
+          }
+
           function Save-WindowCapture {
             param([int]$AppId, [string]$Path, [string]$BarPath)
             $bitmap = $null
@@ -184,6 +264,7 @@ jobs:
                 } else {
                   $root = (Resolve-Path '.').Path
                   Save-WindowCapture -AppId $app.Id -Path (Join-Path $root 'smoke-window.png') -BarPath (Join-Path $root 'smoke-player-bar.png')
+                  Save-VideoCapture -AppId $app.Id -Path (Join-Path $root 'smoke-video.png')
                 }
               }
               if (Test-Path $log) {
@@ -215,6 +296,7 @@ jobs:
           path: |
             smoke-window.png
             smoke-player-bar.png
+            smoke-video.png
           if-no-files-found: ignore
 
   # A debug build compiles code a release build drops, so the workspace is
