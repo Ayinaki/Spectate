@@ -1405,6 +1405,10 @@ struct SpectateApp {
     follow_card: Option<WindowHandle<FollowCardView>>,
     /// Cards for followed channels that went live while the app runs.
     toasts: Toasts,
+    /// True once the debug-only mention row and live card went in, so a busy
+    /// chat adds them once. A release build has no such input.
+    #[cfg(debug_assertions)]
+    fake_input_done: bool,
     /// The card stack's own window. The video window covers the client area,
     /// so nothing painted in the shell would show above the video.
     toast_window: Option<WindowHandle<LiveToastView>>,
@@ -2829,6 +2833,8 @@ impl SpectateApp {
             follow_hover: None,
             follow_card: None,
             toasts: Toasts::default(),
+            #[cfg(debug_assertions)]
+            fake_input_done: false,
             toast_window: None,
             toast_window_count: 0,
             toast_suppressed: false,
@@ -10594,6 +10600,8 @@ impl SpectateApp {
                 }
                 ChatEvent::Message(message) => {
                     self.push_chat_message(message, cx);
+                    #[cfg(debug_assertions)]
+                    self.inject_fake_input(cx);
                     notify = true;
                 }
                 ChatEvent::Raid(raid) => {
@@ -11515,6 +11523,48 @@ impl SpectateApp {
         self.chat_list
             .splice(index..index.saturating_add(1).min(count), 0);
         cx.notify();
+    }
+
+    /// Add the debug-only mention row and live card, once, when the viewer set
+    /// `SPECTATE_FAKE_MENTION` or `SPECTATE_FAKE_TOAST`. The first live chat
+    /// message is the hook: the chat list and the window are laid out by then,
+    /// so a card opens where it normally would. An unset variable adds
+    /// nothing, and a release build does not compile this.
+    #[cfg(debug_assertions)]
+    fn inject_fake_input(&mut self, cx: &mut Context<Self>) {
+        if self.fake_input_done {
+            return;
+        }
+        self.fake_input_done = true;
+        let viewer = self.auth.as_ref().map(|auth| auth.login.clone());
+
+        if let Some(login) = crate::fake_input::mention_login() {
+            match &viewer {
+                Some(viewer) => {
+                    let message = ChatMessage {
+                        id: format!("fake-mention:{}", self.chat_sequence),
+                        author: spectate_chat::Author {
+                            name: login.clone(),
+                            login: login.clone(),
+                            color: None,
+                            badges: Vec::new(),
+                        },
+                        text: format!("@{viewer} debug mention input"),
+                        emotes: Vec::new(),
+                        sent_at: unix_now().map(|seconds| seconds * 1_000),
+                    };
+                    self.push_chat_message(message, cx);
+                    self.scroll_chat_to_bottom();
+                    tracing::info!(login = %login, "fake mention row added");
+                }
+                None => tracing::warn!("SPECTATE_FAKE_MENTION needs a signed-in viewer"),
+            }
+        }
+
+        if let Some(login) = crate::fake_input::toast_login() {
+            self.announce_live(std::slice::from_ref(&login), cx);
+            tracing::info!(login = %login, "fake live card added");
+        }
     }
 
     fn push_chat_message(&mut self, message: ChatMessage, cx: &mut Context<Self>) {
