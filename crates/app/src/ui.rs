@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Application, Bounds, ClickEvent, ClipboardItem, Context, Corners, Div, Entity,
-    FocusHandle, FontWeight, ImageSource, KeyDownEvent, ListAlignment, ListOffset, ListState,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Render,
-    RenderImage, Rgba, ScrollHandle, ScrollStrategy, SharedString, Stateful,
+    AnyElement, App, Application, Bounds, ClickEvent, ClipboardItem, Context, Corners, Div,
+    ElementId, Entity, FocusHandle, FontWeight, ImageSource, KeyDownEvent, ListAlignment,
+    ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    Pixels, Point, Render, RenderImage, Rgba, ScrollHandle, ScrollStrategy, SharedString, Stateful,
     StatefulInteractiveElement, Subscription, Svg, TitlebarOptions, UniformListScrollHandle,
     Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations,
     WindowHandle, WindowKind, WindowOptions, canvas, div, img, list, point, px, rgb, rgba, size,
@@ -57,6 +57,7 @@ use crate::shortcuts::{
 };
 use crate::sleep_timer;
 use crate::time_display::{TimeDisplay, format_time_label};
+use crate::toast::Toasts;
 use crate::update::{self, UpdateInfo};
 use crate::wake;
 use crate::win32;
@@ -80,6 +81,16 @@ const CHANNEL_MAX_LEN: usize = 25;
 const TOKEN_MAX_LEN: usize = 200;
 const CLIENT_ID_MAX_LEN: usize = 64;
 const PLAYER_BAR_HEIGHT: f32 = 76.0;
+/// One live toast card, the gap between cards, and the inset from the video
+/// pane's right edge and the player bar.
+const TOAST_WIDTH: f32 = 300.0;
+const TOAST_HEIGHT: f32 = 58.0;
+const TOAST_GAP: f32 = 8.0;
+const TOAST_MARGIN: f32 = 12.0;
+/// How often the expiry clock checks the stack. The pause on hover and the
+/// eight second linger both read the clock, so this only sets the worst case
+/// for how late a card leaves.
+const TOAST_TICK: Duration = Duration::from_millis(250);
 const PLAYER_BAR_PADDING: f32 = 12.0;
 /// The control row keeps every labelled action above this width.
 const PLAYER_BAR_FULL_WIDTH: f32 = 980.0;
@@ -1313,6 +1324,21 @@ struct SpectateApp {
     channel_profile: Option<ChannelProfile>,
     follow_hover: Option<FollowHover>,
     follow_card: Option<WindowHandle<FollowCardView>>,
+    /// Cards for followed channels that went live while the app runs.
+    toasts: Toasts,
+    /// The card stack's own window. The video window covers the client area,
+    /// so nothing painted in the shell would show above the video.
+    toast_window: Option<WindowHandle<LiveToastView>>,
+    /// How many cards that window was opened for, so a count change reopens it
+    /// at the new height instead of leaving empty space over the video.
+    toast_window_count: usize,
+    /// The fullscreen or fill state the stack was last placed for.
+    toast_suppressed: bool,
+    /// The expiry clock runs while a card is up.
+    toast_clock_running: bool,
+    toast_clock_generation: u64,
+    /// Invalides an older sync queued by a change made in the card window.
+    toast_sync_generation: u64,
     storyboard: Option<Storyboard>,
     scrub_hover: Option<ScrubHover>,
     scrub_preview: Option<WindowHandle<ScrubPreviewView>>,
@@ -2259,6 +2285,165 @@ impl Render for FollowCardView {
     }
 }
 
+/// One card in the live toast stack. The text is copied out of the followed
+/// list so the window paints without reaching back into the app for it.
+#[derive(Clone, PartialEq)]
+struct ToastCard {
+    login: String,
+    name: String,
+    game: Option<String>,
+}
+
+/// The stack of cards for followed channels that just went live. It is its own
+/// non-activating window, like the hover card, because the video window sits
+/// over the client area and nothing painted in the shell would show there.
+struct LiveToastView {
+    cards: Vec<ToastCard>,
+    app: Entity<SpectateApp>,
+}
+
+impl LiveToastView {
+    /// Replace the cards. False when they are the same, so a sync that only
+    /// raised the window paints nothing.
+    fn sync(&mut self, cards: Vec<ToastCard>) -> bool {
+        if self.cards == cards {
+            return false;
+        }
+        self.cards = cards;
+        true
+    }
+}
+
+impl Render for LiveToastView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .justify_end()
+            .gap(px(TOAST_GAP))
+            .children(
+                self.cards
+                    .iter()
+                    .map(|card| live_toast_card(card, &self.app)),
+            )
+    }
+}
+
+/// A card names the channel, shows its game when the followed data has one,
+/// and carries the one watch action. A press anywhere on it watches too.
+fn live_toast_card(card: &ToastCard, app: &Entity<SpectateApp>) -> impl IntoElement {
+    let body_app = app.clone();
+    let body_login = card.login.clone();
+    let watch_app = app.clone();
+    let watch_login = card.login.clone();
+    let close_app = app.clone();
+    let close_login = card.login.clone();
+    let hover_app = app.clone();
+    let hover_login = card.login.clone();
+
+    let game = card.game.clone().unwrap_or_else(|| "Live now".to_string());
+
+    div()
+        .id(ElementId::Name(format!("toast-{}", card.login).into()))
+        .relative()
+        .flex_none()
+        .w(px(TOAST_WIDTH))
+        .h(px(TOAST_HEIGHT))
+        .px(px(10.0))
+        .py(px(8.0))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap(px(2.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(RAISED))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(HOVER)))
+        .on_hover(move |hovered, _, cx| {
+            let hovered = *hovered;
+            hover_app.update(cx, |app, _| app.hover_live_toast(&hover_login, hovered));
+        })
+        .on_click(move |_, _, cx| {
+            let login = body_login.clone();
+            body_app.update(cx, |app, cx| app.watch_live_toast(&login, cx));
+        })
+        .child(
+            div()
+                .pr(px(20.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(pill("LIVE", LIVE))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(TEXT))
+                        .child(SharedString::from(card.name.clone())),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(10.0))
+                        .text_color(rgb(MUTED))
+                        .child(SharedString::from(game)),
+                )
+                .child(
+                    div()
+                        .id(ElementId::Name(
+                            format!("toast-watch-{}", card.login).into(),
+                        ))
+                        .flex_none()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(ACCENT))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(TEXT))
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            let login = watch_login.clone();
+                            watch_app.update(cx, |app, cx| app.watch_live_toast(&login, cx));
+                        })
+                        .child("Watch"),
+                ),
+        )
+        .child(
+            div()
+                .id(ElementId::Name(
+                    format!("toast-close-{}", card.login).into(),
+                ))
+                .absolute()
+                .top(px(4.0))
+                .right(px(6.0))
+                .px(px(3.0))
+                .text_size(px(12.0))
+                .text_color(rgb(DIM))
+                .cursor_pointer()
+                .hover(|style| style.text_color(rgb(TEXT)))
+                .on_click(move |_, _, cx| {
+                    let login = close_login.clone();
+                    close_app.update(cx, |app, cx| app.dismiss_live_toast(&login, cx));
+                })
+                .child("×"),
+        )
+}
+
 impl SpectateApp {
     fn new(
         settings: Settings,
@@ -2548,6 +2733,13 @@ impl SpectateApp {
             channel_profile: None,
             follow_hover: None,
             follow_card: None,
+            toasts: Toasts::default(),
+            toast_window: None,
+            toast_window_count: 0,
+            toast_suppressed: false,
+            toast_clock_running: false,
+            toast_clock_generation: 0,
+            toast_sync_generation: 0,
             storyboard: None,
             scrub_hover: None,
             scrub_preview: None,
@@ -4234,6 +4426,9 @@ impl SpectateApp {
                 // runs gets a notice. The first good refresh after launch
                 // records the baseline, and an error never reaches this arm.
                 let came_up = newly_live(&mut self.live_logins, live_logins(&self.followed));
+                if !came_up.is_empty() {
+                    self.announce_live(&came_up, cx);
+                }
                 if !came_up.is_empty()
                     && self.settings.flash_live_follows
                     && let Some(hwnd) = self.hwnd
@@ -7874,6 +8069,241 @@ impl SpectateApp {
     fn close_follow_card(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.follow_card.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    /// Stack a card for each channel that just came up. A channel that is
+    /// already on screen keeps its card and its timer.
+    fn announce_live(&mut self, logins: &[String], cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let mut added = false;
+        for login in logins {
+            added |= self.toasts.push(login, now);
+        }
+        if !added {
+            return;
+        }
+        self.start_live_toast_clock(cx);
+        self.sync_live_toasts(cx);
+    }
+
+    /// Watch the channel on a card and drop the card. Both the card and its
+    /// watch control reach this, and the second call in one press finds the
+    /// card gone.
+    fn watch_live_toast(&mut self, login: &str, cx: &mut Context<Self>) {
+        if !self.toasts.dismiss(login) {
+            return;
+        }
+        self.queue_toast_sync(cx);
+        let channel = self
+            .followed
+            .iter()
+            .find(|channel| channel.login.eq_ignore_ascii_case(login))
+            .map(|channel| channel.login.clone())
+            .unwrap_or_else(|| login.to_string());
+        self.watch_channel(channel, cx);
+    }
+
+    fn dismiss_live_toast(&mut self, login: &str, cx: &mut Context<Self>) {
+        if self.toasts.dismiss(login) {
+            self.queue_toast_sync(cx);
+        }
+    }
+
+    /// Pause the timer while the pointer rests on a card, so a viewer who is
+    /// reading it does not lose it.
+    fn hover_live_toast(&mut self, login: &str, hovered: bool) {
+        self.toasts.hover(login, hovered, Instant::now());
+    }
+
+    /// A change made in the card window cannot remove that window while it is
+    /// the one updating, so the app applies it on the next task.
+    fn queue_toast_sync(&mut self, cx: &mut Context<Self>) {
+        self.toast_sync_generation += 1;
+        let generation = self.toast_sync_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1))
+                .await;
+            this.update(cx, |app, cx| {
+                if app.toast_sync_generation == generation {
+                    app.sync_live_toasts(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Drop cards past their deadline, and hide or show the stack when the
+    /// window went fullscreen or came back.
+    fn tick_live_toasts(&mut self, cx: &mut Context<Self>) {
+        if self.toasts.tick(Instant::now()) {
+            self.sync_live_toasts(cx);
+        }
+        if self.video_fills_window() != self.toast_suppressed {
+            self.sync_live_toasts(cx);
+        }
+    }
+
+    fn start_live_toast_clock(&mut self, cx: &mut Context<Self>) {
+        if self.toast_clock_running {
+            return;
+        }
+        self.toast_clock_running = true;
+        self.toast_clock_generation += 1;
+        let generation = self.toast_clock_generation;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TOAST_TICK).await;
+                let keep = this
+                    .update(cx, |app, cx| {
+                        if app.toast_clock_generation != generation {
+                            return false;
+                        }
+                        app.tick_live_toasts(cx);
+                        if app.toasts.is_empty() {
+                            app.toast_clock_running = false;
+                            return false;
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Show the stack over the player bar, or close it when there is nothing
+    /// to show. A new count reopens the window at the new height, because the
+    /// empty part of a taller window would swallow presses meant for the video.
+    fn sync_live_toasts(&mut self, cx: &mut Context<Self>) {
+        self.toast_suppressed = self.video_fills_window();
+        if self.toasts.is_empty() || self.toast_suppressed {
+            self.close_live_toasts(cx);
+            return;
+        }
+
+        let count = self.toasts.len();
+        let cards: Vec<ToastCard> = self
+            .toasts
+            .logins()
+            .map(|login| {
+                let channel = self
+                    .followed
+                    .iter()
+                    .find(|channel| channel.login.eq_ignore_ascii_case(login));
+                ToastCard {
+                    login: login.to_string(),
+                    name: channel
+                        .map(|channel| channel.name.clone())
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| login.to_string()),
+                    game: channel
+                        .and_then(|channel| channel.game.clone())
+                        .filter(|game| !game.is_empty()),
+                }
+            })
+            .collect();
+
+        if self.toast_window_count == count
+            && let Some(handle) = self.toast_window.as_ref()
+        {
+            let raised = handle.update(cx, |view, window, cx| {
+                if view.sync(cards) {
+                    cx.notify();
+                }
+                win32::window_handle(window)
+            });
+            if let Ok(Some(hwnd)) = raised {
+                win32::raise_preview_window(hwnd);
+            }
+            return;
+        }
+
+        self.close_live_toasts(cx);
+        let bounds = self.toast_stack_bounds(count);
+        let origin = self.window_bounds.origin;
+        let display_id = cx
+            .displays()
+            .into_iter()
+            .find(|display| {
+                let display_bounds = display.bounds();
+                origin.x >= display_bounds.origin.x
+                    && origin.x < display_bounds.origin.x + display_bounds.size.width
+                    && origin.y >= display_bounds.origin.y
+                    && origin.y < display_bounds.origin.y + display_bounds.size.height
+            })
+            .map(|display| display.id());
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
+            focus: false,
+            show: true,
+            kind: WindowKind::PopUp,
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_decorations: Some(WindowDecorations::Client),
+            titlebar: None,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        };
+        let app = cx.entity();
+        let previous_foreground = win32::foreground_window();
+        let opened = cx.open_window(options, move |window, cx| {
+            if let Some(hwnd) = win32::window_handle(window) {
+                win32::make_preview_window(hwnd);
+            }
+            window.set_window_title("Spectate live");
+            cx.new(|_| LiveToastView { cards, app })
+        });
+
+        match opened {
+            Ok(handle) => {
+                if let Some(previous) = previous_foreground {
+                    win32::restore_foreground_window(previous);
+                }
+                if let Some(hwnd) = handle
+                    .update(cx, |_, window, _| win32::window_handle(window))
+                    .ok()
+                    .flatten()
+                {
+                    win32::raise_preview_window(hwnd);
+                }
+                self.toast_window = Some(handle);
+                self.toast_window_count = count;
+            }
+            Err(err) => tracing::warn!(error = %err, "could not open the live toast window"),
+        }
+    }
+
+    fn close_live_toasts(&mut self, cx: &mut Context<Self>) {
+        self.toast_window_count = 0;
+        if let Some(handle) = self.toast_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    /// The stack sits over the video pane, above the player bar and the bars
+    /// under it, inset from the pane's right edge.
+    fn toast_stack_bounds(&self, count: usize) -> Bounds<Pixels> {
+        let width = f32::from(self.window_bounds.size.width);
+        let height = f32::from(self.window_bounds.size.height);
+        let stack = count as f32 * TOAST_HEIGHT + (count.saturating_sub(1)) as f32 * TOAST_GAP;
+        let right = f32::from(self.window_bounds.origin.x) + width
+            - self.right_panel_width_for(width)
+            - TOAST_MARGIN;
+        let bar =
+            self.channel_bar_height_for(height) + self.tags_height_for(height) + PLAYER_BAR_HEIGHT;
+        let bottom = f32::from(self.window_bounds.origin.y) + height - bar - TOAST_MARGIN;
+        let top = (bottom - stack).max(f32::from(self.window_bounds.origin.y));
+        Bounds {
+            origin: point(px(right - TOAST_WIDTH), px(top)),
+            size: size(px(TOAST_WIDTH), px(stack)),
         }
     }
 
