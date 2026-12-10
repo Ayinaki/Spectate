@@ -1169,6 +1169,11 @@ struct SpectateApp {
     confirm_focus: Vec<FocusHandle>,
     /// The stop an open dialog gives the keyboard back to.
     focus_return: FocusStop,
+    /// The stop the sheet and the login card give the keyboard back to. Each
+    /// panel keeps its own, because a confirm dialog opened from the sheet
+    /// records its target over `focus_return`.
+    settings_return: FocusStop,
+    login_return: FocusStop,
     /// Whether a dialog held the keyboard on the last frame, so the shell
     /// takes focus when it opens and gives it back when it closes.
     confirm_held: bool,
@@ -1760,7 +1765,12 @@ struct EmoteCardView {
 /// from instead of a bare handle: a handle can outlive the control it belongs
 /// to, and focus would then land on nothing.
 enum FocusStop {
+    /// The channel field, which holds the keyboard from the first frame.
     Field,
+    /// The chat composer, which is a field of its own.
+    Chat,
+    /// The shell itself: the root element that runs the shortcut keys.
+    Screen,
     Player(PlayerBarControl),
     QualityToggle,
     Chip(usize),
@@ -2859,7 +2869,9 @@ impl SpectateApp {
             switcher_search_busy: false,
             switcher_search_generation: 0,
             switcher_search_cancel: None,
-            focus_return: FocusStop::Field,
+            focus_return: FocusStop::Screen,
+            settings_return: FocusStop::Screen,
+            login_return: FocusStop::Screen,
             confirm_held: false,
             login_held: false,
             bounds_subscription: None,
@@ -4563,7 +4575,7 @@ impl SpectateApp {
         } else {
             LoginMethod::Pairing
         };
-        self.focus_return = self.current_focus_stop(window);
+        self.login_return = self.current_focus_stop(window);
         self.token_input.clear();
         self.client_id_input.clear();
         self.device_login = None;
@@ -4598,7 +4610,7 @@ impl SpectateApp {
         self.token_input.clear();
         self.client_id_input.clear();
         self.login_busy = false;
-        self.focus_handle.focus(window);
+        self.restore_focus(self.login_return, window);
         self.restore_video();
         cx.notify();
     }
@@ -5109,7 +5121,7 @@ impl SpectateApp {
         // Reopening during the close animation carries on from where the card
         // is instead of snapping back to the start.
         self.settings_anim = Some((Instant::now(), self.settings_amount));
-        self.focus_return = self.current_focus_stop(window);
+        self.settings_return = self.current_focus_stop(window);
         self.settings_focus = section.nav_index();
         tracing::debug!(section = section.id(), "settings opened");
         self.show_video(false);
@@ -5132,7 +5144,7 @@ impl SpectateApp {
         self.settings_reset_press = ResetPress::default();
         self.keys_capture = None;
         self.keys_error = None;
-        self.focus_handle.focus(window);
+        self.restore_focus(self.settings_return, window);
         // The close advances on painted frames. If the window drops the last
         // one, the sheet and its full-window backdrop would stay in the tree
         // with nothing left to clear them, so the close clock lands here too.
@@ -5466,6 +5478,20 @@ impl SpectateApp {
             .ok();
         })
         .detach();
+    }
+
+    /// A press anywhere in the shell puts the channel search away. The list is
+    /// a window of its own, so a press here never lands on a row, and the press
+    /// still reaches the control under the pointer. Without this the list would
+    /// need a backdrop, and a backdrop makes the viewer click twice: once to
+    /// close the list, once to press Settings.
+    fn on_shell_mouse_down(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.channel_search_open {
+            return;
+        }
+        tracing::debug!("channel search closed by a press in the shell");
+        self.close_channel_search(cx);
+        cx.notify();
     }
 
     fn close_channel_search(&mut self, cx: &mut Context<Self>) {
@@ -5958,6 +5984,8 @@ impl SpectateApp {
     fn stop_handle(&self, stop: FocusStop) -> &FocusHandle {
         match stop {
             FocusStop::Field => &self.focus_handle,
+            FocusStop::Chat => &self.chat_focus,
+            FocusStop::Screen => &self.screen_focus,
             FocusStop::Player(control) => self.player_bar_handle(control),
             FocusStop::QualityToggle => &self.quality_toggle_focus,
             FocusStop::Chip(index) => self.quality_focus.get(index).unwrap_or(&self.screen_focus),
@@ -6108,18 +6136,35 @@ impl SpectateApp {
         {
             return FocusStop::Shell(*control);
         }
-        FocusStop::Field
+        if self.focus_handle.is_focused(window) {
+            return FocusStop::Field;
+        }
+        if self.chat_focus.is_focused(window) {
+            return FocusStop::Chat;
+        }
+        FocusStop::Screen
     }
 
-    fn restore_focus(&self, window: &mut Window) {
-        match self.focus_return {
-            FocusStop::Player(control) => self.player_bar_handle(control).focus(window),
-            FocusStop::QualityToggle => self.quality_toggle_focus.focus(window),
-            FocusStop::Shell(control) => self.shell_handle(control).focus(window),
-            FocusStop::Field | FocusStop::Chip(_) | FocusStop::Followed => {
-                self.focus_handle.focus(window)
-            }
-        }
+    /// Hand the keyboard back to a stop a panel took it from. A text field is
+    /// not a return target: the channel field holds the keyboard from the
+    /// first frame, so a viewer who never aimed at it would type a channel
+    /// name after Esc instead of running a shortcut. The shell takes those
+    /// closes, and every key still runs from any control the shell paints. A
+    /// chip or a list row has no surface left either, so it lands on the
+    /// shell as well.
+    fn restore_focus(&self, stop: FocusStop, window: &mut Window) {
+        let target = match stop {
+            FocusStop::Player(control) => self.player_bar_handle(control),
+            FocusStop::QualityToggle => &self.quality_toggle_focus,
+            FocusStop::Shell(control) => self.shell_handle(control),
+            FocusStop::Field
+            | FocusStop::Chat
+            | FocusStop::Screen
+            | FocusStop::Chip(_)
+            | FocusStop::Followed => &self.screen_focus,
+        };
+        target.focus(window);
+        tracing::debug!(stop = ?stop, "panel focus returned");
     }
 
     /// Tab inside an open dialog. The list is the dialog's own stops, so focus
@@ -6841,6 +6886,7 @@ impl SpectateApp {
                 keystroke.modifiers.alt,
             )
         {
+            tracing::debug!(action = ?action, "shell shortcut ran");
             match action {
                 PanelAction::Chat => {
                     if !self.vods_open && (self.current_vod.is_none() || self.settings.vod_chat) {
@@ -6910,6 +6956,7 @@ impl SpectateApp {
                 text_field_focused,
             )
         {
+            tracing::debug!(action = ?action, "shell shortcut ran");
             match action {
                 TransportAction::TogglePause => {
                     self.toggle_pause(cx);
@@ -19692,6 +19739,12 @@ impl Render for SpectateApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            // A press in the field keeps the search list up: the
+                            // list belongs to this field, and a press here moves
+                            // the caret, not the viewer's attention.
+                            if this.channel_search_open {
+                                cx.stop_propagation();
+                            }
                             this.focus_handle.focus(window);
                             // The field takes the keyboard from the list, so
                             // the card the list was wearing goes with it.
@@ -22360,7 +22413,7 @@ impl Render for SpectateApp {
             }
         } else if self.confirm.is_none() && self.confirm_held {
             self.confirm_held = false;
-            self.restore_focus(window);
+            self.restore_focus(self.focus_return, window);
         }
 
         // The login panel moves focus onto its first control for the same
@@ -22665,6 +22718,7 @@ impl Render for SpectateApp {
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .track_focus(&self.screen_focus)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_shell_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::end_titlebar_drag))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_titlebar_drag))
@@ -22684,24 +22738,10 @@ impl Render for SpectateApp {
         if let Some(card) = self.render_person_card(cx) {
             root = root.child(card);
         }
-        if self.channel_search_open {
-            // The first press outside the dropdown only dismisses it, like the
-            // followed-channel menu, so a hidden row cannot be watched.
-            root = root.child(
-                div()
-                    .id("channel-search-backdrop")
-                    .absolute()
-                    .top(px((TOP_BAR_HEIGHT * (1.0 - self.fill_progress())).round()))
-                    .left(px(0.0))
-                    .size_full()
-                    .occlude()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.close_channel_search(cx);
-                        cx.notify();
-                        cx.stop_propagation();
-                    })),
-            );
-        }
+        // The search list lives in its own window, so a press in this window is
+        // outside it. `on_shell_mouse_down` puts it away without covering the
+        // control under the pointer: one click both dismisses the list and runs
+        // that control. A backdrop here would eat the first click instead.
         if self.follow_menu {
             // The menu is its own window above the video, so this layer only
             // takes the left press that dismisses it. It runs first and stops
