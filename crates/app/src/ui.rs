@@ -304,6 +304,9 @@ const ACCENT_ACTIVE: u32 = over(ACCENT, PANEL, ACCENT_PRESSED_WASH);
 /// A translucent accent wash for a selection, so the surface under it shows
 /// through. Painted with `rgba`.
 const ACCENT_SELECTION: u32 = (ACCENT << 8) | 0x55;
+/// A chat row that names the viewer: the accent laid thinly over the panel, so
+/// the tint stays purple on the panel stripe and on the darker alternate one.
+const MENTION_TINT: u32 = over(ACCENT, PANEL, 22);
 /// The keyboard focus ring: the accent lifted until a 1px border reads on the
 /// panel it is drawn on.
 const ACCENT_RING: u32 = accent_on(PANEL);
@@ -10502,6 +10505,8 @@ impl SpectateApp {
             );
         let viewer = self.auth.as_ref();
         let own_row = viewer.is_some_and(|auth| is_own_author(&message.author.login, &auth.login));
+        let mentioned = !own_row
+            && viewer.is_some_and(|auth| spectate_chat::mentions(&message.text, &auth.login));
         // The surface this row is painted on, so the author name can be kept
         // readable against it. A clicked row keeps a surface until another one
         // takes it, so the copy target stays visible. The viewer's own rows
@@ -10510,6 +10515,8 @@ impl SpectateApp {
             SELECTED
         } else if focused {
             HOVER
+        } else if mentioned {
+            MENTION_TINT
         } else if sequence % 2 == 1 {
             CHAT_ALT
         } else {
@@ -10517,6 +10524,9 @@ impl SpectateApp {
         };
         if row_background != PANEL {
             row = row.bg(rgb(row_background));
+        }
+        if row_background == MENTION_TINT {
+            row = row.border_l_2().border_color(rgb(ACCENT));
         }
 
         for badge in &message.author.badges {
