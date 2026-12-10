@@ -1,0 +1,260 @@
+//! A local live HLS source for the app's debug fixture mode and for CI.
+//!
+//! The twelve 2 second segments were generated once, because ffmpeg is not on
+//! the GitHub Windows runner. To regenerate them, run this from the crate
+//! directory and keep the `.ts` files:
+//!
+//! ```text
+//! ffmpeg -y -f lavfi -i testsrc2=size=320x180:rate=30 \
+//!   -f lavfi -i sine=frequency=440:sample_rate=48000 -t 24 \
+//!   -c:v libx264 -preset ultrafast -profile:v baseline -g 60 \
+//!   -keyint_min 60 -sc_threshold 0 -pix_fmt yuv420p -b:v 250k \
+//!   -c:a aac -b:a 64k -f hls -hls_time 2 -hls_list_size 0 \
+//!   -hls_segment_filename 'segments/seg-%02d.ts' source.m3u8
+//! ```
+//!
+//! The playlist is made at request time from the elapsed clock, so it keeps a
+//! live sliding window. It stops at the last segment instead of looping, so
+//! timestamps never jump backwards and a ten second check stays clean.
+
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const SEGMENTS: [&[u8]; 12] = [
+    include_bytes!("../segments/seg-00.ts"),
+    include_bytes!("../segments/seg-01.ts"),
+    include_bytes!("../segments/seg-02.ts"),
+    include_bytes!("../segments/seg-03.ts"),
+    include_bytes!("../segments/seg-04.ts"),
+    include_bytes!("../segments/seg-05.ts"),
+    include_bytes!("../segments/seg-06.ts"),
+    include_bytes!("../segments/seg-07.ts"),
+    include_bytes!("../segments/seg-08.ts"),
+    include_bytes!("../segments/seg-09.ts"),
+    include_bytes!("../segments/seg-10.ts"),
+    include_bytes!("../segments/seg-11.ts"),
+];
+
+const MASTER: &str = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=320x180,CODECS=\"avc1.42c01e,mp4a.40.2\"\nlive.m3u8\n";
+const PLAYLIST_TYPE: &str = "application/vnd.apple.mpegurl";
+
+fn main() {
+    let mut bind = "127.0.0.1:0".to_string();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--bind" => match args.next() {
+                Some(value) => bind = value,
+                None => fail("--bind needs an address"),
+            },
+            "--help" | "-h" => {
+                println!("Usage: spectate-fixture [--bind 127.0.0.1:PORT]");
+                return;
+            }
+            other => fail(&format!("unknown argument {other:?}")),
+        }
+    }
+
+    let listener = match TcpListener::bind(&bind) {
+        Ok(listener) => listener,
+        Err(err) => fail(&format!("could not bind {bind}: {err}")),
+    };
+    let address = match listener.local_addr() {
+        Ok(address) => address,
+        Err(err) => fail(&format!("could not read the bound address: {err}")),
+    };
+    println!("fixture url http://{address}/live.m3u8");
+    if io::stdout().flush().is_err() {
+        fail("could not print the fixture url");
+    }
+
+    let started = Instant::now();
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else {
+            continue;
+        };
+        thread::spawn(move || serve(stream, started));
+    }
+}
+
+fn fail(message: &str) -> ! {
+    eprintln!("spectate-fixture: {message}");
+    std::process::exit(2);
+}
+
+/// The live media playlist at this moment. The window holds three 2 second
+/// segments and the sequence number advances with the clock, so a player sees
+/// a stream that keeps moving. The window stops on the last segment: the media
+/// is 24 seconds long and timestamps must not jump backwards.
+fn live_playlist(elapsed: Duration) -> String {
+    let last = SEGMENTS.len() as u64 - 1;
+    let sequence = (2 + elapsed.as_secs() / 2).min(last);
+    let start = sequence - 2;
+    let mut text = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n");
+    text.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{start}\n"));
+    for entry in start..=sequence {
+        text.push_str(&format!(
+            "#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:2.000,\nseg-{entry:02}.ts\n",
+            stamp(entry)
+        ));
+    }
+    text
+}
+
+/// A wall-clock stamp for one entry. The fixture only runs for minutes, so
+/// the date is fixed and the time of day advances two seconds per entry.
+fn stamp(entry: u64) -> String {
+    let seconds = (10 * 3_600 + entry * 2) % 86_400;
+    format!(
+        "2026-12-10T{:02}:{:02}:{:02}.000Z",
+        seconds / 3_600,
+        (seconds % 3_600) / 60,
+        seconds % 60
+    )
+}
+
+fn segment_index(path: &str) -> Option<usize> {
+    let name = path.strip_prefix("/seg-")?.strip_suffix(".ts")?;
+    name.parse().ok()
+}
+
+fn serve(mut stream: TcpStream, started: Instant) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let mut buffer = [0_u8; 8192];
+    let mut used = 0;
+    loop {
+        if used == buffer.len() {
+            respond(&mut stream, 400, "text/plain", b"request too long", false);
+            return;
+        }
+        match stream.read(&mut buffer[used..]) {
+            Ok(0) => break,
+            Ok(read) => {
+                used += read;
+                if buffer[..used]
+                    .windows(4)
+                    .any(|window| window == b"\r\n\r\n")
+                {
+                    break;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+
+    let head = String::from_utf8_lossy(&buffer[..used]);
+    let Some(request_line) = head.lines().next() else {
+        respond(&mut stream, 400, "text/plain", b"no request", false);
+        return;
+    };
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+        respond(&mut stream, 400, "text/plain", b"bad request", false);
+        return;
+    };
+    let head_only = match method {
+        "GET" => false,
+        "HEAD" => true,
+        _ => {
+            respond(&mut stream, 405, "text/plain", b"only GET and HEAD", false);
+            return;
+        }
+    };
+
+    let path = target.split('?').next().unwrap_or(target);
+    let (status, content_type, body) = match path {
+        "/master.m3u8" => (200, PLAYLIST_TYPE, MASTER.as_bytes().to_vec()),
+        "/live.m3u8" => (
+            200,
+            PLAYLIST_TYPE,
+            live_playlist(started.elapsed()).into_bytes(),
+        ),
+        _ => match segment_index(path) {
+            Some(index) if index < SEGMENTS.len() => (200, "video/mp2t", SEGMENTS[index].to_vec()),
+            _ => (404, "text/plain", b"not found".to_vec()),
+        },
+    };
+    respond(&mut stream, status, content_type, &body, head_only);
+}
+
+fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8], head_only: bool) {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        405 => "Method Not Allowed",
+        404 => "Not Found",
+        _ => "Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    if !head_only {
+        let _ = stream.write_all(body);
+    }
+    let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MASTER, live_playlist, segment_index, stamp};
+    use std::time::Duration;
+
+    #[test]
+    fn the_first_window_lists_the_first_three_segments() {
+        let text = live_playlist(Duration::ZERO);
+
+        assert_eq!(text.matches("#EXTINF").count(), 3);
+        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:0"));
+        assert!(!text.contains("#EXT-X-ENDLIST"));
+        assert_eq!(text.matches("#EXT-X-PROGRAM-DATE-TIME").count(), 3);
+        assert!(text.contains("seg-00.ts\n"));
+        assert!(text.contains("seg-01.ts\n"));
+        assert!(text.contains("seg-02.ts\n"));
+    }
+
+    #[test]
+    fn the_sequence_follows_the_clock() {
+        assert!(live_playlist(Duration::ZERO).contains("#EXT-X-MEDIA-SEQUENCE:0"));
+        assert!(live_playlist(Duration::from_secs(10)).contains("#EXT-X-MEDIA-SEQUENCE:5"));
+        assert!(live_playlist(Duration::from_secs(18)).contains("#EXT-X-MEDIA-SEQUENCE:9"));
+    }
+
+    #[test]
+    fn the_window_stops_on_the_last_segment() {
+        let text = live_playlist(Duration::from_secs(600));
+        let entries: Vec<&str> = text.lines().filter(|line| line.contains("seg-")).collect();
+
+        assert_eq!(entries, vec!["seg-09.ts", "seg-10.ts", "seg-11.ts"]);
+        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:9"));
+        assert!(!text.contains("#EXT-X-DISCONTINUITY"));
+    }
+
+    #[test]
+    fn every_entry_moves_two_seconds() {
+        assert_eq!(stamp(0), "2026-12-10T10:00:00.000Z");
+        assert_eq!(stamp(1), "2026-12-10T10:00:02.000Z");
+        assert_eq!(stamp(3), "2026-12-10T10:00:06.000Z");
+    }
+
+    #[test]
+    fn a_segment_path_is_named_by_its_number() {
+        assert_eq!(segment_index("/seg-00.ts"), Some(0));
+        assert_eq!(segment_index("/seg-11.ts"), Some(11));
+        assert_eq!(segment_index("/seg-12.ts"), Some(12));
+        assert_eq!(segment_index("/seg-x.ts"), None);
+        assert_eq!(segment_index("/other.ts"), None);
+    }
+
+    #[test]
+    fn the_master_names_one_rendition() {
+        assert!(MASTER.contains("BANDWIDTH=400000"));
+        assert!(MASTER.contains("RESOLUTION=320x180"));
+        assert!(MASTER.contains("\nlive.m3u8\n"));
+    }
+}

@@ -25,6 +25,132 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace
 
+  # The check job never paints the app, so a debug_assert on the paint path
+  # cannot be seen there. This job plays a local fixture for a minute and
+  # fails on a panic, an early exit, or no playback. It runs beside check so
+  # a slow runner cannot hold the required job.
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      # Pinned to the rust-version floor in crates/app/Cargo.toml.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.89.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build (debug)
+        run: cargo build -p spectate-app -p spectate-fixture
+      - name: Fetch mpv
+        shell: bash
+        run: bash scripts/fetch-mpv.sh
+      - name: Play the fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $log = Join-Path $env:APPDATA 'Spectate\spectate.log'
+          $fixtureOut = Join-Path $env:RUNNER_TEMP 'fixture.out'
+          $fixtureErr = Join-Path $env:RUNNER_TEMP 'fixture.err'
+          $fixture = $null
+          $app = $null
+          $failed = $false
+
+          function Show-Log {
+            if (Test-Path $log) {
+              Write-Output '--- spectate.log tail ---'
+              Get-Content $log -Tail 80
+            } else {
+              Write-Output 'no spectate.log was written'
+            }
+            if (Test-Path $fixtureOut) {
+              Write-Output '--- fixture output ---'
+              Get-Content $fixtureOut -Tail 20
+            }
+            if (Test-Path $fixtureErr) {
+              Write-Output '--- fixture errors ---'
+              Get-Content $fixtureErr -Tail 20
+            }
+          }
+
+          try {
+            Remove-Item $log -ErrorAction SilentlyContinue
+            Remove-Item $fixtureOut, $fixtureErr -ErrorAction SilentlyContinue
+
+            $fixture = Start-Process -FilePath '.\target\debug\spectate-fixture.exe' `
+              -RedirectStandardOutput $fixtureOut -RedirectStandardError $fixtureErr `
+              -NoNewWindow -PassThru
+
+            $url = $null
+            $deadline = (Get-Date).AddSeconds(30)
+            while (-not $url -and (Get-Date) -lt $deadline) {
+              if ($fixture.HasExited) {
+                Write-Output "the fixture exited with $($fixture.ExitCode)"
+                $failed = $true
+                break
+              }
+              if (Test-Path $fixtureOut) {
+                $match = Select-String -Path $fixtureOut -Pattern 'fixture url (http://\S+)' | Select-Object -First 1
+                if ($match) { $url = $match.Matches[0].Groups[1].Value }
+              }
+              if (-not $url) { Start-Sleep -Milliseconds 500 }
+            }
+            if (-not $url) {
+              Write-Output 'the fixture never printed a url'
+              $failed = $true
+            } else {
+              Write-Output "fixture url: $url"
+              $env:SPECTATE_FIXTURE_URL = $url
+              $env:SPECTATE_MPV = (Resolve-Path '.\tools\mpv\mpv.exe').Path
+              $env:RUST_LOG = 'spectate=debug'
+              $env:SPECTATE_WINDOW_PLACEMENT = 'saved'
+
+              $app = Start-Process -FilePath '.\target\debug\spectate.exe' -PassThru
+              $deadline = (Get-Date).AddSeconds(60)
+              $started = $false
+              while (-not $started -and (Get-Date) -lt $deadline) {
+                if ($app.HasExited) {
+                  Write-Output "the app exited with $($app.ExitCode) before playback started"
+                  $failed = $true
+                  break
+                }
+                if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'playback started' -Quiet)) {
+                  $started = $true
+                }
+                if (-not $started) { Start-Sleep -Milliseconds 500 }
+              }
+              if (-not $started -and -not $failed) {
+                Write-Output 'playback did not start within 60 seconds'
+                $failed = $true
+              }
+
+              if ($started) {
+                Start-Sleep -Seconds 10
+                if ($app.HasExited) {
+                  Write-Output "the app exited with $($app.ExitCode) after playback started"
+                  $failed = $true
+                }
+              }
+              if (Test-Path $log) {
+                $panic = Select-String -Path $log -Pattern 'panicked at|panic:' | Select-Object -First 3
+                if ($panic) {
+                  Write-Output 'a panic reached the log'
+                  $panic | ForEach-Object { Write-Output $_.Line }
+                  $failed = $true
+                }
+              }
+              if ($started -and -not $failed) {
+                Write-Output 'playback started and stayed up for 10 seconds'
+              }
+            }
+          } finally {
+            if ($app -and -not $app.HasExited) { Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue }
+            if ($fixture -and -not $fixture.HasExited) { Stop-Process -Id $fixture.Id -Force -ErrorAction SilentlyContinue }
+            Start-Sleep -Milliseconds 500
+            Show-Log
+          }
+
+          if ($failed) { exit 1 }
+
   # A debug build compiles code a release build drops, so the workspace is
   # checked once more with release cfgs before a tag can reach a release.
   clippy-release:

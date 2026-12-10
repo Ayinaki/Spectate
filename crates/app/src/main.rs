@@ -5,6 +5,8 @@ mod auth;
 mod channel_audio;
 mod chat_history;
 mod chat_style;
+#[cfg(debug_assertions)]
+mod fixture;
 mod icons;
 mod image_cache;
 mod image_decode;
