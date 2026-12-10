@@ -10,6 +10,10 @@ const MIN_ENTRIES: usize = 3;
 /// The tail join keeps this many segments when the sessions cannot be
 /// aligned by program date time.
 const TAIL_JOIN: usize = 4;
+/// A break return jumps to the newest normal segment only when it is further
+/// ahead than this. Twitch segments are about 2 s, so a gap of one segment or
+/// less is not worth a skip; the reported return gap is 2 to 3 s.
+const RETURN_JUMP_THRESHOLD: f64 = 2.0;
 /// The shortest DVR window the proxy will keep. A shorter window cannot
 /// cover a useful seek back.
 pub const WINDOW_MIN: Duration = Duration::from_secs(30);
@@ -170,6 +174,38 @@ pub struct Splicer {
     last_end: Option<f64>,
 }
 
+/// The newest content segment to jump to at a break return, and how far
+/// ahead of the listener it starts. `join` is the index continuation would
+/// use, so a jump never goes backwards and never names the segment the
+/// listener would already continue with.
+fn return_jump(
+    listener_end: Option<f64>,
+    playlist: &MediaPlaylist,
+    join: usize,
+    threshold: f64,
+) -> Option<(usize, f64)> {
+    let listener_end = listener_end?;
+    let (index, start) =
+        playlist
+            .segments
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, segment)| {
+                if segment.is_ad {
+                    return None;
+                }
+                segment.program_date_time.map(|start| (index, start))
+            })?;
+
+    if index <= join {
+        return None;
+    }
+    let gap = start - listener_end;
+
+    (gap.is_finite() && gap > threshold).then_some((index, gap))
+}
+
 impl Splicer {
     pub fn new(base: impl Into<String>, window: Duration) -> Self {
         Self {
@@ -259,6 +295,7 @@ impl Splicer {
         let switching = self.active.is_some() && self.active != Some(source);
         let restarting = self.switching_in_place == Some(source);
         let cursor = self.cursors[source.slot()];
+        let mut jump_to_edge = false;
 
         let join = if restarting {
             self.join_index(playlist)
@@ -276,11 +313,11 @@ impl Splicer {
                     .unwrap_or(usize::MAX),
                     None => 0,
                 },
-                Some(_) => {
+                Some(active) => {
                     let by_time = self.join_index(playlist);
                     // A new session must not replay a sequence the previous
                     // one already observed, ads included.
-                    match cursor.seen {
+                    let base = match cursor.seen {
                         Some(seen) => {
                             let by_sequence = usize::try_from(
                                 seen.saturating_add(1)
@@ -291,13 +328,38 @@ impl Splicer {
                         }
                         None => by_time,
                     }
+                    .min(playlist.segments.len());
+
+                    // The return from a break is the one switch that must not
+                    // keep the listener at the position the clean session has
+                    // already passed. Jump to the newest normal segment when
+                    // the normal stream has moved ahead of it.
+                    if active == Source::Clean && source == Source::Normal {
+                        match return_jump(self.last_end, playlist, base, RETURN_JUMP_THRESHOLD) {
+                            Some((index, gap)) => {
+                                tracing::info!(
+                                    from_seconds = self.last_end.unwrap_or(0.0),
+                                    to_seconds =
+                                        playlist.segments[index].program_date_time.unwrap_or(0.0),
+                                    skipped_seconds = gap,
+                                    "ad break return jumped to the live edge"
+                                );
+                                jump_to_edge = true;
+                                outcome.jumped = true;
+                                index
+                            }
+                            None => base,
+                        }
+                    } else {
+                        base
+                    }
                 }
             }
         }
         .min(playlist.segments.len());
 
         let mut seen = cursor.seen;
-        let mut discontinuity = switching || restarting;
+        let mut discontinuity = switching || restarting || jump_to_edge;
 
         for (index, segment) in playlist.segments.iter().enumerate().skip(join) {
             let sequence = playlist
@@ -542,11 +604,24 @@ mod tests {
     use spectate_twitch::{MediaPlaylist, Segment, parse_media};
     use url::Url;
 
-    use super::{ByteRange, Rendered, Source, Splicer, WINDOW_MAX, WINDOW_MIN, clamp_window};
+    use super::{
+        ByteRange, RETURN_JUMP_THRESHOLD, Rendered, Source, Splicer, WINDOW_MAX, WINDOW_MIN,
+        clamp_window, return_jump,
+    };
 
     const NORMAL_CONTENT: &str = include_str!("../tests/fixtures/normal-content.m3u8");
     const NORMAL_ADS: &str = include_str!("../tests/fixtures/normal-ads.m3u8");
     const NORMAL_AFTER_BREAK: &str = include_str!("../tests/fixtures/normal-after-break.m3u8");
+    const NORMAL_AFTER_BREAK_FAR: &str = r#"#EXTM3U
+#EXT-X-TARGETDURATION:2
+#EXT-X-MEDIA-SEQUENCE:647
+#EXT-X-PROGRAM-DATE-TIME:2026-11-29T10:00:10.000Z
+#EXTINF:2.000,live
+https://video-edge.test/live/647.ts
+#EXT-X-PROGRAM-DATE-TIME:2026-11-29T10:00:12.000Z
+#EXTINF:2.000,live
+https://video-edge.test/live/648.ts
+"#;
     const NORMAL_MIXED: &str = include_str!("../tests/fixtures/normal-mixed.m3u8");
     const CLEAN: &str = include_str!("../tests/fixtures/clean.m3u8");
     const CLEAN_NEXT: &str = include_str!("../tests/fixtures/clean-next.m3u8");
@@ -753,6 +828,76 @@ mod tests {
         );
         assert!(has(&splicer.render(), "clean-91.ts"));
         assert!(has(&splicer.render(), "clean-92.ts"));
+    }
+
+    #[test]
+    fn a_break_return_jumps_only_when_the_new_edge_is_far_enough() {
+        let playlist = media(
+            r"#EXTM3U
+#EXT-X-TARGETDURATION:2
+#EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-PROGRAM-DATE-TIME:2026-11-29T10:00:00.000Z
+#EXTINF:2.000,live
+https://video-edge.test/live/0.ts
+#EXT-X-PROGRAM-DATE-TIME:2026-11-29T10:00:02.000Z
+#EXTINF:2.000,live
+https://video-edge.test/live/1.ts
+",
+        );
+        let start = playlist.segments[0].program_date_time.unwrap();
+        let newest = playlist.segments[1].program_date_time.unwrap();
+
+        // Above the threshold: jump to the newest segment.
+        let jumped = return_jump(Some(newest - 4.0), &playlist, 0, RETURN_JUMP_THRESHOLD)
+            .expect("a 4 s gap is worth a jump");
+        assert_eq!(jumped.0, 1);
+        assert!((jumped.1 - 4.0).abs() < 1e-6);
+
+        // Below it: keep the continuous join.
+        assert_eq!(
+            return_jump(Some(newest - 1.0), &playlist, 0, RETURN_JUMP_THRESHOLD),
+            None
+        );
+
+        // Nothing new: the newest segment starts at the listener.
+        assert_eq!(
+            return_jump(Some(newest), &playlist, 0, RETURN_JUMP_THRESHOLD),
+            None
+        );
+
+        // Already at the edge: the chosen join is the newest index.
+        assert_eq!(
+            return_jump(Some(start), &playlist, 1, RETURN_JUMP_THRESHOLD),
+            None
+        );
+    }
+
+    #[test]
+    fn the_break_return_jump_skips_to_the_newest_segment() {
+        let mut splicer = splicer(60);
+        splicer.append(Source::Normal, &media(NORMAL_CONTENT));
+        splicer.observe(Source::Normal, &media(NORMAL_ADS));
+        splicer.append(Source::Clean, &media(CLEAN));
+
+        let outcome = splicer.append(Source::Normal, &media(NORMAL_AFTER_BREAK_FAR));
+        let rendered = splicer.render();
+
+        assert_eq!(outcome.added, 1, "only the newest normal segment is kept");
+        assert!(outcome.jumped, "the skipped content is a jump");
+        assert!(has(&rendered, "648.ts"));
+        assert!(
+            !has(&rendered, "647.ts"),
+            "the old return segment is skipped"
+        );
+
+        let body = &rendered.body;
+        let before = body.find("/seg/3").expect("the clean tail");
+        let jump = body.rfind("#EXT-X-DISCONTINUITY").expect("the jump");
+        let after = body.find("/seg/4").expect("the newest segment");
+        assert!(
+            before < jump && jump < after,
+            "the discontinuity comes right before the segment the jump keeps"
+        );
     }
 
     #[test]
