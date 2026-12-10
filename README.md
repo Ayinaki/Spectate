@@ -60,7 +60,7 @@ Chat shows badges, colours, native Twitch emotes, and the 7TV, FFZ, and BTTV cha
 
 The list keeps the newest 200 messages. Scroll up and the follow pauses behind a pill that counts the new messages; scroll back down or press the return button to follow again.
 
-Right-click a message to copy the message or the username. Your own messages carry the same stripe as a highlighted row, and a line that names your login in full draws it in the accent colour.
+Right-click a message to copy the message or the username. A link in a message opens in your browser when you click it. Your own messages carry the same stripe as a highlighted row, and a line that names your login in full draws it in the accent colour.
 
 Chat replay on a VOD is read-only and off by default.
 

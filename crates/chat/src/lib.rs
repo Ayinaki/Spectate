@@ -9,6 +9,7 @@ mod highlight;
 mod http;
 mod irc;
 mod limit;
+mod links;
 mod replay;
 mod seven_tv;
 mod seven_tv_events;
@@ -32,6 +33,9 @@ pub use irc::{
     parse_line,
 };
 pub use limit::SendBudget;
+/// Http and https runs in a message, split out so the chat row can paint a
+/// link and open it in the browser.
+pub use links::{LinkRun, split_links};
 pub use replay::{ChatReplay, ReplayMessage, ReplayPage, next_page_offset, probe_page_offset};
 pub use seven_tv::{
     ChannelSet, EmoteLookup, SevenTv, download_limited, parse_emote_owner, parse_global, parse_set,
