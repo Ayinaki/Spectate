@@ -9,10 +9,10 @@ permissions:
   contents: read
 
 # One job that plays the debug app through the loopback HLS proxy. The fixture
-# serves a looping playlist and, in a second run, a normal list with an ad break
-# plus the clean session the proxy splices in. The app reaches only 127.0.0.1.
-# Each run reads the proxy's 60 second summary and fails with its counters
-# printed, so a red run explains itself.
+# serves a looping list, an ad break, a preview break, a break that never ends,
+# and an ad break for a seek. The app reaches only 127.0.0.1. Each case has its
+# own failure message; a failure prints the log and the fixture output.
+# The loop and adbreak cases read the proxy's 60 second summary.
 jobs:
   proxy:
     runs-on: windows-latest
@@ -64,26 +64,116 @@ jobs:
             $script:failed = $true
           }
 
+          function Wait-Line([string] $pattern, [int] $seconds) {
+            $deadline = (Get-Date).AddSeconds($seconds)
+            while ((Get-Date) -lt $deadline) {
+              if (Test-Path $log) {
+                $match = Select-String -Path $log -Pattern $pattern | Select-Object -Last 1
+                if ($match) { return $match }
+              }
+              Start-Sleep -Milliseconds 500
+            }
+            return $null
+          }
+
+          function Count-Lines([string] $pattern) {
+            if (-not (Test-Path $log)) { return 0 }
+            return @(Select-String -Path $log -Pattern $pattern).Count
+          }
+
+          function Last-LineNumber([string] $pattern) {
+            if (-not (Test-Path $log)) { return 0 }
+            $match = Select-String -Path $log -Pattern $pattern | Select-Object -Last 1
+            if ($match) { return $match.LineNumber }
+            return 0
+          }
+
+          # mpv accepts a second IPC client, so the job can send the same relative seek
+          # the player bar sends without touching the app's own command pipe.
+          function Send-Seek([int] $AppPid) {
+            $mpv = Get-CimInstance Win32_Process | Where-Object {
+              $_.Name -eq 'mpv.exe' -and $_.ParentProcessId -eq $AppPid
+            } | Select-Object -First 1
+            if (-not $mpv) {
+              $mpv = Get-CimInstance Win32_Process | Where-Object {
+                $_.Name -eq 'mpv.exe' -and $_.CommandLine -like '*spectate-mpv*'
+              } | Select-Object -First 1
+            }
+            if (-not $mpv) {
+              Fail 'seek: no mpv process was found'
+              return $false
+            }
+            $match = [regex]::Match($mpv.CommandLine, '--input-ipc-server=(\S+)')
+            if (-not $match.Success) {
+              Fail 'seek: mpv has no ipc pipe'
+              return $false
+            }
+            $path = $match.Groups[1].Value.Trim('"')
+            $name = $path.Substring($path.LastIndexOf('\') + 1)
+            try {
+              $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', $name, [System.IO.Pipes.PipeDirection]::InOut)
+              $pipe.Connect(5000)
+              $writer = New-Object System.IO.StreamWriter($pipe)
+              $reader = New-Object System.IO.StreamReader($pipe)
+              $writer.AutoFlush = $true
+              $writer.WriteLine('{"command":["seek",-10,"relative+exact"]}')
+              $reply = $reader.ReadLine()
+              $pipe.Dispose()
+              if ($reply -notmatch '"error"\s*:\s*"success"') {
+                Fail "seek: mpv rejected the seek: $reply"
+                return $false
+              }
+              Write-Output "seek back 10 s: $reply"
+              return $true
+            } catch {
+              Fail "seek: $($_.Exception.Message)"
+              return $false
+            }
+          }
+
+          function Read-Summary([string] $Mode, [bool] $NeedCacheHit) {
+            $line = Wait-Line 'proxy 60s summary: segments_fetched=' 90
+            if (-not $line) {
+              Fail "no proxy 60s summary reached the log in $Mode mode"
+              return
+            }
+            $summary = $line.Line
+            Write-Output "proxy summary: $summary"
+            $pattern = 'segments_fetched=(\d+) segments_cached=(\d+) cache_hit_pct=([0-9.]+) playlist_requests=(\d+) upstream_fetch_failures=(\d+)'
+            $match = [regex]::Match($summary, $pattern)
+            if (-not $match.Success) {
+              Fail "the $Mode summary did not carry the expected counters"
+              return
+            }
+            $fetched = [int]$match.Groups[1].Value
+            $cached = [int]$match.Groups[2].Value
+            $hitPct = $match.Groups[3].Value
+            $requested = [int]$match.Groups[4].Value
+            $failures = [int]$match.Groups[5].Value
+            $served = $fetched + $cached
+            Write-Output ("mode {0}: requests {1}, fetched {2}, cached {3} ({4} percent), served {5}, fetch failures {6}" -f $Mode, $requested, $fetched, $cached, $hitPct, $served, $failures)
+            if ($requested -le 0) { Fail "the $Mode proxy served no playlist request" }
+            if ($fetched -le 0) { Fail "the $Mode proxy fetched no segment" }
+            if ($failures -ne 0) { Fail "the $Mode proxy recorded $failures upstream fetch failures" }
+            if ($NeedCacheHit -and $cached -le 0) {
+              Fail "the $Mode proxy served no repeated segment from its cache"
+            }
+          }
+
           function Invoke-Mode {
             param(
               [string] $Mode,
-              [bool] $NeedCacheHit,
-              [bool] $NeedBreak
+              [string] $FixtureMode,
+              [bool] $NeedCacheHit
             )
             $fixture = $null
             $app = $null
-            $summary = $null
-            $proxyLine = $null
-            $playLine = $null
-
-            Write-Output "=== fixture mode: $Mode ==="
+            Write-Output "=== case: $Mode (fixture $FixtureMode) ==="
             try {
               Remove-Item $log -ErrorAction SilentlyContinue
               Remove-Item $fixtureOut, $fixtureErr -ErrorAction SilentlyContinue
 
-              # loop repeats every segment once, so a cache hit is guaranteed. adbreak
-              # runs a normal list with a break and a separate clean session.
-              $env:SPECTATE_FIXTURE_MODE = $Mode
+              $env:SPECTATE_FIXTURE_MODE = $FixtureMode
               $fixture = Start-Process -FilePath '.\target\debug\spectate-fixture.exe' `
                 -RedirectStandardOutput $fixtureOut -RedirectStandardError $fixtureErr `
                 -NoNewWindow -PassThru
@@ -119,6 +209,8 @@ jobs:
               # The proxy start line must come before the first playback line, which is
               # the proof that mpv loaded the loopback playlist.
               $deadline = (Get-Date).AddSeconds(90)
+              $proxyLine = $null
+              $playLine = $null
               while ((Get-Date) -lt $deadline) {
                 if ($app.HasExited) {
                   Fail "the app exited with $($app.ExitCode) before playback started in $Mode mode"
@@ -142,66 +234,23 @@ jobs:
                 return
               }
 
-              # The proxy writes its first summary 60 seconds after it starts.
-              $deadline = (Get-Date).AddSeconds(90)
-              while ((Get-Date) -lt $deadline) {
-                if ($app.HasExited) {
-                  Fail "the app exited with $($app.ExitCode) while the proxy ran in $Mode mode"
-                  break
-                }
-                if (Test-Path $log) {
-                  $line = Select-String -Path $log -Pattern 'proxy 60s summary: segments_fetched=' |
-                    Select-Object -Last 1
-                  if ($line) { $summary = $line.Line; break }
-                }
-                Start-Sleep -Milliseconds 500
-              }
-              if (-not $summary) {
-                Fail "no proxy 60s summary reached the log in $Mode mode"
-                return
+              if ($Mode -eq 'loop' -or $Mode -eq 'adbreak') {
+                Read-Summary $Mode $NeedCacheHit
               }
 
-              Write-Output "proxy summary: $summary"
-              $pattern = 'segments_fetched=(\d+) segments_cached=(\d+) cache_hit_pct=([0-9.]+) playlist_requests=(\d+) upstream_fetch_failures=(\d+)'
-              $summaryMatch = [regex]::Match($summary, $pattern)
-              if (-not $summaryMatch.Success) {
-                Fail "the $Mode summary did not carry the expected counters"
-                return
-              }
-              $fetched = [int]$summaryMatch.Groups[1].Value
-              $cached = [int]$summaryMatch.Groups[2].Value
-              $hitPct = $summaryMatch.Groups[3].Value
-              $requested = [int]$summaryMatch.Groups[4].Value
-              $failures = [int]$summaryMatch.Groups[5].Value
-              $served = $fetched + $cached
-
-              Write-Output ("mode {0}: requests {1}, fetched {2}, cached {3} ({4} percent), served {5}, fetch failures {6}" -f $Mode, $requested, $fetched, $cached, $hitPct, $served, $failures)
-
-              if ($requested -le 0) { Fail "the $Mode proxy served no playlist request" }
-              if ($fetched -le 0) { Fail "the $Mode proxy fetched no segment" }
-              if ($failures -ne 0) { Fail "the $Mode proxy recorded $failures upstream fetch failures" }
-              if ($NeedCacheHit -and $cached -le 0) {
-                Fail "the $Mode proxy served no repeated segment from its cache"
-              }
-
-              if ($NeedBreak) {
+              if ($Mode -eq 'adbreak') {
                 foreach ($marker in @('ad break detected', 'clean session found', 'clean playback spliced', 'ad break over')) {
-                  if (-not (Select-String -Path $log -Pattern $marker -Quiet)) {
+                  if ((Count-Lines $marker) -eq 0) {
                     Fail "the log has no '$marker' line"
                   }
                 }
                 $starts = @(Select-String -Path $log -Pattern 'playback started')
-                if ($starts.Count -ne 1) {
-                  Fail "playback started $($starts.Count) times"
-                }
-                $recovered = @(Select-String -Path $log -Pattern 'playback resumed after recovery')
-                if ($recovered.Count -ne 0) {
-                  Fail "the app resumed after a recovery $($recovered.Count) times"
+                if ($starts.Count -ne 1) { Fail "playback started $($starts.Count) times" }
+                if ((Count-Lines 'playback resumed after recovery') -ne 0) {
+                  Fail 'the app resumed after a recovery'
                 }
                 $ads = @(Select-String -Path $fixtureOut -Pattern 'fixture segment /ad-')
-                if ($ads.Count -ne 0) {
-                  Fail "the fixture served $($ads.Count) ad segments"
-                }
+                if ($ads.Count -ne 0) { Fail "the fixture served $($ads.Count) ad segments" }
                 if (-not (Select-String -Path $fixtureOut -Pattern 'fixture segment /seg-0[0-4]\.ts' -Quiet)) {
                   Fail 'the proxy fetched no pre-ad content segment'
                 }
@@ -213,19 +262,110 @@ jobs:
                   ForEach-Object { Write-Output $_.Line }
               }
 
-              if (Test-Path $log) {
-                $panic = Select-String -Path $log -Pattern 'panic:' | Select-Object -First 3
-                if ($panic) {
-                  Write-Output 'a panic reached the log'
-                  $panic | ForEach-Object { Write-Output $_.Line }
-                  $failed = $true
+              if ($Mode -eq 'preview') {
+                if (-not (Wait-Line 'clean session found variant=360p preview=true' 45)) {
+                  Fail 'preview: the 360p preview never started'
+                  return
                 }
+                if (-not (Wait-Line 'low-quality preview is playing' 10)) {
+                  Fail 'preview: the app never logged the preview label'
+                  return
+                }
+                if (-not (Wait-Line 'could not upgrade the preview' 20)) {
+                  Fail 'preview: the proxy never retried the upgrade'
+                  return
+                }
+                if (-not (Wait-Line 'upgraded the preview to a full-quality session' 30)) {
+                  Fail 'preview: the preview never upgraded'
+                  return
+                }
+                if (-not (Wait-Line 'ad break over' 20)) {
+                  Fail 'preview: the break never ended'
+                  return
+                }
+                $starts = @(Select-String -Path $log -Pattern 'playback started')
+                if ($starts.Count -ne 1) { Fail "preview: playback started $($starts.Count) times" }
+                $ads = @(Select-String -Path $fixtureOut -Pattern 'fixture segment /ad-')
+                if ($ads.Count -ne 0) { Fail "preview: the fixture served $($ads.Count) ad segments" }
+                if ((Count-Lines 'playback resumed after recovery') -ne 0) {
+                  Fail 'preview: the app recovered after the preview'
+                }
+                Write-Output 'app preview lines:'
+                Select-String -Path $log -Pattern 'playback started|clean session found|low-quality preview is playing|could not upgrade the preview|upgraded the preview|ad break over' |
+                  ForEach-Object { Write-Output $_.Line }
+              }
+
+              if ($Mode -eq 'timeout') {
+                if (-not (Wait-Line 'no clean session during the ad break' 40)) {
+                  Fail 'timeout: the proxy never gave up'
+                  return
+                }
+                $stopped = Wait-Line 'local HLS proxy stopped; streaming directly' 15
+                if (-not $stopped) {
+                  Fail 'timeout: the app never fell back to the direct stream'
+                  return
+                }
+                Start-Sleep -Seconds 3
+                $fallbacks = Count-Lines 'local HLS proxy stopped'
+                if ($fallbacks -ne 1) { Fail "timeout: the app fell back $fallbacks times" }
+                $breaks = Count-Lines 'spectate_proxy::server: ad break detected'
+                if ($breaks -ne 1) { Fail "timeout: the proxy detected $breaks breaks" }
+                if ((Count-Lines 'clean session found') -ne 0) { Fail 'timeout: a clean session appeared' }
+                $starts = @(Select-String -Path $log -Pattern 'playback started')
+                if ($starts.Count -ne 2) { Fail "timeout: playback started $($starts.Count) times" }
+                $lastStart = $starts | Select-Object -Last 1
+                if ($lastStart -and $lastStart.LineNumber -le $stopped.LineNumber) {
+                  Fail 'timeout: the direct stream never started'
+                }
+                $ads = @(Select-String -Path $fixtureOut -Pattern 'fixture segment /ad-')
+                if ($ads.Count -eq 0) { Fail 'timeout: the direct stream played no ad segment' }
+                if ((Count-Lines 'reloading the same proxy playlist') -ne 0) {
+                  Fail 'timeout: the proxy kept reloading after it gave up'
+                }
+                Write-Output 'app timeout lines:'
+                Select-String -Path $log -Pattern 'playback started|ad break detected|no clean session during the ad break|local HLS proxy stopped|streaming directly' |
+                  ForEach-Object { Write-Output $_.Line }
+              }
+
+              if ($Mode -eq 'seek') {
+                if (-not (Wait-Line 'ad break detected' 30)) {
+                  Fail 'seek: the break never started'
+                  return
+                }
+                $before = Last-LineNumber 'media playlist request arrived'
+                if (-not (Send-Seek $app.Id)) { return }
+                if (-not (Wait-Line 'ad break over' 30)) {
+                  Fail 'seek: the break never completed after the seek'
+                  return
+                }
+                $starts = @(Select-String -Path $log -Pattern 'playback started')
+                if ($starts.Count -ne 1) { Fail "seek: playback started $($starts.Count) times" }
+                $after = Last-LineNumber 'media playlist request arrived'
+                if ($after -le $before) { Fail 'seek: the player stopped asking for the playlist' }
+                if ((Count-Lines 'playback resumed after recovery') -ne 0) {
+                  Fail 'seek: the app recovered after the seek'
+                }
+                $ads = @(Select-String -Path $fixtureOut -Pattern 'fixture segment /ad-')
+                if ($ads.Count -ne 0) { Fail "seek: the fixture served $($ads.Count) ad segments" }
+                Write-Output 'app seek lines:'
+                Select-String -Path $log -Pattern 'playback started|ad break detected|clean session found|clean playback spliced|ad break over|media playlist request arrived' |
+                  Select-Object -Last 12 | ForEach-Object { Write-Output $_.Line }
+              }
+
+              if ($Mode -ne 'timeout') {
                 $direct = Select-String -Path $log -Pattern 'local HLS proxy failed|streaming directly' |
                   Select-Object -First 3
                 if ($direct) {
-                  Write-Output 'the app fell back to the direct stream'
+                  Fail "${Mode}: the app fell back to the direct stream"
                   $direct | ForEach-Object { Write-Output $_.Line }
-                  $failed = $true
+                }
+              }
+
+              if (Test-Path $log) {
+                $panic = Select-String -Path $log -Pattern 'panic:' | Select-Object -First 3
+                if ($panic) {
+                  Fail "${Mode}: a panic reached the log"
+                  $panic | ForEach-Object { Write-Output $_.Line }
                 }
               }
             } catch {
@@ -244,8 +384,11 @@ jobs:
             }
           }
 
-          Invoke-Mode -Mode 'loop' -NeedCacheHit $true -NeedBreak $false
-          Invoke-Mode -Mode 'adbreak' -NeedCacheHit $false -NeedBreak $true
+          Invoke-Mode -Mode 'loop' -FixtureMode 'loop' -NeedCacheHit $true
+          Invoke-Mode -Mode 'adbreak' -FixtureMode 'adbreak' -NeedCacheHit $false
+          Invoke-Mode -Mode 'preview' -FixtureMode 'preview' -NeedCacheHit $false
+          Invoke-Mode -Mode 'timeout' -FixtureMode 'timeout' -NeedCacheHit $false
+          Invoke-Mode -Mode 'seek' -FixtureMode 'adbreak' -NeedCacheHit $false
 
           if ($failed) { exit 1 }
           Write-Output 'proxy smoke passed'
