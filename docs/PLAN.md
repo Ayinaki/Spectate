@@ -433,6 +433,8 @@ Probably not:
 
 In the CI workflow every job starts at once and none waits on another. A warm run of all six takes about 3 minutes 15 seconds; the last five green runs, two of which ran five jobs, ranged from 3:03 to 3:38. The installer and release workflows are separate: they run on a dispatch or a tag, not on every push.
 
+One known flake: `smoke-end` failed once when a recovery load landed 0.2 seconds before the job saw the resume line, and the next load came at +30 seconds (run 48533278789). Playback had not returned within 30 seconds, so the job was right to fail. It passed on a rerun. A repeat means the app's resume boundary needs a look, not the assertion.
+
 | Job | What it proves |
 | --- | --- |
 | `check` | The workspace formats, passes clippy with `-D warnings`, and passes its tests. |
