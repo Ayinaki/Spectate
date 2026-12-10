@@ -168,6 +168,13 @@ fn scenario() -> Scenario {
 }
 
 fn resume_at(scenario: Scenario) -> Duration {
+    // A probe moves the resume across the app's load boundary.
+    if let Some(ms) = std::env::var("SPECTATE_FIXTURE_RESUME_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
     if scenario == Scenario::StallLong {
         STALL_LONG_RESUME_AT
     } else {
@@ -219,7 +226,12 @@ fn media_playlist(started: Instant) -> String {
         },
         Phase::Resumed => {
             if !RESUMED_ONCE.swap(true, Ordering::Relaxed) {
-                println!("fixture resumed");
+                // The job compares its timestamp with the app's own start line.
+                let at_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                println!("fixture resumed at_ms={at_ms}");
                 let _ = io::stdout().flush();
             }
             resumed_playlist(elapsed, resume)
@@ -252,14 +264,16 @@ fn stalled_playlist() -> String {
 }
 
 /// A fresh live window after the end: new sequence numbers, a discontinuity,
-/// and a timestamp an hour later, so nothing jumps backwards. It grows one
-/// segment every two seconds, the way the first window does.
+/// and a timestamp an hour later, so nothing jumps backwards. It advances one
+/// segment every two seconds and never stops, so the window does not turn into
+/// a stall after the resume. The committed segments repeat once the index
+/// passes them, which keeps a long run fed.
 fn resumed_playlist(elapsed: Duration, resume_at: Duration) -> String {
-    let last = SEGMENTS.len() as u64 - 1;
-    let index = ((elapsed.saturating_sub(resume_at)).as_secs() / 2).min(last);
+    let index = elapsed.saturating_sub(resume_at).as_secs() / 2;
     let sequence = RESUME_SEQUENCE + index;
+    let file = index as usize % SEGMENTS.len();
     format!(
-        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{sequence}\n#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:2.000,\nseg-{index:02}.ts\n",
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{sequence}\n#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:2.000,\nseg-{file:02}.ts\n",
         stamp_at(11 * 3_600, index)
     )
 }
@@ -464,9 +478,15 @@ mod tests {
         assert!(text.contains("2026-12-10T11:00:04.000Z"));
         assert!(!text.contains("#EXT-X-ENDLIST"));
 
-        let last = resumed_playlist(Duration::from_secs(600), RESUME_AT);
-        assert!(last.contains("#EXT-X-MEDIA-SEQUENCE:111"));
-        assert!(last.contains("seg-11.ts"));
+        // Past the committed media the window keeps advancing, and the
+        // segment files cycle, so a long run never stops growing.
+        let late = resumed_playlist(Duration::from_secs(600), RESUME_AT);
+        assert!(late.contains("#EXT-X-MEDIA-SEQUENCE:387"));
+        assert!(late.contains("seg-11.ts"));
+
+        let later = resumed_playlist(Duration::from_secs(602), RESUME_AT);
+        assert!(later.contains("#EXT-X-MEDIA-SEQUENCE:388"));
+        assert!(later.contains("seg-00.ts"));
     }
 
     #[test]

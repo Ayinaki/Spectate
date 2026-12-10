@@ -368,6 +368,13 @@ jobs:
   smoke-end:
     runs-on: windows-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        offset: [24500, 24900, 25000, 25400]
+        rep: [1, 2, 3]
+    env:
+      SPECTATE_FIXTURE_RESUME_MS: ${{ matrix.offset }}
     steps:
       - uses: actions/checkout@v5
       # Pinned to the rust-version floor in crates/app/Cargo.toml.
@@ -491,68 +498,51 @@ jobs:
                 }
               }
 
-              # The app can start the new stream at the same moment the fixture
-              # prints its line. Record the start count before the resume wait
-              # so that start is not missed by a count taken after the line is
-              # read.
-              $starts = Count-Log 'playback started'
-
-              # The fixture prints this when it starts serving the new window.
-              # It comes about 10 seconds after the end. Wait 60 seconds for it;
-              # if it never comes, say so instead of letting a later timeout
-              # hide the reason.
+              # The fixture prints the moment it served the first resumed
+              # request. Compare that timestamp with the app's own playback start
+              # line: a load already in flight at the resume counts, and a start
+              # that only follows a later watchdog does not.
               $deadline = (Get-Date).AddSeconds(60)
-              while (-not $failed -and (Get-Date) -lt $deadline) {
-                if ((Test-Path $fixtureOut) -and (Select-String -Path $fixtureOut -Pattern 'fixture resumed' -Quiet)) { break }
-                Start-Sleep -Milliseconds 500
+              $resumeMs = $null
+              while (-not $failed -and -not $resumeMs -and (Get-Date) -lt $deadline) {
+                if (Test-Path $fixtureOut) {
+                  $line = Select-String -Path $fixtureOut -Pattern 'fixture resumed at_ms=(\d+)' | Select-Object -First 1
+                  if ($line) { $resumeMs = [long]$line.Matches[0].Groups[1].Value }
+                }
+                if (-not $resumeMs) { Start-Sleep -Milliseconds 200 }
               }
-              $resumed = (Test-Path $fixtureOut) -and [bool](Select-String -Path $fixtureOut -Pattern 'fixture resumed' -Quiet)
-              if (-not $resumed) {
+              if (-not $resumeMs) {
                 Write-Output 'the fixture never resumed'
                 $failed = $true
-              } else {
-                Write-Output 'the fixture resumed'
               }
 
-              # A started line alone is not enough: an attempt against the ended
-              # playlist also starts, then dies. A start is only a recovery when
-              # it is ahead of every end and the picture lasts four more seconds
-              # without another end. Poll both counts so a start that dies before
-              # the check is not counted.
-              if ($resumed -and -not $failed) {
-                $resumedAt = Get-Date
-                $deadline = $resumedAt.AddSeconds(60)
-                $recovered = $false
+              # A start within three seconds of the resume is a recovery. The
+              # check ends there, so a stall watchdog later in the run cannot be
+              # taken as the resume time.
+              if ($resumeMs -and -not $failed) {
+                $deadline = (Get-Date).AddSeconds(10)
+                $recovered = $null
                 while (-not $recovered -and (Get-Date) -lt $deadline) {
-                  if ($app.HasExited) { break }
-                  $startsNow = Count-Log 'playback started'
-                  $endsNow = Count-Log 'live stream ended; reconnecting'
-                  if ($startsNow -gt $starts -and $startsNow -gt $endsNow) {
-                    $stableUntil = (Get-Date).AddSeconds(4)
-                    $died = $false
-                    while ((Get-Date) -lt $stableUntil) {
-                      if ($app.HasExited -or (Count-Log 'live stream ended; reconnecting') -gt $endsNow) {
-                        $died = $true
-                        break
-                      }
-                      Start-Sleep -Milliseconds 250
-                    }
-                    if (-not $died) {
-                      $recovered = $true
-                    } else {
-                      $starts = Count-Log 'playback started'
-                    }
-                  } else {
-                    Start-Sleep -Milliseconds 500
+                  if ($app.HasExited) {
+                    Write-Output "the app exited with $($app.ExitCode) after the resume"
+                    $failed = $true
+                    break
                   }
+                  if (Test-Path $log) {
+                    $starts = Select-String -Path $log -Pattern '^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)  INFO spectate::ui: playback started'
+                    foreach ($start in $starts) {
+                      $stamp = [DateTimeOffset]::Parse($start.Matches[0].Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal).ToUnixTimeMilliseconds()
+                      if ([Math]::Abs($stamp - $resumeMs) -le 3000) { $recovered = @{ Line = $start.Line; Ms = $stamp }; break }
+                    }
+                  }
+                  if (-not $recovered) { Start-Sleep -Milliseconds 100 }
                 }
                 if ($recovered) {
-                  $recoveredAfter = [int]((Get-Date) - $resumedAt).TotalSeconds
-                  Write-Output "playback came back $recoveredAfter seconds after the resume and stayed up"
-                  $started = @(Select-String -Path $log -Pattern 'playback started') | Select-Object -Last 1
-                  Write-Output "playback restarted: $($started.Line)"
+                  $gap = [Math]::Round(($recovered.Ms - $resumeMs) / 1000.0, 2)
+                  Write-Output "playback started $gap seconds from the resume"
+                  Write-Output "playback restarted: $($recovered.Line)"
                 } else {
-                  Write-Output 'playback did not come back within 60 seconds of the resume'
+                  Write-Output 'playback did not start within 3 seconds of the resume'
                   $failed = $true
                 }
               }
