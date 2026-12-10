@@ -35,7 +35,7 @@ jobs:
         with:
           toolchain: 1.89.0
       - name: Build (debug)
-        run: cargo build -p spectate-app -p spectate-fixture
+        run: cargo build --locked -p spectate-app -p spectate-fixture
       - name: Fetch mpv
         shell: bash
         run: bash scripts/fetch-mpv.sh
