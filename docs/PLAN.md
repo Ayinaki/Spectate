@@ -452,6 +452,11 @@ One known flake: `smoke-end` failed once when a recovery load landed 0.2 seconds
 | `Installer / smoke` | The previous release installs, the new build installs over it, and the exe, the bundled mpv, and the uninstall registry entry are read back. |
 | `Release / windows-x86_64` | A tag builds, packages the installer and the portable zip, and publishes them. |
 
+The proxy job is a matrix of five entries, one per case. A `build` job compiles the debug app
+and the fixture once and uploads them; each entry downloads them, so a cold build does not
+count against the six minute case timeout. Each entry writes its case and duration to the
+job summary.
+
 The fixture has nine modes, picked by `SPECTATE_FIXTURE_MODE`:
 
 - `live` (default): a one-segment live window that advances every two seconds. `smoke` uses it.

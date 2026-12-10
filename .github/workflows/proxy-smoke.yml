@@ -4,36 +4,69 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      break_case:
+        description: Make one proxy case expect a missing log line
+        type: choice
+        options:
+          - none
+          - loop
+          - adbreak
+          - preview
+          - timeout
+          - seek
+        default: none
 
 permissions:
   contents: read
 
-# One job that plays the debug app through the loopback HLS proxy. The fixture
-# serves a looping list, an ad break, a preview break, a break that never ends,
-# and an ad break for a seek. The app reaches only 127.0.0.1. Each case has its
-# own failure message; a failure prints the log and the fixture output.
-# The loop and adbreak cases read the proxy's 60 second summary.
+# A build job compiles the debug app and fixture once and uploads them. The
+# proxy job is a five entry matrix; each entry downloads the binaries and runs
+# one case, so a cold build no longer sits inside a six minute case timeout.
+# Each entry writes its case and duration to the job summary.
 jobs:
-  proxy:
+  build:
     runs-on: windows-latest
-    timeout-minutes: 6
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       # Pinned to the rust-version floor in crates/app/Cargo.toml.
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.89.0
-      # The smoke job builds the same two debug binaries. Sharing its key
-      # restores those artifacts, so a cold rust-cache is the only slow path.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: smoke
       - name: Build (debug)
         run: cargo build -p spectate-app -p spectate-fixture
       - name: Fetch mpv
         shell: bash
         run: bash scripts/fetch-mpv.sh
-      - name: Play through the proxy
+      - name: Upload the binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: proxy-binaries
+          path: |
+            target/debug/spectate.exe
+            target/debug/spectate-fixture.exe
+            tools/mpv
+
+  proxy:
+    name: proxy (${{ matrix.case }})
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [loop, adbreak, preview, timeout, seek]
+    env:
+      SPECTATE_CASE: ${{ matrix.case }}
+      SPECTATE_BREAK_CASE: ${{ inputs.break_case }}
+    steps:
+      - name: Download the binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: proxy-binaries
+          path: .
+      - name: Play the case through the proxy
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -132,7 +165,12 @@ jobs:
           }
 
           function Read-Summary([string] $Mode, [bool] $NeedCacheHit) {
-            $line = Wait-Line 'proxy 60s summary: segments_fetched=' 90
+            $summaryPattern = if ($env:SPECTATE_BREAK_CASE -eq $Mode) {
+              'proxy 60s summary: deliberate-missing-line'
+            } else {
+              'proxy 60s summary: segments_fetched='
+            }
+            $line = Wait-Line $summaryPattern 90
             if (-not $line) {
               Fail "no proxy 60s summary reached the log in $Mode mode"
               return
@@ -168,6 +206,8 @@ jobs:
             )
             $fixture = $null
             $app = $null
+            $started = Get-Date
+            $broken = ($env:SPECTATE_BREAK_CASE -eq $Mode)
             Write-Output "=== case: $Mode (fixture $FixtureMode) ==="
             try {
               Remove-Item $log -ErrorAction SilentlyContinue
@@ -263,7 +303,12 @@ jobs:
               }
 
               if ($Mode -eq 'preview') {
-                if (-not (Wait-Line 'clean session found variant=360p preview=true' 45)) {
+                $previewPattern = if ($broken) {
+                  'clean session deliberate-missing-line'
+                } else {
+                  'clean session found variant=360p preview=true'
+                }
+                if (-not (Wait-Line $previewPattern 45)) {
                   Fail 'preview: the 360p preview never started'
                   return
                 }
@@ -296,7 +341,12 @@ jobs:
               }
 
               if ($Mode -eq 'timeout') {
-                if (-not (Wait-Line 'no clean session during the ad break' 40)) {
+                $timeoutPattern = if ($broken) {
+                  'no clean session deliberate-missing-line'
+                } else {
+                  'no clean session during the ad break'
+                }
+                if (-not (Wait-Line $timeoutPattern 40)) {
                   Fail 'timeout: the proxy never gave up'
                   return
                 }
@@ -334,7 +384,12 @@ jobs:
                 }
                 $before = Last-LineNumber 'media playlist request arrived'
                 if (-not (Send-Seek $app.Id)) { return }
-                if (-not (Wait-Line 'ad break over' 30)) {
+                $breakOverPattern = if ($broken) {
+                  'ad break over deliberate-missing-line'
+                } else {
+                  'ad break over'
+                }
+                if (-not (Wait-Line $breakOverPattern 30)) {
                   Fail 'seek: the break never completed after the seek'
                   return
                 }
@@ -371,6 +426,14 @@ jobs:
             } catch {
               Fail $_.Exception.Message
             } finally {
+              $elapsed = ((Get-Date) - $started).TotalSeconds
+              $result = if ($failed) { 'fail' } else { 'pass' }
+              Write-Output ("case {0} finished in {1:N1} s: {2}" -f $Mode, $elapsed, $result)
+              if ($env:GITHUB_STEP_SUMMARY) {
+                Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### Proxy case: $Mode"
+                Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ("Duration: {0:N1} s" -f $elapsed)
+                Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Result: $result"
+              }
               if ($app -and -not $app.HasExited) {
                 Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
                 $app.WaitForExit(5000) | Out-Null
@@ -384,11 +447,13 @@ jobs:
             }
           }
 
-          Invoke-Mode -Mode 'loop' -FixtureMode 'loop' -NeedCacheHit $true
-          Invoke-Mode -Mode 'adbreak' -FixtureMode 'adbreak' -NeedCacheHit $false
-          Invoke-Mode -Mode 'preview' -FixtureMode 'preview' -NeedCacheHit $false
-          Invoke-Mode -Mode 'timeout' -FixtureMode 'timeout' -NeedCacheHit $false
-          Invoke-Mode -Mode 'seek' -FixtureMode 'adbreak' -NeedCacheHit $false
+          $Case = $env:SPECTATE_CASE
+          if (-not $Case) {
+            Write-Output 'proxy case was not named'
+            exit 1
+          }
+          $fixture = if ($Case -eq 'seek') { 'adbreak' } else { $Case }
+          Invoke-Mode -Mode $Case -FixtureMode $fixture -NeedCacheHit ($Case -eq 'loop')
 
           if ($failed) { exit 1 }
           Write-Output 'proxy smoke passed'
