@@ -5602,7 +5602,11 @@ impl SpectateApp {
             return;
         }
 
-        if !self.channel_search.is_empty() {
+        // The search's arrows and Enter belong to the channel field. They used
+        // to run on any keystroke while the query had results, so a focused
+        // control never saw them: with the drawer open, Down stepped the search
+        // highlight instead of the rendition cursor.
+        if self.focus_handle.is_focused(window) && !self.channel_search.is_empty() {
             match keystroke.key.to_ascii_lowercase().as_str() {
                 "down" | "up" => {
                     self.channel_search_highlight.step(
@@ -5855,7 +5859,12 @@ impl SpectateApp {
             }
         }
         if self.quality_toggle_focus.is_focused(window) {
-            if quality_drawer::opens(&focused.key) {
+            if self.quality_open {
+                // The drawer owns the keyboard while it is open. The press that
+                // opened it lands on this button, so hand the keyboard back
+                // before the key is read, and Enter chooses instead of closing.
+                self.focus_quality_cursor(window);
+            } else if quality_drawer::opens(&focused.key) {
                 self.toggle_quality_drawer(window, cx);
                 cx.stop_propagation();
                 return;
@@ -5865,6 +5874,19 @@ impl SpectateApp {
                 cx.stop_propagation();
                 return;
             }
+        }
+        // The same press can leave the keyboard on another bar control; while
+        // the drawer is open and no field is typing, the first key takes it.
+        if self.quality_open
+            && !self.focus_handle.is_focused(window)
+            && !self.chat_focus.is_focused(window)
+            && !self
+                .quality_focus
+                .iter()
+                .any(|handle| handle.is_focused(window))
+        {
+            self.focus_quality_cursor(window);
+            cx.notify();
         }
         if self.quality_open
             && let Some(index) = self
@@ -16467,10 +16489,23 @@ impl Render for SpectateApp {
                     .id("toggle-quality")
                     .track_focus(&self.quality_toggle_focus)
                     .focus(focus::style)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.set_quality_open(!this.quality_open, cx);
+                    // Opening goes through the opener, not the animation setter:
+                    // it sets the cursor, gives the keyboard to the playing
+                    // rendition, and closing hands the keyboard back here. The
+                    // setter alone left the keyboard on this button, so Down fell
+                    // through to the shell instead of moving the drawer cursor.
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.toggle_quality_drawer(window, cx);
                         this.stats_open = false;
-                        cx.notify();
+                        // The press moves the focus to this button after the
+                        // handler runs, so the drawer's cursor takes it back on
+                        // the next frame and the ring is on screen at once.
+                        if this.quality_open
+                            && let Some(handle) =
+                                this.quality_focus.get(this.quality_cursor).cloned()
+                        {
+                            window.on_next_frame(move |window, _| handle.focus(window));
+                        }
                     })),
             );
         }
