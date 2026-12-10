@@ -191,6 +191,10 @@ const SCRUB_PREVIEW_IMAGE_HEIGHT: f32 = 124.0;
 const SCRUB_PREVIEW_LABEL_HEIGHT: f32 = 32.0;
 const SCRUB_PREVIEW_HEIGHT: f32 = SCRUB_PREVIEW_IMAGE_HEIGHT + SCRUB_PREVIEW_LABEL_HEIGHT;
 const CHAT_LIMIT: usize = 200;
+/// The window the chat header's hidden count covers.
+const CHAT_HIDDEN_WINDOW: Duration = Duration::from_secs(60);
+/// The login list matches the cap the settings file enforces.
+const CHAT_HIDDEN_LOGINS_MAX: usize = 512;
 /// Local echoes waiting for a rejection notice. Older accepted sends do not
 /// need an entry, but there is no echo ack to match, so keep a bounded tail.
 const CHAT_PENDING_LIMIT: usize = 64;
@@ -937,7 +941,7 @@ impl SettingsSection {
             Self::Playback => {
                 "Quality, decoding, startup, the local proxy, taskbar alerts, live notifications, and what happens when a stream ends."
             }
-            Self::Chat => "Text size, column width, and send times.",
+            Self::Chat => "Text size, column width, send times, and filters.",
             Self::Keys => "The chords the player and the shell answer to.",
             Self::Diagnostics => "Build, updates, and log files.",
         }
@@ -1031,6 +1035,11 @@ fn settings_control_slots(
             if SettingReset::ChatTimestamps.changes(settings) {
                 slots.push(5);
             }
+            // The command, bot, and login switches, then the login list.
+            slots.push(6);
+            slots.push(7);
+            slots.push(8);
+            slots.push(9);
             slots
         }
         // One chord per action, then Reset keys.
@@ -1344,6 +1353,12 @@ struct SpectateApp {
     chat_follow: bool,
     /// Messages received while chat is paused, for the return button.
     chat_unread: u64,
+    /// When each filtered message was hidden. The chat header counts the ones
+    /// still inside the last minute.
+    chat_hidden_recent: VecDeque<Instant>,
+    /// One timer repaints the hidden count when the window drains, rather than
+    /// a task per hidden row.
+    chat_hidden_repaint: bool,
     /// One app-wide animation clock, so every copy of an emote paints the
     /// same frame and a slow paint skips frames instead of slowing playback.
     chat_epoch: Instant,
@@ -2870,7 +2885,7 @@ impl SpectateApp {
                 .iter()
                 .map(|_| cx.focus_handle())
                 .collect(),
-            settings_body_focus: (0..keymap::Action::ALL.len() + 1)
+            settings_body_focus: (0..(keymap::Action::ALL.len() + 1).max(10))
                 .map(|_| cx.focus_handle())
                 .collect(),
             keys_capture: None,
@@ -2907,6 +2922,8 @@ impl SpectateApp {
             chat_list: ListState::new(0, ListAlignment::Bottom, px(CHAT_OVERDRAW)),
             chat_follow: true,
             chat_unread: 0,
+            chat_hidden_recent: VecDeque::new(),
+            chat_hidden_repaint: false,
             chat_epoch: Instant::now(),
             emote_frame_due: Cell::new(None),
             chat_images_dirty: false,
@@ -6388,7 +6405,13 @@ impl SpectateApp {
                     window,
                     cx,
                 ),
-                _ => {}
+                _ => {
+                    if self.settings_section == SettingsSection::Chat
+                        && self.settings_body_focus[9].is_focused(window)
+                    {
+                        self.edit_chat_hidden_logins(event, cx);
+                    }
+                }
             }
             cx.stop_propagation();
             return;
@@ -12514,7 +12537,7 @@ impl SpectateApp {
                     }
                 }
                 ChatEvent::Message(message) => {
-                    self.push_chat_message(message, cx);
+                    self.push_filtered_chat_message(message, cx);
                     #[cfg(debug_assertions)]
                     self.inject_fake_input(cx);
                     notify = true;
@@ -12994,6 +13017,7 @@ impl SpectateApp {
         self.chat_focused = None;
         self.close_chat_menu(cx);
         self.chat_rows.clear();
+        self.chat_hidden_recent.clear();
         self.chat_fragments.clear();
         self.chat_image_refs.clear();
         self.chat_frame_timings
@@ -13322,7 +13346,7 @@ impl SpectateApp {
 
         let pushed = !delivered.is_empty();
         for message in delivered {
-            self.push_chat_message(message.message, cx);
+            self.push_filtered_chat_message(message.message, cx);
         }
         if reset {
             self.request_replay_page(position.floor() as u64, cx);
@@ -13548,6 +13572,144 @@ impl SpectateApp {
             self.announce_live(std::slice::from_ref(&login), cx);
             tracing::info!(login = %login, "fake live card added");
         }
+
+        if crate::fake_input::chat_filter_demo() {
+            self.inject_chat_filter_rows("on", cx);
+            // The second batch lands after the first screenshot, with the two
+            // filters that caught the first batch switched off.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(20))
+                    .await;
+                this.update(cx, |this, cx| {
+                    this.settings.chat_filters.hide_commands = false;
+                    this.settings.chat_filters.hide_bots = false;
+                    this.settings.chat_filters.hide_logins = false;
+                    this.chat_filter_changed("chat filter demo", cx);
+                    this.inject_chat_filter_rows("off", cx);
+                    tracing::info!("chat filter demo turned the command and bot filters off");
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// The rows the chat filter demo adds. They go through the real filter path,
+    /// so the count and the log come from the same code the live rows use.
+    #[cfg(debug_assertions)]
+    fn inject_chat_filter_rows(&mut self, tag: &str, cx: &mut Context<Self>) {
+        let viewer = self.auth.as_ref().map(|auth| auth.login.clone());
+        let now = unix_now().map(|seconds| seconds * 1_000);
+        let mut rows: Vec<(String, &str, Vec<&str>)> = vec![
+            ("nightbot".to_string(), "!drops", Vec::new()),
+            (
+                "streamelements".to_string(),
+                "Welcome to the stream!",
+                vec!["bot-badge"],
+            ),
+            ("someviewer".to_string(), "hello chat", Vec::new()),
+            ("modperson".to_string(), "!rules", vec!["moderator"]),
+            ("anotherviewer".to_string(), "hello chat", Vec::new()),
+        ];
+        if let Some(viewer) = viewer {
+            rows.push((viewer, "!my own message", Vec::new()));
+        }
+
+        for (index, (login, text, badges)) in rows.into_iter().enumerate() {
+            let message = ChatMessage {
+                id: format!("fake-filter:{tag}:{index}"),
+                author: spectate_chat::Author {
+                    name: login.clone(),
+                    login,
+                    color: None,
+                    badges: badges
+                        .iter()
+                        .map(|name| spectate_chat::Badge {
+                            name: (*name).to_string(),
+                            version: "1".to_string(),
+                        })
+                        .collect(),
+                },
+                text: text.to_string(),
+                emotes: Vec::new(),
+                sent_at: now,
+            };
+            self.push_filtered_chat_message(message, cx);
+        }
+        if tag == "on" {
+            // Hold the view on these rows while the real chat keeps arriving,
+            // so the shot can show the kept rows next to the count.
+            self.chat_follow = false;
+            let count = self.chat_list.item_count();
+            self.chat_list.scroll_to(ListOffset {
+                item_ix: count.saturating_sub(20),
+                offset_in_item: px(0.0),
+            });
+        } else {
+            self.reset_chat_follow();
+            self.scroll_chat_to_bottom();
+        }
+        cx.notify();
+        tracing::info!(
+            tag,
+            hidden = self.chat_hidden_last_minute(),
+            "fake chat filter rows added"
+        );
+    }
+
+    /// A live or replay message passes the filters before it reaches the list.
+    /// The check runs here, at the row, so a filter change needs no reconnect
+    /// and no reload: only rows added after the change see the new rules.
+    fn push_filtered_chat_message(&mut self, message: ChatMessage, cx: &mut Context<Self>) {
+        let viewer = self.auth.as_ref().map(|auth| auth.login.as_str());
+        if let Some(reason) = crate::chat_filters::hide_reason(&message, &self.settings, viewer) {
+            tracing::debug!(login = %message.author.login, reason, "chat filter hid a message");
+            self.note_chat_hidden(cx);
+            return;
+        }
+        self.push_chat_message(message, cx);
+    }
+
+    /// Add one row to the hidden count and make sure the count comes back down
+    /// when the oldest row leaves the minute.
+    fn note_chat_hidden(&mut self, cx: &mut Context<Self>) {
+        self.chat_hidden_recent.push_back(Instant::now());
+        self.prune_chat_hidden();
+        if self.chat_hidden_repaint {
+            return;
+        }
+        self.chat_hidden_repaint = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(CHAT_HIDDEN_WINDOW + Duration::from_millis(50))
+                .await;
+            this.update(cx, |this, cx| {
+                this.chat_hidden_repaint = false;
+                this.prune_chat_hidden();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn prune_chat_hidden(&mut self) {
+        let now = Instant::now();
+        while self
+            .chat_hidden_recent
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= CHAT_HIDDEN_WINDOW)
+        {
+            self.chat_hidden_recent.pop_front();
+        }
+    }
+
+    /// The hidden count the chat header shows. The window and the list already
+    /// prune in the same places, so this only reads the length.
+    fn chat_hidden_last_minute(&mut self) -> usize {
+        self.prune_chat_hidden();
+        self.chat_hidden_recent.len()
     }
 
     fn push_chat_message(&mut self, message: ChatMessage, cx: &mut Context<Self>) {
@@ -15512,6 +15674,68 @@ impl SpectateApp {
         cx.notify();
     }
 
+    fn set_chat_hide_commands(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.settings.chat_filters.hide_commands == on {
+            return;
+        }
+        self.settings.chat_filters.hide_commands = on;
+        self.chat_filter_changed("chat command filter", cx);
+    }
+
+    fn set_chat_hide_bots(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.settings.chat_filters.hide_bots == on {
+            return;
+        }
+        self.settings.chat_filters.hide_bots = on;
+        self.chat_filter_changed("chat bot filter", cx);
+    }
+
+    fn set_chat_hide_logins(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.settings.chat_filters.hide_logins == on {
+            return;
+        }
+        self.settings.chat_filters.hide_logins = on;
+        self.chat_filter_changed("chat login filter", cx);
+    }
+
+    /// A switch change applies to the next row only, so the count starts again
+    /// and the table keeps what it already showed.
+    fn chat_filter_changed(&mut self, what: &str, cx: &mut Context<Self>) {
+        self.chat_hidden_recent.clear();
+        self.persist_settings(what);
+        cx.notify();
+    }
+
+    /// The login list takes the keys the sheet would otherwise swallow. Esc and
+    /// Tab are handled before this runs, so the field keeps only typing keys.
+    fn edit_chat_hidden_logins(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let mut changed = false;
+        if keystroke.key == "backspace" || keystroke.key == "delete" {
+            changed = self.settings.chat_filters.logins.pop().is_some();
+        } else if !keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.platform
+            && let Some(text) = keystroke.key_char.as_deref()
+        {
+            for ch in text.chars() {
+                if !(ch.is_ascii_alphanumeric() || ch == '_' || ch == ',' || ch == ' ' || ch == '@')
+                {
+                    continue;
+                }
+                if self.settings.chat_filters.logins.chars().count() >= CHAT_HIDDEN_LOGINS_MAX {
+                    break;
+                }
+                self.settings.chat_filters.logins.push(ch);
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_settings("chat hidden logins");
+            cx.notify();
+        }
+    }
+
     /// The memory applies to the next playback that starts, so this setter
     /// never touches the stream that is playing.
     fn set_remember_quality(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -17069,12 +17293,20 @@ impl SpectateApp {
         let density = ChatDensity::new(self.settings.chat_density);
         let width = self.settings.chat_width;
         let timestamps = self.settings.chat_timestamps;
+        let commands = self.settings.chat_filters.hide_commands;
+        let bots = self.settings.chat_filters.hide_bots;
+        let logins = self.settings.chat_filters.hide_logins;
+        let logins_text = self.settings.chat_filters.logins.trim().to_string();
         let text_focus = self.settings_body_focus[0].clone();
         let width_focus = self.settings_body_focus[1].clone();
         let timestamps_focus = self.settings_body_focus[2].clone();
         let text_reset_focus = self.settings_body_focus[3].clone();
         let width_reset_focus = self.settings_body_focus[4].clone();
         let timestamps_reset_focus = self.settings_body_focus[5].clone();
+        let commands_focus = self.settings_body_focus[6].clone();
+        let bots_focus = self.settings_body_focus[7].clone();
+        let logins_focus = self.settings_body_focus[8].clone();
+        let login_list_focus = self.settings_body_focus[9].clone();
 
         let slots =
             settings_control_slots(SettingsSection::Chat, &self.settings, self.account_row());
@@ -17103,7 +17335,7 @@ impl SpectateApp {
             cx,
         );
 
-        div()
+        let body = div()
             .flex()
             .flex_col()
             .child(settings_group(
@@ -17184,7 +17416,102 @@ impl SpectateApp {
                     )
                     .into_any_element(),
                 ],
-            ))
+            ));
+
+        let commands_row = settings_focusable(
+            setting_row(
+                "Command messages",
+                Some("Hides messages that start with !."),
+                settings_control(None, settings_switch(commands)),
+            )
+            .id("settings-hide-commands")
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(RAISED)))
+            .active(|style| style.bg(rgb(HOVER)))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.set_chat_hide_commands(!this.settings.chat_filters.hide_commands, cx);
+            })),
+            &commands_focus,
+        )
+        .into_any_element();
+
+        let bots_row = settings_focusable(
+            setting_row(
+                "Bots",
+                Some("Hides Twitch's Chat Bot badge and common bot accounts."),
+                settings_control(None, settings_switch(bots)),
+            )
+            .id("settings-hide-bots")
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(RAISED)))
+            .active(|style| style.bg(rgb(HOVER)))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.set_chat_hide_bots(!this.settings.chat_filters.hide_bots, cx);
+            })),
+            &bots_focus,
+        )
+        .into_any_element();
+
+        let logins_row = settings_focusable(
+            setting_row(
+                "Logins",
+                Some("Hides the logins in the list below."),
+                settings_control(None, settings_switch(logins)),
+            )
+            .id("settings-hide-logins")
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(RAISED)))
+            .active(|style| style.bg(rgb(HOVER)))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.set_chat_hide_logins(!this.settings.chat_filters.hide_logins, cx);
+            })),
+            &logins_focus,
+        )
+        .into_any_element();
+
+        let mut login_field = div()
+            .w(px(SETTINGS_CONTROL_WIDTH))
+            .h(px(26.0))
+            .flex()
+            .items_center()
+            .px(px(8.0))
+            .rounded(px(4.0))
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(EDGE))
+            .text_size(px(10.0))
+            .overflow_hidden();
+        login_field = if logins_text.is_empty() {
+            login_field.child(
+                div()
+                    .truncate()
+                    .text_color(rgb(DIM))
+                    .child("nightbot, moobot"),
+            )
+        } else {
+            login_field.child(div().truncate().child(SharedString::from(logins_text)))
+        };
+        let login_field_row = settings_focusable(
+            setting_row(
+                "Logins to hide",
+                Some("Separate logins with commas. The switch above turns the list on."),
+                settings_control(None, login_field),
+            )
+            .id("settings-hidden-logins")
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(RAISED)))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.settings_body_focus[9].focus(window);
+                cx.notify();
+            })),
+            &login_list_focus,
+        )
+        .into_any_element();
+
+        body.child(settings_group(
+            "FILTERS",
+            vec![commands_row, bots_row, logins_row, login_field_row],
+        ))
     }
 
     /// The Keys section: one row per rebindable action, the chord in a chip
@@ -17313,7 +17640,6 @@ impl SpectateApp {
         }
         cx.notify();
     }
-
     fn settings_diagnostics(&mut self, cx: &mut Context<Self>) -> Div {
         let log_path = crate::logging::log_path();
         let settings_path = self.settings_path.clone();
@@ -19323,6 +19649,7 @@ impl Render for SpectateApp {
             .overflow_hidden()
             .child(tag_content);
 
+        let hidden_count = self.chat_hidden_last_minute();
         let mut chat_header = div()
             .h(px(40.0))
             .px(px(12.0))
@@ -19392,6 +19719,28 @@ impl Render for SpectateApp {
                         div()
                     }),
             );
+
+        // The count is the filter's receipt: it only exists while the filters
+        // are hiding something, and a click opens the switches that stopped it.
+        if hidden_count > 0 {
+            chat_header = chat_header.child(
+                div()
+                    .id("chat-hidden-count")
+                    .flex_none()
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(RAISED))
+                    .text_size(px(9.0))
+                    .text_color(rgb(MUTED))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(HOVER)))
+                    .child(format!("{hidden_count} hidden"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_settings(SettingsSection::Chat, window, cx)
+                    })),
+            );
+        }
 
         let stats_button = div()
             .id("stats-toggle")
@@ -25895,24 +26244,33 @@ mod tests {
             &playback_rows,
         );
 
-        // Chat paints text, then width, then the timestamps switch.
+        // Chat paints text, then width, then the timestamps switch, then the
+        // three filters and the login list.
         assert_painted_in_order(
             SettingsSection::Chat,
             &[
                 "settings-chat-text-slider",
                 "settings-chat-width-slider",
                 "settings-timestamps",
+                "settings-hide-commands",
+                "settings-hide-bots",
+                "settings-hide-logins",
+                "settings-hidden-logins",
             ],
         );
         let chat_rows = [
             "settings-chat-text-slider",
             "settings-chat-width-slider",
             "settings-timestamps",
+            "settings-hide-commands",
+            "settings-hide-bots",
+            "settings-hide-logins",
+            "settings-hidden-logins",
         ];
         assert_tab_order_matches_paint(SettingsSection::Chat, &settings, signed_in, &chat_rows);
         assert_eq!(
             settings_control_slots(SettingsSection::Chat, &settings, signed_in),
-            [0, 1, 2]
+            [0, 1, 2, 6, 7, 8, 9]
         );
         let mut chat_changed = settings.clone();
         chat_changed.chat_density = MAX_CHAT_SCALE;
@@ -25920,7 +26278,7 @@ mod tests {
         chat_changed.chat_timestamps = !DEFAULT_CHAT_TIMESTAMPS;
         assert_eq!(
             settings_control_slots(SettingsSection::Chat, &chat_changed, signed_in),
-            [0, 3, 1, 4, 2, 5]
+            [0, 3, 1, 4, 2, 5, 6, 7, 8, 9]
         );
         assert_tab_order_matches_paint(SettingsSection::Chat, &chat_changed, signed_in, &chat_rows);
 
@@ -25979,7 +26337,7 @@ mod tests {
         );
         assert_eq!(
             settings_control_slots(SettingsSection::Chat, &settings, AccountRow::SignedIn),
-            [0, 1, 2]
+            [0, 1, 2, 6, 7, 8, 9]
         );
 
         // A slider away from its default adds a reset right after it.
@@ -25988,7 +26346,7 @@ mod tests {
         changed.chat_width = spectate_store::DEFAULT_CHAT_WIDTH + 60.0;
         assert_eq!(
             settings_control_slots(SettingsSection::Chat, &changed, AccountRow::SignedIn),
-            [0, 3, 1, 4, 2]
+            [0, 3, 1, 4, 2, 6, 7, 8, 9]
         );
     }
 
@@ -26046,7 +26404,7 @@ mod tests {
 
         let settings = spectate_store::Settings::default();
         let slots = settings_control_slots(SettingsSection::Chat, &settings, AccountRow::SignedIn);
-        assert_eq!(slots, [0, 1, 2]);
+        assert_eq!(slots, [0, 1, 2, 6, 7, 8, 9]);
         assert!(settings_slot_keyboard_focus(
             SETTINGS_LEADING_TARGETS,
             &slots,
@@ -26065,9 +26423,9 @@ mod tests {
         // Past the last control, and on the nav entries and the close button,
         // no row control is focused.
         assert!(!settings_slot_keyboard_focus(
-            SETTINGS_LEADING_TARGETS + 3,
+            SETTINGS_LEADING_TARGETS + slots.len(),
             &slots,
-            2
+            9
         ));
         for focus in 0..SETTINGS_LEADING_TARGETS {
             assert!(!settings_slot_keyboard_focus(focus, &slots, 0));
@@ -26077,7 +26435,7 @@ mod tests {
         let mut changed = settings.clone();
         changed.chat_density = spectate_store::MAX_CHAT_SCALE;
         let slots = settings_control_slots(SettingsSection::Chat, &changed, AccountRow::SignedIn);
-        assert_eq!(slots, [0, 3, 1, 2]);
+        assert_eq!(slots, [0, 3, 1, 2, 6, 7, 8, 9]);
         assert!(settings_slot_keyboard_focus(
             SETTINGS_LEADING_TARGETS + 1,
             &slots,

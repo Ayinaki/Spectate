@@ -191,7 +191,7 @@ Move to the next live channel when a stream ends hands playback to the next live
 
 ### Chat
 
-Chat sets the text size, the width of the chat column, and whether each live message carries its send time.
+Chat sets the text size, the width of the chat column, and whether each live message carries its send time. Filters hide commands, Twitch's bot badge and common bots, and logins you list; the header counts what they hid in the last minute.
 
 ### Account and Diagnostics
 
