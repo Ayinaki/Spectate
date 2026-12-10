@@ -36,6 +36,13 @@ pub fn person_card_demo() -> bool {
     std::env::var("SPECTATE_FAKE_PERSON_CARD").is_ok_and(|value| value == "1")
 }
 
+/// The card keyboard run: thirty filler rows, a moderator row, a mention row,
+/// and a login with no profile, so one capture run can drive the card from the
+/// real keyboard and show the initial when the profile lookup fails.
+pub fn card_keys_demo() -> bool {
+    std::env::var("SPECTATE_FAKE_CARD_KEYS").is_ok_and(|value| value == "1")
+}
+
 /// A fake session token for the login warning check. The value is never a real
 /// token and is never logged.
 pub fn login_token() -> Option<String> {

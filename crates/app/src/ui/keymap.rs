@@ -34,10 +34,12 @@ pub(super) enum Action {
     Switcher,
     PrevChannel,
     NextChannel,
+    PersonCard,
+    SearchChat,
 }
 
 impl Action {
-    pub(super) const ALL: [Action; 12] = [
+    pub(super) const ALL: [Action; 14] = [
         Action::Pause,
         Action::Mute,
         Action::VolumeUp,
@@ -50,6 +52,8 @@ impl Action {
         Action::Switcher,
         Action::PrevChannel,
         Action::NextChannel,
+        Action::PersonCard,
+        Action::SearchChat,
     ];
 
     /// The stored name. It is the settings key, so it never changes.
@@ -67,6 +71,8 @@ impl Action {
             Action::Switcher => "switcher",
             Action::PrevChannel => "previous-channel",
             Action::NextChannel => "next-channel",
+            Action::PersonCard => "person-card",
+            Action::SearchChat => "search-chat",
         }
     }
 

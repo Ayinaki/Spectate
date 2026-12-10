@@ -5,6 +5,7 @@ mod auth;
 mod channel_audio;
 mod chat_filters;
 mod chat_history;
+mod chat_search;
 mod chat_style;
 mod cli;
 mod failure;
