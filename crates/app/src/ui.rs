@@ -713,6 +713,21 @@ fn start_quality<'a>(remember: bool, settings: &'a Settings, channel: &str) -> O
         .as_deref()
 }
 
+/// Whether the app's own pick is the active choice: nothing was picked by hand
+/// this session, and the channel has no saved rendition this stream offers. A
+/// saved id the stream dropped counts as no pick, because the resolve already
+/// plays the nearest rendition it does offer.
+fn quality_auto(pinned: bool, saved: Option<&str>, offered: &[String]) -> bool {
+    !pinned && saved.is_none_or(|saved| !offered.iter().any(|offered| offered == saved))
+}
+
+/// Exactly one chip is marked. While the automatic row is active it is the
+/// marked one, so the playing rendition underneath does not read as a second
+/// choice; otherwise the rendition that plays is marked.
+fn chip_selected(auto: bool, auto_row: bool, current: bool) -> bool {
+    if auto_row { auto } else { !auto && current }
+}
+
 /// An action that changes state, held until the viewer accepts it.
 enum Confirmation {
     /// An imported file, loaded and sanitized, waiting to replace the store.
@@ -4657,18 +4672,14 @@ impl SpectateApp {
         }
     }
 
-    /// The renditions the drawer shows, in paint order.
+    /// The rows the drawer shows, in paint order: the automatic pick, then the
+    /// renditions from the highest down.
     fn quality_ids(&self) -> Vec<String> {
-        self.session
-            .as_ref()
-            .map(|session| {
-                session
-                    .quality_chips()
-                    .iter()
-                    .map(|(id, _)| id.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
+        let mut ids = vec![quality_drawer::BEST_AVAILABLE.to_string()];
+        if let Some(session) = self.session.as_ref() {
+            ids.extend(session.quality_chips().iter().map(|(id, _)| id.clone()));
+        }
+        ids
     }
 
     fn focus_quality_cursor(&self, window: &mut Window) {
@@ -4691,8 +4702,15 @@ impl SpectateApp {
         else {
             return;
         };
+        // The cursor opens on the automatic row while it is the active choice,
+        // and on the playing rendition once a rendition was picked.
+        let opening = if self.quality_auto() {
+            quality_drawer::BEST_AVAILABLE.to_string()
+        } else {
+            selected
+        };
         self.quality_cursor =
-            quality_drawer::opening_cursor(&self.quality_ids(), Some(selected.as_str()));
+            quality_drawer::opening_cursor(&self.quality_ids(), Some(opening.as_str()));
         let count = self.quality_ids().len();
         while self.quality_focus.len() < count {
             self.quality_focus.push(cx.focus_handle());
@@ -4718,7 +4736,11 @@ impl SpectateApp {
 
     fn choose_quality_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.quality_ids().get(self.quality_cursor).cloned() {
-            self.select_quality(id, cx);
+            if id == quality_drawer::BEST_AVAILABLE {
+                self.choose_best_available(cx);
+            } else {
+                self.select_quality(id, cx);
+            }
         }
         self.focus_quality_cursor(window);
         cx.notify();
@@ -7978,13 +8000,57 @@ impl SpectateApp {
         start_quality(self.settings.remember_quality, &self.settings, channel).map(str::to_string)
     }
 
+    /// Whether the drawer's automatic row means what is playing: no hand pick
+    /// this session and no saved rendition this stream offers.
+    fn quality_auto(&self) -> bool {
+        let Some(session) = self.session.as_ref() else {
+            return true;
+        };
+        let offered: Vec<String> = session
+            .quality_chips()
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        quality_auto(
+            self.quality_pinned,
+            self.quality_for(&session.channel).as_deref(),
+            &offered,
+        )
+    }
+
     fn remember_channel_quality(&mut self, channel: &str, quality: &str) {
-        let prefs = self
-            .settings
-            .channel_prefs
-            .entry(spectate_store::channel_key(channel))
-            .or_default();
-        prefs.quality = Some(quality.to_string());
+        self.settings.remember_quality(channel, quality);
+    }
+
+    /// The drawer's first row: go back to the app's own pick and drop the
+    /// channel's saved rendition. A VOD pick is not a channel preference, so a
+    /// VOD clears nothing, the same rule `should_remember_quality` states.
+    fn choose_best_available(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let channel = session.channel.clone();
+        let vod = session.vod;
+        let current = session.selected.clone();
+        let Some(best) =
+            spectate_twitch::pick_variant(&session.master, None).map(|variant| variant.id.clone())
+        else {
+            return;
+        };
+
+        self.quality_pinned = false;
+        self.adaptive_note = None;
+        self.adaptive.reset();
+        if !vod {
+            self.settings.forget_quality(&channel);
+            self.persist_settings("quality");
+        }
+        if best != current {
+            self.apply_quality(best, false, cx);
+        } else {
+            self.set_quality_open(false, cx);
+            cx.notify();
+        }
     }
 
     /// Restores this channel's own volume and mute when it has them; otherwise
@@ -11615,7 +11681,8 @@ impl SpectateApp {
     }
 
     /// The rendition chips, shared by the channel bar drawer and the Playback
-    /// section of the settings sheet. A pick pins the rendition and is saved.
+    /// section of the settings sheet. A rendition pick pins it and is saved;
+    /// the Best available row goes back to the app's own pick and clears it.
     fn quality_chip_list(
         &mut self,
         id_prefix: &'static str,
@@ -11639,8 +11706,23 @@ impl SpectateApp {
             );
         }
         let chips_list = self.session.as_ref().map(PlaybackSession::quality_chips);
-        let chip_count = chips_list.as_ref().map_or(0, |chips| chips.len());
-        while self.quality_focus.len() < chip_count {
+        let auto_selected = self.quality_auto();
+        // The automatic row leads the list, so a chip's index is also the row
+        // the keyboard cursor names. With nothing playing there is nothing to
+        // pick, so the settings list shows no chip at all.
+        let mut rows: Vec<(&str, &str)> = Vec::new();
+        if self.session.is_some() {
+            rows.push((
+                quality_drawer::BEST_AVAILABLE,
+                quality_drawer::BEST_AVAILABLE_LABEL,
+            ));
+        }
+        rows.extend(chips_list.iter().flat_map(|chips| {
+            chips
+                .iter()
+                .map(|(id, label)| (id.as_str(), label.as_str()))
+        }));
+        while self.quality_focus.len() < rows.len() {
             self.quality_focus.push(cx.focus_handle());
         }
         let selected = self
@@ -11648,19 +11730,27 @@ impl SpectateApp {
             .as_ref()
             .map(|session| session.selected.clone())
             .unwrap_or_default();
-        for (index, (variant_id, label)) in
-            chips_list.iter().flat_map(|chips| chips.iter()).enumerate()
-        {
-            let is_selected = quality_drawer::is_current(variant_id, Some(selected.as_str()));
-            let variant_id = variant_id.clone();
+        for (index, (variant_id, label)) in rows.into_iter().enumerate() {
+            let is_selected = chip_selected(
+                auto_selected,
+                index == 0,
+                quality_drawer::is_current(variant_id, Some(selected.as_str())),
+            );
+            let variant_id = variant_id.to_string();
             let chip_id = SharedString::from(format!("{id_prefix}-{variant_id}"));
             let chip_focus = self.quality_focus[index].clone();
+            let auto_row = index == 0;
+            let picked = variant_id.clone();
             let mut chip = div()
                 .id(chip_id)
                 .track_focus(&chip_focus)
                 .focus(focus::style)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.select_quality(variant_id.clone(), cx)
+                    if auto_row {
+                        this.choose_best_available(cx);
+                    } else {
+                        this.select_quality(picked.clone(), cx);
+                    }
                 }))
                 .flex_none()
                 .flex()
@@ -11707,7 +11797,7 @@ impl SpectateApp {
                         rgba(0x00000000)
                     }),
             );
-            chips = chips.child(chip.child(label.clone()));
+            chips = chips.child(chip.child(SharedString::from(label.to_string())));
         }
         chips
     }
@@ -11967,11 +12057,7 @@ impl SpectateApp {
         // A saved channel choice must not leak into the global fallback. When
         // no channel is active, the global setting is the only place to write.
         if let Some(channel) = self.playing_channel.clone() {
-            let prefs = self
-                .settings
-                .channel_prefs
-                .entry(spectate_store::channel_key(&channel))
-                .or_default();
+            let prefs = self.settings.channel_prefs_mut(&channel);
             prefs.muted = Some(self.muted);
             if target > 0.0 {
                 prefs.volume = Some(target);
@@ -19878,6 +19964,56 @@ mod tests {
         assert_eq!(picked(&master, saved).as_deref(), Some("480p"));
     }
 
+    /// The drawer marks the automatic row only while nothing the stream offers
+    /// was picked, so a saved id the stream dropped falls back to it.
+    #[test]
+    fn the_automatic_row_is_active_only_without_a_pick_this_stream_offers() {
+        let offered = vec!["chunked".to_string(), "720p60".to_string()];
+
+        assert!(super::quality_auto(false, None, &offered));
+        assert!(!super::quality_auto(false, Some("720p60"), &offered));
+        assert!(super::quality_auto(false, Some("1080p60"), &offered));
+        assert!(!super::quality_auto(true, None, &offered));
+    }
+
+    /// Only one chip reads as the choice: the automatic row while it is active,
+    /// else the rendition that plays.
+    #[test]
+    fn one_chip_is_marked_at_a_time() {
+        // Automatic on: Best available is marked, the playing rendition is not.
+        assert!(super::chip_selected(true, true, false));
+        assert!(!super::chip_selected(true, false, true));
+
+        // A rendition picked or saved: it is marked, Best available is not.
+        assert!(!super::chip_selected(false, true, false));
+        assert!(super::chip_selected(false, false, true));
+        assert!(!super::chip_selected(false, false, false));
+    }
+
+    /// A stream that no longer offers the saved rendition plays the highest one
+    /// it does offer, and the drawer shows Best available rather than a row for
+    /// a rendition that is gone.
+    #[test]
+    fn a_saved_pick_the_stream_dropped_starts_on_best_available() {
+        let settings = channel_quality_settings("tarik", "1080p60");
+        let master = super::MasterPlaylist {
+            variants: vec![
+                quality_variant("chunked", 9000, Some((2560, 1440)), Some(60.0)),
+                quality_variant("480p", 1200, Some((854, 480)), Some(30.0)),
+            ],
+        };
+        let offered: Vec<String> = master
+            .variants
+            .iter()
+            .map(|variant| variant.id.clone())
+            .collect();
+        let saved = super::start_quality(settings.remember_quality, &settings, "tarik");
+
+        assert_eq!(saved, Some("1080p60"));
+        assert_eq!(picked(&master, saved).as_deref(), Some("chunked"));
+        assert!(super::quality_auto(false, saved, &offered));
+    }
+
     /// With the memory off every channel starts on Auto, including one that has
     /// a quality stored.
     #[test]
@@ -21397,6 +21533,7 @@ mod tests {
                 quality: Some("720p60".to_string()),
                 volume: Some(40.0),
                 muted: Some(false),
+                ..ChannelPrefs::default()
             },
         );
         before
