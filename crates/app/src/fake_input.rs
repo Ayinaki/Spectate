@@ -22,6 +22,13 @@ pub fn live_toast_login() -> Option<String> {
     login("SPECTATE_FAKE_LIVE_TOAST")
 }
 
+/// The chat filter demo. The app adds a command, a bot, a listed login, a mod,
+/// a plain viewer, and an own row, then turns the command and bot filters off
+/// and adds them again, so one run shows both sides of the switch.
+pub fn chat_filter_demo() -> bool {
+    std::env::var("SPECTATE_FAKE_CHAT_FILTERS").is_ok_and(|value| value == "1")
+}
+
 /// A fake session token for the login warning check. The value is never a real
 /// token and is never logged.
 pub fn login_token() -> Option<String> {
