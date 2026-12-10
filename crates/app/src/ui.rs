@@ -7457,7 +7457,9 @@ impl SpectateApp {
                         .child(SharedString::from(self.history_filter.clone()))
                 });
 
-            section = section.child(field);
+            // The handle has to sit on an element that the window can focus,
+            // or focus() leaves the window with no key target at all.
+            section = section.child(settings_focusable(field, &self.history_filter_focus));
 
             let shown: Vec<(usize, String, u64, u64)> = self
                 .settings
@@ -7565,21 +7567,23 @@ impl SpectateApp {
                             .into_any_element()
                     })
                     .collect();
-                // Every matching entry is in the list. The box is HISTORY_ROWS
-                // rows tall and scrolls for the rest, so a long history never
-                // squeezes the followed list out of the sidebar.
-                section = section
-                    .child(
-                        div()
-                            .id("history-list")
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.0))
-                            .max_h(px(HISTORY_ROWS as f32 * HISTORY_ROW_STEP))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.history_scroll),
-                    )
-                    .children(rows);
+                // Every matching entry is in the list. The box is one row per
+                // entry, up to HISTORY_ROWS rows tall, and scrolls for the
+                // rest, so a long history never squeezes the followed list out
+                // of the sidebar. The height is definite because that is what
+                // makes a box scroll; a max height alone grew with the rows.
+                let box_rows = rows.len().min(HISTORY_ROWS);
+                section = section.child(
+                    div()
+                        .id("history-list")
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .h(px(box_rows as f32 * HISTORY_ROW_STEP))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.history_scroll)
+                        .children(rows),
+                );
             }
         }
         Some(section.into_any_element())
