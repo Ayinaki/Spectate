@@ -22,7 +22,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.89.0
+      # The smoke job builds the same two debug binaries. Sharing its key
+      # restores those artifacts, so a cold rust-cache is the only slow path.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: smoke
       - name: Build (debug)
         run: cargo build -p spectate-app -p spectate-fixture
       - name: Fetch mpv
