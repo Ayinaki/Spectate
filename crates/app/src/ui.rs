@@ -268,7 +268,9 @@ const PANE_GAP: f32 = 2.0;
 /// How far a pane's video sits inside its half, so the frame shows around it.
 const PANE_BORDER: f32 = 3.0;
 /// How long a stopped second pane waits before it resolves again.
-const SECOND_PANE_RETRY: Duration = Duration::from_secs(10);
+/// A load that never reaches FileLoaded is a failed attempt for either pane,
+/// so it waits on the same ladder as a stop.
+const LOAD_WATCHDOG: Duration = Duration::from_secs(15);
 /// A saved playhead this close to either end is not worth resuming: the first
 /// ten seconds are the start, and the last thirty count as finished.
 const VOD_RESUME_LEADING_SECONDS: f64 = 10.0;
@@ -855,6 +857,14 @@ struct SecondPane {
     /// The volume its player runs at, from this channel's preferences.
     volume: f32,
     muted: bool,
+    /// The channel's own metadata and profile, so the channel bar can describe
+    /// this pane while it has the focus.
+    info: Option<StreamMetadata>,
+    profile: Option<ChannelProfile>,
+    /// The same ladder the primary uses, so a dead pane does not hammer Twitch.
+    recovery: RecoveryBackoff,
+    /// When the current load started, for the watchdog.
+    load_since: Option<Instant>,
 }
 
 /// The settings a reset answer keeps. Keeping is the cancel path and returns
@@ -3070,7 +3080,7 @@ impl SpectateApp {
                     .timer(Duration::from_millis(500))
                     .await;
                 let label = this
-                    .update(cx, |this, _| this.stream_uptime_label())
+                    .update(cx, |this, _| this.focused_uptime_label())
                     .ok()
                     .flatten();
                 if label == shown {
@@ -3430,8 +3440,8 @@ impl SpectateApp {
     /// channel has none.
     fn tags_height_for(&self, height: f32) -> f32 {
         let has_tags = self
-            .channel_profile
-            .as_ref()
+            .focused_channel_facts()
+            .0
             .is_some_and(|profile| !profile.tags.is_empty());
         if has_tags {
             self.shell_layout(f32::from(self.window_bounds.size.width), height)
@@ -6684,12 +6694,25 @@ impl SpectateApp {
         }
     }
 
-    /// The live uptime label, read from the wall clock at paint time so the
-    /// tick only has to announce that it changed.
-    fn stream_uptime_label(&self) -> Option<String> {
-        let info = self.stream_info.as_ref()?;
+    /// The live uptime label of the focused pane, read from the wall clock at
+    /// paint time so the tick only has to announce that it changed.
+    fn focused_uptime_label(&self) -> Option<String> {
+        let info = match self.focus {
+            Pane::Second => self.split.as_ref().and_then(|pane| pane.info.as_ref()),
+            Pane::Primary => self.stream_info.as_ref(),
+        }?;
         let now = unix_now()?;
         stream_uptime_seconds(info, now).map(format_uptime)
+    }
+
+    /// The profile and metadata of the focused pane, for the channel bar.
+    fn focused_channel_facts(&self) -> (Option<&ChannelProfile>, Option<&StreamMetadata>) {
+        match self.focus {
+            Pane::Second => self.split.as_ref().map_or((None, None), |pane| {
+                (pane.profile.as_ref(), pane.info.as_ref())
+            }),
+            Pane::Primary => (self.channel_profile.as_ref(), self.stream_info.as_ref()),
+        }
     }
 
     /// The cursor's row in the followed list. A favourite toggle re-sorts the
@@ -10393,6 +10416,7 @@ impl SpectateApp {
         if let Some(channel) = self.playing_channel.clone() {
             self.apply_channel_volume(&channel);
             self.sync_player_volume();
+            self.set_channel_input(channel.clone());
             self.start_chat(&channel, cx);
         }
         self.set_quality_open(false, cx);
@@ -10412,6 +10436,9 @@ impl SpectateApp {
         };
         self.second_generation = self.second_generation.wrapping_add(1);
         let generation = self.second_generation;
+        // A restart keeps the ladder, so a pane that keeps failing backs off
+        // instead of starting again at one second.
+        let mut recovery = RecoveryBackoff::default();
         if let Some(old) = self.split.take() {
             if let Some(mpv) = old.mpv {
                 self.retire_mpv(mpv, cx);
@@ -10419,6 +10446,7 @@ impl SpectateApp {
             if let Some(video) = old.video {
                 win32::destroy_video_window(video);
             }
+            recovery = old.recovery;
         }
         self.split = Some(SecondPane {
             channel: channel.clone(),
@@ -10431,6 +10459,10 @@ impl SpectateApp {
             retry_at: None,
             volume: self.last_volume,
             muted: self.muted,
+            info: None,
+            profile: None,
+            recovery,
+            load_since: Some(Instant::now()),
         });
         self.fit_video();
 
@@ -10458,11 +10490,15 @@ impl SpectateApp {
                     Ok(resolved) => this.begin_second_pane(resolved, cx),
                     Err(err) => {
                         tracing::warn!(error = %err, pane = 2, "could not resolve the second pane");
+                        // The pane stays open and waits on the ladder, the way
+                        // the primary does, so a channel that is briefly down
+                        // comes back without the viewer reopening the split.
+                        let delay = this.schedule_second_retry();
                         this.status = SharedString::from(format!(
-                            "Second pane: could not resolve the channel: {err}"
+                            "Second pane: could not resolve the channel: {err} Retrying in {}s.",
+                            delay.as_secs()
                         ));
                         this.status_is_error = true;
-                        this.close_split(cx);
                     }
                 }
                 cx.notify();
@@ -10526,7 +10562,9 @@ impl SpectateApp {
             pane.video = Some(video);
             pane.volume = volume;
             pane.muted = audio.muted;
+            pane.load_since = Some(Instant::now());
         }
+        self.start_second_metadata(channel.clone(), cx);
         self.focus = Pane::Second;
         self.apply_channel_volume(&channel);
         self.set_channel_input(channel.clone());
@@ -10536,6 +10574,88 @@ impl SpectateApp {
         self.load_second_pane(&selected.url, cx);
         self.focus_chat_on(Pane::Second, cx);
         cx.notify();
+    }
+
+    /// Put the second pane on the primary's ladder and return the wait.
+    fn schedule_second_retry(&mut self) -> Duration {
+        let Some(pane) = self.split.as_mut() else {
+            return Duration::ZERO;
+        };
+        let delay = pane.recovery.next_delay();
+        pane.retry_at = Some(Instant::now() + delay);
+        delay
+    }
+
+    /// Load the second pane's metadata and profile, the same pair the primary
+    /// bar reads. An answer is applied only while the pane still shows the
+    /// channel it was asked for, so a quality switch or a new channel cannot
+    /// put the wrong facts on the bar.
+    fn start_second_metadata(&mut self, channel: String, cx: &mut Context<Self>) {
+        tracing::debug!(channel = %channel, pane = 2, "second pane metadata requested");
+        let metadata_channel = channel.clone();
+        let metadata_guard = channel.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { Client::for_metadata().stream_metadata(&metadata_channel) })
+                .await;
+
+            this.update(cx, |this, cx| {
+                let Some(pane) = this.split.as_mut() else {
+                    return;
+                };
+                if pane.channel != metadata_guard {
+                    return;
+                }
+                match result {
+                    Ok(info) => {
+                        tracing::debug!(channel = %info.channel, pane = 2, "second pane metadata loaded");
+                        pane.info = Some(info);
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, pane = 2, "could not load the second pane metadata");
+                        pane.info = None;
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+
+        let profile_guard = channel.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { Client::for_metadata().channel_profile(&channel) })
+                .await;
+
+            this.update(cx, |this, cx| {
+                let Ok(profile) = result else {
+                    tracing::debug!(pane = 2, "could not load the second pane profile");
+                    return;
+                };
+                if this
+                    .split
+                    .as_ref()
+                    .is_none_or(|pane| pane.channel != profile_guard)
+                {
+                    return;
+                }
+                tracing::debug!(channel = %profile.login, pane = 2, "second pane profile loaded");
+                this.ensure_image(
+                    avatar_key(&profile.avatar_url),
+                    small_avatar_url(&profile.avatar_url),
+                    cx,
+                );
+                if let Some(pane) = this.split.as_mut() {
+                    pane.profile = Some(profile);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Start mpv for the second pane on one rendition URL, in the pane's own
@@ -10563,6 +10683,7 @@ impl SpectateApp {
         if let Some(pane) = self.split.as_mut() {
             pane.ready = false;
             pane.retry_at = None;
+            pane.load_since = Some(Instant::now());
         }
 
         let options = playback_options(self.mpv_path.clone(), video as u64, &self.settings);
@@ -10626,12 +10747,12 @@ impl SpectateApp {
             }
             Err(err) => {
                 tracing::warn!(error = %err, pane = 2, "could not start the second player");
-                self.status =
-                    SharedString::from(format!("Second pane: could not start the player: {err}"));
+                let delay = self.schedule_second_retry();
+                self.status = SharedString::from(format!(
+                    "Second pane: could not start the player: {err} Retrying in {}s.",
+                    delay.as_secs()
+                ));
                 self.status_is_error = true;
-                if let Some(pane) = self.split.as_mut() {
-                    pane.retry_at = Some(Instant::now() + SECOND_PANE_RETRY);
-                }
             }
         }
     }
@@ -10729,8 +10850,10 @@ impl SpectateApp {
         self.toggle_pause(cx);
     }
 
-    /// Read the second player's events and restart it after a stop. A retry is
-    /// a full resolve, so a dead pane comes back on a fresh live edge.
+    /// Read the second player's events and recover it the way the primary
+    /// recovers: a stop, a load that never arrives, and a player that stops
+    /// reporting all go back on the ladder, and a retry is a full resolve so a
+    /// dead pane comes back on a fresh live edge.
     fn poll_second_pane(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(mut pane) = self.split.take() else {
             return false;
@@ -10753,6 +10876,8 @@ impl SpectateApp {
                     if !pane.ready {
                         pane.ready = true;
                         pane.retry_at = None;
+                        pane.load_since = None;
+                        pane.recovery.reset();
                         tracing::info!(channel = %pane.channel, pane = 2, "second pane playing");
                         if let Some(video) = pane.video {
                             self.show_second_first_frame(video);
@@ -10768,20 +10893,38 @@ impl SpectateApp {
                 _ => {}
             }
         }
-        if stopped {
-            pane.ready = false;
+        // A player that stopped reporting holds its last frame and sends
+        // nothing, so the health probe is the only thing that notices. A load
+        // that never reaches FileLoaded is a failed attempt like any other.
+        let frozen = pane.ready && pane.mpv.as_ref().is_some_and(|mpv| !mpv.is_healthy());
+        let timed_out = !pane.ready
+            && pane
+                .load_since
+                .is_some_and(|at| at.elapsed() >= LOAD_WATCHDOG);
+        if frozen || timed_out {
+            stopped = true;
         }
 
         if stopped {
+            pane.ready = false;
+            pane.load_since = None;
             if let Some(mpv) = pane.mpv.take() {
                 self.retire_mpv(mpv, cx);
             }
             if pane.retry_at.is_none() {
-                pane.retry_at = Some(Instant::now() + SECOND_PANE_RETRY);
+                let delay = pane.recovery.next_delay();
+                pane.retry_at = Some(Instant::now() + delay);
+                tracing::warn!(
+                    channel = %pane.channel,
+                    attempt = pane.recovery.attempt(),
+                    delay_seconds = delay.as_secs(),
+                    pane = 2,
+                    "second pane recovery attempt"
+                );
                 self.status = SharedString::from(format!(
                     "Second pane stopped. Retrying {} in {}s.",
                     pane.channel,
-                    SECOND_PANE_RETRY.as_secs()
+                    delay.as_secs()
                 ));
                 self.status_is_error = true;
             }
@@ -12048,7 +12191,7 @@ impl SpectateApp {
         if self.loading
             && self
                 .loading_since
-                .is_some_and(|at| at.elapsed() >= Duration::from_secs(15))
+                .is_some_and(|at| at.elapsed() >= LOAD_WATCHDOG)
         {
             self.loading = false;
             self.loading_since = None;
@@ -15279,12 +15422,17 @@ impl SpectateApp {
             // The gap comes from mpv: `duration` is the end of the seekable
             // range and `time-pos` is the playhead. A paused player hides the
             // number, because it would only stand still.
+            // The second pane streams the direct playlist and keeps no live
+            // edge of its own, so it shows the label without a number it
+            // cannot measure.
+            let primary = self.focus == Pane::Primary;
             let live_delay = live_edge::delay(stats.duration, stats.time_pos);
-            let shown_delay = if paused { None } else { live_delay };
+            let shown_delay = if paused || !primary { None } else { live_delay };
             // With no range to measure the control cannot tell the edge from
             // the gap, so it stays clickable and reloads, as it used to.
             let range_known = stats.duration.is_some() && stats.time_pos.is_some();
-            let can_jump = live_delay.is_some() || self.live_behind.is_some() || !range_known;
+            let can_jump =
+                primary && (live_delay.is_some() || self.live_behind.is_some() || !range_known);
             let label = match shown_delay {
                 Some(seconds) => format!("Live {seconds}s"),
                 None => "Live".to_string(),
@@ -15454,7 +15602,9 @@ impl SpectateApp {
             .text_color(if is_vod { rgb(MUTED) } else { rgb(LIVE_TEXT) })
             .child(SharedString::from(if is_vod {
                 format_time_label(position, duration, self.time_display)
-            } else if let Some(behind) = self.live_behind {
+            } else if self.focus == Pane::Primary
+                && let Some(behind) = self.live_behind
+            {
                 format!("LIVE -{behind:.0}s")
             } else {
                 "LIVE".to_string()
@@ -17241,8 +17391,7 @@ impl Render for SpectateApp {
 
         let saved_channel = self.settings.channel.clone();
         let channel_name = self
-            .playing_channel
-            .clone()
+            .focused_channel()
             .unwrap_or_else(|| saved_channel.clone());
         let channel_label = if channel_name.is_empty() {
             "No channel".to_string()
@@ -17257,7 +17406,10 @@ impl Render for SpectateApp {
             .to_string();
         let watching = self.playing_channel.is_some();
         let current_vod = self.current_vod.as_ref();
-        let live = watching && !self.status_is_error && current_vod.is_none();
+        let live = match self.focus {
+            Pane::Second => self.split.as_ref().is_some_and(|pane| pane.ready),
+            Pane::Primary => watching && !self.status_is_error && current_vod.is_none(),
+        };
         let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
         let paused = stats.paused.unwrap_or(false);
 
@@ -18174,10 +18326,12 @@ impl Render for SpectateApp {
             .bg(rgb(0x000000))
             .child(video_surface);
 
-        let in_break = self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.in_break);
+        // Pane 2 has no ad handling, so a break only ever belongs to pane 1.
+        let in_break = self.focus == Pane::Primary
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.in_break);
 
         // The drawer lists the focused pane's renditions, so a pick switches
         // that pane and leaves the other one playing.
@@ -18287,50 +18441,53 @@ impl Render for SpectateApp {
             );
         }
 
-        let profile = self.channel_profile.as_ref();
+        // The bar reads these after it asks the image cache for the avatar,
+        // which needs the cache mutably, so take a copy of the two records.
+        let (profile, info) = self.focused_channel_facts();
+        let profile = profile.cloned();
+        let info = info.cloned();
+        // A VOD belongs to the primary pane, so the bar only shows one while
+        // pane 1 has the focus.
+        let bar_vod = if self.focus == Pane::Primary {
+            current_vod
+        } else {
+            None
+        };
         let display_name = profile
+            .as_ref()
             .map(|profile| profile.display_name.clone())
-            .or_else(|| {
-                self.stream_info
-                    .as_ref()
-                    .and_then(|info| info.display_name.clone())
-            })
+            .or_else(|| info.as_ref().and_then(|info| info.display_name.clone()))
             .unwrap_or_else(|| channel_label.clone());
         let avatar_initial = initial(&display_name);
         let channel_avatar = profile
+            .as_ref()
             .map(|profile| profile.avatar_url.clone())
             .unwrap_or_default();
         let channel_image = self.images.get(&avatar_key(&channel_avatar)).cloned();
-        let partner = profile.is_some_and(ChannelProfile::is_partner);
-        let joined = profile.and_then(|profile| short_date(&profile.created_at));
-        let channel_title = current_vod
+        let partner = profile.as_ref().is_some_and(ChannelProfile::is_partner);
+        let joined = profile
+            .as_ref()
+            .and_then(|profile| short_date(&profile.created_at));
+        let channel_title = bar_vod
             .map(|vod| vod.title.clone())
-            .or_else(|| {
-                self.stream_info
-                    .as_ref()
-                    .and_then(|info| info.title.clone())
-            })
+            .or_else(|| info.as_ref().and_then(|info| info.title.clone()))
             .filter(|title| !title.trim().is_empty());
-        let channel_game = current_vod
+        let channel_game = bar_vod
             .and_then(|vod| vod.game.clone())
-            .or_else(|| self.stream_info.as_ref().and_then(|info| info.game.clone()))
+            .or_else(|| info.as_ref().and_then(|info| info.game.clone()))
             .filter(|game| !game.trim().is_empty());
         let tags: Vec<String> = profile
+            .as_ref()
             .map(|profile| profile.tags.clone())
             .unwrap_or_default();
-        let viewer_count = if let Some(vod) = current_vod {
+        let viewer_count = if let Some(vod) = bar_vod {
             Some(format_duration(vod.length_seconds))
         } else {
-            self.stream_info
-                .as_ref()
+            info.as_ref()
                 .and_then(|info| info.viewers)
                 .map(format_viewers)
         };
-        let viewer_caption = if current_vod.is_some() {
-            "VOD"
-        } else {
-            "viewers"
-        };
+        let viewer_caption = if bar_vod.is_some() { "VOD" } else { "viewers" };
 
         let viewer_block = viewer_count.filter(|_| !channel_compact).map(|count| {
             div()
@@ -18352,8 +18509,8 @@ impl Render for SpectateApp {
         });
         // The uptime sits beside the count, so a viewer can tell a channel
         // ten minutes in from one six hours in.
-        let uptime_block = if current_vod.is_none() {
-            self.stream_uptime_label().map(|uptime| {
+        let uptime_block = if bar_vod.is_none() {
+            self.focused_uptime_label().map(|uptime| {
                 div()
                     .flex()
                     .items_center()
