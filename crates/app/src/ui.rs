@@ -9362,6 +9362,10 @@ impl SpectateApp {
         if let Some(fatal) = status.fatal.clone() {
             tracing::warn!(error = %fatal, "local HLS proxy stopped; streaming directly");
             self.drop_proxy(cx);
+            // The direct start below is this attempt. A ladder retry that was
+            // already queued would fire a moment later and resolve over it, so
+            // it goes the way `retry_failure` clears one before its attempt.
+            self.recover_at = None;
             let Some((url, channel)) = self
                 .session
                 .as_ref()
