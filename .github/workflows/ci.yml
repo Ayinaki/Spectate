@@ -49,8 +49,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Add-Type -AssemblyName System.Drawing
-          Add-Type -TypeDefinition @'
+          Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
           using System;
+          using System.Drawing;
           using System.Text;
           using System.Runtime.InteropServices;
           public class SmokeCapture {
@@ -94,6 +95,25 @@ jobs:
                 return true;
               }, IntPtr.Zero);
               return found;
+            }
+
+            // Counts pixels in the middle half that differ by more than a
+            // small colour distance. Encoding noise stays under the threshold.
+            public static int CentreDiff(string first, string second) {
+              using (var a = new Bitmap(first))
+              using (var b = new Bitmap(second)) {
+                int w = Math.Min(a.Width, b.Width);
+                int h = Math.Min(a.Height, b.Height);
+                int diff = 0;
+                for (int y = h / 4; y < h * 3 / 4; y++) {
+                  for (int x = w / 4; x < w * 3 / 4; x++) {
+                    Color p = a.GetPixel(x, y);
+                    Color q = b.GetPixel(x, y);
+                    if (Math.Abs(p.R - q.R) + Math.Abs(p.G - q.G) + Math.Abs(p.B - q.B) > 30) diff++;
+                  }
+                }
+                return diff;
+              }
             }
           }
           '@
@@ -140,6 +160,26 @@ jobs:
               Write-Output "warning: video capture failed: $($_.Exception.Message)"
             } finally {
               if ($null -ne $bitmap) { $bitmap.Dispose() }
+            }
+          }
+
+          # Fails only when the two frames are identical: a frozen picture. The
+          # fixture is a moving test pattern, so any frame change clears it.
+          function Compare-VideoFrames {
+            param([string]$First, [string]$Second)
+            try {
+              if (-not (Test-Path $First) -or -not (Test-Path $Second)) {
+                Write-Output 'warning: a video frame is missing, the motion check was skipped'
+                return
+              }
+              $diff = [SmokeCapture]::CentreDiff($First, $Second)
+              Write-Output "video frames differ in $diff pixels of the centre half"
+              if ($diff -eq 0) {
+                Write-Output 'the video frames are identical: the picture is frozen'
+                $script:failed = $true
+              }
+            } catch {
+              Write-Output "warning: the frame comparison failed: $($_.Exception.Message)"
             }
           }
 
@@ -265,6 +305,9 @@ jobs:
                   $root = (Resolve-Path '.').Path
                   Save-WindowCapture -AppId $app.Id -Path (Join-Path $root 'smoke-window.png') -BarPath (Join-Path $root 'smoke-player-bar.png')
                   Save-VideoCapture -AppId $app.Id -Path (Join-Path $root 'smoke-video.png')
+                  Start-Sleep -Seconds 5
+                  Save-VideoCapture -AppId $app.Id -Path (Join-Path $root 'smoke-video-2.png')
+                  Compare-VideoFrames -First (Join-Path $root 'smoke-video.png') -Second (Join-Path $root 'smoke-video-2.png')
                 }
               }
               if (Test-Path $log) {
@@ -276,7 +319,7 @@ jobs:
                 }
               }
               if ($started -and -not $failed) {
-                Write-Output 'playback started and stayed up for 10 seconds'
+                Write-Output 'playback started and stayed up for 15 seconds'
               }
             }
           } finally {
@@ -297,6 +340,7 @@ jobs:
             smoke-window.png
             smoke-player-bar.png
             smoke-video.png
+            smoke-video-2.png
           if-no-files-found: ignore
 
   # A debug build compiles code a release build drops, so the workspace is
