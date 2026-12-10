@@ -51,6 +51,7 @@ use crate::resume::{self, LaunchCheck};
 use crate::shortcuts::{
     PanelAction, TransportAction, panel_action, toggled_pause, transport_action_for,
 };
+use crate::sleep_timer;
 use crate::time_display::{TimeDisplay, format_time_label};
 use crate::update::{self, UpdateInfo};
 use crate::wake;
@@ -1024,6 +1025,12 @@ struct SpectateApp {
     pending_drag: Option<(i32, i32, i32, i32)>,
     /// When the shell move loop was requested for the pending press.
     move_requested_at: Option<Instant>,
+    /// The sleep timer pauses playback at a deadline set from the player bar.
+    /// It lives in memory only, so a restart clears it.
+    sleep_timer: sleep_timer::SleepTimer,
+    /// The countdown text the poll painted last, so a tick repaints only when
+    /// the label changes.
+    sleep_label: Option<String>,
     quality_open: bool,
     /// 0 is closed and 1 is fully open. The drawer height and the video
     /// margins animate on the same value so the player does not jump.
@@ -2195,6 +2202,8 @@ impl SpectateApp {
             window_drag: None,
             pending_drag: None,
             move_requested_at: None,
+            sleep_timer: sleep_timer::SleepTimer::default(),
+            sleep_label: None,
             quality_open: false,
             quality_amount: 0.0,
             quality_anim: None,
@@ -4496,6 +4505,7 @@ impl SpectateApp {
             tiny: player_bar_layout(self.video_pane_width(window)) == PlayerBarLayout::Tiny,
             fullscreen: self.fullscreen,
             fullscreen_chat_available: self.chat_available(),
+            sleep_running: self.sleep_timer.running(),
         }
     }
 
@@ -4626,6 +4636,8 @@ impl SpectateApp {
             PlayerBarControl::SkipMuted => self.toggle_skip_muted(cx),
             PlayerBarControl::Replay => self.toggle_vod_chat(cx),
             PlayerBarControl::Mute => self.toggle_mute(cx),
+            PlayerBarControl::Sleep => self.cycle_sleep_timer(cx),
+            PlayerBarControl::SleepOff => self.cancel_sleep_timer(cx),
             PlayerBarControl::Fullscreen => self.toggle_fullscreen(window, cx),
             PlayerBarControl::Fill => self.toggle_fill_window(window, cx),
             PlayerBarControl::Chat => self.toggle_fullscreen_chat(cx),
@@ -5686,6 +5698,8 @@ impl SpectateApp {
         self.status = SharedString::from(format!("Resolving {channel}..."));
         self.status_is_error = false;
         self.stop_playback(cx);
+        // A new channel must not pause at the old deadline.
+        self.sleep_timer.channel_switched();
         self.session = None;
         // A channel switch is a fresh session, not a retry of the old one.
         self.recovery_backoff.reset();
@@ -7537,6 +7551,31 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// Start the next sleep duration, or turn the timer off after 90 minutes.
+    /// A manual pause does not cancel it; only the deadline, this button, or a
+    /// channel switch clears it.
+    fn cycle_sleep_timer(&mut self, cx: &mut Context<Self>) {
+        if self.mpv.is_none() {
+            return;
+        }
+        self.sleep_timer.cycle(Instant::now());
+        self.status = match self.sleep_timer.minutes_left(Instant::now()) {
+            Some(minutes) => SharedString::from(format!(
+                "Sleep timer set for {minutes} minutes. Playback then pauses and the stream stays connected."
+            )),
+            None => SharedString::from("Sleep timer off."),
+        };
+        self.status_is_error = false;
+        cx.notify();
+    }
+
+    fn cancel_sleep_timer(&mut self, cx: &mut Context<Self>) {
+        self.sleep_timer.cancel();
+        self.status = SharedString::from("Sleep timer off.");
+        self.status_is_error = false;
+        cx.notify();
+    }
+
     /// Tell the viewer once that space pauses and resumes. The status line is
     /// the only hint surface the shell has, so the note reuses it. It lives in
     /// the channel bar, a sibling of the sidebar, so a rail cannot hide it.
@@ -8738,6 +8777,38 @@ impl SpectateApp {
 
         if self.recover_at.is_some_and(|at| Instant::now() >= at) {
             self.recover_due(cx);
+            notify = true;
+        }
+
+        // The deadline check clears the timer, so it can fire once. A manual
+        // pause is not a cancel, so it still fires while playback is paused and
+        // leaves an already paused player alone.
+        let paused = self
+            .mpv
+            .as_ref()
+            .and_then(|mpv| mpv.stats().paused)
+            .unwrap_or(false);
+        if let Some(pause_now) =
+            sleep_timer::pause_due(&mut self.sleep_timer, Instant::now(), paused)
+        {
+            if pause_now
+                && let Some(mpv) = self.mpv.as_mut()
+                && let Err(err) = mpv.set_paused(true)
+            {
+                tracing::warn!(error = %err, "could not pause for the sleep timer");
+            }
+            self.status = SharedString::from(
+                "Sleep timer ended. Playback is paused and the stream stays connected.",
+            );
+            self.status_is_error = false;
+            notify = true;
+        }
+
+        // The countdown label counts whole minutes, so repaint only when the
+        // text changes.
+        let sleep_label = self.sleep_timer.label(Instant::now());
+        if sleep_label != self.sleep_label {
+            self.sleep_label = sleep_label;
             notify = true;
         }
 
@@ -12244,6 +12315,36 @@ impl SpectateApp {
                 }));
         }
         buttons = buttons.child(time_label);
+        // The sleep timer cycles Off, 15, 30, 60, and 90 minutes. Off appears
+        // as its own button while a timer runs so it can be cancelled at once.
+        let sleep = self.sleep_timer.label(Instant::now());
+        let sleep_text = match &sleep {
+            Some(left) => SharedString::from(format!("Sleep {left}")),
+            None => SharedString::from("Sleep"),
+        };
+        buttons = buttons.child(
+            player_button(sleep_text)
+                .id("sleep-timer")
+                .track_focus(self.player_bar_handle(PlayerBarControl::Sleep))
+                .focus(focus::style)
+                .bg(if sleep.is_some() {
+                    rgb(SELECTED)
+                } else {
+                    rgb(RAISED)
+                })
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cycle_sleep_timer(cx))),
+        );
+        if sleep.is_some() {
+            buttons = buttons.child(
+                player_button("Off")
+                    .id("sleep-off")
+                    .track_focus(self.player_bar_handle(PlayerBarControl::SleepOff))
+                    .focus(focus::style)
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_sleep_timer(cx)),
+                    ),
+            );
+        }
         if !is_vod && self.proxy.is_none() && !self.settings.hls_proxy {
             // Make the missing DVR window visible without opening Stats. The
             // proxy toggle and the window length live in the settings sheet.

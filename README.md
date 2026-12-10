@@ -78,6 +78,10 @@ The History button opens the last 50 VODs you started, and the channel bar's VOD
 
 The seek bar shows a preview frame while you rest the pointer on it, and names the whole muted stretch under the pointer. Speed runs from 0.5x to 2x. Reopening a VOD asks whether to continue from the saved position when Resume VODs is on.
 
+### Sleep timer
+
+The player bar's Sleep button pauses playback after 15, 30, 60, or 90 minutes, and the button shows the minutes left. Off cancels it. The stream stays connected while it is paused, pausing by hand does not cancel the timer, and a channel switch does. A restart clears it.
+
 ### Fullscreen
 
 F11 is borderless fullscreen, F12 is a windowed fill, and Esc leaves either. In fullscreen the player bar's Chat toggle shows chat as a right column.
