@@ -16334,7 +16334,12 @@ impl Render for SpectateApp {
 
             let pairing_tab = div()
                 .id("pairing-tab")
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                    // Enter on the tab group runs the card's main action, so a
+                    // keyboard click must not also re-pick the tab.
+                    if event.is_keyboard() {
+                        return;
+                    }
                     this.set_login_method(LoginMethod::Pairing, cx);
                     this.login_handle(LoginControl::Method).focus(window);
                     cx.notify();
@@ -16367,7 +16372,10 @@ impl Render for SpectateApp {
 
             let token_tab = div()
                 .id("token-tab")
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                    if event.is_keyboard() {
+                        return;
+                    }
                     this.set_login_method(LoginMethod::Token, cx);
                     this.login_handle(LoginControl::Method).focus(window);
                     cx.notify();
