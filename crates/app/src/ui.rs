@@ -44,6 +44,7 @@ use crate::chat_style::{AuthorColors, ChatDensity, is_own_author, mention_ranges
 use crate::icons;
 use crate::image_cache::{FrameTiming, ImageCache};
 use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shell_layout};
+use crate::live_notice::newly_live;
 use crate::login_warning::{self, TokenConsent};
 use crate::placement::{self, PlacementMode};
 use crate::resume::{self, LaunchCheck};
@@ -764,7 +765,7 @@ impl SettingsSection {
     fn blurb(self) -> &'static str {
         match self {
             Self::Account => "Your Twitch login and the settings file.",
-            Self::Playback => "Quality, decoding, startup, and the local proxy.",
+            Self::Playback => "Quality, decoding, startup, the local proxy, and taskbar alerts.",
             Self::Chat => "Text size, column width, and send times.",
             Self::Diagnostics => "Build, updates, and log files.",
         }
@@ -835,6 +836,7 @@ fn settings_control_slots(
             slots.push(3);
             slots.push(4);
             slots.push(5);
+            slots.push(6);
             slots
         }
         SettingsSection::Chat => {
@@ -1239,6 +1241,9 @@ struct SpectateApp {
     followed_loading: bool,
     followed_error: Option<SharedString>,
     followed_generation: u64,
+    /// Logins that were live at the last good refresh. `None` until one lands,
+    /// so the first refresh of a session records and flashes nothing.
+    live_logins: Option<BTreeSet<String>>,
     /// The scroll position of the followed list, kept across renders.
     follow_scroll: UniformListScrollHandle,
     /// The last followed-list offset, so a scroll closes the hover card.
@@ -2176,7 +2181,7 @@ impl SpectateApp {
                 .iter()
                 .map(|_| cx.focus_handle())
                 .collect(),
-            settings_body_focus: (0..6).map(|_| cx.focus_handle()).collect(),
+            settings_body_focus: (0..7).map(|_| cx.focus_handle()).collect(),
             settings_close_focus: cx.focus_handle(),
             local_utc_offset: win32::local_utc_offset_seconds(),
             settings_scroll: ScrollHandle::new(),
@@ -2290,6 +2295,7 @@ impl SpectateApp {
             followed_loading: false,
             followed_error: None,
             followed_generation: 0,
+            live_logins: None,
             follow_scroll: UniformListScrollHandle::new(),
             follow_scroll_at: None,
             follow_cursor: None,
@@ -3199,6 +3205,9 @@ impl SpectateApp {
                 self.auth = Some(auth);
                 self.followed = followed;
                 self.sort_followed();
+                // The login snapshot is the baseline, so a channel that was
+                // already live at launch never flashes one refresh later.
+                self.live_logins = Some(live_logins(&self.followed));
                 self.followed_error = follow_error;
                 self.login_error = false;
                 self.login_status = SharedString::from("Logged in.");
@@ -3733,6 +3742,7 @@ impl SpectateApp {
         self.device_login = None;
         self.auth = None;
         self.followed.clear();
+        self.live_logins = None;
         self.followed_error = None;
         self.followed_loading = false;
         self.follow_hover = None;
@@ -3828,6 +3838,18 @@ impl SpectateApp {
                 self.sort_followed();
                 self.followed_error = None;
                 self.queue_avatar_images(cx);
+
+                // Only a channel that crosses offline to live while the app
+                // runs gets a notice. The first good refresh after launch
+                // records the baseline, and an error never reaches this arm.
+                let came_up = newly_live(&mut self.live_logins, live_logins(&self.followed));
+                if !came_up.is_empty()
+                    && self.settings.flash_live_follows
+                    && let Some(hwnd) = self.hwnd
+                    && win32::foreground_window() != Some(hwnd)
+                {
+                    win32::flash_taskbar_button(hwnd);
+                }
             }
             Err(spectate_twitch::Error::Unauthorized) => {
                 if let Some(auth) = self.auth.clone()
@@ -12739,12 +12761,14 @@ impl SpectateApp {
         let resume = self.settings.resume_last_channel;
         let remember = self.settings.remember_quality;
         let vod_resume = self.settings.vod_resume;
+        let flash_live = self.settings.flash_live_follows;
         let remember_focus = self.settings_body_focus[0].clone();
         let hardware_focus = self.settings_body_focus[1].clone();
         let hardware_reset_focus = self.settings_body_focus[2].clone();
         let proxy_focus = self.settings_body_focus[3].clone();
         let resume_focus = self.settings_body_focus[4].clone();
         let vod_resume_focus = self.settings_body_focus[5].clone();
+        let flash_focus = self.settings_body_focus[6].clone();
 
         let hardware_reset = settings_reset(
             SettingReset::HardwareDecode,
@@ -12898,6 +12922,31 @@ impl SpectateApp {
                             cx.notify();
                         })),
                         &vod_resume_focus,
+                    )
+                    .into_any_element(),
+                ],
+            ))
+            .child(settings_group(
+                "NOTIFICATIONS",
+                vec![
+                    settings_focusable(
+                        setting_row(
+                            "Flash the taskbar when a followed channel goes live",
+                            Some(
+                                "Flashes the Spectate button while the window is in the background. It takes no focus and plays no sound.",
+                            ),
+                            settings_control(None, settings_switch(flash_live)),
+                        )
+                        .id("settings-flash-live")
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(RAISED)))
+                        .active(|style| style.bg(rgb(HOVER)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.settings.flash_live_follows = !this.settings.flash_live_follows;
+                            this.persist_settings("taskbar flash");
+                            cx.notify();
+                        })),
+                        &flash_focus,
                     )
                     .into_any_element(),
                 ],
@@ -18083,6 +18132,15 @@ fn sort_followed_channels(favorites: &BTreeSet<String>, followed: &mut [Followed
     });
 }
 
+/// The logins that are live in this list, as the transition set compares them.
+fn live_logins(followed: &[FollowedChannel]) -> BTreeSet<String> {
+    followed
+        .iter()
+        .filter(|channel| channel.live)
+        .map(|channel| channel.login.clone())
+        .collect()
+}
+
 /// One row of the followed list. The uniform list renders only the visible rows,
 /// so a long follow list no longer lays out every row on each frame.
 fn follow_row(
@@ -20400,7 +20458,7 @@ mod tests {
         );
 
         // The quality memory row sits above decode and delivery, and the
-        // startup and VOD switches come last.
+        // startup, VOD, and taskbar switches come last.
         assert_painted_in_order(
             SettingsSection::Playback,
             &[
@@ -20409,6 +20467,7 @@ mod tests {
                 "settings-hls-proxy",
                 "settings-resume-channel",
                 "settings-vod-resume",
+                "settings-flash-live",
             ],
         );
         let playback_rows = [
@@ -20417,6 +20476,7 @@ mod tests {
             "settings-hls-proxy",
             "settings-resume-channel",
             "settings-vod-resume",
+            "settings-flash-live",
         ];
         assert_tab_order_matches_paint(
             SettingsSection::Playback,
@@ -20426,13 +20486,13 @@ mod tests {
         );
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &settings, signed_in),
-            [0, 1, 3, 4, 5]
+            [0, 1, 3, 4, 5, 6]
         );
         let mut hardware_off = settings.clone();
         hardware_off.hardware_decode = !spectate_store::DEFAULT_HARDWARE_DECODE;
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &hardware_off, signed_in),
-            [0, 1, 2, 3, 4, 5]
+            [0, 1, 2, 3, 4, 5, 6]
         );
         assert_tab_order_matches_paint(
             SettingsSection::Playback,
