@@ -4177,6 +4177,9 @@ impl SpectateApp {
             return;
         }
         self.shortcuts_open = true;
+        // The panel is drawn inside the shell and the video is its own window
+        // above it, so the video has to step aside while the panel is up.
+        self.show_video(false);
         self.shortcuts_focus.focus(window);
         cx.notify();
     }
@@ -4184,6 +4187,7 @@ impl SpectateApp {
     fn close_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shortcuts_open = false;
         self.screen_focus.focus(window);
+        self.restore_video();
         cx.notify();
     }
 
@@ -4370,7 +4374,8 @@ impl SpectateApp {
     }
 
     fn restore_video(&mut self) {
-        if !self.video_started || self.login_open || self.settings.audio_only {
+        if !self.video_started || self.login_open || self.shortcuts_open || self.settings.audio_only
+        {
             return;
         }
         if let (Some(owner), Some(video)) = (self.hwnd, self.video_hwnd)
@@ -9658,6 +9663,11 @@ impl SpectateApp {
         // hidden; close_login's restore_video brings the frame back, and it
         // needs video_started, which the first-frame path sets first.
         if show && self.login_open {
+            return;
+        }
+        // The shortcut panel is drawn inside the shell too. A load that
+        // finishes while it is up must not put the video back over it.
+        if show && self.shortcuts_open {
             return;
         }
         // A wake retry can start while the app is minimized. The video window
