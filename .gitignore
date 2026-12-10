@@ -1,5 +1,6 @@
 /target
-/tools
+/tools/*
+!/tools/perf/
 /dist
 
 # Local agent instructions and tooling residue.
