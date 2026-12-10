@@ -2,6 +2,54 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.18 - 2026-12-10
+
+### Playback and ads
+
+- The player bar's Live control shows how far playback sits behind the live edge, for example `Live 12s`. When it is behind, a click seeks to the edge in place; at the edge it is a muted label.
+- A live stream that ends on its own reconnects without pressing Watch. It reloads the same proxy playlist first, then asks Twitch for a fresh playback token, and shows a failure line when its retry allowance runs out.
+- Returning from an ad break through the ad-free proxy lands on the newest normal segment, so the break is not replayed.
+
+### Chat
+
+- A raid shows in chat as a highlighted row with the raider's name, the viewer count, and an `Open channel` control.
+- `http` and `https` links in chat open in the browser.
+- The last 200 messages of the 10 most recent channels come back when a channel is reopened. The history is in memory only and goes away at quit.
+
+### Window and controls
+
+- The player bar has a Sleep control that cycles Off, 15, 30, 60, and 90 minutes. When it reaches zero, playback pauses and the stream stays connected. A running timer also shows an Off button.
+- Settings, Playback has a Notifications switch that flashes the taskbar when a followed channel goes live while the window is in the background. It is on by default and takes no focus or sound.
+- A followed channel that goes live shows a LIVE card in the corner with its name and a close button. Up to three stack, each waits 8 seconds, the deadline pauses while the pointer rests on a card, and a click watches the channel.
+- F1 opens a shortcuts panel grouped by where each key works. Esc or F1 closes it, and the video steps aside while it is open.
+- Settings, Diagnostics has a Copy diagnostics button. It copies the build, Windows, CPU, GPU, memory, mpv, playback facts, and the last 20 log lines, with held tokens, the client id, and `oauth:` values replaced by `[redacted]`. The row says the text is safe to paste.
+- `spectate --channel <login>`, `--window-size <width>x<height>`, and `--stats` change one run only and never write settings.
+- A stream that fails to open now shows one line that names the cause and, where it helps, one action: Retry, Open in browser, Use the direct path, or Sign in again.
+- Stats shows the proxy counters: Playlists, Segments, Cache hits, Cache misses, Fetch failures, and Longest wait.
+
+### Keyboard
+
+- Every control in the login card is a Tab stop with the shared focus ring: the method tab group, Log in, Open twitch.tv, Paste, Change client id, Cancel, and Close. Left and Right change the method, Tab moves to the next control, and Enter runs the tab's main action.
+- `[` and `]` move to the previous and next followed channel that is live, in sidebar order, and wrap at the ends.
+- Tab reaches the titlebar actions, the sidebar account, log in and Settings, the chat composer and Send, and the volume track. Escape returns from a player bar control to the channel field.
+- A slider no longer keeps its focus ring when a drag ends off the track.
+
+### Reliability
+
+- A dead ad-free proxy switches to the direct stream once. A retry that was already queued is cleared, so a second attempt does not replace that playback.
+- The window size saved at close comes from the outer frame, so the next launch matches the size the window had.
+- The video window steps aside while the shortcuts panel is open, and a load that finishes behind it stays hidden.
+
+### Under the hood
+
+- The app now requires Rust 1.89.
+- CI has a smoke job that plays a generated HLS stream in the app, then fails on a panic, an early exit, or a timeout.
+- Segment bodies are cached behind the proxy, with a fixed entry and byte cap, so a short seek back is served locally.
+- The proxy writes one info line a minute with fetch counts, cache hit rate, median and p95 fetch time, and the longest wait.
+- A panic writes one `spectate.log` line with the message, file and line, thread and version, then a capped backtrace, before the default panic handler runs.
+
+Still unverified in a running window: a pairing login, the login card keyboard, Copy diagnostics, F1 over a live stream, and a panic in a release build.
+
 ## 0.1.17 - 2026-12-10
 
 ### Window
