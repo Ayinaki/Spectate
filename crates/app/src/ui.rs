@@ -92,6 +92,10 @@ const TOAST_MARGIN: f32 = 12.0;
 /// eight second linger both read the clock, so this only sets the worst case
 /// for how late a card leaves.
 const TOAST_TICK: Duration = Duration::from_millis(250);
+/// A channel has to play this long before it counts as watched.
+const WATCH_RECORD_MIN: Duration = Duration::from_secs(30);
+/// The sidebar history shows the newest few rows; the store keeps the rest.
+const HISTORY_ROWS: usize = 12;
 const PLAYER_BAR_PADDING: f32 = 12.0;
 /// The control row keeps every labelled action above this width.
 const PLAYER_BAR_FULL_WIDTH: f32 = 980.0;
@@ -639,6 +643,15 @@ impl AuthState {
     }
 }
 
+/// The watch clock for a playing channel. `started_at` is Unix seconds, taken
+/// when the first frame lands.
+#[derive(Debug, Clone)]
+struct WatchStart {
+    channel: String,
+    at: Instant,
+    started_at: u64,
+}
+
 #[derive(Debug, Clone)]
 struct PlaybackSession {
     channel: String,
@@ -815,6 +828,8 @@ enum Confirmation {
     },
     /// Remove every watch history entry. Saved playback positions stay.
     ClearHistory,
+    /// Remove every entry from the sidebar history. Saved playheads stay.
+    ClearWatchHistory,
     /// A pasted session token, waiting for the viewer to accept the access it
     /// gives. Shown once per token.
     SessionToken(AccessToken),
@@ -986,8 +1001,9 @@ fn settings_control_slots(
             // Painted top to bottom: the quality memory row, then hardware
             // decode with its reset, then the proxy, the DVR window, the
             // startup switch, the VOD resume switch, the taskbar switch, the
-            // live notification switch, and the stream end move. A reset that
-            // would change nothing is inert and so not a tab stop.
+            // live notification switch, the stream end move, and the watch
+            // history switch. A reset that would change nothing is inert and
+            // so not a tab stop.
             let mut slots = vec![0, 1];
             if SettingReset::HardwareDecode.changes(settings) {
                 slots.push(2);
@@ -999,6 +1015,7 @@ fn settings_control_slots(
             slots.push(7);
             slots.push(8);
             slots.push(9);
+            slots.push(10);
             slots
         }
         SettingsSection::Chat => {
@@ -1489,6 +1506,12 @@ struct SpectateApp {
     playback_touched_at: Option<Instant>,
     /// The line the bar shows once the next channel's first frame is up.
     move_notice: Option<String>,
+    /// The watch clock for the channel that is playing, set on its first
+    /// frame. A session that passes the record threshold lands in the sidebar
+    /// history when it stops.
+    watch_started: Option<WatchStart>,
+    /// The sidebar history section is open. Off by default, and not saved.
+    history_open: bool,
     /// Logins that were live at the last good refresh. `None` until one lands,
     /// so the first refresh of a session records and flashes nothing.
     live_logins: Option<BTreeSet<String>>,
@@ -2970,6 +2993,8 @@ impl SpectateApp {
             auto_next_pending: None,
             playback_touched_at: None,
             move_notice: None,
+            watch_started: None,
+            history_open: false,
             live_logins: None,
             follow_scroll: UniformListScrollHandle::new(),
             follow_scroll_at: None,
@@ -7192,6 +7217,135 @@ impl SpectateApp {
         self.screen_focus.focus(window);
     }
 
+    /// The sidebar history: a header that folds, then the newest rows. It sits
+    /// above the followed list and stays out of the collapsed rail.
+    fn history_section(&self, collapsed: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if collapsed || self.settings.watch_history.is_empty() {
+            return None;
+        }
+        let count = self.settings.watch_history.len();
+        let open = self.history_open;
+        let recent: Vec<(String, u64, u64)> = self
+            .settings
+            .watch_history
+            .iter()
+            .take(HISTORY_ROWS)
+            .map(|entry| (entry.channel.clone(), entry.started_at, entry.seconds))
+            .collect();
+
+        // The fold lives on the title, not the header, so a Clear click does
+        // not also fold the section.
+        let title = div()
+            .id("history-title")
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.history_open = !this.history_open;
+                cx.notify();
+            }))
+            .h(px(26.0))
+            .px(px(6.0))
+            .rounded(px(4.0))
+            .flex_1()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(RAISED)))
+            .child(
+                div()
+                    .w(px(8.0))
+                    .text_size(px(9.0))
+                    .text_color(rgb(MUTED))
+                    .child(if open { "v" } else { ">" }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(TEXT))
+                    .child("History"),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(DIM))
+                    .child(count.to_string()),
+            );
+
+        let header = div().flex().items_center().gap(px(6.0)).child(title).child(
+            div()
+                .id("history-clear")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.request_clear_watch_history(cx);
+                }))
+                .h(px(20.0))
+                .px(px(6.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .text_size(px(9.5))
+                .text_color(rgb(MUTED))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                .child("Clear"),
+        );
+
+        let mut section = div()
+            .id("history-section")
+            .px(px(6.0))
+            .py(px(2.0))
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .child(header);
+
+        if open {
+            let now = unix_now().unwrap_or(0);
+            let rows: Vec<AnyElement> = recent
+                .into_iter()
+                .map(|(login, started_at, seconds)| {
+                    let target = login.clone();
+                    div()
+                        .id(ElementId::Name(format!("history-row-{login}").into()))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.watch_channel(target.clone(), cx);
+                        }))
+                        .h(px(24.0))
+                        .px(px(6.0))
+                        .rounded(px(4.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(RAISED)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(rgb(TEXT))
+                                .child(login),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(rgb(DIM))
+                                .child(history_ago(now, started_at)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(rgb(MUTED))
+                                .child(history_played(seconds)),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+            section = section.children(rows);
+        }
+        Some(section.into_any_element())
+    }
+
     fn watch_channel(&mut self, channel: String, cx: &mut Context<Self>) {
         // With a split open, the channel field, the search, and the followed
         // list fill the focused pane, so each pane keeps its own channel.
@@ -7636,6 +7790,73 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// Start the watch clock on the first frame of a session. A reload of the
+    /// same channel keeps the clock it already has, so a reconnect does not
+    /// lose the seconds before it.
+    fn note_watch_start(&mut self) {
+        let Some(channel) = self.playing_channel.clone() else {
+            return;
+        };
+        if self
+            .watch_started
+            .as_ref()
+            .is_some_and(|w| w.channel == channel)
+        {
+            return;
+        }
+        let Some(started_at) = unix_now() else {
+            return;
+        };
+        self.watch_started = Some(WatchStart {
+            channel,
+            at: Instant::now(),
+            started_at,
+        });
+    }
+
+    /// Put the running session in the sidebar history once it is long enough.
+    /// A short look leaves nothing behind.
+    fn flush_watch_history(&mut self) -> bool {
+        let Some(started) = self.watch_started.take() else {
+            return false;
+        };
+        let vod_position = self
+            .current_vod
+            .as_ref()
+            .and_then(|vod| self.settings.vod_positions.get(&vod.id).copied());
+        let Some(entry) = watch_entry(&started, started.at.elapsed(), vod_position) else {
+            return false;
+        };
+        tracing::info!(channel = %entry.channel, seconds = entry.seconds, "recorded a watch");
+        self.settings.record_watch(entry);
+        true
+    }
+
+    fn request_clear_watch_history(&mut self, cx: &mut Context<Self>) {
+        if self.settings.watch_history.is_empty() {
+            self.status = SharedString::from("Watch history is already empty.");
+            self.status_is_error = false;
+            cx.notify();
+            return;
+        }
+        self.confirm = Some(Confirmation::ClearWatchHistory);
+        cx.notify();
+    }
+
+    fn apply_clear_watch_history(&mut self, cx: &mut Context<Self>) {
+        let count = self.settings.watch_history.len();
+        self.settings.clear_watch_history();
+        self.history_open = false;
+        self.persist_settings("watch history");
+        tracing::info!(entries = count, "cleared the watch history");
+        self.status = SharedString::from(format!(
+            "Cleared {} from the watch history.",
+            counted(count, "entry")
+        ));
+        self.status_is_error = false;
+        cx.notify();
+    }
+
     fn export_settings(&mut self, cx: &mut Context<Self>) {
         // The dialog pumps a message loop, so it runs off this thread. Opening
         // it here re-enters GPUI with its app state borrowed and aborts.
@@ -7662,6 +7883,7 @@ impl SpectateApp {
                 export.last_identity = None;
                 export.vod_history.clear();
                 export.vod_positions.clear();
+                export.watch_history.clear();
                 export
             }) {
                 Ok(export) => export,
@@ -7759,7 +7981,10 @@ impl SpectateApp {
         .detach();
     }
 
-    fn apply_import(&mut self, path: PathBuf, imported: Settings, cx: &mut Context<Self>) {
+    fn apply_import(&mut self, path: PathBuf, mut imported: Settings, cx: &mut Context<Self>) {
+        // An import carries settings, not the record of what was watched, so
+        // the sidebar history survives one.
+        imported.watch_history = self.settings.watch_history.clone();
         // The copy and the write are disk work, and the running settings change
         // only once both succeed.
         let settings_path = self.settings_path.clone();
@@ -7881,6 +8106,7 @@ impl SpectateApp {
     fn confirm_pending(&mut self, cx: &mut Context<Self>) {
         match self.confirm.take() {
             Some(Confirmation::ClearHistory) => self.apply_clear_history(cx),
+            Some(Confirmation::ClearWatchHistory) => self.apply_clear_watch_history(cx),
             Some(Confirmation::Import { path, settings, .. }) => {
                 self.apply_import(path, *settings, cx)
             }
@@ -11150,6 +11376,11 @@ impl SpectateApp {
 
     fn stop_playback(&mut self, cx: &mut Context<Self>) {
         self.save_vod_position();
+        // A switch, a stream end, and a close all pass here while the channel
+        // is still known, so this is where a long watch lands in the history.
+        if self.flush_watch_history() {
+            self.persist_settings("watch history");
+        }
         self.playback_generation += 1;
         if let Some(cancel) = self.playback_cancel.take() {
             cancel.store(true, Ordering::Release);
@@ -12072,6 +12303,7 @@ impl SpectateApp {
                     // background poll once the stream has actually played.
                     self.loaded_at = Some(Instant::now());
                     self.recover_at = None;
+                    self.note_watch_start();
                     let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
                     self.fps_log_pending = stats.fps.is_none();
                     // A successful load clears the identity block's status line;
@@ -16376,6 +16608,7 @@ impl SpectateApp {
         let dvr = self.settings.dvr_window;
         let notify_live = self.settings.notify_live_toasts;
         let auto_next = self.settings.auto_next;
+        let record_history = self.settings.record_history;
         let remember_focus = self.settings_body_focus[0].clone();
         let hardware_focus = self.settings_body_focus[1].clone();
         let hardware_reset_focus = self.settings_body_focus[2].clone();
@@ -16386,6 +16619,7 @@ impl SpectateApp {
         let flash_focus = self.settings_body_focus[7].clone();
         let notify_focus = self.settings_body_focus[8].clone();
         let auto_next_focus = self.settings_body_focus[9].clone();
+        let record_history_focus = self.settings_body_focus[10].clone();
 
         let hardware_reset = settings_reset(
             SettingReset::HardwareDecode,
@@ -16655,6 +16889,31 @@ impl SpectateApp {
                             cx.notify();
                         })),
                         &auto_next_focus,
+                    )
+                    .into_any_element(),
+                ],
+            ))
+            .child(settings_group(
+                "HISTORY",
+                vec![
+                    settings_focusable(
+                        setting_row(
+                            "Record watch history",
+                            Some(
+                                "Adds a channel to the sidebar history once it plays for 30 seconds. Turning it off stops new entries and keeps the ones already there.",
+                            ),
+                            settings_control(None, settings_switch(record_history)),
+                        )
+                        .id("settings-record-history")
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(RAISED)))
+                        .active(|style| style.bg(rgb(HOVER)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.settings.record_history = !this.settings.record_history;
+                            this.persist_settings("record watch history");
+                            cx.notify();
+                        })),
+                        &record_history_focus,
                     )
                     .into_any_element(),
                 ],
@@ -18087,21 +18346,30 @@ impl Render for SpectateApp {
             );
         }
 
+        // The history sits above the followed list, and shows signed out too.
+        let history = self.history_section(collapsed, cx);
         let sidebar_body = if let Some(rows) = followed_rows {
-            div()
+            let mut body = div()
                 .flex_1()
                 .min_h(px(0.0))
                 .overflow_hidden()
                 .flex()
-                .flex_col()
-                .child(rows)
-                .child(sidebar_list)
+                .flex_col();
+            if let Some(history) = history {
+                body = body.child(history);
+            }
+            body.child(rows).child(sidebar_list)
         } else {
-            div()
+            let mut body = div()
                 .flex_1()
                 .min_h(px(0.0))
                 .overflow_hidden()
-                .child(sidebar_list)
+                .flex()
+                .flex_col();
+            if let Some(history) = history {
+                body = body.child(history);
+            }
+            body.child(sidebar_list)
         };
 
         let sidebar_footer = if let Some(auth) = self.auth.as_ref() {
@@ -20409,6 +20677,15 @@ impl Render for SpectateApp {
                     "Cancel",
                     "Clear history",
                 ),
+                Confirmation::ClearWatchHistory => (
+                    "Clear the sidebar history",
+                    format!(
+                        "Remove {} from the sidebar history? Saved playback positions stay.",
+                        counted(self.settings.watch_history.len(), "entry")
+                    ),
+                    "Cancel",
+                    "Clear history",
+                ),
                 Confirmation::Import { path, replaced, .. } => (
                     "Import settings",
                     format!(
@@ -20768,6 +21045,10 @@ impl Drop for SpectateApp {
         // The periodic save may not have run since the last move, and mpv is
         // still alive here, so keep the final VOD position before closing.
         self.save_vod_position();
+        // Closing ends the watching record the same way a switch does.
+        if self.flush_watch_history() {
+            self.settings_dirty = true;
+        }
 
         for cancel in [
             self.playback_cancel.take(),
@@ -23260,6 +23541,50 @@ fn format_duration(seconds: u64) -> String {
     crate::time_display::format_duration_label(seconds as f64)
 }
 
+/// The history entry a finished session leaves, or nothing when it was too
+/// short to count.
+fn watch_entry(
+    started: &WatchStart,
+    elapsed: Duration,
+    vod_position: Option<f64>,
+) -> Option<spectate_store::WatchEntry> {
+    (elapsed >= WATCH_RECORD_MIN).then(|| spectate_store::WatchEntry {
+        channel: started.channel.clone(),
+        started_at: started.started_at,
+        seconds: elapsed.as_secs(),
+        vod_position,
+    })
+}
+
+/// How long ago a watch started, in the shortest form that reads.
+fn history_ago(now: u64, then: u64) -> String {
+    let seconds = now.saturating_sub(then);
+    match seconds {
+        0..=59 => "just now".to_string(),
+        60..=3_599 => format!("{}m", seconds / 60),
+        3_600..=86_399 => format!("{}h", seconds / 3_600),
+        _ => format!("{}d", seconds / 86_400),
+    }
+}
+
+/// How long a channel played, in the same short form.
+fn history_played(seconds: u64) -> String {
+    match seconds {
+        0..=59 => format!("{seconds}s"),
+        60..=3_599 => format!("{}m", seconds / 60),
+        3_600..=86_399 => {
+            let hours = seconds / 3_600;
+            let minutes = (seconds % 3_600) / 60;
+            if minutes == 0 {
+                format!("{hours}h")
+            } else {
+                format!("{hours}h {minutes}m")
+            }
+        }
+        _ => format!("{}d", seconds / 86_400),
+    }
+}
+
 /// A loaded stream is quiet unless it is the lower-quality ad preview.
 fn playback_status(preview: bool) -> SharedString {
     if preview {
@@ -24309,6 +24634,34 @@ mod tests {
     }
 
     #[test]
+    fn a_short_look_leaves_no_history_and_thirty_seconds_does() {
+        let started = super::WatchStart {
+            channel: "shroud".to_string(),
+            at: Instant::now(),
+            started_at: 1_800,
+        };
+        assert!(super::watch_entry(&started, Duration::from_secs(29), None).is_none());
+        let entry = super::watch_entry(&started, Duration::from_secs(30), Some(120.0))
+            .expect("thirty seconds is a watch");
+        assert_eq!(entry.channel, "shroud");
+        assert_eq!(entry.started_at, 1_800);
+        assert_eq!(entry.seconds, 30);
+        assert_eq!(entry.vod_position, Some(120.0));
+    }
+
+    #[test]
+    fn history_rows_read_short() {
+        assert_eq!(super::history_ago(1_000, 990), "just now");
+        assert_eq!(super::history_ago(1_000, 940), "1m");
+        assert_eq!(super::history_ago(100_000, 90_000), "2h");
+        assert_eq!(super::history_ago(300_000, 100_000), "2d");
+        assert_eq!(super::history_played(45), "45s");
+        assert_eq!(super::history_played(240), "4m");
+        assert_eq!(super::history_played(4_800), "1h 20m");
+        assert_eq!(super::history_played(7_200), "2h");
+    }
+
+    #[test]
     fn preview_urls_fill_the_helix_placeholders() {
         assert_eq!(
             super::preview_url("https://static-cdn.jtvnw.net/live_user_a-{width}x{height}.jpg"),
@@ -25317,7 +25670,7 @@ mod tests {
 
         // The quality memory row sits above decode and delivery, the DVR row
         // follows the proxy, and the startup, VOD, taskbar, live notification,
-        // and stream end switches come last.
+        // stream end, and history switches come last.
         assert_painted_in_order(
             SettingsSection::Playback,
             &[
@@ -25330,6 +25683,7 @@ mod tests {
                 "settings-flash-live",
                 "settings-notify-live",
                 "settings-auto-next",
+                "settings-record-history",
             ],
         );
         let playback_rows = [
@@ -25342,6 +25696,7 @@ mod tests {
             "settings-flash-live",
             "settings-notify-live",
             "settings-auto-next",
+            "settings-record-history",
         ];
         assert_tab_order_matches_paint(
             SettingsSection::Playback,
@@ -25351,13 +25706,13 @@ mod tests {
         );
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &settings, signed_in),
-            [0, 1, 3, 4, 5, 6, 7, 8, 9]
+            [0, 1, 3, 4, 5, 6, 7, 8, 9, 10]
         );
         let mut hardware_off = settings.clone();
         hardware_off.hardware_decode = !spectate_store::DEFAULT_HARDWARE_DECODE;
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &hardware_off, signed_in),
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         );
         assert_tab_order_matches_paint(
             SettingsSection::Playback,

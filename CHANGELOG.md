@@ -11,6 +11,10 @@ What changed in each Spectate build, newest first.
 - A live stream that ends on its own reconnects without pressing Watch. It reloads the same proxy playlist first, then asks Twitch for a fresh playback token, and shows a failure line when its retry allowance runs out.
 - Returning from an ad break through the ad-free proxy lands on the newest normal segment when the normal stream is more than two seconds ahead, so the break is not replayed.
 
+### Sidebar
+
+- A folded History list above the followed channels shows each channel watched for 30 seconds or more, with how long ago and how long it played. A row click watches it again, Clear asks first, Settings, Playback has a Record watch history switch, and the newest 200 entries are kept in `settings.json` across restarts.
+
 ### Chat
 
 - A raid shows in chat as a highlighted row with the raider's name, the viewer count when Twitch sends one, and an `Open channel` control.

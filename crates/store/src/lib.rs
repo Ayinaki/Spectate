@@ -47,6 +47,9 @@ pub const DEFAULT_REMEMBER_QUALITY: bool = true;
 /// Saved VOD positions are one f64 each, but an account that watches for
 /// years should not make every settings write grow without bound.
 const MAX_VOD_POSITIONS: usize = 200;
+/// Watch history entries the file keeps. Each one is a channel, a start time,
+/// a length, and at most one VOD position, so the cap bounds the file.
+pub const MAX_WATCH_HISTORY: usize = 200;
 /// The per-channel map has the same growth problem: one entry per channel
 /// ever tuned. Past this many the entry used longest ago goes.
 const MAX_CHANNEL_PREFS: usize = 200;
@@ -71,6 +74,10 @@ fn sane_chat_density(scale: f32) -> f32 {
 
 fn default_chat_width() -> f32 {
     DEFAULT_CHAT_WIDTH
+}
+
+fn default_record_history() -> bool {
+    true
 }
 
 fn default_flash_live_follows() -> bool {
@@ -202,6 +209,14 @@ pub struct Settings {
     /// Move to the next live followed channel when the watched stream goes
     /// offline. Off by default, so playback stays where the viewer put it.
     pub auto_next: bool,
+    /// Record a channel in the watch history once it has played for more than
+    /// 30 seconds. Older files without the key get the documented default, on.
+    #[serde(default = "default_record_history")]
+    pub record_history: bool,
+    /// Channels watched for more than 30 seconds, newest first. A load and a
+    /// save both cap it, so a hand-edited file cannot grow without bound.
+    #[serde(default)]
+    pub watch_history: Vec<WatchEntry>,
     /// Channels the viewer pinned, as normalized logins. They lead the followed
     /// list: live favourites first, then offline favourites.
     #[serde(default)]
@@ -225,6 +240,22 @@ pub struct ChannelPrefs {
     /// before the stamp existed loads as zero, which makes it the first entry
     /// the cap drops.
     pub used: u64,
+}
+
+/// One channel watched for at least 30 seconds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WatchEntry {
+    /// The login the app played, normalized.
+    pub channel: String,
+    /// Unix seconds when playback started.
+    #[serde(default)]
+    pub started_at: u64,
+    /// How long it played, in whole seconds.
+    #[serde(default)]
+    pub seconds: u64,
+    /// The last VOD position in seconds, when a VOD was playing.
+    #[serde(default)]
+    pub vod_position: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -271,6 +302,8 @@ impl Default for Settings {
             flash_live_follows: DEFAULT_FLASH_LIVE_FOLLOWS,
             notify_live_toasts: DEFAULT_NOTIFY_LIVE_TOASTS,
             auto_next: false,
+            record_history: default_record_history(),
+            watch_history: Vec::new(),
             channel_prefs: BTreeMap::new(),
             channel_clock: 0,
             remember_quality: DEFAULT_REMEMBER_QUALITY,
@@ -307,6 +340,16 @@ impl Settings {
         }
         self.prune_vod_positions(None);
         self.prune_channel_prefs();
+        // A hand-edited or oversized list is cut on load, and junk rows go, so
+        // the sidebar never renders an entry it cannot name or time.
+        self.watch_history.retain(|entry| {
+            !channel_key(&entry.channel).is_empty()
+                && entry.seconds > 0
+                && entry
+                    .vod_position
+                    .is_none_or(|position| position.is_finite() && position >= 0.0)
+        });
+        self.watch_history.truncate(MAX_WATCH_HISTORY);
 
         for prefs in self.channel_prefs.values_mut() {
             if prefs
@@ -323,6 +366,22 @@ impl Settings {
     pub fn set_vod_position(&mut self, id: &str, position: f64) {
         self.vod_positions.insert(id.to_string(), position);
         self.prune_vod_positions(Some(id));
+    }
+
+    /// Record one finished watch. Newest first, capped, and a no-op while
+    /// recording is off, which leaves the entries already there in place.
+    pub fn record_watch(&mut self, entry: WatchEntry) {
+        if !self.record_history {
+            return;
+        }
+        self.watch_history.insert(0, entry);
+        self.watch_history.truncate(MAX_WATCH_HISTORY);
+    }
+
+    /// Drop every watch history entry. Saved VOD positions stay, so a VOD
+    /// reopened from a channel row still resumes.
+    pub fn clear_watch_history(&mut self) {
+        self.watch_history.clear();
     }
 
     /// The map is unordered, so beyond the cap an entry with a zero or old
@@ -410,6 +469,7 @@ impl Settings {
             last_identity: kept.last_identity,
             vod_positions: kept.vod_positions,
             vod_history: kept.vod_history,
+            watch_history: kept.watch_history,
             channel_prefs: kept.channel_prefs,
             channel_clock: kept.channel_clock,
             favorite_channels: kept.favorite_channels,
@@ -540,6 +600,9 @@ pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
     // long session cannot grow the file.
     let mut capped = settings.clone();
     capped.prune_channel_prefs();
+    // The same bound on the copy, so a live list over the cap never grows the
+    // file even if the write happens between a record and the next load.
+    capped.watch_history.truncate(MAX_WATCH_HISTORY);
     let json = serde_json::to_vec_pretty(&capped).map_err(io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     let mut file = fs::File::create(&tmp)?;
@@ -622,6 +685,13 @@ mod tests {
             resume_last_channel: false,
             flash_live_follows: false,
             notify_live_toasts: true,
+            record_history: true,
+            watch_history: vec![WatchEntry {
+                channel: "shroud".to_string(),
+                started_at: 1_763_000_000,
+                seconds: 95,
+                vod_position: None,
+            }],
             channel_prefs: BTreeMap::from([(
                 "tarik".to_string(),
                 ChannelPrefs {
@@ -1472,6 +1542,13 @@ mod tests {
             resume_last_channel: false,
             flash_live_follows: false,
             notify_live_toasts: true,
+            record_history: true,
+            watch_history: vec![WatchEntry {
+                channel: "shroud".to_string(),
+                started_at: 1_763_000_000,
+                seconds: 95,
+                vod_position: None,
+            }],
             channel_prefs: BTreeMap::from([(
                 "shroud".to_string(),
                 ChannelPrefs {
@@ -1499,11 +1576,115 @@ mod tests {
             last_identity: before.last_identity.clone(),
             vod_positions: before.vod_positions.clone(),
             vod_history: before.vod_history.clone(),
+            watch_history: before.watch_history.clone(),
             channel_prefs: before.channel_prefs.clone(),
             channel_clock: before.channel_clock,
             favorite_channels: before.favorite_channels.clone(),
             ..Settings::default()
         }
+    }
+
+    fn watch_entry(channel: &str, started_at: u64, seconds: u64) -> WatchEntry {
+        WatchEntry {
+            channel: channel.to_string(),
+            started_at,
+            seconds,
+            vod_position: None,
+        }
+    }
+
+    #[test]
+    fn the_watch_history_keeps_the_newest_two_hundred() {
+        let mut settings = Settings::default();
+        for index in 0..250u64 {
+            settings.record_watch(watch_entry(&format!("channel{index}"), index, 60));
+        }
+
+        assert_eq!(settings.watch_history.len(), MAX_WATCH_HISTORY);
+        assert_eq!(settings.watch_history[0].channel, "channel249");
+        assert_eq!(
+            settings.watch_history[MAX_WATCH_HISTORY - 1].channel,
+            "channel50"
+        );
+        assert!(
+            settings
+                .watch_history
+                .iter()
+                .all(|entry| entry.channel != "channel49")
+        );
+    }
+
+    #[test]
+    fn recording_off_writes_nothing_and_keeps_what_is_there() {
+        let mut settings = Settings::default();
+        settings.record_watch(watch_entry("kept", 1, 60));
+        settings.record_history = false;
+
+        settings.record_watch(watch_entry("dropped", 2, 60));
+
+        assert_eq!(settings.watch_history.len(), 1);
+        assert_eq!(settings.watch_history[0].channel, "kept");
+    }
+
+    #[test]
+    fn clearing_empties_the_watch_history() {
+        let mut settings = Settings::default();
+        settings.record_watch(watch_entry("a", 1, 60));
+        settings.record_watch(watch_entry("b", 2, 60));
+
+        settings.clear_watch_history();
+
+        assert!(settings.watch_history.is_empty());
+        settings.record_watch(watch_entry("c", 3, 60));
+        assert_eq!(settings.watch_history.len(), 1);
+    }
+
+    #[test]
+    fn a_long_file_loads_capped_with_the_junk_dropped() {
+        let dir = temp_dir("history-cap");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        let mut file = Settings::default();
+        for index in 0..250u64 {
+            file.watch_history
+                .push(watch_entry(&format!("channel{index}"), index, 60));
+        }
+        file.watch_history[0].channel = "  ".to_string();
+        file.watch_history[1].seconds = 0;
+        // NaN cannot survive JSON, so a negative position stands in for a
+        // hand-edited value the renderer could not use.
+        file.watch_history[2].vod_position = Some(-5.0);
+        let json = serde_json::to_string(&file).unwrap();
+        fs::write(&path, json).unwrap();
+
+        let loaded = load(&path).unwrap();
+
+        assert_eq!(loaded.watch_history.len(), MAX_WATCH_HISTORY);
+        assert_eq!(loaded.watch_history[0].channel, "channel3");
+        assert!(
+            loaded
+                .watch_history
+                .iter()
+                .all(|entry| !entry.channel.trim().is_empty() && entry.seconds > 0)
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_old_file_gets_recording_on_and_no_history() {
+        let dir = temp_dir("history-old");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        let mut json = serde_json::to_value(Settings::default()).unwrap();
+        json.as_object_mut().unwrap().remove("record_history");
+        json.as_object_mut().unwrap().remove("watch_history");
+        fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+
+        let loaded = load(&path).unwrap();
+
+        assert!(loaded.record_history);
+        assert!(loaded.watch_history.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
