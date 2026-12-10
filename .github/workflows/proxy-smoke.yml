@@ -26,7 +26,9 @@ permissions:
 # Each entry writes its case and duration to the job summary.
 jobs:
   build:
-    runs-on: windows-latest
+    # The gpui window test hangs on the Windows Server 2025 image, so keep
+    # this workflow on the 2022 image the cached builds came from.
+    runs-on: windows-2022
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
@@ -51,7 +53,7 @@ jobs:
   proxy:
     name: proxy (${{ matrix.case }})
     needs: build
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 6
     strategy:
       fail-fast: false
