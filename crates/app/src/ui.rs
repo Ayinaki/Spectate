@@ -542,15 +542,6 @@ enum LoginMethod {
     Token,
 }
 
-impl LoginMethod {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Pairing => "Pairing code",
-            Self::Token => "Session token",
-        }
-    }
-}
-
 /// Why the login card is opening. A refused, expired, or missing saved token
 /// starts on the token field; a first run or an account switch keeps the
 /// pairing tab.
@@ -1493,6 +1484,12 @@ struct SpectateApp {
     /// True once the debug-only toast click hook fired, so it fires once.
     #[cfg(debug_assertions)]
     fake_toast_click_done: bool,
+    /// True once the debug-only login warning panel opened, so it opens once.
+    #[cfg(debug_assertions)]
+    fake_login_done: bool,
+    /// True once the debug-only login confirmation opened, so it opens once.
+    #[cfg(debug_assertions)]
+    fake_login_confirm_done: bool,
     /// The card stack's own window. The video window covers the client area,
     /// so nothing painted in the shell would show above the video.
     toast_window: Option<WindowHandle<LiveToastView>>,
@@ -2944,6 +2941,10 @@ impl SpectateApp {
             fake_live_toast_done: false,
             #[cfg(debug_assertions)]
             fake_toast_click_done: false,
+            #[cfg(debug_assertions)]
+            fake_login_done: false,
+            #[cfg(debug_assertions)]
+            fake_login_confirm_done: false,
             toast_window: None,
             toast_window_count: 0,
             toast_suppressed: false,
@@ -4312,6 +4313,16 @@ impl SpectateApp {
             return;
         };
 
+        let client_id_mode = self.login_method == LoginMethod::Pairing;
+        if client_id_mode && login_warning::looks_like_auth_token(&text) {
+            self.login_error = true;
+            self.login_status = SharedString::from(
+                "That looks like a session token. Switch to the Session token tab and paste it there.",
+            );
+            cx.notify();
+            return;
+        }
+
         let limit = self.login_field_max();
         let value: String = AccessToken::new(&text)
             .as_str()
@@ -4330,7 +4341,6 @@ impl SpectateApp {
         }
 
         let length = value.chars().count();
-        let client_id_mode = self.login_method == LoginMethod::Pairing;
         if client_id_mode {
             self.client_id_input = value;
         } else {
@@ -7723,7 +7733,11 @@ impl SpectateApp {
     }
 
     fn cancel_confirmation(&mut self, cx: &mut Context<Self>) {
+        let was_token = matches!(self.confirm, Some(Confirmation::SessionToken(_)));
         if self.confirm.take().is_some() {
+            if was_token {
+                self.set_login_method(LoginMethod::Pairing, cx);
+            }
             cx.notify();
         }
     }
@@ -11336,6 +11350,34 @@ impl SpectateApp {
         {
             self.fake_toast_click_done = true;
             self.live_notifications.simulate_click(login.trim());
+        }
+
+        #[cfg(debug_assertions)]
+        if !self.fake_login_done
+            && self.boot_at.elapsed() >= Duration::from_secs(2)
+            && let Some(token) = crate::fake_input::login_token()
+        {
+            self.fake_login_done = true;
+            self.login_open = true;
+            self.login_method = LoginMethod::Token;
+            self.token_input = token;
+            self.login_status = SharedString::from("Paste a new Twitch session token.");
+            cx.notify();
+        }
+
+        #[cfg(debug_assertions)]
+        if !self.fake_login_confirm_done
+            && self.boot_at.elapsed() >= Duration::from_secs(5)
+            && self.login_open
+            && self.login_method == LoginMethod::Token
+            && let Some(token) = crate::fake_input::login_token()
+        {
+            self.fake_login_confirm_done = true;
+            let token = AccessToken::new(&token);
+            if self.token_consent.needs_confirmation(&token) {
+                self.confirm = Some(Confirmation::SessionToken(token));
+            }
+            cx.notify();
         }
 
         // A daylight saving change while Spectate runs must not shift chat
@@ -15780,6 +15822,31 @@ impl SpectateApp {
                     .child(actions)
                     .into_any_element(),
             );
+            if auth.mode() == LoginMethod::Token {
+                rows.push(
+                    div()
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(8.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(TEXT))
+                                .child(login_warning::ACCOUNT_HEADLINE),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(rgb(MUTED))
+                                .child(login_warning::ACCOUNT_LINE),
+                        )
+                        .into_any_element(),
+                );
+            }
         } else if let Some(identity) = self.settings.last_identity.clone() {
             // The remembered account stays visible with a quieter name than a
             // signed-in row, and the log-in button is the action it offers.
@@ -15999,7 +16066,9 @@ impl SpectateApp {
                 .as_ref()
                 .is_some_and(|session| session.web_session)
             {
-                block = block.child(settings_note("2K (1440p) needs the Session token login."));
+                block = block.child(settings_note(
+                    "2K (1440p) needs the session token, which is the whole account session. The pairing login stops at 1080p.",
+                ));
             }
             block.into_any_element()
         } else {
@@ -19028,7 +19097,7 @@ impl Render for SpectateApp {
                                     .text_size(px(11.0))
                                     .text_color(rgb(MUTED))
                                     .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-                                    .child("Paste from clipboard"),
+                                    .child("Paste session token"),
                             ),
                     )
                     .child(
@@ -19319,6 +19388,12 @@ impl Render for SpectateApp {
                                                 "{client_id_count} / {CLIENT_ID_MAX_LEN}"
                                             ))),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .text_color(rgb(DIM))
+                                    .child("The public client id of your Twitch app. This is not the auth-token value."),
                             ),
                     )
                     .child(
@@ -19834,12 +19909,9 @@ impl Render for SpectateApp {
                 ),
                 Confirmation::SessionToken(_) => (
                     login_warning::CONFIRM_TITLE,
-                    format!(
-                        "{} Paste it only if you trust this app on this computer.",
-                        login_warning::CONFIRM_BODY
-                    ),
-                    "Cancel",
-                    "Use the token",
+                    login_warning::CONFIRM_BODY.to_string(),
+                    "Use the pairing code instead",
+                    "Use the token anyway",
                 ),
                 Confirmation::ResetSettings => (
                     "Reset settings",
@@ -19849,6 +19921,7 @@ impl Render for SpectateApp {
                     "Reset",
                 ),
             };
+            let token_confirm = matches!(confirmation, Confirmation::SessionToken(_));
 
             div()
                 .id("confirm-backdrop")
@@ -19903,11 +19976,15 @@ impl Render for SpectateApp {
                                         .rounded(px(4.0))
                                         .flex()
                                         .items_center()
-                                        .bg(rgb(RAISED))
+                                        .bg(rgb(if token_confirm { TEXT } else { RAISED }))
                                         .text_size(px(11.0))
-                                        .text_color(rgb(MUTED))
-                                        .hover(|style| {
-                                            style.bg(rgb(HOVER)).text_color(rgb(TEXT))
+                                        .text_color(rgb(if token_confirm { INK } else { MUTED }))
+                                        .hover(move |style| {
+                                            if token_confirm {
+                                                style.bg(rgb(0xffffff)).text_color(rgb(INK))
+                                            } else {
+                                                style.bg(rgb(HOVER)).text_color(rgb(TEXT))
+                                            }
                                         })
                                         .child(cancel_label),
                                 )
@@ -19924,9 +20001,9 @@ impl Render for SpectateApp {
                                         .rounded(px(4.0))
                                         .flex()
                                         .items_center()
-                                        .bg(rgb(SELECTED))
+                                        .bg(rgb(if token_confirm { RAISED } else { SELECTED }))
                                         .text_size(px(11.0))
-                                        .text_color(rgb(TEXT))
+                                        .text_color(rgb(if token_confirm { MUTED } else { TEXT }))
                                         .hover(|style| style.bg(rgb(HOVER)))
                                         .child(accept_label),
                                 ),
@@ -20567,23 +20644,22 @@ fn login_method_choice() -> Div {
             div()
                 .text_size(px(9.5))
                 .text_color(rgb(DIM))
-                .child("What each login gives"),
+                .child("Choose a login"),
         )
         .child(login_method_line(
-            LoginMethod::Pairing,
-            "Followed channels and chat, with a login Spectate can refresh. Safer: no password \
-             and no browser session cookie, and Twitch can revoke it on its own. Playback stops \
-             at 1080p; 2K needs the session token.",
+            "Pairing code (recommended)",
+            "Followed channels and chat. It refreshes itself, Twitch can revoke it, and playback \
+             stops at 1080p.",
         ))
         .child(login_method_line(
-            LoginMethod::Token,
-            "2K (1440p) playback. This token is effectively your whole Twitch session, so treat \
-             it like a password. If it is invalidated, your other signed-in places can be logged \
-             out too. It often cannot read your followed channels, so that list may stay empty.",
+            "Session token (2K only)",
+            "The whole signed-in session for your Twitch account, not a login for Spectate. \
+             Anyone who holds it can act as you, it can be ended from any device, and the \
+             followed list usually stops working.",
         ))
 }
 
-fn login_method_line(mode: LoginMethod, detail: &'static str) -> Div {
+fn login_method_line(label: &'static str, detail: &'static str) -> Div {
     div()
         .flex()
         .flex_col()
@@ -20593,7 +20669,7 @@ fn login_method_line(mode: LoginMethod, detail: &'static str) -> Div {
                 .text_size(px(10.5))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(TEXT))
-                .child(mode.label()),
+                .child(label),
         )
         .child(
             div()
