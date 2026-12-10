@@ -95,7 +95,7 @@ Still unverified in a running window: a pairing login, the login card keyboard, 
 
 ### Account
 
-- The Session token tab now says that a pasted token is the whole account session, names how to revoke it, and points to the pairing login as the safer choice. The app also asks once per token before it saves it.
+- The Session token tab says the token is the whole signed-in session, not a Spectate login: anyone who holds it can act as the account, it can be ended from any device, and the followed list usually stops working. The pairing code is named as the safer choice in the login panel, the confirmation, and Account settings, the confirmation's safe answer is the highlighted one, and the token field and the Client ID field name their paste target. A prefixed or overlong token pasted into the Client ID field is rejected instead of saved.
 
 ### Keyboard
 
