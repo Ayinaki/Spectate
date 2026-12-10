@@ -206,7 +206,7 @@ cargo run -p spectate-app
 
 `scripts/fetch-mpv.sh` downloads one pinned mpv build into `tools/mpv` and checks its SHA-256 before unpacking it. Set `SEVEN_ZIP` if 7-Zip is not on `PATH`, or point `SPECTATE_MPV` at another `mpv.exe`. `scripts/run.sh` builds the app and opens the window on the bottom half of the second monitor.
 
-A debug build opens on that second monitor without taking focus. Set `SPECTATE_WINDOW_PLACEMENT=saved` for a normal window. `RUST_LOG=spectate=debug` sets the log filter. `SPECTATE_FIXTURE_URL` plays a local live playlist and skips the Twitch resolve; `cargo run -p spectate-fixture` serves one for the CI smoke job.
+A debug build opens on that second monitor without taking focus. Set `SPECTATE_WINDOW_PLACEMENT=saved` for a normal window. `RUST_LOG=spectate=debug` sets the log filter. `SPECTATE_FIXTURE_URL` plays a local live playlist and skips the Twitch resolve; `cargo run -p spectate-fixture` serves one for the CI smoke job. `SPECTATE_FAKE_MENTION=<login>` adds one chat row from that login that mentions the signed-in viewer, and `SPECTATE_FAKE_TOAST=<login>` pushes one live card for that login. Both act on the first live chat message, only in a debug build, and only when the variable is set, so a check can reach the mention tint and the card without waiting for a real one.
 
 CI runs these on Windows for every push and pull request:
 
