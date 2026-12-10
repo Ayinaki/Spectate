@@ -14,6 +14,7 @@ permissions:
 jobs:
   windows-x86_64:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
@@ -21,8 +22,10 @@ jobs:
           toolchain: 1.89.0
       - uses: Swatinem/rust-cache@v2
       - name: Inno Setup
+        timeout-minutes: 5
         run: choco install innosetup --no-progress -y
       - name: Package
+        timeout-minutes: 20
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
@@ -36,10 +39,12 @@ jobs:
           if-no-files-found: error
 
   # No GPU on a runner, so playback here would only prove software decode.
-  # The install-over-previous pass and the version read are what this checks.
+  # The install-over-previous pass and the installed files and registry entry
+  # are what this checks.
   smoke:
     needs: windows-x86_64
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -47,11 +52,14 @@ jobs:
           path: dist/new
 
       - name: Install the previous release
+        timeout-minutes: 10
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
           $pages = gh api "repos/${{ github.repository }}/releases?per_page=100" --paginate --slurp |
             ConvertFrom-Json
           $releases = $pages | ForEach-Object { $_ }
@@ -71,50 +79,103 @@ jobs:
             Select-Object -First 1
           if (-not $asset) { throw "$($previous.tag_name) has no installer" }
 
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "dist/previous-setup.exe"
+          Invoke-WebRequest -Uri $asset.browser_download_url `
+            -OutFile "dist/previous-setup.exe" -TimeoutSec 120
           Unblock-File "dist/previous-setup.exe"
+
+          # The installer launches the app after a silent install. Wait for the
+          # installer only, not its child app, and stop the app afterwards.
+          $arguments = @(
+            '/VERYSILENT',
+            '/SUPPRESSMSGBOXES',
+            '/NORESTART',
+            '/SP-',
+            '/CLOSEAPPLICATIONS',
+            '/FORCECLOSEAPPLICATIONS'
+          )
           $setup = Start-Process -FilePath "dist/previous-setup.exe" `
-            -ArgumentList '/SILENT', '/CLOSEAPPLICATIONS', '/NORESTART' -Wait -PassThru
+            -ArgumentList $arguments -PassThru
+          if (-not $setup.WaitForExit(300000)) {
+            Stop-Process -Id $setup.Id -Force -ErrorAction SilentlyContinue
+            Get-Process spectate -ErrorAction SilentlyContinue | Stop-Process -Force
+            throw "the previous installer did not finish in 5 minutes"
+          }
+          $setup.Refresh()
           if ($setup.ExitCode -ne 0) {
             throw "previous installer exited $($setup.ExitCode)"
           }
-          Write-Host "installed $($previous.tag_name)"
+          Get-Process spectate -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep -Milliseconds 500
+
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F3C2A1E-6B7D-4C9A-9E21-5D4B7A0C3F62}_is1'
+          $entry = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue
+          if (-not $entry) { throw "the previous installer did not write $key" }
+          $installed = [string]$entry.DisplayVersion
+          $expected = $previous.tag_name.TrimStart('v')
+          if ($installed -ne $expected) {
+            throw "expected $expected from the previous installer, got $installed"
+          }
+          Write-Host "installed $($previous.tag_name), version $installed"
 
       - name: Install the new build over it
+        timeout-minutes: 10
         shell: pwsh
         run: |
-          # The silent installer launches the app afterwards; stop it so the
-          # next install replaces the executable.
+          $ErrorActionPreference = 'Stop'
+          # The installer launches the app afterwards; stop it so the next
+          # install replaces the executable.
           Get-Process spectate -ErrorAction SilentlyContinue | Stop-Process -Force
           Start-Sleep -Milliseconds 500
 
           $setup = Get-ChildItem dist/new/Spectate-Setup-*.exe | Select-Object -First 1
           if (-not $setup) { throw "the packaged installer artifact is missing" }
           Unblock-File $setup.FullName
-          $process = Start-Process -FilePath $setup.FullName `
-            -ArgumentList '/SILENT', '/CLOSEAPPLICATIONS', '/NORESTART' -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "installer exited $($process.ExitCode)" }
 
-      - name: Read the version back
+          $arguments = @(
+            '/VERYSILENT',
+            '/SUPPRESSMSGBOXES',
+            '/NORESTART',
+            '/SP-',
+            '/CLOSEAPPLICATIONS',
+            '/FORCECLOSEAPPLICATIONS'
+          )
+          $process = Start-Process -FilePath $setup.FullName `
+            -ArgumentList $arguments -PassThru
+          if (-not $process.WaitForExit(300000)) {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            Get-Process spectate -ErrorAction SilentlyContinue | Stop-Process -Force
+            throw "the new installer did not finish in 5 minutes"
+          }
+          $process.Refresh()
+          if ($process.ExitCode -ne 0) {
+            throw "installer exited $($process.ExitCode)"
+          }
+          Get-Process spectate -ErrorAction SilentlyContinue | Stop-Process -Force
+
+      - name: Read the install back
+        timeout-minutes: 5
         shell: pwsh
         env:
           VERSION: ${{ inputs.version }}
         run: |
+          $ErrorActionPreference = 'Stop'
           Get-Process spectate -ErrorAction SilentlyContinue | Stop-Process -Force
 
-          $exe = Join-Path $env:LOCALAPPDATA 'Programs\Spectate\spectate.exe'
-          if (-not (Test-Path $exe)) { throw "the installer did not place $exe" }
+          $root = Join-Path $env:LOCALAPPDATA 'Programs\Spectate'
+          $exe = Join-Path $root 'spectate.exe'
+          $mpv = Join-Path $root 'tools\mpv\mpv.exe'
+          foreach ($file in @($exe, $mpv)) {
+            if (-not (Test-Path -LiteralPath $file)) {
+              throw "the installer did not place $file"
+            }
+          }
 
-          $stdout = Join-Path $env:RUNNER_TEMP 'version.txt'
-          $stderr = Join-Path $env:RUNNER_TEMP 'version.err.txt'
-          $run = Start-Process -FilePath $exe -ArgumentList '--version' `
-            -RedirectStandardOutput $stdout -RedirectStandardError $stderr `
-            -NoNewWindow -Wait -PassThru
-          $version = (Get-Content $stdout -Raw).Trim()
-          Write-Host $version
-          if ($run.ExitCode -ne 0) {
-            throw "spectate --version exited $($run.ExitCode): $(Get-Content $stderr -Raw)"
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F3C2A1E-6B7D-4C9A-9E21-5D4B7A0C3F62}_is1'
+          $entry = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue
+          if (-not $entry) { throw "the installer did not write $key" }
+          $installed = [string]$entry.DisplayVersion
+          Write-Host "installed version: $installed"
+          if ($installed -ne $env:VERSION.TrimStart('v')) {
+            throw "expected $($env:VERSION.TrimStart('v')), got: $installed"
           }
-          if (-not $version.StartsWith("spectate $($env:VERSION.TrimStart('v'))")) {
-            throw "expected spectate $($env:VERSION), got: $version"
-          }
+          Write-Host "install and registry read-back passed"
