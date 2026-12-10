@@ -387,12 +387,11 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (accepted, accepted_rx) = std::sync::mpsc::channel();
+        let (served, served_rx) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
             for attempt in 0..2u32 {
                 let (stream, _) = listener.accept().unwrap();
                 let mut socket = tungstenite::accept(stream).unwrap();
-                accepted.send(attempt).unwrap();
                 socket
                     .send(tungstenite::Message::text(r#"{"op":1,"d":{}}"#))
                     .unwrap();
@@ -401,6 +400,11 @@ mod tests {
                         r#"{"op":6,"d":{"message":"bad subscription"}}"#,
                     ))
                     .unwrap();
+                // Report only after both frames are written. The test drops the
+                // watcher on this signal, and a client close with the frames
+                // still unread resets the link on Windows, which would fail the
+                // send above at random.
+                served.send(attempt).unwrap();
                 let _ = socket.read();
             }
         });
@@ -408,12 +412,9 @@ mod tests {
         let watcher = super::SevenTvEvents::watch_url(&format!("ws://127.0.0.1:{port}"), SET_ID)
             .expect("a valid set opens a watcher");
 
+        assert_eq!(served_rx.recv_timeout(Duration::from_secs(5)).ok(), Some(0));
         assert_eq!(
-            accepted_rx.recv_timeout(Duration::from_secs(5)).ok(),
-            Some(0)
-        );
-        assert_eq!(
-            accepted_rx.recv_timeout(Duration::from_secs(5)).ok(),
+            served_rx.recv_timeout(Duration::from_secs(5)).ok(),
             Some(1),
             "the client did not reconnect after the error frame"
         );
