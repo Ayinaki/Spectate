@@ -94,8 +94,13 @@ const TOAST_MARGIN: f32 = 12.0;
 const TOAST_TICK: Duration = Duration::from_millis(250);
 /// A channel has to play this long before it counts as watched.
 const WATCH_RECORD_MIN: Duration = Duration::from_secs(30);
-/// The sidebar history shows the newest few rows; the store keeps the rest.
+/// Rows the sidebar history holds open before it scrolls. The store keeps
+/// two hundred entries, and the list scrolls through all of them; this only
+/// sets the height the section takes from the followed list.
 const HISTORY_ROWS: usize = 12;
+/// One history row: its 24 px box and the 1 px gap under it. The scroll box
+/// is this many rows tall.
+const HISTORY_ROW_STEP: f32 = 25.0;
 const PLAYER_BAR_PADDING: f32 = 12.0;
 /// The control row keeps every labelled action above this width.
 const PLAYER_BAR_FULL_WIDTH: f32 = 980.0;
@@ -1527,6 +1532,9 @@ struct SpectateApp {
     watch_started: Option<WatchStart>,
     /// The sidebar history section is open. Off by default, and not saved.
     history_open: bool,
+    /// The sidebar history list's scroll position. Keeping it across renders
+    /// stops the list from snapping back to the top while it is being read.
+    history_scroll: ScrollHandle,
     /// Logins that were live at the last good refresh. `None` until one lands,
     /// so the first refresh of a session records and flashes nothing.
     live_logins: Option<BTreeSet<String>>,
@@ -3015,6 +3023,7 @@ impl SpectateApp {
             move_notice: None,
             watch_started: None,
             history_open: false,
+            history_scroll: ScrollHandle::new(),
             live_logins: None,
             follow_scroll: UniformListScrollHandle::new(),
             follow_scroll_at: None,
@@ -7292,11 +7301,10 @@ impl SpectateApp {
         }
         let count = self.settings.watch_history.len();
         let open = self.history_open;
-        let recent: Vec<(String, u64, u64)> = self
+        let entries: Vec<(String, u64, u64)> = self
             .settings
             .watch_history
             .iter()
-            .take(HISTORY_ROWS)
             .map(|entry| (entry.channel.clone(), entry.started_at, entry.seconds))
             .collect();
 
@@ -7368,14 +7376,14 @@ impl SpectateApp {
 
         if open {
             let now = unix_now().unwrap_or(0);
-            let rows: Vec<AnyElement> = recent
+            let rows: Vec<AnyElement> = entries
                 .into_iter()
                 .map(|(login, started_at, seconds)| {
                     let target = login.clone();
                     div()
                         .id(ElementId::Name(format!("history-row-{login}").into()))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.watch_channel(target.clone(), cx);
+                            this.play_history_entry(target.clone(), cx);
                         }))
                         .h(px(24.0))
                         .px(px(6.0))
@@ -7408,9 +7416,36 @@ impl SpectateApp {
                         .into_any_element()
                 })
                 .collect();
-            section = section.children(rows);
+            // Every recorded entry is in the list. The box is HISTORY_ROWS
+            // rows tall and scrolls for the rest, so a long history never
+            // squeezes the followed list out of the sidebar.
+            section = section
+                .child(
+                    div()
+                        .id("history-list")
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .max_h(px(HISTORY_ROWS as f32 * HISTORY_ROW_STEP))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.history_scroll),
+                )
+                .children(rows);
         }
         Some(section.into_any_element())
+    }
+
+    /// Open a channel from the sidebar history. A click on the channel that
+    /// is already up does nothing: a fresh watch would stop playback, put the
+    /// running session back at the top of the list, and move the rows under
+    /// the pointer.
+    fn play_history_entry(&mut self, channel: String, cx: &mut Context<Self>) {
+        let second_pane = self.focus == Pane::Second && self.split.is_some();
+        if !second_pane && history_row_is_running(self.playing_channel.as_deref(), &channel) {
+            tracing::info!(channel = %channel, "history row is already playing");
+            return;
+        }
+        self.watch_channel(channel, cx);
     }
 
     fn watch_channel(&mut self, channel: String, cx: &mut Context<Self>) {
@@ -24045,6 +24080,13 @@ fn format_duration(seconds: u64) -> String {
 
 /// The history entry a finished session leaves, or nothing when it was too
 /// short to count.
+/// A history row that points at the channel already playing needs no reload.
+/// Twitch logins are case insensitive, and the saved name may differ in case
+/// from the one on screen.
+fn history_row_is_running(playing: Option<&str>, channel: &str) -> bool {
+    playing.is_some_and(|playing| playing.eq_ignore_ascii_case(channel))
+}
+
 fn watch_entry(
     started: &WatchStart,
     elapsed: Duration,
@@ -25170,6 +25212,14 @@ mod tests {
         assert_eq!(entry.started_at, 1_800);
         assert_eq!(entry.seconds, 30);
         assert_eq!(entry.vod_position, Some(120.0));
+    }
+
+    #[test]
+    fn a_history_row_for_the_running_channel_does_not_reload() {
+        assert!(super::history_row_is_running(Some("shroud"), "shroud"));
+        assert!(super::history_row_is_running(Some("shroud"), "Shroud"));
+        assert!(!super::history_row_is_running(Some("shroud"), "summit1g"));
+        assert!(!super::history_row_is_running(None, "shroud"));
     }
 
     #[test]
