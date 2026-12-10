@@ -100,13 +100,13 @@ F11 is borderless fullscreen, F12 is a windowed fill, and Esc leaves either. In 
 
 F1 opens this list in the app, and Esc closes it. The same list is drawn from one table in the code, and this section is checked against it.
 
-Settings > Keys rebinds pause, mute, volume up and down, chat, stats, fullscreen, fill, split, the quick switcher, and the previous and next live channel keys. Click a chord, press the new one, and Reset keys puts every chord back. F1 shows the chords you have now; this section lists the shipped chords, because the check against the table reads them.
+Settings > Keys rebinds pause, mute, volume up and down, chat, stats, fullscreen, fill, split, the quick switcher, the person card, the chat search, and the previous and next live channel keys. Click a chord, press the new one, and Reset keys puts every chord back. F1 shows the chords you have now; this section lists the shipped chords, because the check against the table reads them.
 
 Playback: Space or K pauses and resumes. Up and Down change the volume by 5. M mutes. Home and End, with the volume control focused, drop the volume to 0 or raise it to 100.
 
 Seek, on a VOD: Left and Right seek 10 seconds, and Shift+Left and Shift+Right seek 60.
 
-Chat: C shows or hides the chat column. In the chat field, Enter sends, Esc clears the line and leaves the field, and Ctrl+V pastes.
+Chat: C shows or hides the chat column. Ctrl+P opens the person card for the newest message. F3 searches the buffer: matching is on message text and login, without case, and the count sits beside the box; Enter or a click on a result jumps to that row, and Esc closes the search. In the chat field, Enter sends, Esc clears the line and leaves the field, and Ctrl+V pastes.
 
 Channel: in the channel field, Enter watches the typed channel, Ctrl+A selects the whole field, Ctrl+C copies the selection or the clicked chat message, Ctrl+X cuts, Ctrl+V pastes, and Esc clears the search highlight and then closes the results. Up and Down move through the search results, or through the followed list while it has the keyboard. Ctrl+K or Ctrl+F opens the quick switcher over the saved channel, the followed channels, an open channel's VODs, and the watch history; type to filter, and when nothing local matches it searches all of Twitch for channels, live ones first; Up and Down move the highlight, Enter plays the row, and Esc closes it without changing anything.
 

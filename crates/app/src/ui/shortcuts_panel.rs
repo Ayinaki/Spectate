@@ -116,6 +116,18 @@ pub(super) const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         group: Group::Chat,
+        keys: "Ctrl+P",
+        action: "Open the person card for the newest chat message",
+        bind: Some(Action::PersonCard),
+    },
+    Shortcut {
+        group: Group::Chat,
+        keys: "F3",
+        action: "Search the chat buffer by text or login",
+        bind: Some(Action::SearchChat),
+    },
+    Shortcut {
+        group: Group::Chat,
         keys: "Enter",
         action: "Send the message in the chat field",
         bind: None,

@@ -42,6 +42,7 @@ use crate::adaptive;
 use crate::auth::{AuthFile, StoredAuth};
 use crate::channel_audio::resolve_audio;
 use crate::chat_history::ChatHistory;
+use crate::chat_search;
 use crate::chat_style::{AuthorColors, ChatDensity, is_own_author, mention_ranges};
 use crate::failure;
 use crate::icons;
@@ -1413,6 +1414,15 @@ struct SpectateApp {
     chat_follow: bool,
     /// Messages received while chat is paused, for the return button.
     chat_unread: u64,
+    /// Chat search over the retained rows only. The box sits in the header and
+    /// this state never writes the mention tint, the unread count, or a filter.
+    chat_search_open: bool,
+    chat_search_query: String,
+    /// Matching message ids in row order. Ids survive a trim better than row
+    /// indexes do, and the count is this list's length.
+    chat_search_hits: Vec<String>,
+    chat_search_selected: usize,
+    chat_search_focus: FocusHandle,
     /// When each filtered message was hidden. The chat header counts the ones
     /// still inside the last minute.
     chat_hidden_recent: VecDeque<Instant>,
@@ -1632,6 +1642,9 @@ struct SpectateApp {
     /// True once the debug-only person card demo started.
     #[cfg(debug_assertions)]
     person_card_demo_done: bool,
+    /// True once the debug-only card keyboard rows went in.
+    #[cfg(debug_assertions)]
+    card_keys_done: bool,
     /// True once the debug fixture chat sent its scripted composer line.
     #[cfg(debug_assertions)]
     fixture_chat_sent: bool,
@@ -3009,6 +3022,11 @@ impl SpectateApp {
             chat_list: ListState::new(0, ListAlignment::Bottom, px(CHAT_OVERDRAW)),
             chat_follow: true,
             chat_unread: 0,
+            chat_search_open: false,
+            chat_search_query: String::new(),
+            chat_search_hits: Vec::new(),
+            chat_search_selected: 0,
+            chat_search_focus: cx.focus_handle(),
             chat_hidden_recent: VecDeque::new(),
             chat_hidden_repaint: false,
             chat_epoch: Instant::now(),
@@ -3124,6 +3142,8 @@ impl SpectateApp {
             fake_input_done: false,
             #[cfg(debug_assertions)]
             person_card_demo_done: false,
+            #[cfg(debug_assertions)]
+            card_keys_done: false,
             #[cfg(debug_assertions)]
             fixture_chat_sent: false,
             #[cfg(debug_assertions)]
@@ -6284,6 +6304,27 @@ impl SpectateApp {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The card is over the field, so its two keys are answered before the
+        // field's own Tab route. Without this, Tab leaves the field and the
+        // card can never take the keyboard.
+        if self.person_card.is_some() {
+            match event.keystroke.key.to_ascii_lowercase().as_str() {
+                "escape" => {
+                    self.close_person_card("escape", cx);
+                    if let Some(focus) = self.person_card_return_focus.take() {
+                        focus.focus(window);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "tab" => {
+                    self.focus_person_card(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
         // Tab is the one key the field hands back to the shell, so focus can
         // leave it in both directions without a mouse.
         if let channel_field::FieldRoute::Leave { back } =
@@ -6828,6 +6869,34 @@ impl SpectateApp {
             )
         {
             self.open_switcher(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        // The chat search and the person card are one chord away from anywhere
+        // in the shell, including a focused field, so neither needs a pointer.
+        if !keystroke.modifiers.platform
+            && keys.matches(
+                keymap::Action::SearchChat,
+                &keystroke.key,
+                keystroke.modifiers.control,
+                keystroke.modifiers.shift,
+                keystroke.modifiers.alt,
+            )
+        {
+            self.open_chat_search(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if !keystroke.modifiers.platform
+            && keys.matches(
+                keymap::Action::PersonCard,
+                &keystroke.key,
+                keystroke.modifiers.control,
+                keystroke.modifiers.shift,
+                keystroke.modifiers.alt,
+            )
+        {
+            self.open_newest_person_card(cx);
             cx.stop_propagation();
             return;
         }
@@ -9541,6 +9610,407 @@ impl SpectateApp {
             tracing::info!(login = %card.login, reason, "person card closed");
             cx.notify();
         }
+    }
+
+    /// Open the card for the newest message. Ctrl+P runs this, so the card is
+    /// reachable without a pointer; it does not take focus, and Tab gives the
+    /// card the keyboard when the viewer wants it.
+    fn open_newest_person_card(&mut self, cx: &mut Context<Self>) {
+        let Some(message) = self.chat_rows.iter().rev().find_map(|row| match row {
+            ChatRow::Message(message) => Some(message.clone()),
+            ChatRow::Raid(_) => None,
+        }) else {
+            tracing::info!("person card keyboard open skipped: no chat rows");
+            return;
+        };
+        // A paused list may have the newest row off screen. Bring it back
+        // before the card opens, or the scroll check would close the card in
+        // the same frame it appeared.
+        if !self.chat_at_bottom() {
+            self.follow_chat(cx);
+        }
+        let mention = self
+            .auth
+            .as_ref()
+            .is_some_and(|auth| spectate_chat::mentions(&message.text, &auth.login));
+        let window_width = f32::from(self.window_bounds.size.width);
+        let right_width = self.right_panel_width_for(window_width);
+        let x = (window_width - right_width * 0.5).max(0.0);
+        tracing::info!(login = %message.author.login, "person card keyboard open");
+        self.open_person_card(&message, mention, x, 90.0, cx);
+    }
+
+    /// Open the search box in the chat header. The box takes the keyboard,
+    /// because the viewer asked for it, and reads only the retained rows.
+    fn open_chat_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_search_open {
+            self.close_chat_search("toggle", Some(window), cx);
+            return;
+        }
+        self.chat_search_open = true;
+        self.chat_search_query.clear();
+        self.chat_search_hits.clear();
+        self.chat_search_selected = 0;
+        tracing::info!(
+            rows = self.chat_rows.len(),
+            unread = self.chat_unread,
+            hidden = self.chat_hidden_recent.len(),
+            logins = self.settings.chat_filters.logins.len(),
+            "chat search opened"
+        );
+        self.chat_search_focus.focus(window);
+        cx.notify();
+    }
+
+    fn close_chat_search(
+        &mut self,
+        reason: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.chat_search_open {
+            return;
+        }
+        self.chat_search_open = false;
+        self.chat_search_query.clear();
+        self.chat_search_hits.clear();
+        self.chat_search_selected = 0;
+        if let Some(window) = window {
+            self.screen_focus.focus(window);
+        }
+        tracing::info!(reason, "chat search closed");
+        cx.notify();
+    }
+
+    /// Re-read the bounded buffer for the current query. The query is capped
+    /// and stripped here, so a paste cannot make it larger than a message.
+    fn rebuild_chat_search(&mut self, cx: &mut Context<Self>) {
+        let query = chat_search::sanitize_query(&self.chat_search_query);
+        self.chat_search_query = query.clone();
+        let scanned = self.chat_rows.len();
+        let hits = {
+            let rows: Vec<chat_search::SearchRow<'_>> = self
+                .chat_rows
+                .iter()
+                .filter_map(|row| match row {
+                    ChatRow::Message(message) => Some(chat_search::SearchRow {
+                        login: &message.author.login,
+                        text: &message.text,
+                    }),
+                    ChatRow::Raid(_) => None,
+                })
+                .collect();
+            chat_search::find(&rows, &query)
+        };
+        self.chat_search_hits = hits
+            .into_iter()
+            .filter_map(|index| match self.chat_rows.get(index) {
+                Some(ChatRow::Message(message)) => Some(message.id.clone()),
+                _ => None,
+            })
+            .collect();
+        if self.chat_search_selected >= self.chat_search_hits.len() {
+            self.chat_search_selected = 0;
+        }
+        if !self.chat_search_query.is_empty() {
+            tracing::info!(
+                query = %self.chat_search_query,
+                matches = self.chat_search_hits.len(),
+                scanned,
+                "chat search query"
+            );
+        }
+        cx.notify();
+    }
+
+    /// Type into the search box. Escape closes it, Up and Down move through the
+    /// hits, and Enter jumps to the selected one.
+    fn on_chat_search_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        let key = keystroke.key.to_ascii_lowercase();
+        match key.as_str() {
+            "escape" => {
+                self.close_chat_search("escape", Some(window), cx);
+                cx.stop_propagation();
+                return;
+            }
+            "enter" => {
+                if let Some(id) = self
+                    .chat_search_hits
+                    .get(self.chat_search_selected)
+                    .cloned()
+                {
+                    self.jump_to_chat_message(&id, cx);
+                }
+            }
+            "down" => {
+                if !self.chat_search_hits.is_empty() {
+                    self.chat_search_selected =
+                        (self.chat_search_selected + 1) % self.chat_search_hits.len();
+                    let id = self.chat_search_hits[self.chat_search_selected].clone();
+                    self.jump_to_chat_message(&id, cx);
+                }
+            }
+            "up" => {
+                if !self.chat_search_hits.is_empty() {
+                    self.chat_search_selected = self
+                        .chat_search_selected
+                        .checked_sub(1)
+                        .unwrap_or(self.chat_search_hits.len() - 1);
+                    let id = self.chat_search_hits[self.chat_search_selected].clone();
+                    self.jump_to_chat_message(&id, cx);
+                }
+            }
+            "backspace" => {
+                self.chat_search_query.pop();
+                self.chat_search_selected = 0;
+                self.rebuild_chat_search(cx);
+            }
+            _ => {
+                if keystroke.modifiers.control
+                    && !keystroke.modifiers.alt
+                    && !keystroke.modifiers.platform
+                    && key == "v"
+                {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        self.chat_search_query.push_str(&text);
+                        self.chat_search_selected = 0;
+                        self.rebuild_chat_search(cx);
+                    }
+                } else if !keystroke.modifiers.control
+                    && !keystroke.modifiers.alt
+                    && !keystroke.modifiers.platform
+                    && let Some(text) = keystroke.key_char.as_deref()
+                {
+                    self.chat_search_query.push_str(text);
+                    self.chat_search_selected = 0;
+                    self.rebuild_chat_search(cx);
+                }
+            }
+        }
+        cx.stop_propagation();
+    }
+
+    /// Scroll the list to one matching row. The view pauses follow so the row
+    /// stays put, and the unread count is left exactly as it was.
+    fn jump_to_chat_message(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .chat_rows
+            .iter()
+            .position(|row| matches!(row, ChatRow::Message(message) if message.id == id))
+        else {
+            return;
+        };
+        if let Some(slot) = self.chat_search_hits.iter().position(|hit| hit == id) {
+            self.chat_search_selected = slot;
+        }
+        self.chat_follow = false;
+        self.chat_list.scroll_to(ListOffset {
+            item_ix: index,
+            offset_in_item: px(0.0),
+        });
+        tracing::info!(
+            id,
+            item_ix = index,
+            unread = self.chat_unread,
+            "chat search jump"
+        );
+        cx.notify();
+    }
+
+    /// The header while the search box is open: the field, the count, and a
+    /// close button. The ordinary header returns when the box closes.
+    fn search_header(&self, cx: &mut Context<Self>) -> Div {
+        let status = chat_search::status(
+            self.chat_search_hits.len(),
+            self.chat_rows.len(),
+            &self.chat_search_query,
+        );
+        let status_color = if self.chat_search_hits.is_empty() {
+            MUTED
+        } else {
+            TEXT
+        };
+        let mut field = div()
+            .id("chat-search-field")
+            .flex_1()
+            .min_w(px(0.0))
+            .h(px(26.0))
+            .px(px(7.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .rounded(px(4.0))
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(FOCUS))
+            .track_focus(&self.chat_search_focus)
+            .focus(focus::style)
+            .on_key_down(cx.listener(Self::on_chat_search_key))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.chat_search_focus.focus(window);
+                cx.notify();
+            }));
+        if self.chat_search_query.is_empty() {
+            field = field.child(
+                div()
+                    .truncate()
+                    .text_size(px(11.0))
+                    .text_color(rgb(DIM))
+                    .child("Search text or login"),
+            );
+        } else {
+            field = field.child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_size(px(11.0))
+                    .text_color(rgb(TEXT))
+                    .child(SharedString::from(self.chat_search_query.clone())),
+            );
+            field = field.child(div().w(px(1.0)).h(px(13.0)).flex_none().bg(rgb(TEXT)));
+        }
+        div()
+            .h(px(56.0))
+            .px(px(10.0))
+            .py(px(4.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(field)
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(px(9.0))
+                            .text_color(rgb(status_color))
+                            .child(SharedString::from(status)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("chat-search-close")
+                    .flex_none()
+                    .cursor_pointer()
+                    .px(px(4.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(MUTED))
+                    .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                    .child("x")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.close_chat_search("close button", Some(window), cx)
+                    })),
+            )
+    }
+
+    /// The hits under the header while the box is open. A click jumps the list
+    /// to that row and leaves the box open.
+    fn search_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.chat_search_open || self.chat_search_query.trim().is_empty() {
+            return None;
+        }
+        if self.chat_search_hits.is_empty() {
+            return Some(
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .text_size(px(10.0))
+                    .text_color(rgb(MUTED))
+                    .child(SharedString::from(chat_search::status(
+                        0,
+                        self.chat_rows.len(),
+                        &self.chat_search_query,
+                    )))
+                    .into_any_element(),
+            );
+        }
+        let mut panel = div()
+            .id("chat-search-hits")
+            .flex_none()
+            .max_h(px(132.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .bg(rgb(PANEL))
+            .border_b_1()
+            .border_color(rgb(BORDER));
+        for (slot, id) in self.chat_search_hits.iter().take(6).enumerate() {
+            let Some(message) = self.chat_rows.iter().find_map(|row| match row {
+                ChatRow::Message(message) if &message.id == id => Some(message),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let hit = id.clone();
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(format!("chat-search-hit:{slot}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .text_size(px(10.0))
+                    .cursor_pointer()
+                    .when(slot == self.chat_search_selected, |row| {
+                        row.bg(rgb(SELECTED))
+                    })
+                    .hover(|style| style.bg(rgb(HOVER)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.jump_to_chat_message(&hit, cx);
+                        // The row is a click target, so give the box the
+                        // keyboard back and Esc keeps closing the search.
+                        this.chat_search_focus.focus(window);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT))
+                            .child(SharedString::from(message.author.login.clone())),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_color(rgb(MUTED))
+                            .child(SharedString::from(chat_search::excerpt(&message.text, 40))),
+                    ),
+            );
+        }
+        if self.chat_search_hits.len() > 6 {
+            panel = panel.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .text_size(px(9.0))
+                    .text_color(rgb(DIM))
+                    .child(SharedString::from(format!(
+                        "+{} more",
+                        self.chat_search_hits.len() - 6
+                    ))),
+            );
+        }
+        Some(panel.into_any_element())
     }
 
     /// Ask the public profile endpoint for one avatar. The card already shows
@@ -13183,6 +13653,16 @@ impl SpectateApp {
         {
             self.start_person_card_demo(cx);
         }
+        // The fixture script lands five rows before the debug rows go in, so
+        // the newest row is the one with no profile, not a fixture row.
+        #[cfg(debug_assertions)]
+        if crate::fake_input::card_keys_demo()
+            && !self.card_keys_done
+            && self.chat.is_some()
+            && self.chat_rows.len() >= 5
+        {
+            self.inject_card_keys_rows(cx);
+        }
 
         let mut events = Vec::new();
         if let Some(mpv) = self.mpv.as_ref() {
@@ -13248,14 +13728,32 @@ impl SpectateApp {
                 None => true,
                 Some(_) if self.chat_follow => false,
                 Some(ix) => {
-                    let top = self.chat_list.logical_scroll_top().item_ix;
-                    let visible = (f32::from(self.window_bounds.size.height)
-                        / self.chat_density.line_height())
-                    .max(1.0) as usize;
-                    person_card::row_scrolled_away(ix, top, self.chat_rows.len(), visible)
+                    let view = self.chat_list.viewport_bounds();
+                    self.chat_list.bounds_for_item(ix).is_none_or(|row| {
+                        person_card::row_scrolled_away(
+                            f32::from(row.top()),
+                            f32::from(row.bottom()),
+                            f32::from(view.top()),
+                            f32::from(view.bottom()),
+                        )
+                    })
                 }
             };
             if gone {
+                if let Some(ix) = row_ix {
+                    let view = self.chat_list.viewport_bounds();
+                    let bounds = self.chat_list.bounds_for_item(ix);
+                    tracing::info!(
+                        ix,
+                        follow = self.chat_follow,
+                        top = self.chat_list.logical_scroll_top().item_ix,
+                        row_top = bounds.map(|b| f32::from(b.top())),
+                        row_bottom = bounds.map(|b| f32::from(b.bottom())),
+                        view_top = f32::from(view.top()),
+                        view_bottom = f32::from(view.bottom()),
+                        "person card row check"
+                    );
+                }
                 self.close_person_card("row scrolled away", cx);
                 notify = true;
             }
@@ -13997,6 +14495,7 @@ impl SpectateApp {
         self.chat_focused = None;
         self.close_chat_menu(cx);
         self.close_person_card("chat cleared", cx);
+        self.close_chat_search("chat cleared", None, cx);
         self.chat_rows.clear();
         self.chat_hidden_recent.clear();
         self.chat_fragments.clear();
@@ -14079,6 +14578,11 @@ impl SpectateApp {
                 }
                 _ => {}
             }
+        }
+        if keystroke.key.eq_ignore_ascii_case("f3") {
+            self.open_chat_search(window, cx);
+            cx.stop_propagation();
+            return;
         }
         if keystroke.modifiers.control
             && !keystroke.modifiers.alt
@@ -14597,6 +15101,96 @@ impl SpectateApp {
         }
     }
 
+    /// The debug-only card keyboard run. Thirty filler rows make the list
+    /// scrollable, a moderator row and a mention row sit over them, and the
+    /// newest row names a login whose profile lookup fails, so the card falls
+    /// back to the name's initial. Nothing is sent and no filter changes.
+    #[cfg(debug_assertions)]
+    fn inject_card_keys_rows(&mut self, cx: &mut Context<Self>) {
+        if self.card_keys_done {
+            return;
+        }
+        self.card_keys_done = true;
+        if self.auth.is_none() {
+            self.auth = Some(AuthState {
+                token: AccessToken::new(""),
+                refresh_token: None,
+                client_id: String::new(),
+                user_id: String::new(),
+                login: "fixtureviewer".to_string(),
+                display_name: "Fixture Viewer".to_string(),
+                avatar_url: String::new(),
+                scopes: Vec::new(),
+                can_follow: false,
+                can_chat: true,
+            });
+        }
+        let now = unix_now().map(|seconds| seconds * 1_000);
+        for index in 0..90 {
+            let message = ChatMessage {
+                id: format!("fake-card-filler:{index}"),
+                author: spectate_chat::Author {
+                    name: "Filler Person".to_string(),
+                    login: "fillerperson".to_string(),
+                    color: None,
+                    badges: Vec::new(),
+                },
+                text: if index == 0 {
+                    "hello search target".to_string()
+                } else {
+                    format!("filler row {index}")
+                },
+                emotes: Vec::new(),
+                sent_at: now,
+            };
+            self.push_chat_message(message, cx);
+        }
+        let rows: [(&str, &str, &str, Vec<&str>); 3] = [
+            (
+                "fixturemod",
+                "Fixture Mod",
+                "moderator line for the card",
+                vec!["moderator"],
+            ),
+            (
+                "mentionperson",
+                "Mention Person",
+                "@fixtureviewer hello from the fixture",
+                Vec::new(),
+            ),
+            (
+                "zz_no_profile_9f3",
+                "Zed No Profile",
+                "this login has no profile picture",
+                Vec::new(),
+            ),
+        ];
+        for (login, name, text, badges) in rows {
+            let message = ChatMessage {
+                id: format!("fake-card:{login}:{}", self.chat_sequence),
+                author: spectate_chat::Author {
+                    name: name.to_string(),
+                    login: login.to_string(),
+                    color: None,
+                    badges: badges
+                        .iter()
+                        .map(|badge| spectate_chat::Badge {
+                            name: (*badge).to_string(),
+                            version: "1".to_string(),
+                        })
+                        .collect(),
+                },
+                text: text.to_string(),
+                emotes: Vec::new(),
+                sent_at: now,
+            };
+            self.push_chat_message(message, cx);
+        }
+        self.reset_chat_follow();
+        self.scroll_chat_to_bottom();
+        tracing::info!(rows = self.chat_rows.len(), "card keys rows injected");
+    }
+
     /// The debug-only person card run. It adds a plain, a moderator, a mention,
     /// and a broadcaster row, then opens the card and runs each action on a
     /// timer. Each step logs one line, so a capture script can wait for the
@@ -14950,6 +15544,11 @@ impl SpectateApp {
         }
         if !self.chat_follow {
             self.chat_unread = self.chat_unread.saturating_add(1);
+        }
+        // The count and the marks follow trimming and new rows while the box is
+        // open, so they describe the buffer as it is now.
+        if self.chat_search_open {
+            self.rebuild_chat_search(cx);
         }
     }
 
@@ -15356,6 +15955,20 @@ impl SpectateApp {
         }
         if row_background == MENTION_TINT {
             row = row.border_l_2().border_color(rgb(ACCENT));
+        }
+        // A search hit keeps its mention tint and its own stripe; the mark is a
+        // bottom edge, so the two cannot overwrite each other.
+        let search_hit =
+            self.chat_search_open && self.chat_search_hits.iter().any(|id| id == &message.id);
+        if search_hit {
+            let jumped = self
+                .chat_search_hits
+                .get(self.chat_search_selected)
+                .is_some_and(|id| id == &message.id);
+            row = row
+                .border_b_1()
+                .border_color(rgb(ACCENT))
+                .when(jumped, |row| row.border_b_2());
         }
 
         for badge in &message.author.badges {
@@ -21008,6 +21621,12 @@ impl Render for SpectateApp {
             );
 
         chat_header = chat_header.child(stats_button);
+        // The box takes the header's place while it is open, so the count sits
+        // next to the field the viewer is typing in.
+        if self.chat_search_open {
+            chat_header = self.search_header(cx);
+        }
+        let search_panel = self.search_panel(cx);
 
         // The panel is read-only now: its switches moved to the settings sheet.
         let stats_panel = {
@@ -21351,6 +21970,7 @@ impl Render for SpectateApp {
             .border_1()
             .border_color(rgb(BORDER))
             .child(chat_header)
+            .children(search_panel)
             .child(chat_body);
 
         let right_width = self.right_panel_width_for(window_width);

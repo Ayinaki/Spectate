@@ -128,18 +128,18 @@ pub(super) fn step(selected: usize, back: bool, len: usize) -> usize {
     }
 }
 
-/// Whether a row at `row_ix` has scrolled out of the list. `top` is the current
-/// logical scroll-top item index, `count` the item count, and `visible` an
-/// estimate of the rows on screen. A row that was trimmed from the list counts
-/// as gone.
-pub(super) fn row_scrolled_away(row_ix: usize, top: usize, count: usize, visible: usize) -> bool {
-    if count == 0 || row_ix >= count {
-        return true;
-    }
-    if row_ix < top {
-        return true;
-    }
-    row_ix >= top.saturating_add(visible.max(1))
+/// Whether the card's row lies outside the list viewport. All four values are
+/// window-space pixels: the row's top and bottom, then the viewport's top and
+/// bottom. A row that only touches an edge counts as gone, so a card never
+/// floats over a row the viewer can no longer see. A row that was trimmed has
+/// no bounds, which the caller treats as gone.
+pub(super) fn row_scrolled_away(
+    row_top: f32,
+    row_bottom: f32,
+    view_top: f32,
+    view_bottom: f32,
+) -> bool {
+    row_bottom <= view_top || row_top >= view_bottom
 }
 
 #[cfg(test)]
@@ -277,23 +277,24 @@ mod tests {
 
     #[test]
     fn a_row_above_the_viewport_has_scrolled_away() {
-        assert!(row_scrolled_away(2, 3, 10, 4));
+        assert!(row_scrolled_away(10.0, 20.0, 30.0, 100.0));
     }
 
     #[test]
     fn a_row_below_the_viewport_has_scrolled_away() {
-        assert!(row_scrolled_away(8, 3, 10, 4));
+        assert!(row_scrolled_away(110.0, 120.0, 30.0, 100.0));
+        // Touching the bottom edge counts as gone.
+        assert!(row_scrolled_away(100.0, 120.0, 30.0, 100.0));
     }
 
     #[test]
     fn a_row_inside_the_viewport_stays() {
-        assert!(!row_scrolled_away(5, 3, 10, 4));
-        assert!(!row_scrolled_away(3, 3, 10, 4));
+        assert!(!row_scrolled_away(40.0, 60.0, 30.0, 100.0));
+        assert!(!row_scrolled_away(30.0, 40.0, 30.0, 100.0));
     }
 
     #[test]
-    fn a_trimmed_row_counts_as_gone() {
-        assert!(row_scrolled_away(10, 0, 10, 4));
-        assert!(row_scrolled_away(0, 0, 0, 4));
+    fn a_row_that_touches_the_top_edge_counts_as_gone() {
+        assert!(row_scrolled_away(10.0, 30.0, 30.0, 100.0));
     }
 }
