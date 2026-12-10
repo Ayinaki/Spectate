@@ -1542,6 +1542,9 @@ struct SpectateApp {
     /// chat adds them once. A release build has no such input.
     #[cfg(debug_assertions)]
     fake_input_done: bool,
+    /// True once the debug fixture chat sent its scripted composer line.
+    #[cfg(debug_assertions)]
+    fixture_chat_sent: bool,
     /// True once the debug-only live toast hook fired, so it fires once.
     #[cfg(debug_assertions)]
     fake_live_toast_done: bool,
@@ -3011,6 +3014,8 @@ impl SpectateApp {
             live_notifications: LiveNotifications::new(),
             #[cfg(debug_assertions)]
             fake_input_done: false,
+            #[cfg(debug_assertions)]
+            fixture_chat_sent: false,
             #[cfg(debug_assertions)]
             fake_live_toast_done: false,
             #[cfg(debug_assertions)]
@@ -5886,11 +5891,25 @@ impl SpectateApp {
         controls
     }
 
+    /// Whether the composer can send: a real login with chat scopes, or the
+    /// debug fixture chat, which accepts a fixed local login.
+    fn chat_can_send(&self) -> bool {
+        if self.auth.as_ref().is_some_and(|auth| auth.can_chat) {
+            return true;
+        }
+        #[cfg(debug_assertions)]
+        {
+            crate::fixture::chat_active()
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            false
+        }
+    }
+
     /// The composer is painted only when a live room can take a message.
     fn chat_composer_visible(&self) -> bool {
-        self.current_vod.is_none()
-            && self.chat.is_some()
-            && self.auth.as_ref().is_some_and(|auth| auth.can_chat)
+        self.current_vod.is_none() && self.chat.is_some() && self.chat_can_send()
     }
 
     /// Move focus one stop. The field, the player bar, the quality drawer, and
@@ -12437,6 +12456,7 @@ impl SpectateApp {
         for event in chat_events {
             match event {
                 ChatEvent::Connected => {
+                    tracing::info!(channel = ?self.chat_channel, "chat connected");
                     self.chat_status = SharedString::from("Connected");
                     self.chat_retry_at = None;
                     self.chat_dropped = 0;
@@ -12538,6 +12558,8 @@ impl SpectateApp {
                 }
             }
         }
+        #[cfg(debug_assertions)]
+        self.fixture_chat_send(cx);
 
         // A stream that never reaches `FileLoaded` would otherwise sit on
         // "Tuning" forever, including an `eof` that arrives while loading.
@@ -12897,7 +12919,29 @@ impl SpectateApp {
                     login: auth.login.clone(),
                     token: auth.token.as_str().to_string(),
                 });
-        match ChatConnection::connect(channel, credentials) {
+        // A debug fixture chat is a local socket with a fixed login, so the
+        // normal account and token are not needed for the smoke job.
+        #[cfg(debug_assertions)]
+        let fixture_url = crate::fixture::chat_url();
+        #[cfg(not(debug_assertions))]
+        let fixture_url: Option<String> = None;
+        #[cfg(debug_assertions)]
+        if fixture_url.is_some() {
+            self.seed_fixture_chat();
+        }
+
+        let result = match fixture_url.as_deref() {
+            Some(url) => {
+                tracing::info!(url = %url, channel = %channel, "fixture chat connecting");
+                #[cfg(debug_assertions)]
+                let credentials = crate::fixture::chat_credentials();
+                #[cfg(not(debug_assertions))]
+                let credentials = None;
+                ChatConnection::connect_at(url, channel, credentials)
+            }
+            None => ChatConnection::connect(channel, credentials),
+        };
+        match result {
             Ok(chat) => {
                 self.chat = Some(chat);
                 self.chat_retry_at = None;
@@ -13115,6 +13159,27 @@ impl SpectateApp {
                 SharedString::from("Message not sent. Chat is offline and reconnecting.");
         }
         cx.notify();
+    }
+
+    /// Send one line through the composer once the fixture script is in, so
+    /// the job can check the PRIVMSG reached the socket.
+    #[cfg(debug_assertions)]
+    fn fixture_chat_send(&mut self, cx: &mut Context<Self>) {
+        if self.fixture_chat_sent || !crate::fixture::chat_active() || self.chat.is_none() {
+            return;
+        }
+        if self.chat_rows.len() < 5 {
+            return;
+        }
+        let Some(text) = crate::fixture::chat_send_text() else {
+            return;
+        };
+        self.fixture_chat_sent = true;
+        // shortcut: drives the composer's text and the send path, not the
+        // Windows key events, upgrade when the UI can be driven by input.
+        self.chat_composer.input(&text);
+        tracing::info!(text = %text, "fixture chat send from the composer");
+        self.send_chat(cx);
     }
 
     fn toggle_chat_highlight(&mut self, author: &str, cx: &mut Context<Self>) {
@@ -13395,6 +13460,29 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// The fixture chat has no real channel, so its 7TV set is seeded here and
+    /// the network load is skipped.
+    #[cfg(debug_assertions)]
+    fn seed_fixture_chat(&mut self) {
+        let mut set = EmoteSet::default();
+        set.insert(Emote {
+            id: "fixture-catjam".to_string(),
+            name: "catJAM".to_string(),
+            url: String::new(),
+            preview_url: None,
+            preview_fallbacks: Vec::new(),
+            zero_width: false,
+            width: 28,
+            height: 28,
+            owner: None,
+            seven_tv: true,
+            global: false,
+        });
+        self.seven_tv_channel = set;
+        self.chat_room_id = Some("12345".to_string());
+        tracing::info!("fixture chat emote set seeded");
+    }
+
     /// Add the debug-only mention row and live card, once, when the viewer set
     /// `SPECTATE_FAKE_MENTION` or `SPECTATE_FAKE_TOAST`. The first live chat
     /// message is the hook: the chat list and the window are laid out by then,
@@ -13544,6 +13632,28 @@ impl SpectateApp {
         .into_iter()
         .map(chat_part)
         .collect();
+        let emotes = parts
+            .iter()
+            .filter(|part| matches!(part, ChatPart::Emote { .. }))
+            .count();
+        let links = spectate_chat::split_links(&message.text)
+            .len()
+            .saturating_sub(1);
+        let viewer = self
+            .auth
+            .as_ref()
+            .map(|auth| auth.login.as_str())
+            .unwrap_or("fixture");
+        tracing::info!(
+            author = %message.author.login,
+            id = %message.id,
+            text = %message.text,
+            emotes,
+            links,
+            moderator = message.author.badges.iter().any(|badge| badge.name == "moderator"),
+            mentioned = spectate_chat::mentions(&message.text, viewer),
+            "chat row"
+        );
         for part in &parts {
             if let ChatPart::Emote { key, .. } = part {
                 *self.chat_image_refs.entry(key.to_string()).or_default() += 1;
@@ -13582,6 +13692,12 @@ impl SpectateApp {
     }
 
     fn start_seven_tv(&mut self, channel_id: String, cx: &mut Context<Self>) {
+        // The fixture chat seeds its one 7TV emote, so the network load would
+        // only replace it with nothing.
+        #[cfg(debug_assertions)]
+        if crate::fixture::chat_active() {
+            return;
+        }
         if self.seven_tv_channel_id.as_deref() == Some(channel_id.as_str()) {
             return;
         }
@@ -19395,7 +19511,7 @@ impl Render for SpectateApp {
             chat_composer_note("Chat replay is read-only.")
         } else if self.chat.is_none() {
             chat_composer_note("Chat is not connected. Open a live channel to chat.")
-        } else if self.auth.as_ref().is_some_and(|auth| auth.can_chat) {
+        } else if self.chat_can_send() {
             let mut input = div()
                 .id("chat-composer")
                 .flex_1()
