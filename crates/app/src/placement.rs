@@ -103,9 +103,9 @@ fn saved_bounds(cx: &App, saved: Option<WindowSize>) -> Option<(WindowBounds, Di
 /// The rectangle is reused when at least `MIN_VISIBLE_WIDTH` by
 /// `MIN_VISIBLE_HEIGHT` logical pixels of it sit on a current monitor, and the
 /// monitor with the most of it wins. Otherwise the window opens centred on the
-/// primary monitor: at the saved size when the file holds only a size, and at
-/// the default size when the saved rectangle no longer fits, which covers a
-/// monitor that is gone. A maximized window keeps the saved rectangle as the
+/// primary monitor, at the saved size when it fits there and at the default
+/// size when it does not. A monitor that is gone then costs the window its
+/// corner, not its shape. A maximized window keeps the saved rectangle as the
 /// size it returns to.
 fn restore(
     saved: Option<WindowSize>,
@@ -125,11 +125,10 @@ fn restore(
         });
 
     placed.unwrap_or_else(|| {
-        // A file written before the place was saved keeps its size.
         let wanted = saved
-            .filter(|saved| saved.x.is_none() || saved.y.is_none())
             .and_then(WindowSize::sane)
             .map(|saved| size(px(saved.width), px(saved.height)))
+            .filter(|wanted| fits(*wanted, areas[primary]))
             .unwrap_or_else(default_size);
         let rect = centered_in(areas[primary], wanted);
         let bounds = if maximized {
@@ -191,6 +190,18 @@ pub fn geometry(bounds: WindowBounds) -> Option<WindowSize> {
 /// move or resize that lands where it already was queues no write.
 pub fn saves_geometry(saved: Option<WindowSize>, next: WindowSize) -> bool {
     saved != Some(next)
+}
+
+/// The rectangle a closing window has to write, or None when the settings
+/// already hold it. The shutdown save writes what this returns.
+pub fn close_geometry(current: WindowBounds, saved: Option<WindowSize>) -> Option<WindowSize> {
+    let next = geometry(current)?;
+    saves_geometry(saved, next).then_some(next)
+}
+
+/// Whether a window of `wanted` fits inside `area`.
+fn fits(wanted: Size<Pixels>, area: Bounds<Pixels>) -> bool {
+    wanted.width <= area.size.width && wanted.height <= area.size.height
 }
 
 fn default_size() -> Size<Pixels> {
@@ -300,9 +311,38 @@ mod tests {
         assert_eq!(index, 0);
         assert_eq!(
             bounds,
-            WindowBounds::Windowed(centered_in(primary, default_size()))
+            WindowBounds::Windowed(centered_in(primary, size(px(1200.0), px(800.0))))
         );
-        assert_eq!(bounds.get_bounds().size, default_size());
+    }
+
+    #[test]
+    fn a_rejected_position_keeps_a_size_that_fits() {
+        let monitors = two_monitors();
+        // The place is gone, but the shape fits the monitor that is left.
+        let geometry = saved(6000.0, 300.0, 900.0, 700.0, false);
+
+        let (bounds, index) = restore(Some(geometry), &monitors[..1], 0);
+
+        assert_eq!(index, 0);
+        assert_eq!(bounds.get_bounds().size, size(px(900.0), px(700.0)));
+        assert_eq!(
+            bounds,
+            WindowBounds::Windowed(centered_in(monitors[0], size(px(900.0), px(700.0))))
+        );
+    }
+
+    #[test]
+    fn a_saved_size_larger_than_the_monitor_falls_back_to_the_default() {
+        let monitors = two_monitors();
+        let geometry = saved(6000.0, 300.0, 2400.0, 1600.0, false);
+
+        let (bounds, index) = restore(Some(geometry), &monitors[..1], 0);
+
+        assert_eq!(index, 0);
+        assert_eq!(
+            bounds,
+            WindowBounds::Windowed(centered_in(monitors[0], default_size()))
+        );
     }
 
     #[test]
@@ -316,7 +356,7 @@ mod tests {
         assert_eq!(index, 0);
         assert_eq!(
             bounds,
-            WindowBounds::Windowed(centered_in(monitors[0], default_size()))
+            WindowBounds::Windowed(centered_in(monitors[0], size(px(800.0), px(600.0))))
         );
     }
 
@@ -378,7 +418,7 @@ mod tests {
 
         assert_eq!(index, 0);
         assert!(matches!(bounds, WindowBounds::Maximized(_)));
-        assert_eq!(bounds.get_bounds().size, default_size());
+        assert_eq!(bounds.get_bounds().size, size(px(1200.0), px(800.0)));
     }
 
     #[test]
@@ -406,6 +446,30 @@ mod tests {
             Some(geometry),
             saved(100.0, 100.0, 901.0, 700.0, false)
         ));
+    }
+
+    #[test]
+    fn the_close_rectangle_is_written_only_when_it_moved() {
+        let start = saved(100.0, 100.0, 900.0, 700.0, false);
+        let moved = Bounds::new(point(px(400.0), px(60.0)), size(px(1100.0), px(760.0)));
+
+        assert_eq!(
+            close_geometry(WindowBounds::Windowed(moved), Some(start)),
+            Some(saved(400.0, 60.0, 1100.0, 760.0, false))
+        );
+        // A close that did not move the window queues no second write.
+        assert_eq!(
+            close_geometry(
+                WindowBounds::Windowed(moved),
+                Some(saved(400.0, 60.0, 1100.0, 760.0, false))
+            ),
+            None
+        );
+        // Fullscreen keeps the rectangle it had before, so it writes nothing.
+        assert_eq!(
+            close_geometry(WindowBounds::Fullscreen(moved), Some(start)),
+            None
+        );
     }
 
     #[test]
