@@ -272,9 +272,10 @@ const HOVER: u32 = 0x212124;
 const SELECTED: u32 = 0x2a2926;
 const CHAT_ALT: u32 = 0x161618;
 const BORDER: u32 = 0x27272b;
-/// A boundary that carries meaning: the outline of a text field, which nothing
-/// else on the panel marks. It clears 3:1 on every surface a field sits on, so
-/// the box stays visible without a fill of its own. Dividers keep BORDER.
+/// A boundary that carries meaning: the outline of a text field or a secondary
+/// control, which nothing else on the panel marks. It clears 3:1 on every
+/// surface one of those sits on, so the box stays visible without a fill of its
+/// own. Dividers keep BORDER.
 const EDGE: u32 = 0x767068;
 const TRACK: u32 = 0x2d2c29;
 const TEXT: u32 = 0xf4f1ea;
@@ -1072,6 +1073,9 @@ struct SpectateApp {
     chat_wait_seconds: u64,
     chat_composer: Composer,
     chat_focus: FocusHandle,
+    /// The composer's horizontal scroll, so a message longer than the field
+    /// keeps its newest text and caret in view.
+    chat_composer_scroll: ScrollHandle,
     /// The message the last click landed on, so Ctrl+C and the copy menu know
     /// which row the user meant. Cleared with the rows.
     chat_focused: Option<String>,
@@ -1322,6 +1326,29 @@ struct EmoteHover {
     point: Point<Pixels>,
     since: Instant,
     shown: bool,
+}
+
+/// The full stream title, shown on hover when the channel bar has to shorten
+/// it. The bar keeps one line, so this is the only place the whole title is
+/// readable.
+struct TitleTooltip {
+    text: SharedString,
+}
+
+impl Render for TitleTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(480.0))
+            .px(px(8.0))
+            .py(px(5.0))
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(RAISED))
+            .text_size(px(12.0))
+            .text_color(rgb(TEXT))
+            .child(self.text.clone())
+    }
 }
 
 struct EmoteCardView {
@@ -2204,6 +2231,7 @@ impl SpectateApp {
             chat_wait_seconds: 0,
             chat_composer: Composer::default(),
             chat_focus: cx.focus_handle(),
+            chat_composer_scroll: ScrollHandle::new(),
             volume_focus: cx.focus_handle(),
             chat_focused: None,
             chat_menu: false,
@@ -9600,6 +9628,13 @@ impl SpectateApp {
         self.reset_chat_follow();
     }
 
+    /// Keep the newest text and the caret in the composer's window. The offset
+    /// goes past the end and the next paint clamps it to the real right edge.
+    fn keep_chat_composer_in_view(&self) {
+        self.chat_composer_scroll
+            .set_offset(point(px(-1_000_000.0), px(0.0)));
+    }
+
     fn on_chat_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         if keystroke.modifiers.control
@@ -9610,6 +9645,7 @@ impl SpectateApp {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
                 && self.chat_composer.input(&text)
             {
+                self.keep_chat_composer_in_view();
                 cx.notify();
             }
             cx.stop_propagation();
@@ -9640,6 +9676,7 @@ impl SpectateApp {
         }
         if keystroke.key.eq_ignore_ascii_case("backspace") {
             if self.chat_composer.backspace() {
+                self.keep_chat_composer_in_view();
                 cx.notify();
             }
             cx.stop_propagation();
@@ -9651,6 +9688,7 @@ impl SpectateApp {
         if let Some(text) = keystroke.key_char.as_deref()
             && self.chat_composer.input(text)
         {
+            self.keep_chat_composer_in_view();
             cx.notify();
         }
         cx.stop_propagation();
@@ -10337,6 +10375,7 @@ impl SpectateApp {
             .px(px(8.0))
             .py(px(density.row_padding()))
             .w(px((chat_width - 18.0).max(1.0)))
+            .overflow_hidden()
             .pb(px(CHAT_ROW_GAP))
             .text_size(px(density.font_size()))
             .line_height(px(density.line_height()));
@@ -10451,10 +10490,15 @@ impl SpectateApp {
             }
         };
         let mut previous_emote = false;
+        // The row width without its 8px side padding. A text span capped here
+        // gets a definite width to wrap inside, so a URL or a long word breaks
+        // in the column instead of running under the panel border.
+        let text_max = px((chat_width - 34.0).max(1.0));
         let text_span = |text: &str, color: u32| {
             div()
                 .flex_shrink()
                 .min_w(px(0.0))
+                .max_w(text_max)
                 .text_color(rgb(color))
                 .child(SharedString::from(text.to_string()))
         };
@@ -14651,15 +14695,29 @@ impl Render for SpectateApp {
         );
         // Keep the full title on one line and let the identity column clip its
         // tail. A truncate container here was collapsing to just its ellipsis.
+        // The ellipsis makes the cut read as deliberate, and the tooltip is
+        // where the rest of the title is read.
         let title_line = match channel_title {
             Some(title) => div()
+                .id("channel-title")
                 .w_full()
                 .flex_none()
                 .whitespace_nowrap()
                 .overflow_hidden()
+                .text_ellipsis()
                 .text_size(px(12.0))
                 .text_color(rgb(TEXT))
-                .child(SharedString::from(title)),
+                .tooltip({
+                    let title = title.clone();
+                    move |_, cx| {
+                        cx.new(|_| TitleTooltip {
+                            text: SharedString::from(title.clone()),
+                        })
+                        .into()
+                    }
+                })
+                .child(SharedString::from(title))
+                .into_any_element(),
             None => div()
                 .w_full()
                 .flex_none()
@@ -14667,7 +14725,8 @@ impl Render for SpectateApp {
                 .overflow_hidden()
                 .text_size(px(12.0))
                 .text_color(rgb(MUTED))
-                .child("Not streaming right now."),
+                .child("Not streaming right now.")
+                .into_any_element(),
         };
         identity = identity.child(title_line);
         if channel_game.is_some() || joined.is_some() {
@@ -15000,7 +15059,10 @@ impl Render for SpectateApp {
                 .h_full()
                 .flex()
                 .items_center()
-                .overflow_hidden()
+                // The field scrolls sideways instead of cutting the message at
+                // an ellipsis, so the newest text stays readable while typing.
+                .overflow_x_scroll()
+                .track_scroll(&self.chat_composer_scroll)
                 .track_focus(&self.chat_focus)
                 .on_key_down(cx.listener(Self::on_chat_key))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -15018,8 +15080,8 @@ impl Render for SpectateApp {
             } else {
                 input = input.child(
                     div()
-                        .min_w(px(0.0))
-                        .truncate()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .text_color(rgb(TEXT))
                         .child(SharedString::from(self.chat_composer.text().to_string())),
                 );
@@ -16817,12 +16879,13 @@ fn settings_reset(
         .justify_center()
         .rounded(px(4.0))
         .border_1()
-        // The ring's 1px is always laid out; only its colour changes, and only
-        // the keyboard cursor brings it in.
+        // The 1px outline is always laid out. The quiet EDGE outline reads on
+        // the panel at 3:1, so the control is one box rather than a word beside
+        // the value, and only the keyboard cursor lifts it to the accent ring.
         .border_color(if keyboard_focus {
             rgb(ACCENT_RING)
         } else {
-            rgba(0x00000000)
+            rgb(EDGE)
         })
         .text_size(px(9.5))
         .text_color(rgb(if keyboard_focus {
