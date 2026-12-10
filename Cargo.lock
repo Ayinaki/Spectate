@@ -4983,6 +4983,7 @@ version = "0.1.18"
 dependencies = [
  "gpui",
  "image",
+ "log",
  "raw-window-handle",
  "semver",
  "serde",
@@ -4995,6 +4996,7 @@ dependencies = [
  "spectate-store",
  "spectate-twitch",
  "tracing",
+ "tracing-log",
  "tracing-subscriber",
  "ureq",
  "windows 0.57.0",

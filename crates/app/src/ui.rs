@@ -1071,6 +1071,8 @@ struct SpectateApp {
     /// second automatic attempt.
     wake_retry: bool,
     playing_channel: Option<String>,
+    /// Set when file-loaded arrived before mpv reported a frame rate.
+    fps_log_pending: bool,
     stream_info: Option<StreamMetadata>,
     stream_info_error: Option<SharedString>,
     stream_info_generation: u64,
@@ -2641,6 +2643,7 @@ impl SpectateApp {
             wake: wake::Watch::new(),
             wake_retry: false,
             playing_channel: None,
+            fps_log_pending: false,
             stream_info: None,
             stream_info_error: None,
             stream_info_generation: 0,
@@ -10123,6 +10126,19 @@ impl SpectateApp {
         // reading events from the player it replaced.
         let mut notify = self.update_proxy(cx);
 
+        // file-loaded can arrive before mpv reports estimated-vf-fps. The first
+        // playback started line then has no rate; log it once when it arrives.
+        if self.fps_log_pending
+            && let Some(fps) = self.mpv.as_ref().and_then(|mpv| mpv.stats().fps)
+        {
+            tracing::info!(
+                channel = self.playing_channel.as_deref().unwrap_or("?"),
+                fps,
+                "playback frame rate"
+            );
+            self.fps_log_pending = false;
+        }
+
         if self.recover_at.is_some_and(|at| Instant::now() >= at) {
             self.recover_due(cx);
             notify = true;
@@ -10446,6 +10462,7 @@ impl SpectateApp {
                     self.loaded_at = Some(Instant::now());
                     self.recover_at = None;
                     let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
+                    self.fps_log_pending = stats.fps.is_none();
                     // A successful load clears the identity block's status line;
                     // the player bar and Stats carry the decoded resolution.
                     let preview = self

@@ -5,6 +5,51 @@ use std::sync::Mutex;
 
 use tracing_subscriber::fmt::MakeWriter;
 
+/// GPUI's window drop calls RevokeDragDrop and DestroyWindow after the close
+/// path already destroyed the HWND. Both fail with these codes on every normal
+/// shutdown. The window and its drop target are gone, so nothing is leaked;
+/// keep them at debug so a diagnostics copy does not call them faults.
+fn is_expected_teardown(record: &log::Record<'_>) -> bool {
+    if record.target().is_empty() && record.level() == log::Level::Error {
+        let message = record.args().to_string();
+        message.starts_with("Error { code: HRESULT(0x80040102)")
+            || message.starts_with("Error { code: HRESULT(0x80070578)")
+    } else {
+        false
+    }
+}
+
+/// The `log` bridge, with the two expected shutdown records at debug level.
+struct TeardownFilter {
+    inner: tracing_log::LogTracer,
+}
+
+impl log::Log for TeardownFilter {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        self.inner.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if is_expected_teardown(record) {
+            let demoted = log::Record::builder()
+                .args(*record.args())
+                .level(log::Level::Debug)
+                .target(record.target())
+                .module_path(record.module_path())
+                .file(record.file())
+                .line(record.line())
+                .build();
+            self.inner.log(&demoted);
+        } else {
+            self.inner.log(record);
+        }
+    }
+
+    fn flush(&self) {
+        self.inner.flush();
+    }
+}
+
 /// The log rotates past this size. A few MB holds weeks of playback starts and
 /// is still small enough to attach to a support message.
 const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
@@ -37,13 +82,21 @@ pub fn init() -> Option<PathBuf> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
 
-    tracing_subscriber::fmt()
+    let subscriber = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_ansi(false)
         .with_writer(LogFile {
             inner: Mutex::new(log),
         })
-        .init();
+        .finish();
+
+    tracing::subscriber::set_global_default(subscriber)
+        .expect("the logging subscriber is installed once");
+    log::set_boxed_logger(Box::new(TeardownFilter {
+        inner: tracing_log::LogTracer::new(),
+    }))
+    .expect("the log bridge is installed once");
+    log::set_max_level(log::LevelFilter::Trace);
 
     Some(path)
 }
@@ -339,6 +392,44 @@ mod tests {
         assert!(line.contains("first\\nsecond"));
         assert!(line.contains("at an unknown location"));
         assert!(line.contains("thread \"<unnamed>\""));
+    }
+
+    #[test]
+    fn the_expected_shutdown_records_are_recognized() {
+        for message in [
+            "Error { code: HRESULT(0x80040102), message: \"Invalid window handle\" }",
+            "Error { code: HRESULT(0x80070578), message: \"Invalid window handle.\" }",
+        ] {
+            let args = format_args!("{message}");
+            let record = log::Record::builder()
+                .args(args)
+                .level(log::Level::Error)
+                .target("")
+                .build();
+            assert!(super::is_expected_teardown(&record), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_different_error_is_not_teardown_noise() {
+        let args =
+            format_args!("Error {{ code: HRESULT(0x80070005), message: \"Access denied\" }}");
+        let record = log::Record::builder()
+            .args(args)
+            .level(log::Level::Error)
+            .target("")
+            .build();
+        assert!(!super::is_expected_teardown(&record));
+
+        let args = format_args!(
+            "Error {{ code: HRESULT(0x80070578), message: \"Invalid window handle.\" }}"
+        );
+        let targeted = log::Record::builder()
+            .args(args)
+            .level(log::Level::Error)
+            .target("gpui")
+            .build();
+        assert!(!super::is_expected_teardown(&targeted));
     }
 
     #[test]
