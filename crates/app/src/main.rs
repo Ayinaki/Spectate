@@ -5,6 +5,7 @@ mod auth;
 mod channel_audio;
 mod chat_history;
 mod chat_style;
+mod cli;
 mod failure;
 #[cfg(debug_assertions)]
 mod fixture;
@@ -31,19 +32,6 @@ mod win32;
 use std::path::Path;
 
 use spectate_store::{LoadError, Settings};
-
-const HELP: &str = "\
-Usage: spectate [options]
-
-Spectate is a Twitch viewer for Windows.
-
-Options:
-  -h, --help      Show this text and exit
-  -V, --version   Show the build version and exit
-
-Without options Spectate opens its window. Playback, quality, chat, and update
-choices live in the app itself.
-";
 
 /// Prints the version and build target, then exits. Kept before logging so a
 /// version query never touches the config directory or the log.
@@ -108,26 +96,21 @@ fn main() {
     // load, or the window setup all leave a line in the log.
     logging::install_panic_hook(Some(&logging::log_path()));
 
-    match std::env::args_os()
-        .nth(1)
-        .as_deref()
-        .and_then(|arg| arg.to_str())
-    {
-        Some("--version" | "-V") => {
+    let launch = match cli::parse(std::env::args_os().skip(1)) {
+        cli::Parsed::Version => {
             print_version();
             return;
         }
-        Some("--help" | "-h") => {
-            print!("{HELP}");
+        cli::Parsed::Help => {
+            print!("{}", cli::HELP);
             return;
         }
-        Some(other) => {
-            eprintln!("spectate: unknown argument {other:?}");
-            eprintln!("Try 'spectate --help'.");
+        cli::Parsed::Error(line) => {
+            eprintln!("{line}");
             std::process::exit(2);
         }
-        None => {}
-    }
+        cli::Parsed::Run(launch) => launch,
+    };
 
     // One copy owns settings and the rotating refresh token. A second launch
     // would race both, so it exits before it touches either file.
@@ -139,6 +122,16 @@ fn main() {
     // The writer path is not needed here: the panic hook was installed with
     // the same path before this call.
     let _log_path = logging::init();
+
+    // A deliberate crash for checking the log hook end to end. Debug builds
+    // only. It sits after the single-instance check, so a launch while a
+    // viewer runs returns above and never reaches this point.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SPECTATE_PANIC_TEST").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        panic!("SPECTATE_PANIC_TEST: deliberate panic for the log hook");
+    }
+
     let removed = sweep_leftovers(&spectate_store::config_dir(), &std::env::temp_dir());
     if removed > 0 {
         tracing::debug!(files = removed, "removed temp files from an earlier run");
@@ -178,7 +171,7 @@ fn main() {
     };
 
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "spectate starting");
-    ui::run(settings, settings_path);
+    ui::run(settings, settings_path, launch);
 }
 
 #[cfg(test)]

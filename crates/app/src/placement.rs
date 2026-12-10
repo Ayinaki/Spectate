@@ -186,6 +186,18 @@ pub fn geometry(bounds: WindowBounds) -> Option<WindowSize> {
     saved.sane().map(|_| saved)
 }
 
+/// The rectangle with a size forced for this run. The place stays, and a
+/// maximized window becomes windowed so the forced size is what shows.
+pub fn force_size(bounds: WindowBounds, forced: Option<(f32, f32)>) -> WindowBounds {
+    let Some((width, height)) = forced else {
+        return bounds;
+    };
+    WindowBounds::Windowed(Bounds {
+        origin: bounds.get_bounds().origin,
+        size: size(px(width), px(height)),
+    })
+}
+
 /// True when the window shows something the settings do not hold yet, so a
 /// move or resize that lands where it already was queues no write.
 pub fn saves_geometry(saved: Option<WindowSize>, next: WindowSize) -> bool {
@@ -446,6 +458,24 @@ mod tests {
             Some(geometry),
             saved(100.0, 100.0, 901.0, 700.0, false)
         ));
+    }
+
+    #[test]
+    fn a_forced_size_keeps_the_place_and_leaves_maximized() {
+        let rect = Bounds::new(point(px(100.0), px(200.0)), size(px(1600.0), px(900.0)));
+
+        assert_eq!(
+            force_size(WindowBounds::Maximized(rect), Some((1280.0, 720.0))),
+            WindowBounds::Windowed(Bounds::new(
+                point(px(100.0), px(200.0)),
+                size(px(1280.0), px(720.0))
+            ))
+        );
+        // No forced size leaves the saved rectangle alone.
+        assert_eq!(
+            force_size(WindowBounds::Windowed(rect), None),
+            WindowBounds::Windowed(rect)
+        );
     }
 
     #[test]
