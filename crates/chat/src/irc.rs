@@ -78,6 +78,27 @@ pub struct RoomStateUpdate {
     pub subs_only: Option<bool>,
 }
 
+/// A raid announced by `USERNOTICE` with `msg-id=raid`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RaidNotice {
+    pub display_name: String,
+    pub login: String,
+    /// Absent when Twitch left the tag out or it is not a number.
+    pub viewers: Option<u32>,
+    pub color: Option<String>,
+}
+
+impl RaidNotice {
+    /// The sentence that follows the raider's name in a chat row.
+    pub fn text(&self) -> String {
+        match self.viewers {
+            Some(1) => "is raiding with 1 viewer".to_string(),
+            Some(count) => format!("is raiding with {count} viewers"),
+            None => "is raiding".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedLine {
     Message {
@@ -98,6 +119,8 @@ pub enum ParsedLine {
     ClearChat {
         target: Option<String>,
     },
+    /// A raid, the only `USERNOTICE` this client shows.
+    Raid(RaidNotice),
     Ping(String),
     Reconnect,
     Ignore,
@@ -160,6 +183,7 @@ pub fn parse_line(line: &str) -> ParsedLine {
                 target: trailing.filter(|target| !target.is_empty()),
             }
         }
+        "USERNOTICE" => raid_from_tags(&tags).map_or(ParsedLine::Ignore, ParsedLine::Raid),
         "PRIVMSG" => {
             if tags.is_empty() {
                 return ParsedLine::Ignore;
@@ -183,6 +207,33 @@ pub fn parse_line(line: &str) -> ParsedLine {
         }
         _ => ParsedLine::Ignore,
     }
+}
+
+/// Only a raid becomes a row. Subscriptions, resubs, gifts, and announcements
+/// keep reaching the window as nothing at all, as they did before.
+fn raid_from_tags(tags: &HashMap<String, String>) -> Option<RaidNotice> {
+    if tags.get("msg-id").map(String::as_str) != Some("raid") {
+        return None;
+    }
+    // Without the login the row has no channel to open, so the line is no use.
+    let login = tags
+        .get("msg-param-login")
+        .filter(|login| !login.is_empty())?
+        .clone();
+    let display_name = tags
+        .get("msg-param-displayName")
+        .filter(|name| !name.is_empty())
+        .cloned()
+        .unwrap_or_else(|| login.clone());
+
+    Some(RaidNotice {
+        display_name,
+        login,
+        viewers: tags
+            .get("msg-param-viewerCount")
+            .and_then(|count| count.trim().parse::<u32>().ok()),
+        color: tags.get("color").filter(|color| !color.is_empty()).cloned(),
+    })
 }
 
 fn room_state_from_tags(tags: &HashMap<String, String>) -> RoomStateUpdate {
@@ -359,7 +410,7 @@ fn unescape_tag(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ParsedLine, RoomModes, parse_line};
+    use super::{ParsedLine, RaidNotice, RoomModes, parse_line};
 
     const PRIVMSG: &str = "@badge-info=subscriber/12;badges=moderator/1,subscriber/12;color=#FF0000;\
 display-name=TheUser;emotes=25:0-4,12-16/1902:6-10;id=abc;mod=1;room-id=12345;\
@@ -527,6 +578,90 @@ tmi-sent-ts=1760000000000 :theuser!theuser@theuser.tmi.twitch.tv PRIVMSG #monste
             parse_line("@room-id=1 :tmi.twitch.tv CLEARCHAT #c"),
             ParsedLine::ClearChat { target: None }
         );
+    }
+
+    /// Twitch documents these tags for a raid. The line is shaped after a
+    /// recorded `USERNOTICE`, but no live raid has been captured yet.
+    const RAID: &str = "@color=#1E90FF;display-name=SomeRaid;login=somechannel;\
+msg-id=raid;msg-param-displayName=SomeRaid;msg-param-login=somerraid;\
+msg-param-viewerCount=412;room-id=12345;tmi-sent-ts=1760000000000;\
+system-msg=SomeRaid\\sis\\sraiding\\swith\\s412\\sviewers! \
+:tmi.twitch.tv USERNOTICE #monstercat :";
+
+    #[test]
+    fn parses_a_raid_notice() {
+        assert_eq!(
+            parse_line(RAID),
+            ParsedLine::Raid(RaidNotice {
+                display_name: "SomeRaid".to_string(),
+                login: "somerraid".to_string(),
+                viewers: Some(412),
+                color: Some("#1E90FF".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn a_raid_without_a_viewer_count_still_parses() {
+        let ParsedLine::Raid(raid) = parse_line(
+            "@msg-id=raid;msg-param-displayName=SomeRaid;msg-param-login=somerraid \
+:tmi.twitch.tv USERNOTICE #c :SomeRaid is raiding with a party!",
+        ) else {
+            panic!("expected a raid");
+        };
+        assert_eq!(raid.display_name, "SomeRaid");
+        assert_eq!(raid.viewers, None);
+        assert_eq!(raid.text(), "is raiding");
+    }
+
+    #[test]
+    fn a_malformed_raid_line_is_not_a_row() {
+        let ParsedLine::Raid(raid) = parse_line(
+            "@msg-id=raid;msg-param-displayName=SomeRaid;msg-param-login=somerraid;\
+msg-param-viewerCount=many :tmi.twitch.tv USERNOTICE #c :",
+        ) else {
+            panic!("expected a raid");
+        };
+        assert_eq!(raid.viewers, None);
+
+        // The tag block is what marks the line as a raid, so its absence
+        // leaves nothing to show.
+        assert_eq!(
+            parse_line(":tmi.twitch.tv USERNOTICE #c :SomeRaid is raiding with 12 viewers!"),
+            ParsedLine::Ignore
+        );
+        // A raid without a login has no channel the row could open.
+        assert_eq!(
+            parse_line(
+                "@msg-id=raid;msg-param-displayName=SomeRaid :tmi.twitch.tv USERNOTICE #c :"
+            ),
+            ParsedLine::Ignore
+        );
+    }
+
+    #[test]
+    fn other_usernotices_are_ignored() {
+        for msg_id in ["sub", "resub", "subgift", "announcement"] {
+            let line = format!(
+                "@display-name=Viewer;login=viewer;msg-id={msg_id};\
+msg-param-cumulative-months=6 :tmi.twitch.tv USERNOTICE #c :a sub line"
+            );
+            assert_eq!(parse_line(&line), ParsedLine::Ignore, "msg-id={msg_id}");
+        }
+    }
+
+    #[test]
+    fn raid_text_names_the_viewer_count() {
+        let raid = |viewers| RaidNotice {
+            display_name: "SomeRaid".to_string(),
+            login: "somerraid".to_string(),
+            viewers,
+            color: None,
+        };
+        assert_eq!(raid(Some(412)).text(), "is raiding with 412 viewers");
+        assert_eq!(raid(Some(1)).text(), "is raiding with 1 viewer");
+        assert_eq!(raid(Some(0)).text(), "is raiding with 0 viewers");
+        assert_eq!(raid(None).text(), "is raiding");
     }
 
     #[test]

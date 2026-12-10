@@ -19,8 +19,8 @@ use gpui::{
 };
 use spectate_chat::{
     Bttv, ChatConnection, ChatCredentials, ChatEvent, ChatMessage, ChatReplay, Composer, Emote,
-    EmoteSet, Ffz, Fragment, LocalHighlight, ReplayMessage, RoomModes, SendBudget, SevenTv,
-    SevenTvEvents, emotes_only, next_page_offset, probe_page_offset, resolve,
+    EmoteSet, Ffz, Fragment, LocalHighlight, RaidNotice, ReplayMessage, RoomModes, SendBudget,
+    SevenTv, SevenTvEvents, emotes_only, next_page_offset, probe_page_offset, resolve,
 };
 use spectate_player::{
     BackendStats, Event, Mpv, MpvOptions, Url, VideoBackend, compact_label, next_speed,
@@ -1088,7 +1088,7 @@ struct SpectateApp {
     chat_highlight: LocalHighlight,
     chat_budget: SendBudget,
     chat_pending: VecDeque<String>,
-    chat_messages: VecDeque<ChatMessage>,
+    chat_rows: VecDeque<ChatRow>,
     /// Resolved fragments per message id. Rendering reads these instead of
     /// resolving all 200 retained messages on every paint.
     chat_fragments: HashMap<String, Vec<ChatPart>>,
@@ -2240,7 +2240,7 @@ impl SpectateApp {
             chat_highlight: LocalHighlight::default(),
             chat_budget: SendBudget::new(20, Duration::from_secs(30)),
             chat_pending: VecDeque::new(),
-            chat_messages: VecDeque::new(),
+            chat_rows: VecDeque::new(),
             chat_fragments: HashMap::new(),
             chat_image_refs: HashMap::new(),
             chat_frame_timings: HashMap::new(),
@@ -4413,7 +4413,7 @@ impl SpectateApp {
     /// message when nothing was clicked.
     fn copy_focused_chat_message(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(message) =
-            chat_copy_target(&self.chat_messages, self.chat_focused.as_deref()).cloned()
+            chat_copy_target(&self.chat_rows, self.chat_focused.as_deref()).cloned()
         else {
             return false;
         };
@@ -9264,6 +9264,10 @@ impl SpectateApp {
                     self.push_chat_message(message, cx);
                     notify = true;
                 }
+                ChatEvent::Raid(raid) => {
+                    self.push_chat_raid(raid, cx);
+                    notify = true;
+                }
                 ChatEvent::SendDropped(count) => {
                     // The socket went away before these were written. Remove
                     // their local echoes and say so, rather than leaving text
@@ -9299,8 +9303,9 @@ impl SpectateApp {
                         // A timeout clears that viewer's retained lines.
                         Some(login) => {
                             let ids: Vec<String> = self
-                                .chat_messages
+                                .chat_rows
                                 .iter()
+                                .filter_map(|row| row.message())
                                 .filter(|message| message.author.name.eq_ignore_ascii_case(&login))
                                 .map(|message| message.id.clone())
                                 .collect();
@@ -9580,7 +9585,7 @@ impl SpectateApp {
     fn clear_chat_rows(&mut self, cx: &mut Context<Self>) {
         self.chat_focused = None;
         self.close_chat_menu(cx);
-        self.chat_messages.clear();
+        self.chat_rows.clear();
         self.chat_fragments.clear();
         self.chat_image_refs.clear();
         self.chat_frame_timings
@@ -10022,15 +10027,15 @@ impl SpectateApp {
 
     fn remove_chat_message(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(index) = self
-            .chat_messages
+            .chat_rows
             .iter()
-            .position(|message| message.id == id)
+            .position(|row| row.message().is_some_and(|message| message.id == id))
         else {
             return;
         };
-        let message = self.chat_messages.remove(index);
-        if let Some(message) = message {
-            self.release_chat_message(&message);
+        let removed = self.chat_rows.remove(index);
+        if let Some(message) = removed.as_ref().and_then(ChatRow::message) {
+            self.release_chat_message(message);
         }
         let count = self.chat_list.item_count();
         self.chat_list
@@ -10042,6 +10047,17 @@ impl SpectateApp {
         if self.chat_fragments.contains_key(&message.id) {
             return;
         }
+        self.cache_chat_message(&message, cx);
+        self.push_chat_row(ChatRow::Message(message), cx);
+    }
+
+    /// A raid joins the same list as a message, but it owns no fragments and no
+    /// emote images, so it skips the message caches.
+    fn push_chat_raid(&mut self, raid: RaidNotice, cx: &mut Context<Self>) {
+        self.push_chat_row(ChatRow::Raid(raid), cx);
+    }
+
+    fn push_chat_row(&mut self, row: ChatRow, cx: &mut Context<Self>) {
         if !self.chat_at_bottom() {
             self.chat_follow = false;
         }
@@ -10049,11 +10065,10 @@ impl SpectateApp {
         // Leave room before the append so the list splice removes the front
         // rows it actually no longer has.
         self.trim_chat_to(CHAT_LIMIT.saturating_sub(1), cx);
-        self.cache_chat_message(&message, cx);
-        self.chat_messages.push_back(message);
+        self.chat_rows.push_back(row);
         let count = self.chat_list.item_count();
         self.chat_list.splice(count..count, 1);
-        if self.chat_messages.len() == 1 {
+        if self.chat_rows.len() == 1 {
             tracing::info!("chat message received");
         }
         if !self.chat_follow {
@@ -10108,11 +10123,13 @@ impl SpectateApp {
 
     fn trim_chat_to(&mut self, limit: usize, _cx: &mut Context<Self>) {
         let mut removed = 0;
-        while self.chat_messages.len() > limit {
-            let Some(message) = self.chat_messages.pop_front() else {
+        while self.chat_rows.len() > limit {
+            let Some(row) = self.chat_rows.pop_front() else {
                 break;
             };
-            self.release_chat_message(&message);
+            if let Some(message) = row.message() {
+                self.release_chat_message(message);
+            }
             removed += 1;
         }
         if removed > 0 {
@@ -10340,7 +10357,11 @@ impl SpectateApp {
         self.chat_image_refs.clear();
         self.chat_frame_timings
             .retain(|key, _| !key.starts_with("emote:"));
-        let messages: Vec<ChatMessage> = self.chat_messages.iter().cloned().collect();
+        let messages: Vec<ChatMessage> = self
+            .chat_rows
+            .iter()
+            .filter_map(|row| row.message().cloned())
+            .collect();
         for message in messages {
             self.cache_chat_message(&message, cx);
         }
@@ -10356,13 +10377,17 @@ impl SpectateApp {
         phase: Duration,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(message) = self.chat_messages.get(index) else {
+        let Some(row) = self.chat_rows.get(index) else {
             return div().into_any_element();
         };
         let sequence = self
             .chat_sequence
-            .saturating_sub(self.chat_messages.len() as u64)
+            .saturating_sub(self.chat_rows.len() as u64)
             .saturating_add(index as u64);
+        let message = match row {
+            ChatRow::Message(message) => message,
+            ChatRow::Raid(raid) => return self.render_raid_row(raid, sequence, chat_width, cx),
+        };
         let mut emote_ordinal = 0usize;
         let density = self.chat_density;
         let mut row = div()
@@ -10653,6 +10678,71 @@ impl SpectateApp {
         }
 
         row.into_any_element()
+    }
+
+    /// A raid is not a message, so it paints on its own surface and shows one
+    /// control instead of a body that can be focused or copied.
+    fn render_raid_row(
+        &self,
+        raid: &RaidNotice,
+        sequence: u64,
+        chat_width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let density = self.chat_density;
+        let color = raid
+            .color
+            .as_deref()
+            .and_then(|color| self.author_colors.get(color, RAISED))
+            .unwrap_or(TEXT);
+        let text_max = px((chat_width - 34.0).max(1.0));
+        let login = raid.login.clone();
+
+        div()
+            .id(SharedString::from(format!("chat-raid:{sequence}")))
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(8.0))
+            .py(px(density.row_padding()))
+            .w(px((chat_width - 18.0).max(1.0)))
+            .overflow_hidden()
+            .pb(px(CHAT_ROW_GAP))
+            .text_size(px(density.font_size()))
+            .line_height(px(density.line_height()))
+            .bg(rgb(RAISED))
+            .child(
+                div()
+                    .flex_shrink()
+                    .min_w(px(0.0))
+                    .max_w(text_max)
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(color))
+                    .child(SharedString::from(raid.display_name.clone())),
+            )
+            .child(
+                div()
+                    .flex_shrink()
+                    .min_w(px(0.0))
+                    .max_w(text_max)
+                    .text_color(rgb(TEXT))
+                    .child(SharedString::from(raid.text())),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("chat-raid-open:{sequence}")))
+                    .flex_none()
+                    .cursor_pointer()
+                    .text_color(rgb(ACCENT))
+                    .hover(|style| style.text_color(rgb(TEXT)))
+                    .child(SharedString::from("Open channel"))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.watch_channel(login.clone(), cx)
+                    })),
+            )
+            .into_any_element()
     }
 
     /// Load the larger card image when a 7TV emote is hovered. The card opens
@@ -15002,7 +15092,7 @@ impl Render for SpectateApp {
                 .child(stat_row("Speed", speed))
         };
 
-        let chat_list: AnyElement = if self.chat_messages.is_empty() {
+        let chat_list: AnyElement = if self.chat_rows.is_empty() {
             div()
                 .id("chat-empty")
                 .flex_1()
@@ -16989,6 +17079,23 @@ fn chat_send_time(
     sent_at.map(|sent_at| chat_clock(sent_at, local_utc_offset))
 }
 
+/// One retained chat row. A raid carries no message text, so it keeps its own
+/// shape instead of a faked message.
+enum ChatRow {
+    Message(ChatMessage),
+    Raid(RaidNotice),
+}
+
+impl ChatRow {
+    /// The message this row shows, when it shows one.
+    fn message(&self) -> Option<&ChatMessage> {
+        match self {
+            ChatRow::Message(message) => Some(message),
+            ChatRow::Raid(_) => None,
+        }
+    }
+}
+
 /// A live message's send time as a wall clock, using the local offset sampled
 /// at launch.
 fn chat_clock(epoch_millis: u64, offset_seconds: i64) -> String {
@@ -17018,14 +17125,18 @@ fn chat_copy_username(message: &ChatMessage) -> String {
 }
 
 /// The message a copy takes: the one the user clicked, else the newest. A
-/// clicked row that has left the retained list falls back to the newest.
+/// clicked row that has left the retained list falls back to the newest. A raid
+/// row is not a message, so a copy skips it.
 fn chat_copy_target<'a>(
-    messages: &'a VecDeque<ChatMessage>,
+    rows: &'a VecDeque<ChatRow>,
     focused: Option<&str>,
 ) -> Option<&'a ChatMessage> {
     focused
-        .and_then(|id| messages.iter().find(|message| message.id == id))
-        .or_else(|| messages.back())
+        .and_then(|id| {
+            rows.iter()
+                .find_map(|row| row.message().filter(|message| message.id == id))
+        })
+        .or_else(|| rows.iter().rev().find_map(ChatRow::message))
 }
 
 fn stat_row(label: &'static str, value: String) -> impl IntoElement {
@@ -21996,6 +22107,29 @@ mod tests {
     }
 
     #[test]
+    fn a_raid_row_is_never_the_copy_target() {
+        let mut rows: std::collections::VecDeque<super::ChatRow> =
+            std::collections::VecDeque::new();
+        rows.push_back(super::ChatRow::Message(copy_message(
+            "TheUser",
+            "theuser",
+            "hello",
+            Some(1),
+        )));
+        rows.push_back(super::ChatRow::Raid(spectate_chat::RaidNotice {
+            display_name: "Raider".to_string(),
+            login: "raider".to_string(),
+            viewers: Some(4),
+            color: None,
+        }));
+
+        assert_eq!(
+            super::chat_copy_target(&rows, None).map(|message| message.text.as_str()),
+            Some("hello")
+        );
+    }
+
+    #[test]
     fn a_timestamp_joins_the_copy_only_when_the_chat_shows_one() {
         let message = copy_message("TheUser", "theuser", "Kappa Hello", Some(1_760_000_000_000));
 
@@ -22021,9 +22155,15 @@ mod tests {
     #[test]
     fn the_copy_target_is_the_clicked_message_or_the_newest() {
         let mut messages = std::collections::VecDeque::new();
-        messages.push_back(copy_message("A", "a", "first", None));
-        messages.push_back(copy_message("B", "b", "second", None));
-        messages.push_back(copy_message("C", "c", "third", None));
+        messages.push_back(super::ChatRow::Message(copy_message(
+            "A", "a", "first", None,
+        )));
+        messages.push_back(super::ChatRow::Message(copy_message(
+            "B", "b", "second", None,
+        )));
+        messages.push_back(super::ChatRow::Message(copy_message(
+            "C", "c", "third", None,
+        )));
 
         let focused = super::chat_copy_target(&messages, Some("b:second")).expect("clicked row");
         assert_eq!(focused.text, "second");
