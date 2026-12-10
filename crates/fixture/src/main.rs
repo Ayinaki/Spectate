@@ -105,6 +105,33 @@ fn live_playlist(elapsed: Duration) -> String {
     text
 }
 
+/// A window that never stops. The sequence advances every two seconds, and the
+/// media index advances every second sequence, so each segment URI is listed
+/// twice in a row. The proxy fetches the first listing and serves the second
+/// from its segment cache, which is what the proxy smoke job checks.
+fn loop_playlist(elapsed: Duration) -> String {
+    let sequence = 2 + elapsed.as_secs() / 2;
+    let index = (sequence / 2) as usize % SEGMENTS.len();
+    let mut text = String::from(
+        "#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:2
+",
+    );
+    text.push_str(&format!(
+        "#EXT-X-MEDIA-SEQUENCE:{sequence}
+"
+    ));
+    text.push_str(&format!(
+        "#EXT-X-PROGRAM-DATE-TIME:{}
+#EXTINF:2.000,
+seg-{index:02}.ts
+",
+        stamp(sequence)
+    ));
+    text
+}
+
 /// Where the end-mode timeline stands. The clock starts at the first playlist
 /// request, so the app's own start times the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,13 +150,20 @@ const RESUME_SEQUENCE: u64 = 100;
 
 /// The scenario the job asked for. `live` is the plain window the smoke job
 /// uses, `end` ends the playlist with ENDLIST, `stall` freezes the playlist
-/// without ENDLIST, and `stall-long` holds that freeze past the stall limit.
+/// without ENDLIST, `stall-long` holds that freeze past the stall limit, and
+/// `offline` answers the playlist with the live usher's 404 from then on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scenario {
     Live,
     End,
     Stall,
     StallLong,
+    /// A window that never stops and lists each segment twice, so the proxy
+    /// serves the repeat from its segment cache.
+    Loop,
+    /// The stream goes offline after `END_AT` and every playlist request
+    /// answers the usher's 404.
+    Offline,
 }
 
 static SCENARIO: OnceLock<Scenario> = OnceLock::new();
@@ -137,12 +171,31 @@ static FIRST_PLAYLIST: OnceLock<Instant> = OnceLock::new();
 static ENDED_ONCE: AtomicBool = AtomicBool::new(false);
 static STALLED_ONCE: AtomicBool = AtomicBool::new(false);
 static RESUMED_ONCE: AtomicBool = AtomicBool::new(false);
+static OFFLINE_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// The exact body the live usher sends for a channel with no stream up. The
+/// app reads this string to tell an offline channel from a dead network.
+const USHER_NOT_FOUND: &str = r#"[{"error":"Can not find channel"}]"#;
+
+/// The offline mode: the window plays for `END_AT`, then every playlist
+/// request answers the usher's 404. A channel that goes offline leaves the
+/// CDN answering 404 rather than ending the file, so this is the shape the
+/// player and the app meet when a stream dies mid-watch.
+fn offline_now(started: Instant) -> bool {
+    scenario() == Scenario::Offline && {
+        let first = *FIRST_PLAYLIST.get_or_init(Instant::now);
+        let _ = started;
+        first.elapsed() >= END_AT
+    }
+}
 
 fn scenario() -> Scenario {
     *SCENARIO.get_or_init(|| match std::env::var("SPECTATE_FIXTURE_MODE") {
         Ok(mode) if mode.trim() == "end" => Scenario::End,
         Ok(mode) if mode.trim() == "stall" => Scenario::Stall,
         Ok(mode) if mode.trim() == "stall-long" => Scenario::StallLong,
+        Ok(mode) if mode.trim() == "loop" => Scenario::Loop,
+        Ok(mode) if mode.trim() == "offline" => Scenario::Offline,
         _ => Scenario::Live,
     })
 }
@@ -175,6 +228,9 @@ fn media_playlist(started: Instant) -> String {
     if scenario == Scenario::Live {
         return live_playlist(started.elapsed());
     }
+    if scenario == Scenario::Loop {
+        return loop_playlist(started.elapsed());
+    }
     let first = *FIRST_PLAYLIST.get_or_init(Instant::now);
     let elapsed = first.elapsed();
     let resume = resume_at(scenario);
@@ -195,7 +251,7 @@ fn media_playlist(started: Instant) -> String {
                 }
                 stalled_playlist()
             }
-            Scenario::Live => live_playlist(elapsed),
+            Scenario::Live | Scenario::Loop | Scenario::Offline => live_playlist(elapsed),
         },
         Phase::Resumed => {
             if !RESUMED_ONCE.swap(true, Ordering::Relaxed) {
@@ -313,7 +369,17 @@ fn serve(mut stream: TcpStream, started: Instant) {
     let path = target.split('?').next().unwrap_or(target);
     let (status, content_type, body) = match path {
         "/master.m3u8" => (200, PLAYLIST_TYPE, MASTER.as_bytes().to_vec()),
-        "/live.m3u8" => (200, PLAYLIST_TYPE, media_playlist(started).into_bytes()),
+        "/live.m3u8" => {
+            if offline_now(started) {
+                if !OFFLINE_ONCE.swap(true, Ordering::Relaxed) {
+                    println!("fixture offline");
+                    let _ = io::stdout().flush();
+                }
+                (404, "application/json", USHER_NOT_FOUND.as_bytes().to_vec())
+            } else {
+                (200, PLAYLIST_TYPE, media_playlist(started).into_bytes())
+            }
+        }
         _ => match segment_index(path) {
             Some(index) if index < SEGMENTS.len() => (200, "video/mp2t", SEGMENTS[index].to_vec()),
             _ => (404, "text/plain", b"not found".to_vec()),
@@ -345,7 +411,7 @@ fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8],
 mod tests {
     use super::{
         MASTER, Phase, RESUME_AT, STALL_LONG_RESUME_AT, Scenario, ended_playlist, live_playlist,
-        phase, resume_at, resumed_playlist, segment_index, stalled_playlist, stamp,
+        loop_playlist, phase, resume_at, resumed_playlist, segment_index, stalled_playlist, stamp,
     };
     use std::time::Duration;
 
@@ -464,6 +530,34 @@ mod tests {
         assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:100"));
         assert!(text.contains("#EXT-X-DISCONTINUITY"));
         assert!(text.contains("seg-00.ts"));
+    }
+
+    #[test]
+    fn the_loop_playlist_repeats_a_segment_once() {
+        let first = loop_playlist(Duration::ZERO);
+        let second = loop_playlist(Duration::from_secs(2));
+
+        assert!(first.contains("#EXT-X-MEDIA-SEQUENCE:2"));
+        assert!(second.contains("#EXT-X-MEDIA-SEQUENCE:3"));
+        assert!(first.contains("seg-01.ts"));
+        assert!(second.contains("seg-01.ts"));
+        assert_ne!(
+            first
+                .lines()
+                .find(|line| line.contains("PROGRAM-DATE-TIME")),
+            second
+                .lines()
+                .find(|line| line.contains("PROGRAM-DATE-TIME"))
+        );
+    }
+
+    #[test]
+    fn the_loop_playlist_keeps_moving_past_the_segment_count() {
+        let text = loop_playlist(Duration::from_secs(70));
+
+        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:37"));
+        assert!(text.contains("seg-06.ts"));
+        assert!(!text.contains("#EXT-X-ENDLIST"));
     }
 
     #[test]

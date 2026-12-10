@@ -71,6 +71,7 @@ mod follow_menu_keys;
 mod modals;
 mod player_bar_keys;
 mod quality_drawer;
+mod quick_switch;
 mod shortcuts_panel;
 
 use player_bar_keys::PlayerBarControl;
@@ -1056,6 +1057,13 @@ struct SpectateApp {
     /// while it is.
     shortcuts_open: bool,
     shortcuts_focus: FocusHandle,
+    /// The quick switcher: whether it is up, its filter text, the rows built
+    /// from memory, the highlighted row, and the handle that holds its keys.
+    switcher_open: bool,
+    switcher_query: String,
+    switcher_rows: Vec<quick_switch::Row>,
+    switcher_highlight: usize,
+    switcher_focus: FocusHandle,
     /// The confirm dialog's stops: cancel, then accept.
     confirm_focus: Vec<FocusHandle>,
     /// The stop an open dialog gives the keyboard back to.
@@ -1123,6 +1131,8 @@ struct SpectateApp {
     /// Whether the debug split hook has already run.
     #[cfg(debug_assertions)]
     debug_split_opened: bool,
+    /// Set when file-loaded arrived before mpv reported a frame rate.
+    fps_log_pending: bool,
     stream_info: Option<StreamMetadata>,
     stream_info_error: Option<SharedString>,
     stream_info_generation: u64,
@@ -2668,6 +2678,11 @@ impl SpectateApp {
             confirm_focus: (0..2).map(|_| cx.focus_handle()).collect(),
             shortcuts_open: false,
             shortcuts_focus: cx.focus_handle(),
+            switcher_open: false,
+            switcher_query: String::new(),
+            switcher_rows: Vec::new(),
+            switcher_highlight: 0,
+            switcher_focus: cx.focus_handle(),
             focus_return: FocusStop::Field,
             confirm_held: false,
             login_held: false,
@@ -2702,6 +2717,7 @@ impl SpectateApp {
             second_generation: 0,
             #[cfg(debug_assertions)]
             debug_split_opened: false,
+            fps_log_pending: false,
             stream_info: None,
             stream_info_error: None,
             stream_info_generation: 0,
@@ -4386,6 +4402,260 @@ impl SpectateApp {
     /// The shortcut panel: the one table in `shortcuts_panel`, grouped by where
     /// each key works. It reads the table directly, so a key cannot be listed
     /// here without being in the handlers' table.
+    /// Open the quick switcher on the lists the app already holds. The video is
+    /// its own window above the shell, so it steps aside while the overlay is
+    /// up, exactly as the shortcut panel and the settings sheet do.
+    fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.switcher_open {
+            return;
+        }
+        self.close_channel_search(cx);
+        self.switcher_open = true;
+        self.switcher_query.clear();
+        self.switcher_highlight = 0;
+        self.refresh_switcher();
+        self.show_video(false);
+        self.switcher_focus.focus(window);
+        tracing::debug!(rows = self.switcher_rows.len(), "quick switcher opened");
+        cx.notify();
+    }
+
+    fn close_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.switcher_open {
+            return;
+        }
+        self.switcher_open = false;
+        self.screen_focus.focus(window);
+        self.restore_video();
+        cx.notify();
+    }
+
+    /// Rebuild the list from memory. The scan is a substring test over a few
+    /// hundred names at most, so it stays on this thread; a worker would add a
+    /// frame of latency and a stale-list race for no measurable saving.
+    fn refresh_switcher(&mut self) {
+        let rows = quick_switch::rows(
+            &self.switcher_query,
+            &self.followed,
+            &self.settings.channel,
+            &self.vods,
+            &self.vods_channel,
+            &self.settings.vod_history,
+        );
+        self.switcher_rows = rows;
+        if self.switcher_highlight >= self.switcher_rows.len() {
+            self.switcher_highlight = self.switcher_rows.len().saturating_sub(1);
+        }
+    }
+
+    fn play_switcher_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.switcher_rows.get(self.switcher_highlight).cloned() else {
+            return;
+        };
+        self.close_switcher(window, cx);
+        match row.target {
+            quick_switch::Target::Channel(login) => {
+                tracing::info!(channel = %login, "quick switcher chose a channel");
+                self.watch_channel(login, cx);
+            }
+            quick_switch::Target::Vod(vod) => {
+                tracing::info!(vod = %vod.id, "quick switcher chose a VOD");
+                self.play_vod(vod, cx);
+            }
+        }
+    }
+
+    /// The overlay owns the keyboard while it is up: Esc closes it, Enter plays
+    /// the highlight, the arrows move it, and text filters the rows.
+    fn on_switcher_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        match keystroke.key.to_ascii_lowercase().as_str() {
+            "escape" => self.close_switcher(window, cx),
+            "enter" => self.play_switcher_row(window, cx),
+            "up" => {
+                if self.switcher_highlight > 0 {
+                    self.switcher_highlight -= 1;
+                }
+                cx.notify();
+            }
+            "down" => {
+                if self.switcher_highlight + 1 < self.switcher_rows.len() {
+                    self.switcher_highlight += 1;
+                }
+                cx.notify();
+            }
+            "backspace" => {
+                if self.switcher_query.pop().is_some() {
+                    self.switcher_highlight = 0;
+                    self.refresh_switcher();
+                    tracing::debug!(
+                        query = %self.switcher_query,
+                        rows = self.switcher_rows.len(),
+                        "quick switcher filtered"
+                    );
+                }
+                cx.notify();
+            }
+            _ => {
+                if keystroke.modifiers.control
+                    || keystroke.modifiers.alt
+                    || keystroke.modifiers.platform
+                {
+                    return;
+                }
+                let Some(text) = keystroke.key_char.as_deref() else {
+                    return;
+                };
+                if text.chars().any(char::is_control) || self.switcher_query.chars().count() >= 64 {
+                    return;
+                }
+                self.switcher_query.push_str(text);
+                self.switcher_highlight = 0;
+                self.refresh_switcher();
+                tracing::debug!(
+                    query = %self.switcher_query,
+                    rows = self.switcher_rows.len(),
+                    "quick switcher filtered"
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    /// The overlay card: one filter line over up to `MAX_ROWS` rows, each with
+    /// its name and one line of context.
+    fn switcher_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.switcher_query.clone();
+        let mut list = div()
+            .id("switcher-rows")
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .py(px(4.0));
+        if self.switcher_rows.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(12.0))
+                    .text_size(px(12.0))
+                    .text_color(rgb(MUTED))
+                    .child("No channel or VOD matches."),
+            );
+        }
+        for (index, row) in self.switcher_rows.iter().enumerate() {
+            let selected = index == self.switcher_highlight;
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("switcher-row-{index}")))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(rgb(if selected { SELECTED } else { PANEL }))
+                    .hover(|style| style.bg(rgb(HOVER)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.switcher_highlight = index;
+                        this.play_switcher_row(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(rgb(TEXT))
+                            .child(SharedString::from(row.label.clone())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(MUTED))
+                            .child(SharedString::from(row.context.clone())),
+                    ),
+            );
+        }
+
+        let card = div()
+            .track_focus(&self.switcher_focus)
+            .focus(focus::style)
+            .w(px(560.0))
+            .flex()
+            .flex_col()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .h(px(40.0))
+                    .px(px(12.0))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.0))
+                            .text_color(rgb(DIM))
+                            .child("Go to"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(13.0))
+                            .text_color(if query.is_empty() {
+                                rgb(MUTED)
+                            } else {
+                                rgb(TEXT)
+                            })
+                            .child(SharedString::from(if query.is_empty() {
+                                "Type to filter channels and VODs".to_string()
+                            } else {
+                                query
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.0))
+                            .text_color(rgb(DIM))
+                            .child("Esc"),
+                    ),
+            )
+            .child(list);
+
+        div()
+            .id("switcher-backdrop")
+            .occlude()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .flex()
+            .justify_center()
+            .pt(px(96.0))
+            .bg(rgba(0x000000aa))
+            .on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| this.close_switcher(window, cx)),
+            )
+            .child(
+                div()
+                    .id("switcher-card")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.stop_propagation()))
+                    .child(card),
+            )
+            .into_any_element()
+    }
+
     fn shortcuts_modal(&mut self, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
         // The list scrolls inside the card, so the whole panel still fits a
         // window at its smallest height.
@@ -4567,7 +4837,11 @@ impl SpectateApp {
     }
 
     fn restore_video(&mut self) {
-        if !self.video_started || self.login_open || self.shortcuts_open || self.settings.audio_only
+        if !self.video_started
+            || self.login_open
+            || self.shortcuts_open
+            || self.switcher_open
+            || self.settings.audio_only
         {
             return;
         }
@@ -5899,6 +6173,14 @@ impl SpectateApp {
             return;
         }
 
+        // The quick switcher holds every key while it is up, so no transport or
+        // panel key runs behind it and Esc is always the way out.
+        if self.switcher_open {
+            self.on_switcher_key(event, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         // A focused bar control, drawer chip, or the quality button owns Enter,
         // Space, Tab, and its own arrows. The dialogs returned above, so this
         // only runs in the shell.
@@ -6070,6 +6352,17 @@ impl SpectateApp {
 
         let keystroke = &event.keystroke;
         let text_field_focused = self.text_field_focused(window);
+        // The switcher is one chord away from anywhere in the shell, including
+        // a focused player control. Nothing else binds Ctrl+F.
+        if keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.platform
+            && (keystroke.key.eq_ignore_ascii_case("k") || keystroke.key.eq_ignore_ascii_case("f"))
+        {
+            self.open_switcher(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if keystroke.key.eq_ignore_ascii_case("f1") {
             self.open_shortcuts(window, cx);
             cx.stop_propagation();
@@ -7897,6 +8190,23 @@ impl SpectateApp {
         // a debug build, and an unset variable leaves this path untouched.
         #[cfg(debug_assertions)]
         if let Some(url) = crate::fixture::playlist_url() {
+            if crate::fixture::went_offline(&url) {
+                // The fixture reproduced a real end of stream: the playlist
+                // answers the usher's 404. Report it the way a real resolve
+                // does, so the run covers the offline notice and the stop.
+                tracing::warn!(
+                    error = "the channel is not live",
+                    "could not resolve channel"
+                );
+                let notice =
+                    failure::from_twitch(&spectate_twitch::Error::Offline, crate::fixture::CHANNEL);
+                self.stop_offline(cx);
+                self.status = SharedString::from(notice.display());
+                self.failure = Some(notice);
+                self.status_is_error = true;
+                cx.notify();
+                return;
+            }
             match crate::fixture::resolved(url) {
                 Some(resolved) => {
                     tracing::info!(url = %resolved.selected.url, "fixture playback");
@@ -7980,6 +8290,14 @@ impl SpectateApp {
                             this.load_url(&url, "Returning to live...", false, cx);
                             return;
                         }
+                        let definitive = definitive_failure(&err);
+                        if definitive {
+                            // An offline channel or a login with no account is a
+                            // final answer. Asking again cannot change it, so the
+                            // ladder stops here instead of cycling over a dead
+                            // channel with a retry line.
+                            this.stop_offline(cx);
+                        }
                         let channel_name = notice_channel;
                         let notice = if woke {
                             // One quiet attempt per wake. A second automatic
@@ -7995,7 +8313,7 @@ impl SpectateApp {
                         } else {
                             failure::from_twitch(&err, &channel_name)
                         };
-                        let notice = if was_recovering && !woke {
+                        let notice = if was_recovering && !woke && !definitive {
                             let delay = this.recovery_backoff.next_delay();
                             this.recovery_attempt = this.recovery_backoff.attempt();
                             this.recovery_delay = delay;
@@ -10448,7 +10766,7 @@ impl SpectateApp {
         }
         // The shortcut panel is drawn inside the shell too. A load that
         // finishes while it is up must not put the video back over it.
-        if show && self.shortcuts_open {
+        if show && (self.shortcuts_open || self.switcher_open) {
             return;
         }
         // A wake retry can start while the app is minimized. The video window
@@ -10551,6 +10869,21 @@ impl SpectateApp {
         true
     }
 
+    /// Put the app in its offline state: no player, no ladder, no retries. The
+    /// caller sets the notice that names the channel.
+    fn stop_offline(&mut self, cx: &mut Context<Self>) {
+        self.recover_at = None;
+        self.recovery_backoff.reset();
+        self.recovery_attempt = 0;
+        self.recovery_delay = Duration::ZERO;
+        self.recovering = false;
+        live_end_reset(&mut self.live_end_retries);
+        // The channel is gone, so the player goes too. Left running it reports
+        // the same end again, and every report would ask Twitch once more.
+        self.stop_playback(cx);
+        self.show_video(false);
+    }
+
     /// A live file that ends on its own is a dropped stream, not the end of
     /// the broadcast. Keep the last frame up, reload the cheap local proxy
     /// first, then recover the channel. The retries stop after
@@ -10562,10 +10895,14 @@ impl SpectateApp {
                 attempts = self.live_end_retries,
                 "live stream did not come back; stopping the reconnect"
             );
+            self.recover_at = None;
+            // Stop the player too. A dead stream that keeps its file open
+            // reports the end again, which would re-enter this branch every
+            // few seconds and read as a retry loop.
+            self.stop_playback(cx);
             self.video_ready = false;
             self.video_started = false;
             self.show_video(false);
-            self.recover_at = None;
             let notice = failure::stream_did_not_start();
             self.status = SharedString::from(notice.display());
             self.status_is_error = true;
@@ -10762,6 +11099,19 @@ impl SpectateApp {
             self.debug_split_opened = true;
             self.open_split(cx);
             notify = true;
+        }
+
+        // file-loaded can arrive before mpv reports estimated-vf-fps. The first
+        // playback started line then has no rate; log it once when it arrives.
+        if self.fps_log_pending
+            && let Some(fps) = self.mpv.as_ref().and_then(|mpv| mpv.stats().fps)
+        {
+            tracing::info!(
+                channel = self.playing_channel.as_deref().unwrap_or("?"),
+                fps,
+                "playback frame rate"
+            );
+            self.fps_log_pending = false;
         }
 
         if self.recover_at.is_some_and(|at| Instant::now() >= at) {
@@ -11087,6 +11437,7 @@ impl SpectateApp {
                     self.loaded_at = Some(Instant::now());
                     self.recover_at = None;
                     let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
+                    self.fps_log_pending = stats.fps.is_none();
                     // A successful load clears the identity block's status line;
                     // the player bar and Stats carry the decoded resolution.
                     let preview = self
@@ -19087,6 +19438,7 @@ impl Render for SpectateApp {
         let shortcuts_modal = self
             .shortcuts_open
             .then(|| self.shortcuts_modal(window_height, cx));
+        let switcher_modal = self.switcher_open.then(|| self.switcher_modal(cx));
 
         // The sheet stays in the tree while it animates out, so the closing
         // frame is drawn instead of the sheet snapping away.
@@ -19461,6 +19813,9 @@ impl Render for SpectateApp {
             root = root.child(modal);
         }
         if let Some(modal) = shortcuts_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = switcher_modal {
             root = root.child(modal);
         }
         if let Some(modal) = resume_modal {
@@ -22118,6 +22473,16 @@ fn next_live_end_attempt(attempts: &mut u8) -> bool {
     }
     *attempts = attempts.saturating_add(1);
     true
+}
+
+/// An offline channel or a login with no account is a final answer. The
+/// recovery ladder must stop on it: another resolve asks Twitch the same
+/// question and gets the same 404.
+fn definitive_failure(err: &spectate_twitch::Error) -> bool {
+    matches!(
+        err,
+        spectate_twitch::Error::Offline | spectate_twitch::Error::NotFound
+    )
 }
 
 /// A healthy stretch, or a manual start, gives the live end retries back.
@@ -25466,6 +25831,19 @@ mod tests {
             Some((later, 1)),
             "a spent allowance refills after the window"
         );
+    }
+
+    #[test]
+    fn an_offline_channel_ends_the_recovery_ladder() {
+        assert!(super::definitive_failure(&spectate_twitch::Error::Offline));
+        assert!(super::definitive_failure(&spectate_twitch::Error::NotFound));
+        assert!(!super::definitive_failure(&spectate_twitch::Error::Http(
+            "reset".to_string()
+        )));
+        assert!(!super::definitive_failure(&spectate_twitch::Error::Status(
+            503,
+            String::new()
+        )));
     }
 
     #[test]
