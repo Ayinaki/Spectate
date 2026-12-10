@@ -429,7 +429,7 @@ Probably not:
 
 `check` builds, lints, and tests the workspace, but no test paints the app. A `debug_assert` on the paint path can abort every debug run while CI stays green; a hover style set twice on one element did exactly that. The fixture job below plays real media through the app to cover that.
 
-`crates/fixture` serves a live playlist and twelve short MPEG-TS segments on a free loopback port; the segments are committed, so the job needs no ffmpeg. A debug-only `SPECTATE_FIXTURE_URL` skips GQL and usher, builds the session from that URL, and exists only in a debug build. In fixture mode the proxy's clean session is the fixture's own `/clean.m3u8`, so an ad break needs no Twitch resolve either.
+`crates/fixture` serves a live playlist and twelve short MPEG-TS segments on a free loopback port; the segments are committed, so the job needs no ffmpeg. A debug-only `SPECTATE_FIXTURE_URL` skips GQL and usher, builds the session from that URL, and exists only in a debug build. In fixture mode the proxy's clean session is the fixture's own `/clean.m3u8`, so an ad break needs no Twitch resolve either. A second debug override, `SPECTATE_FIXTURE_CHAT_URL`, points chat at a loopback WebSocket that speaks the Twitch frames, so the chat job needs no login.
 
 In the CI workflow every job starts at once and none waits on another. The proxy job runs beside the paint jobs and does not gate them. A warm run of the six jobs before the proxy job was added took about 3 minutes 15 seconds; the last five green runs, two of which ran five jobs, ranged from 3:03 to 3:38. The installer and release workflows are separate: they run on a dispatch or a tag, not on every push.
 
@@ -441,6 +441,7 @@ One known flake: `smoke-end` failed once when a recovery load landed 0.2 seconds
 | `clippy-release` | The same lints pass with release cfgs, which compile code the debug build drops. |
 | `smoke` | The app builds, opens, plays the fixture, stays up for 15 seconds, and captures the window, the player bar, and two video frames five seconds apart that are not identical. |
 | `smoke-end` | The fixture ends a real stream; the app logs the end, stays open, and starts playback again within 30 seconds of the fixture's resume. |
+| `smoke-chat` | The fixture's loopback chat WebSocket serves five scripted rows; the app logs all five with their emote, mention, moderator and link parts, the newest rows land in the bottom band of the captured panel, and a composer line reaches the fixture. |
 | `smoke-stall` | The playlist freezes for ten seconds with no ENDLIST; the app recovers or reports it, and the frame after the resume differs from the frozen frame. |
 | `smoke-stall-long` | The freeze lasts 25 seconds; the stall watchdog logs `the player stopped reporting; recovering`, a reload follows the resume, and the picture differs. |
 | `Proxy smoke / proxy` | The debug app plays a looping fixture through the loopback HLS proxy, then a normal fixture with an ad break and a clean session. The job checks the proxy counters, the break lines, one playback start, no ad segment fetch, and a pre-ad and post-ad segment. |

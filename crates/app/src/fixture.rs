@@ -15,6 +15,44 @@ use spectate_twitch::{
     MasterPlaylist, MediaPlaylist, Resolved, TokenInfo, Variant, parse_master, parse_media,
 };
 
+/// The local chat socket the fixture serves, when the override is set.
+pub fn chat_url() -> Option<String> {
+    let raw = std::env::var("SPECTATE_FIXTURE_CHAT_URL").ok()?;
+    let raw = raw.trim();
+
+    if raw.is_empty() {
+        return None;
+    }
+
+    if raw.starts_with("ws://") || raw.starts_with("wss://") {
+        Some(raw.to_string())
+    } else {
+        tracing::warn!(value = %raw, "SPECTATE_FIXTURE_CHAT_URL is not a ws url");
+        None
+    }
+}
+
+/// Whether the debug fixture chat is the chat source.
+pub fn chat_active() -> bool {
+    chat_url().is_some()
+}
+
+/// The fixed login the fixture chat accepts. No Twitch account is involved.
+pub fn chat_credentials() -> Option<spectate_chat::ChatCredentials> {
+    chat_active().then(|| spectate_chat::ChatCredentials {
+        login: "fixtureviewer".to_string(),
+        token: "oauth:fixture".to_string(),
+    })
+}
+
+/// The line the composer sends once the scripted rows are in.
+pub fn chat_send_text() -> Option<String> {
+    let raw = std::env::var("SPECTATE_FIXTURE_CHAT_SEND").ok()?;
+    let raw = raw.trim();
+
+    (!raw.is_empty()).then(|| raw.to_string())
+}
+
 /// The channel name the fixture session reports. It is not a Twitch login.
 pub const CHANNEL: &str = "fixture";
 
