@@ -709,7 +709,9 @@ fn read_bytes(mut response: ureq::http::Response<ureq::Body>) -> Result<Vec<u8>,
     let status = response.status().as_u16();
     let bytes = response.body_mut().read_to_vec()?;
 
-    if (200..300).contains(&status) {
+    // A segment or init body must be a full 200. A 204 has no body, and a 206
+    // would be a partial section the proxy did not ask for.
+    if status == 200 {
         Ok(bytes)
     } else {
         Err(Error::Status(
