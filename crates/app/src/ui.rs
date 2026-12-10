@@ -1573,8 +1573,10 @@ struct SpectateApp {
     /// The sidebar history filter text. Not saved: a filter is a way to look at
     /// the list, not a setting.
     history_filter: String,
-    /// Keyboard focus for the filter field.
-    history_filter_focus: FocusHandle,
+    /// The filter field takes the typing keys while this is set. The window
+    /// root keeps the keyboard in this layout, so a focus handle on the field
+    /// is never the focused one.
+    history_filter_editing: bool,
     /// The list offset the filter started from, put back when it clears.
     history_scroll_at: Option<Point<Pixels>>,
     /// Logins that were live at the last good refresh. `None` until one lands,
@@ -3067,7 +3069,7 @@ impl SpectateApp {
             history_open: false,
             history_scroll: ScrollHandle::new(),
             history_filter: String::new(),
-            history_filter_focus: cx.focus_handle(),
+            history_filter_editing: false,
             history_scroll_at: None,
             live_logins: None,
             follow_scroll: UniformListScrollHandle::new(),
@@ -5068,6 +5070,8 @@ impl SpectateApp {
     ) {
         self.close_channel_search(cx);
         self.close_follow_menu(cx);
+        // The sheet takes the keyboard, so the history filter must let go of it.
+        self.reset_history_filter();
         self.set_quality_open(false, cx);
         self.stats_open = false;
         self.settings_section = section;
@@ -6223,14 +6227,6 @@ impl SpectateApp {
         }
         let keystroke = &event.keystroke;
 
-        // The history filter keeps the typing keys while it has focus: a
-        // letter belongs in the field, not in the player shortcuts.
-        if self.history_filter_focus.is_focused(window) {
-            self.edit_history_filter(event, window, cx);
-            cx.stop_propagation();
-            return;
-        }
-
         if keystroke.key.eq_ignore_ascii_case("f11") {
             self.toggle_fullscreen(window, cx);
             cx.stop_propagation();
@@ -6380,6 +6376,15 @@ impl SpectateApp {
     }
 
     fn on_global_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The history filter takes every key while it is being edited: a
+        // letter belongs in the field, and a bound shortcut like m or F1 must
+        // not reach the player under it.
+        if self.history_filter_editing {
+            self.edit_history_filter(event, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         if self.vod_resume_prompt.is_some() {
             let keystroke = &event.keystroke;
             match keystroke.key.as_str() {
@@ -7359,10 +7364,10 @@ impl SpectateApp {
         // not also fold the section.
         let title = div()
             .id("history-title")
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.history_open = !this.history_open;
                 if !this.history_open {
-                    this.reset_history_filter(window);
+                    this.reset_history_filter();
                 }
                 cx.notify();
             }))
@@ -7430,8 +7435,8 @@ impl SpectateApp {
             // widget, and the settings sheet's login field does the same.
             let field = div()
                 .id("history-filter")
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.history_filter_focus.focus(window);
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.history_filter_editing = true;
                     cx.notify();
                 }))
                 .h(px(22.0))
@@ -7442,7 +7447,11 @@ impl SpectateApp {
                 .rounded(px(4.0))
                 .bg(rgb(BG))
                 .border_1()
-                .border_color(rgb(EDGE))
+                .border_color(rgb(if self.history_filter_editing {
+                    ACCENT_RING
+                } else {
+                    EDGE
+                }))
                 .text_size(px(10.5))
                 .overflow_hidden()
                 .child(if self.history_filter.is_empty() {
@@ -7457,9 +7466,7 @@ impl SpectateApp {
                         .child(SharedString::from(self.history_filter.clone()))
                 });
 
-            // The handle has to sit on an element that the window can focus,
-            // or focus() leaves the window with no key target at all.
-            section = section.child(settings_focusable(field, &self.history_filter_focus));
+            section = section.child(field);
 
             let shown: Vec<(usize, String, u64, u64)> = self
                 .settings
@@ -7501,6 +7508,7 @@ impl SpectateApp {
                                 this.play_history_entry(target.clone(), cx);
                             }))
                             .h(px(24.0))
+                            .flex_none()
                             .px(px(6.0))
                             .rounded(px(4.0))
                             .flex()
@@ -7533,24 +7541,22 @@ impl SpectateApp {
                                     .id(ElementId::Name(
                                         format!("history-remove-{index}-{login}").into(),
                                     ))
-                                    .on_click(cx.listener(
-                                        move |this, _: &ClickEvent, window, cx| {
-                                            // The row opens the channel, so this
-                                            // click must not reach the row.
-                                            cx.stop_propagation();
-                                            if this.settings.remove_watch_entry(&removed) {
-                                                tracing::info!(
-                                                    channel = %removed,
-                                                    "removed a watch history entry"
-                                                );
-                                                this.persist_settings("watch history");
-                                                if this.settings.watch_history.is_empty() {
-                                                    this.reset_history_filter(window);
-                                                }
-                                                cx.notify();
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        // The row opens the channel, so this
+                                        // click must not reach the row.
+                                        cx.stop_propagation();
+                                        if this.settings.remove_watch_entry(&removed) {
+                                            tracing::info!(
+                                                channel = %removed,
+                                                "removed a watch history entry"
+                                            );
+                                            this.persist_settings("watch history");
+                                            if this.settings.watch_history.is_empty() {
+                                                this.reset_history_filter();
                                             }
-                                        },
-                                    ))
+                                            cx.notify();
+                                        }
+                                    }))
                                     .w(px(16.0))
                                     .h(px(16.0))
                                     .flex_none()
@@ -7589,18 +7595,13 @@ impl SpectateApp {
         Some(section.into_any_element())
     }
 
-    /// Drop the filter text and its saved offset, and hand the keyboard back
-    /// when the field had it. The section can fold or empty under the pointer,
-    /// and a field nobody can see must not keep the keys.
-    fn reset_history_filter(&mut self, window: &mut Window) {
-        if self.history_filter.is_empty() && self.history_scroll_at.is_none() {
-            return;
-        }
+    /// Drop the filter text, its saved offset, and the key grab. The section
+    /// can fold or empty under the pointer, and a field nobody can see must not
+    /// keep the keys.
+    fn reset_history_filter(&mut self) {
         self.history_filter.clear();
         self.history_scroll_at = None;
-        if self.history_filter_focus.is_focused(window) {
-            self.focus_handle.focus(window);
-        }
+        self.history_filter_editing = false;
     }
 
     /// The history filter takes the typing keys while it has focus, the way
@@ -7621,6 +7622,7 @@ impl SpectateApp {
             } else {
                 // A second Esc hands the keyboard back to the player, so the
                 // field never holds the arrow keys and space for good.
+                self.history_filter_editing = false;
                 self.focus_handle.focus(window);
                 cx.notify();
             }
@@ -7658,6 +7660,7 @@ impl SpectateApp {
     /// running session back at the top of the list, and move the rows under
     /// the pointer.
     fn play_history_entry(&mut self, channel: String, cx: &mut Context<Self>) {
+        self.history_filter_editing = false;
         let second_pane = self.focus == Pane::Second && self.split.is_some();
         if !second_pane && history_row_is_running(self.playing_channel.as_deref(), &channel) {
             tracing::info!(channel = %channel, "history row is already playing");
@@ -8167,8 +8170,7 @@ impl SpectateApp {
         let count = self.settings.watch_history.len();
         self.settings.clear_watch_history();
         self.history_open = false;
-        self.history_filter.clear();
-        self.history_scroll_at = None;
+        self.reset_history_filter();
         self.persist_settings("watch history");
         tracing::info!(entries = count, "cleared the watch history");
         self.status = SharedString::from(format!(
