@@ -54,6 +54,12 @@ Stats (S) shows resolution, codec, bitrate, buffer, dropped frames, and the dela
 
 2K (1440p) renditions appear when the streamer offers them and you are signed in with a Twitch session token. Twitch does not list 2K to anonymous players.
 
+### Watch two channels at once
+
+P or the player bar's Split button opens a second pane on the right half. The panes split the video area evenly with a fixed divider, so the focused pane never grows at the other's cost. Click a pane to focus it: the accent frame, the quality control, the volume slider, the transport keys, and the chat column all follow that pane.
+
+Each pane keeps its own channel, quality, volume, and mute, saved per channel the same way the single view saves them. Type a login or pick a followed channel while the second pane has the focus and that pane changes channel. The second pane streams the channel directly, so the local ad proxy and its DVR window stay with the first pane. It has no ad switching, no adaptive quality, and no VOD; if its player stops, it resolves again after ten seconds, and Go live restarts it when it has the focus.
+
 ### Read and send chat
 
 Chat shows badges, colours, native Twitch emotes, and the 7TV, FFZ, and BTTV channel and global sets. Rest on a 7TV emote and a card opens with the emote's image, name, and uploader. Native Twitch emotes have no card.
@@ -102,7 +108,7 @@ Channel: in the channel field, Enter watches the typed channel, Ctrl+A selects t
 
 Followed list: Tab hands the keyboard to it, Up and Down move, Enter watches the row or opens its VODs, Shift+F10 opens the row's menu, and Esc returns to the app. `[` and `]` move to the previous and next followed channel that is live, in the sidebar's order, and wrap at the ends.
 
-Window: F11 is borderless fullscreen, F12 or F fills the window, S opens Stats, and Esc leaves fullscreen or fill or closes an open panel. Tab and Shift+Tab move the keyboard between controls, and Enter or Space presses the control in focus.
+Window: F11 is borderless fullscreen, F12 or F fills the window, P splits the video into two panes or closes the second one, S opens Stats, and Esc leaves fullscreen or fill or closes an open panel. Tab and Shift+Tab move the keyboard between controls, and Enter or Space presses the control in focus.
 
 ### Skip the ad break
 
