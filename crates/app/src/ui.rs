@@ -708,6 +708,10 @@ impl RecoveryBackoff {
         Duration::from_secs(DELAYS[index])
     }
 
+    fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
     fn reset(&mut self) {
         self.attempt = 0;
     }
@@ -1055,6 +1059,11 @@ struct SpectateApp {
     live_end_retries: u8,
     /// The retry ladder for recovery and mpv restarts.
     recovery_backoff: RecoveryBackoff,
+    /// The last scheduled attempt and the delay that led to it.
+    recovery_attempt: u32,
+    recovery_delay: Duration,
+    /// Set when a recovery attempt starts, consumed by the next FileLoaded.
+    recovery_resume_pending: bool,
     /// The network side of a wake, so a stopped stream is retried once when
     /// its host answers again.
     wake: wake::Watch,
@@ -2622,6 +2631,9 @@ impl SpectateApp {
             reload_window: None,
             live_end_retries: 0,
             recovery_backoff: RecoveryBackoff::default(),
+            recovery_attempt: 0,
+            recovery_delay: Duration::ZERO,
+            recovery_resume_pending: false,
             wake: wake::Watch::new(),
             wake_retry: false,
             playing_channel: None,
@@ -6565,6 +6577,7 @@ impl SpectateApp {
         // A channel switch is a fresh session, not a retry of the old one.
         self.recovery_backoff.reset();
         self.recover_at = None;
+        self.recovery_resume_pending = false;
         self.stop_chat(cx);
         self.set_vods_open(false);
         self.vods_loading = false;
@@ -7873,6 +7886,8 @@ impl SpectateApp {
                         };
                         let notice = if was_recovering && !woke {
                             let delay = this.recovery_backoff.next_delay();
+                            this.recovery_attempt = this.recovery_backoff.attempt();
+                            this.recovery_delay = delay;
                             this.recover_at = Some(Instant::now() + delay);
                             failure::with_retry(notice, delay.as_secs())
                         } else {
@@ -9651,6 +9666,8 @@ impl SpectateApp {
                 self.status_is_error = true;
                 let notice = if self.session.as_ref().is_some_and(|session| !session.vod) {
                     let delay = self.recovery_backoff.next_delay();
+                    self.recovery_attempt = self.recovery_backoff.attempt();
+                    self.recovery_delay = delay;
                     self.recover_at = Some(Instant::now() + delay);
                     failure::with_retry(failure::player_stopped(), delay.as_secs())
                 } else {
@@ -10413,6 +10430,12 @@ impl SpectateApp {
                         bitrate = ?stats.video_bitrate_kbps,
                         "playback started"
                     );
+                    if std::mem::take(&mut self.recovery_resume_pending) {
+                        tracing::warn!(
+                            channel = self.playing_channel.as_deref().unwrap_or("?"),
+                            "playback resumed after recovery"
+                        );
+                    }
 
                     self.reload_window = None;
                     self.video_ready = true;
@@ -10717,7 +10740,16 @@ impl SpectateApp {
         let channel_known = self.session.is_some() || self.playing_channel.is_some();
 
         match recovery_step(self.recovering, live, vod, channel_known) {
-            RecoveryStep::Run => self.recover(cx),
+            RecoveryStep::Run => {
+                let channel = self.current_channel().unwrap_or_else(|| "?".to_string());
+                tracing::warn!(
+                    channel = %channel,
+                    attempt = self.recovery_attempt,
+                    delay_seconds = self.recovery_delay.as_secs(),
+                    "playback recovery attempt"
+                );
+                self.recover(cx)
+            }
             // The resolve in flight schedules its own retry if it fails.
             RecoveryStep::Wait => {}
             RecoveryStep::Retry => self.schedule_recovery(cx),
@@ -10744,6 +10776,8 @@ impl SpectateApp {
         }
 
         let delay = self.recovery_backoff.next_delay();
+        self.recovery_attempt = self.recovery_backoff.attempt();
+        self.recovery_delay = delay;
         self.recover_at = Some(Instant::now() + delay);
         if let Some(notice) = self.failure.as_ref() {
             let notice = failure::with_retry(notice.clone(), delay.as_secs());
@@ -10766,6 +10800,7 @@ impl SpectateApp {
 
         self.recovering = true;
         self.recover_at = None;
+        self.recovery_resume_pending = true;
         if let Some(notice) = self.failure.as_mut() {
             notice.clear_retry();
         }
@@ -10826,6 +10861,7 @@ impl SpectateApp {
         self.failure = Some(notice);
         self.recovering = true;
         self.recover_at = None;
+        self.recovery_resume_pending = true;
         self.start_resolve(channel, cx);
         cx.notify();
     }
@@ -10848,6 +10884,14 @@ impl SpectateApp {
         self.failure = None;
         self.status = SharedString::from("Trying the direct stream...");
         self.status_is_error = false;
+        self.recover_at = None;
+        self.recovering = false;
+        self.recovery_resume_pending = false;
+        self.recovery_backoff.reset();
+        if let Some(cancel) = self.resolve_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.resolve_generation = self.resolve_generation.wrapping_add(1);
         self.start_playback(&url, &channel, cx);
         self.watch_ads(cx);
         cx.notify();
@@ -13029,6 +13073,17 @@ impl SpectateApp {
     /// Switch renditions. `remember` saves the choice; an automatic step
     /// leaves the viewer's saved quality and channel preference alone.
     fn apply_quality(&mut self, id: String, remember: bool, cx: &mut Context<Self>) {
+        // A new rendition is a new playback choice. It replaces a queued
+        // recovery and invalidates a resolve that is still in flight.
+        self.recover_at = None;
+        self.recovering = false;
+        self.recovery_resume_pending = false;
+        self.recovery_backoff.reset();
+        if let Some(cancel) = self.resolve_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.resolve_generation = self.resolve_generation.wrapping_add(1);
+
         let had_proxy = self.proxy.is_some();
         let vod_playing = self.session.as_ref().is_some_and(|session| session.vod);
         // A VOD starts a fresh media playlist at zero, so keep the playhead
@@ -21682,9 +21737,10 @@ mod tests {
     #[test]
     fn recovery_backoff_grows_then_resets_after_a_load() {
         let mut backoff = super::RecoveryBackoff::default();
-        let delays: Vec<u64> = (0..6).map(|_| backoff.next_delay().as_secs()).collect();
+        let delays: Vec<u64> = (0..8).map(|_| backoff.next_delay().as_secs()).collect();
 
-        assert_eq!(delays, vec![1, 2, 5, 10, 30, 30]);
+        assert_eq!(delays, vec![1, 2, 5, 10, 30, 30, 30, 30]);
+        assert_eq!(backoff.attempt(), 8);
         backoff.reset();
         assert_eq!(backoff.next_delay(), Duration::from_secs(1));
     }
