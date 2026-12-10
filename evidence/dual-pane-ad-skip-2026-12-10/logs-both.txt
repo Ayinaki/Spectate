@@ -1,0 +1,24 @@
+# both panes, ports 10885 and 10890, fixture 9315
+16:53:11.474459Z  INFO spectate_proxy::server: local HLS proxy started channel=fixture window_seconds=180 index=0 port=10885
+16:53:11.474482Z  INFO spectate::ui: local HLS proxy started channel=fixture variant=180p port=Some(10885) pane=1
+16:53:11.756063Z  INFO spectate::ui: second pane opening channel=fixture
+16:53:11.756114Z  INFO spectate::ui: second pane resolving channel=fixture pane=2
+16:53:11.756737Z  INFO spectate::ui: second pane session starting channel=fixture variant=180p video=6947362 pane=2
+16:53:11.757626Z  INFO spectate_proxy::server: local HLS proxy started channel=fixture window_seconds=180 index=0 port=10890
+16:53:11.757655Z  INFO spectate::ui: local HLS proxy started channel=fixture variant=180p port=Some(10890) pane=2
+16:53:12.475156Z  INFO spectate_proxy::server: ad segments dropped from the normal window ads=2 total=2
+16:53:12.475209Z  INFO spectate_proxy::server: ad break detected; opening fresh sessions ads=2 window_segments=2
+16:53:12.758273Z  INFO spectate_proxy::server: ad segments dropped from the normal window ads=2 total=2
+16:53:12.758320Z  INFO spectate_proxy::server: ad break detected; opening fresh sessions ads=2 window_segments=2
+16:53:12.804355Z  INFO spectate::ui: second pane proxy break channel=fixture in_break=true pane=2
+16:53:13.475511Z  INFO spectate_proxy::server: ad segments dropped from the normal window ads=1 total=3
+16:53:14.475784Z  INFO spectate_proxy::server: clean playback spliced ms=2000
+16:53:14.758439Z  INFO spectate_proxy::server: ad segments dropped from the normal window ads=1 total=3
+16:53:14.758500Z  INFO spectate_proxy::server: clean playback spliced ms=2000
+16:53:15.163740Z  INFO spectate::ui: second pane playing channel=fixture pane=2
+16:53:15.476031Z  INFO spectate_proxy::server: ad segments dropped from the normal window ads=1 total=4
+16:53:16.759086Z  INFO spectate_proxy::server: ad break over
+16:53:17.014154Z  INFO spectate::ui: second pane proxy break channel=fixture in_break=false pane=2
+16:53:17.476868Z  INFO spectate_proxy::server: ad break over
+
+fixture requests: requests=33 ad_requests=0

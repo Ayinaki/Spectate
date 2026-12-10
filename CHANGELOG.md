@@ -2,6 +2,13 @@
 
 What changed in each Spectate build, newest first.
 
+## Unreleased
+
+### Playback and ads
+
+- The Stats panel shows one proxy block per pane, headed by the pane and its port: Edge, Entries, Cache bytes, Fetches, Evictions, and Ads dropped. A split therefore says which numbers belong to which pane, and Ads dropped says how many ad segments that pane's proxy kept from the player.
+- The proxy logs how many ad segments it dropped from the normal window and how large that window was when a break was detected, and the adbreak fixture logs every request it serves, so a run can show that a hidden break was counted and that no ad body was fetched.
+
 ## 0.1.18 - 2026-12-10
 
 ### Playback and ads
@@ -33,7 +40,6 @@ What changed in each Spectate build, newest first.
 - Settings, Diagnostics has a Copy diagnostics button. It copies the build, Windows, CPU, GPU, memory, mpv, playback facts, and the last 20 log lines, with held tokens, the client id, and `oauth:` values replaced by `[redacted]`. The row says the text is safe to paste.
 - `spectate --channel <login>`, `--window-size <width>x<height>`, and `--stats` change one run only and never write settings.
 - A stream that fails to open now shows one line that names the cause and, where it helps, one action: Retry, Open in browser, Use the direct path, or Sign in again.
-- Stats shows the proxy counters: Playlists, Segments, Cache hits, Cache misses, Fetch failures, and Longest wait.
 
 ### Keyboard
 
