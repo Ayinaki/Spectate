@@ -580,23 +580,27 @@ tmi-sent-ts=1760000000000 :theuser!theuser@theuser.tmi.twitch.tv PRIVMSG #monste
         );
     }
 
-    /// Twitch documents these tags for a raid. The line is shaped after a
-    /// recorded `USERNOTICE`, but no live raid has been captured yet.
-    const RAID: &str = "@color=#1E90FF;display-name=SomeRaid;login=somechannel;\
-msg-id=raid;msg-param-displayName=SomeRaid;msg-param-login=somerraid;\
-msg-param-viewerCount=412;room-id=12345;tmi-sent-ts=1760000000000;\
-system-msg=SomeRaid\\sis\\sraiding\\swith\\s412\\sviewers! \
-:tmi.twitch.tv USERNOTICE #monstercat :";
+    /// Captured from `#kaicenat`: risccyy raided with two viewers. The badge,
+    /// flags, profile image, subscriber, and user type tags come along and none
+    /// of them is needed.
+    const RAID: &str = "@badge-info=;badges=glhf-pledge/1;color=#DAA520;\
+display-name=risccyy;emotes=;flags=;id=6969740f-369d-4141-83ba-90c767bfa68a;\
+login=risccyy;mod=0;msg-id=raid;msg-param-displayName=risccyy;\
+msg-param-login=risccyy;\
+msg-param-profileImageURL=https://static-cdn.jtvnw.net/jtv_user_pictures/e2de4b7f-93c5-416d-a790-fedfac2a3854-profile_image-%s.png;\
+msg-param-viewerCount=2;room-id=641972806;subscriber=0;\
+system-msg=2\\sraiders\\sfrom\\srisccyy\\shave\\sjoined!;tmi-sent-ts=1796881609064;\
+user-id=117778944;user-type=;vip=0 :tmi.twitch.tv USERNOTICE #kaicenat";
 
     #[test]
     fn parses_a_raid_notice() {
         assert_eq!(
             parse_line(RAID),
             ParsedLine::Raid(RaidNotice {
-                display_name: "SomeRaid".to_string(),
-                login: "somerraid".to_string(),
-                viewers: Some(412),
-                color: Some("#1E90FF".to_string()),
+                display_name: "risccyy".to_string(),
+                login: "risccyy".to_string(),
+                viewers: Some(2),
+                color: Some("#DAA520".to_string()),
             })
         );
     }
