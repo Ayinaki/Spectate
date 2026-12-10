@@ -98,6 +98,8 @@ F11 is borderless fullscreen, F12 is a windowed fill, and Esc leaves either. In 
 
 F1 opens this list in the app, and Esc closes it. The same list is drawn from one table in the code, and this section is checked against it.
 
+Settings > Keys rebinds pause, mute, volume up and down, chat, stats, fullscreen, fill, split, the quick switcher, and the previous and next live channel keys. Click a chord, press the new one, and Reset keys puts every chord back. F1 shows the chords you have now; this section lists the shipped chords, because the check against the table reads them.
+
 Playback: Space or K pauses and resumes. Up and Down change the volume by 5. M mutes. Home and End, with the volume control focused, drop the volume to 0 or raise it to 100.
 
 Seek, on a VOD: Left and Right seek 10 seconds, and Shift+Left and Shift+Right seek 60.
