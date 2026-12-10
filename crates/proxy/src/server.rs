@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -160,6 +160,77 @@ pub struct ProxyStatus {
     pub fatal: Option<String>,
 }
 
+/// Counters for the app's Stats panel. Every field is a plain atomic read, so
+/// the panel never waits for the playlist lock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProxyMetrics {
+    /// Non-empty segment bodies served to the player.
+    pub segments_served: u64,
+    /// Master and media playlist responses served with a 200.
+    pub playlists_served: u64,
+    /// Init sections returned from the cache without an upstream read.
+    pub cache_hits: u64,
+    /// Init sections that had to be fetched upstream.
+    pub cache_misses: u64,
+    /// Segment and init upstream reads that returned an error or an empty body.
+    pub fetch_failures: u64,
+    /// The longest segment or init upstream read since the last reset.
+    pub longest_wait_ms: u64,
+}
+
+/// The atomics behind `ProxyMetrics`. Nothing here takes a lock.
+#[derive(Default)]
+struct Metrics {
+    segments_served: AtomicU64,
+    playlists_served: AtomicU64,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
+    fetch_failures: AtomicU64,
+    longest_wait_ms: AtomicU64,
+}
+
+impl Metrics {
+    fn snapshot(&self) -> ProxyMetrics {
+        ProxyMetrics {
+            segments_served: self.segments_served.load(Ordering::Relaxed),
+            playlists_served: self.playlists_served.load(Ordering::Relaxed),
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            cache_misses: self.cache_misses.load(Ordering::Relaxed),
+            fetch_failures: self.fetch_failures.load(Ordering::Relaxed),
+            longest_wait_ms: self.longest_wait_ms.load(Ordering::Relaxed),
+        }
+    }
+
+    fn reset_longest_wait(&self) {
+        self.longest_wait_ms.store(0, Ordering::Relaxed);
+    }
+
+    fn note_segment(&self) {
+        self.segments_served.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_playlist(&self) {
+        self.playlists_served.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_cache_hit(&self) {
+        self.cache_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_cache_miss(&self) {
+        self.cache_misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_fetch_failure(&self) {
+        self.fetch_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_wait(&self, waited: Duration) {
+        let millis = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+        self.longest_wait_ms.fetch_max(millis, Ordering::Relaxed);
+    }
+}
+
 struct Shared {
     token: String,
     index: usize,
@@ -180,6 +251,8 @@ struct Shared {
     connections: AtomicUsize,
     /// Segment and init fetches being served, capped by `MAX_CONNECTIONS`.
     segments: AtomicUsize,
+    /// Counters for the app's Stats panel.
+    metrics: Metrics,
     init_cache: InitCache,
     /// Media playlist request counts, reported once a second.
     playlist: PlaylistStats,
@@ -572,6 +645,7 @@ impl Proxy {
             stop: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
             segments: AtomicUsize::new(0),
+            metrics: Metrics::default(),
             init_cache: InitCache::new(INIT_CACHE_ENTRIES, INIT_CACHE_BYTES),
             playlist: PlaylistStats::new(),
             heartbeat: Heartbeat::new(),
@@ -651,6 +725,18 @@ impl Proxy {
             status.fatal = Some(reason);
         }
         status
+    }
+
+    /// The proxy's own counters. Every field is atomic, so this never waits for
+    /// a playlist render or an upstream read.
+    pub fn metrics(&self) -> ProxyMetrics {
+        self.shared.metrics.snapshot()
+    }
+
+    /// Clear the longest upstream wait. The app calls this when the Stats panel
+    /// opens, so the number covers the time since the last look.
+    pub fn reset_longest_wait(&self) {
+        self.shared.metrics.reset_longest_wait();
     }
 }
 
@@ -878,6 +964,9 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
     };
     let started = Instant::now();
     let response = route(shared, &request);
+    if response.status == 200 && matches!(kind, "media" | "master") {
+        shared.metrics.note_playlist();
+    }
     if kind == "media" {
         shared.playlist.note(started.elapsed());
     }
@@ -1214,21 +1303,29 @@ fn segment(shared: &Shared, id: &str) -> Response {
     };
 
     let started = Instant::now();
-    match shared.upstream.bytes(&url) {
+    let result = shared.upstream.bytes(&url);
+    let waited = started.elapsed();
+    shared.metrics.note_wait(waited);
+    match result {
         // A zero byte body is not a segment. Serving it as a 200 would make
         // mpv fail on a file it thought it had, so it is an upstream failure.
         Ok(bytes) if bytes.is_empty() => {
+            shared.metrics.note_fetch_failure();
             tracing::warn!(
-                waited_ms = started.elapsed().as_millis(),
+                waited_ms = waited.as_millis(),
                 "an upstream segment body was empty"
             );
             Response::text(502, "the upstream segment was empty")
         }
-        Ok(bytes) => Response::media(bytes),
+        Ok(bytes) => {
+            shared.metrics.note_segment();
+            Response::media(bytes)
+        }
         Err(err) => {
+            shared.metrics.note_fetch_failure();
             tracing::warn!(
                 error = %err,
-                waited_ms = started.elapsed().as_millis(),
+                waited_ms = waited.as_millis(),
                 "proxy segment fetch failed"
             );
             Response::text(502, "upstream fetch failed")
@@ -1251,26 +1348,33 @@ fn init(shared: &Shared, id: &str) -> Response {
         range.map(|range| (range.offset, range.length)),
     );
     if let Some(bytes) = shared.init_cache.get(&key) {
+        shared.metrics.note_cache_hit();
         return Response::media((*bytes).clone());
     }
+    shared.metrics.note_cache_miss();
 
     // `#EXT-X-MAP` can name a slice of one upstream file. Fetch the whole
     // section and slice it here, so an upstream that ignores a `Range` request
     // cannot hand mpv the wrong bytes.
     let started = Instant::now();
-    let bytes = match shared.upstream.bytes(&url) {
+    let result = shared.upstream.bytes(&url);
+    let waited = started.elapsed();
+    shared.metrics.note_wait(waited);
+    let bytes = match result {
         Ok(bytes) if bytes.is_empty() => {
+            shared.metrics.note_fetch_failure();
             tracing::warn!(
-                waited_ms = started.elapsed().as_millis(),
+                waited_ms = waited.as_millis(),
                 "an upstream init body was empty"
             );
             return Response::text(502, "the upstream init section was empty");
         }
         Ok(bytes) => bytes,
         Err(err) => {
+            shared.metrics.note_fetch_failure();
             tracing::warn!(
                 error = %err,
-                waited_ms = started.elapsed().as_millis(),
+                waited_ms = waited.as_millis(),
                 "proxy init fetch failed"
             );
             return Response::text(502, "upstream fetch failed");
@@ -2224,10 +2328,10 @@ fn sleep(duration: Duration, shared: &Shared) {
 mod tests {
     use super::{
         BreakState, FETCH_STALL, FetchPool, Heartbeat, InitCache, InitKey, Inner, MAX_CONNECTIONS,
-        PLAYLIST_CONNECTIONS, POLL_DEAD, POLL_STAGES, POLL_STALL, PendingPlaylist, PendingResolve,
-        PlaylistStats, Proxy, ProxyConfig, ProxyStatus, ResolveKind, SLOW_POLL, Shared, StageClock,
-        append, fatal_reason, resolve_overdue, set_fatal, set_status, slow, stalled,
-        stop_with_fatal,
+        Metrics, PLAYLIST_CONNECTIONS, POLL_DEAD, POLL_STAGES, POLL_STALL, PendingPlaylist,
+        PendingResolve, PlaylistStats, Proxy, ProxyConfig, ProxyMetrics, ProxyStatus, ResolveKind,
+        SLOW_POLL, Shared, StageClock, append, fatal_reason, init, resolve_overdue, segment,
+        set_fatal, set_status, slow, stalled, stop_with_fatal,
     };
     use crate::Error;
     use crate::splice::{Source, Splicer};
@@ -2565,6 +2669,58 @@ mod tests {
         }
     }
 
+    /// An upstream whose segment and init bodies return after a short wait.
+    /// The flag makes every body read fail, so the failure path is measured.
+    struct BodyUpstream {
+        sleep: Duration,
+        fail: bool,
+        calls: AtomicUsize,
+    }
+
+    impl BodyUpstream {
+        fn new(fail: bool) -> Self {
+            Self {
+                sleep: Duration::from_millis(20),
+                fail,
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Upstream for BodyUpstream {
+        fn media_playlist(&self, _url: &Url) -> Result<MediaPlaylist, Error> {
+            Err(Error::Upstream("no playlist in this test".to_string()))
+        }
+
+        fn bytes(&self, _url: &Url) -> Result<Vec<u8>, Error> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(self.sleep);
+            if self.fail {
+                Err(Error::Upstream("no body in this test".to_string()))
+            } else {
+                Ok(vec![1, 2, 3])
+            }
+        }
+
+        fn clean_session(
+            &self,
+            _channel: &str,
+            _wanted: &Variant,
+            _cancel: &Arc<AtomicBool>,
+        ) -> Result<CleanSession, Error> {
+            Err(Error::Upstream("no clean session in this test".to_string()))
+        }
+
+        fn preview_session(
+            &self,
+            _channel: &str,
+            _wanted: &Variant,
+            _cancel: &Arc<AtomicBool>,
+        ) -> Result<CleanSession, Error> {
+            Err(Error::Upstream("no preview in this test".to_string()))
+        }
+    }
+
     fn variant() -> Variant {
         Variant {
             id: "720p60".to_string(),
@@ -2666,6 +2822,10 @@ mod tests {
     /// A shared state with nothing playing, so the break state machine can be
     /// driven by hand instead of through a socket and the poll's clock.
     fn shared_for_test() -> Shared {
+        shared_with(Arc::new(TestUpstream { block: false }))
+    }
+
+    fn shared_with(upstream: Arc<dyn Upstream>) -> Shared {
         Shared {
             token: "test".to_string(),
             index: 1,
@@ -2673,7 +2833,7 @@ mod tests {
             channel: "test".to_string(),
             variant: variant(),
             normal_url: Url::parse("https://video-edge.test/live/index.m3u8").unwrap(),
-            upstream: Arc::new(TestUpstream { block: false }),
+            upstream,
             fetchers: FetchPool::start(1, 8).expect("a fetch worker"),
             poll: Duration::from_millis(50),
             break_timeout: Duration::from_secs(5),
@@ -2682,6 +2842,7 @@ mod tests {
             stop: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
             segments: AtomicUsize::new(0),
+            metrics: Metrics::default(),
             init_cache: InitCache::new(4, 1024),
             playlist: PlaylistStats::new(),
             heartbeat: Heartbeat::new(),
@@ -2696,6 +2857,101 @@ mod tests {
                 status: ProxyStatus::default(),
             }),
         }
+    }
+
+    #[test]
+    fn metrics_count_a_segment_a_cache_hit_and_a_failed_fetch() {
+        let upstream = Arc::new(BodyUpstream::new(false));
+        let shared = shared_with(upstream.clone());
+        {
+            let mut inner = shared.inner.lock().unwrap();
+            inner
+                .segments
+                .insert(0, Url::parse("https://video.test/seg.ts").unwrap());
+            inner.inits.insert(
+                0,
+                (Url::parse("https://video.test/init.mp4").unwrap(), None),
+            );
+        }
+
+        assert_eq!(segment(&shared, "0").status, 200);
+        assert_eq!(init(&shared, "0").status, 200);
+        assert_eq!(init(&shared, "0").status, 200);
+
+        let metrics = shared.metrics.snapshot();
+        assert_eq!(metrics.segments_served, 1);
+        assert_eq!(metrics.cache_misses, 1);
+        assert_eq!(metrics.cache_hits, 1);
+        assert!(
+            metrics.longest_wait_ms > 0,
+            "the upstream wait was not recorded"
+        );
+        assert_eq!(metrics.fetch_failures, 0);
+        assert_eq!(upstream.calls.load(Ordering::Relaxed), 2);
+
+        let failing = shared_with(Arc::new(BodyUpstream::new(true)));
+        {
+            let mut inner = failing.inner.lock().unwrap();
+            inner
+                .segments
+                .insert(0, Url::parse("https://video.test/bad.ts").unwrap());
+        }
+        assert_eq!(segment(&failing, "0").status, 502);
+
+        let metrics = failing.metrics.snapshot();
+        assert_eq!(metrics.fetch_failures, 1);
+        assert_eq!(metrics.segments_served, 0);
+        assert!(metrics.longest_wait_ms > 0);
+    }
+
+    #[test]
+    fn reset_clears_only_the_longest_wait() {
+        let shared = shared_for_test();
+        shared.metrics.note_segment();
+        shared.metrics.note_cache_hit();
+        shared.metrics.note_fetch_failure();
+        shared.metrics.note_wait(Duration::from_millis(123));
+
+        shared.metrics.reset_longest_wait();
+
+        let metrics = shared.metrics.snapshot();
+        assert_eq!(metrics.longest_wait_ms, 0);
+        assert_eq!(metrics.segments_served, 1);
+        assert_eq!(metrics.cache_hits, 1);
+        assert_eq!(metrics.fetch_failures, 1);
+    }
+
+    #[test]
+    fn metrics_do_not_wait_for_the_playlist_lock() {
+        let shared = Arc::new(shared_for_test());
+        let guard = shared.inner.lock().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let reader = Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(reader.metrics.snapshot());
+        });
+
+        let metrics = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the metrics accessor waited for the playlist lock");
+        assert_eq!(metrics, ProxyMetrics::default());
+
+        drop(guard);
+        handle.join().expect("the metrics reader");
+    }
+
+    #[test]
+    fn a_served_playlist_is_counted() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let proxy = proxy(TestUpstream { block: false });
+        wait_for_playlist(&proxy);
+
+        assert!(
+            proxy.metrics().playlists_served >= 1,
+            "a served media playlist was not counted"
+        );
     }
 
     fn status_of(shared: &Shared) -> ProxyStatus {
