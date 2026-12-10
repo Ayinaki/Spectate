@@ -70,6 +70,8 @@ Sending needs a login with both chat scopes. Enter sends, Esc leaves the field, 
 
 Sign in with a pairing code and the sidebar lists the channels you follow, with avatars, live state, game, and viewers. Offline channels are dimmed; clicking one opens its VODs instead of a stream.
 
+A followed channel that goes live while Spectate is in the background or minimised raises a Windows notification with its game and viewers; click it to bring Spectate forward and play the channel. The switch sits beside the taskbar flash in settings.
+
 Right-click a followed channel for Add to favourites, Remove from favourites, and Open VODs. Favourites sort above the other channels in their group and wear a star in the brand purple.
 
 ### Watch a VOD
@@ -96,7 +98,7 @@ Seek, on a VOD: Left and Right seek 10 seconds, and Shift+Left and Shift+Right s
 
 Chat: C shows or hides the chat column. In the chat field, Enter sends, Esc clears the line and leaves the field, and Ctrl+V pastes.
 
-Channel: in the channel field, Enter watches the typed channel, Ctrl+A selects the whole field, Ctrl+C copies the selection or the clicked chat message, Ctrl+X cuts, Ctrl+V pastes, and Esc clears the search highlight and then closes the results. Up and Down move through the search results, or through the followed list while it has the keyboard.
+Channel: in the channel field, Enter watches the typed channel, Ctrl+A selects the whole field, Ctrl+C copies the selection or the clicked chat message, Ctrl+X cuts, Ctrl+V pastes, and Esc clears the search highlight and then closes the results. Up and Down move through the search results, or through the followed list while it has the keyboard. Ctrl+K or Ctrl+F opens the quick switcher over the saved channel, the followed channels, an open channel's VODs, and the watch history; type to filter, Up and Down move the highlight, Enter plays the row, and Esc closes it without changing anything.
 
 Followed list: Tab hands the keyboard to it, Up and Down move, Enter watches the row or opens its VODs, Shift+F10 opens the row's menu, and Esc returns to the app. `[` and `]` move to the previous and next followed channel that is live, in the sidebar's order, and wrap at the ends.
 
@@ -208,7 +210,7 @@ cargo run -p spectate-app
 
 `scripts/fetch-mpv.sh` downloads one pinned mpv build into `tools/mpv` and checks its SHA-256 before unpacking it. Set `SEVEN_ZIP` if 7-Zip is not on `PATH`, or point `SPECTATE_MPV` at another `mpv.exe`. `scripts/run.sh` builds the app and opens the window on the bottom half of the second monitor.
 
-A debug build opens on that second monitor without taking focus. Set `SPECTATE_WINDOW_PLACEMENT=saved` for a normal window. `RUST_LOG=spectate=debug` sets the log filter. `SPECTATE_FIXTURE_URL` plays a local live playlist and skips the Twitch resolve; `cargo run -p spectate-fixture` serves one for the CI smoke job. `SPECTATE_FAKE_MENTION=<login>` adds one chat row from that login that mentions the signed-in viewer, and `SPECTATE_FAKE_TOAST=<login>` pushes one live card for that login. Both act on the first live chat message, only in a debug build, and only when the variable is set, so a check can reach the mention tint and the card without waiting for a real one.
+A debug build opens on that second monitor without taking focus. Set `SPECTATE_WINDOW_PLACEMENT=saved` for a normal window. `RUST_LOG=spectate=debug` sets the log filter. `SPECTATE_FIXTURE_URL` plays a local live playlist and skips the Twitch resolve; `cargo run -p spectate-fixture` serves one for the CI smoke job. `SPECTATE_FAKE_MENTION=<login>` adds one chat row from that login that mentions the signed-in viewer, and `SPECTATE_FAKE_TOAST=<login>` pushes one live card for that login. Both act on the first live chat message, only in a debug build, and only when the variable is set, so a check can reach the mention tint and the card without waiting for a real one. `SPECTATE_FAKE_LIVE_TOAST=<login>` marks a followed channel live after startup and runs the normal notice path, and `SPECTATE_FAKE_TOAST_CLICK=<login>` feeds the same click path when the machine drops toasts. `SPECTATE_TOAST_APP_ID` points a debug run at a registered shortcut's app id when it is not the release one.
 
 CI runs these on Windows for every push and pull request:
 

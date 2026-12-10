@@ -178,7 +178,7 @@ There are no open issues and no TODO or FIXME markers in the tree, so this list 
 
 ## Kept out on purpose
 
-These conflict with the plan or were already rejected: a tray app and live notifications, themes beyond dark and system, a plugin system, a mobile app, directory browsing, a VOD library, clips management, and moderation tools. `docs/PLAN.md` lists them as Never or Probably not. A shared project-owned Client ID is not proposed either: it contradicts the per-viewer app decision in `docs/PLAN.md` and carries policy and rate-limit risk.
+These conflict with the plan or were already rejected: a tray app and a notification centre, themes beyond dark and system, a plugin system, a mobile app, directory browsing, a VOD library, clips management, and moderation tools. `docs/PLAN.md` lists them as Never or Probably not. A shared project-owned Client ID is not proposed either: it contradicts the per-viewer app decision in `docs/PLAN.md` and carries policy and rate-limit risk.
 
 ## What would change this list
 

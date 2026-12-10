@@ -39,6 +39,9 @@ pub const DEFAULT_DVR_WINDOW: u32 = 180;
 /// A followed channel that goes live flashes the taskbar button, because the
 /// window is often behind something else while the viewer waits.
 pub const DEFAULT_FLASH_LIVE_FOLLOWS: bool = true;
+/// A followed channel that goes live raises a Windows toast while Spectate is
+/// out of sight. The app shows live cards without a switch, so this starts on.
+pub const DEFAULT_NOTIFY_LIVE_TOASTS: bool = true;
 /// Start each channel on the quality last picked there.
 pub const DEFAULT_REMEMBER_QUALITY: bool = true;
 /// Saved VOD positions are one f64 each, but an account that watches for
@@ -76,6 +79,10 @@ fn default_flash_live_follows() -> bool {
 
 fn default_dvr_window() -> u32 {
     DEFAULT_DVR_WINDOW
+}
+
+fn default_notify_live_toasts() -> bool {
+    DEFAULT_NOTIFY_LIVE_TOASTS
 }
 
 fn sane_chat_width(width: f32) -> f32 {
@@ -177,6 +184,10 @@ pub struct Settings {
     /// documented default, which is on.
     #[serde(default = "default_flash_live_follows")]
     pub flash_live_follows: bool,
+    /// Raise a Windows toast with the channel, game, and viewers when a followed
+    /// channel goes live while the window is out of sight. One per live session.
+    #[serde(default = "default_notify_live_toasts")]
+    pub notify_live_toasts: bool,
     /// Per-channel choices, keyed by the normalized channel login. A load
     /// prunes it, and a save writes at most `MAX_CHANNEL_PREFS` of it.
     #[serde(default)]
@@ -251,6 +262,7 @@ impl Default for Settings {
             time_remaining: false,
             resume_last_channel: true,
             flash_live_follows: DEFAULT_FLASH_LIVE_FOLLOWS,
+            notify_live_toasts: DEFAULT_NOTIFY_LIVE_TOASTS,
             channel_prefs: BTreeMap::new(),
             channel_clock: 0,
             remember_quality: DEFAULT_REMEMBER_QUALITY,
@@ -600,6 +612,7 @@ mod tests {
             time_remaining: true,
             resume_last_channel: false,
             flash_live_follows: false,
+            notify_live_toasts: true,
             channel_prefs: BTreeMap::from([(
                 "tarik".to_string(),
                 ChannelPrefs {
@@ -1447,6 +1460,7 @@ mod tests {
             time_remaining: true,
             resume_last_channel: false,
             flash_live_follows: false,
+            notify_live_toasts: true,
             channel_prefs: BTreeMap::from([(
                 "shroud".to_string(),
                 ChannelPrefs {

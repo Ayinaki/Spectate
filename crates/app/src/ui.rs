@@ -50,6 +50,7 @@ use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shel
 use crate::live_edge;
 use crate::live_notice::newly_live;
 use crate::login_warning::{self, TokenConsent};
+use crate::notify::LiveNotifications;
 use crate::placement::{self, PlacementMode};
 use crate::resume::{self, LaunchCheck};
 use crate::shortcuts::{
@@ -71,6 +72,7 @@ mod follow_menu_keys;
 mod modals;
 mod player_bar_keys;
 mod quality_drawer;
+mod quick_switch;
 mod shortcuts_panel;
 
 use player_bar_keys::PlayerBarControl;
@@ -859,7 +861,9 @@ impl SettingsSection {
     fn blurb(self) -> &'static str {
         match self {
             Self::Account => "Your Twitch login and the settings file.",
-            Self::Playback => "Quality, decoding, startup, the local proxy, and taskbar alerts.",
+            Self::Playback => {
+                "Quality, decoding, startup, the local proxy, taskbar alerts, and live notifications."
+            }
             Self::Chat => "Text size, column width, and send times.",
             Self::Diagnostics => "Build, updates, and log files.",
         }
@@ -921,8 +925,9 @@ fn settings_control_slots(
         SettingsSection::Playback => {
             // Painted top to bottom: the quality memory row, then hardware
             // decode with its reset, then the proxy, the DVR window, the
-            // startup switch, and the VOD resume switch. A reset that would
-            // change nothing is inert and so not a tab stop.
+            // startup switch, the VOD resume switch, the taskbar switch, and
+            // the live notification switch. A reset that would change nothing
+            // is inert and so not a tab stop.
             let mut slots = vec![0, 1];
             if SettingReset::HardwareDecode.changes(settings) {
                 slots.push(2);
@@ -932,6 +937,7 @@ fn settings_control_slots(
             slots.push(5);
             slots.push(6);
             slots.push(7);
+            slots.push(8);
             slots
         }
         SettingsSection::Chat => {
@@ -1012,6 +1018,13 @@ struct SpectateApp {
     /// while it is.
     shortcuts_open: bool,
     shortcuts_focus: FocusHandle,
+    /// The quick switcher: whether it is up, its filter text, the rows built
+    /// from memory, the highlighted row, and the handle that holds its keys.
+    switcher_open: bool,
+    switcher_query: String,
+    switcher_rows: Vec<quick_switch::Row>,
+    switcher_highlight: usize,
+    switcher_focus: FocusHandle,
     /// The confirm dialog's stops: cancel, then accept.
     confirm_focus: Vec<FocusHandle>,
     /// The stop an open dialog gives the keyboard back to.
@@ -1405,10 +1418,18 @@ struct SpectateApp {
     follow_card: Option<WindowHandle<FollowCardView>>,
     /// Cards for followed channels that went live while the app runs.
     toasts: Toasts,
+    /// Windows toasts for the same edge, when the window is out of sight.
+    live_notifications: LiveNotifications,
     /// True once the debug-only mention row and live card went in, so a busy
     /// chat adds them once. A release build has no such input.
     #[cfg(debug_assertions)]
     fake_input_done: bool,
+    /// True once the debug-only live toast hook fired, so it fires once.
+    #[cfg(debug_assertions)]
+    fake_live_toast_done: bool,
+    /// True once the debug-only toast click hook fired, so it fires once.
+    #[cfg(debug_assertions)]
+    fake_toast_click_done: bool,
     /// The card stack's own window. The video window covers the client area,
     /// so nothing painted in the shell would show above the video.
     toast_window: Option<WindowHandle<LiveToastView>>,
@@ -2612,6 +2633,11 @@ impl SpectateApp {
             confirm_focus: (0..2).map(|_| cx.focus_handle()).collect(),
             shortcuts_open: false,
             shortcuts_focus: cx.focus_handle(),
+            switcher_open: false,
+            switcher_query: String::new(),
+            switcher_rows: Vec::new(),
+            switcher_highlight: 0,
+            switcher_focus: cx.focus_handle(),
             focus_return: FocusStop::Field,
             confirm_held: false,
             login_held: false,
@@ -2703,7 +2729,7 @@ impl SpectateApp {
                 .iter()
                 .map(|_| cx.focus_handle())
                 .collect(),
-            settings_body_focus: (0..8).map(|_| cx.focus_handle()).collect(),
+            settings_body_focus: (0..9).map(|_| cx.focus_handle()).collect(),
             settings_close_focus: cx.focus_handle(),
             local_utc_offset: win32::local_utc_offset_seconds(),
             settings_scroll: ScrollHandle::new(),
@@ -2834,8 +2860,13 @@ impl SpectateApp {
             follow_hover: None,
             follow_card: None,
             toasts: Toasts::default(),
+            live_notifications: LiveNotifications::new(),
             #[cfg(debug_assertions)]
             fake_input_done: false,
+            #[cfg(debug_assertions)]
+            fake_live_toast_done: false,
+            #[cfg(debug_assertions)]
+            fake_toast_click_done: false,
             toast_window: None,
             toast_window_count: 0,
             toast_suppressed: false,
@@ -4326,6 +4357,260 @@ impl SpectateApp {
     /// The shortcut panel: the one table in `shortcuts_panel`, grouped by where
     /// each key works. It reads the table directly, so a key cannot be listed
     /// here without being in the handlers' table.
+    /// Open the quick switcher on the lists the app already holds. The video is
+    /// its own window above the shell, so it steps aside while the overlay is
+    /// up, exactly as the shortcut panel and the settings sheet do.
+    fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.switcher_open {
+            return;
+        }
+        self.close_channel_search(cx);
+        self.switcher_open = true;
+        self.switcher_query.clear();
+        self.switcher_highlight = 0;
+        self.refresh_switcher();
+        self.show_video(false);
+        self.switcher_focus.focus(window);
+        tracing::debug!(rows = self.switcher_rows.len(), "quick switcher opened");
+        cx.notify();
+    }
+
+    fn close_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.switcher_open {
+            return;
+        }
+        self.switcher_open = false;
+        self.screen_focus.focus(window);
+        self.restore_video();
+        cx.notify();
+    }
+
+    /// Rebuild the list from memory. The scan is a substring test over a few
+    /// hundred names at most, so it stays on this thread; a worker would add a
+    /// frame of latency and a stale-list race for no measurable saving.
+    fn refresh_switcher(&mut self) {
+        let rows = quick_switch::rows(
+            &self.switcher_query,
+            &self.followed,
+            &self.settings.channel,
+            &self.vods,
+            &self.vods_channel,
+            &self.settings.vod_history,
+        );
+        self.switcher_rows = rows;
+        if self.switcher_highlight >= self.switcher_rows.len() {
+            self.switcher_highlight = self.switcher_rows.len().saturating_sub(1);
+        }
+    }
+
+    fn play_switcher_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.switcher_rows.get(self.switcher_highlight).cloned() else {
+            return;
+        };
+        self.close_switcher(window, cx);
+        match row.target {
+            quick_switch::Target::Channel(login) => {
+                tracing::info!(channel = %login, "quick switcher chose a channel");
+                self.watch_channel(login, cx);
+            }
+            quick_switch::Target::Vod(vod) => {
+                tracing::info!(vod = %vod.id, "quick switcher chose a VOD");
+                self.play_vod(vod, cx);
+            }
+        }
+    }
+
+    /// The overlay owns the keyboard while it is up: Esc closes it, Enter plays
+    /// the highlight, the arrows move it, and text filters the rows.
+    fn on_switcher_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        match keystroke.key.to_ascii_lowercase().as_str() {
+            "escape" => self.close_switcher(window, cx),
+            "enter" => self.play_switcher_row(window, cx),
+            "up" => {
+                if self.switcher_highlight > 0 {
+                    self.switcher_highlight -= 1;
+                }
+                cx.notify();
+            }
+            "down" => {
+                if self.switcher_highlight + 1 < self.switcher_rows.len() {
+                    self.switcher_highlight += 1;
+                }
+                cx.notify();
+            }
+            "backspace" => {
+                if self.switcher_query.pop().is_some() {
+                    self.switcher_highlight = 0;
+                    self.refresh_switcher();
+                    tracing::debug!(
+                        query = %self.switcher_query,
+                        rows = self.switcher_rows.len(),
+                        "quick switcher filtered"
+                    );
+                }
+                cx.notify();
+            }
+            _ => {
+                if keystroke.modifiers.control
+                    || keystroke.modifiers.alt
+                    || keystroke.modifiers.platform
+                {
+                    return;
+                }
+                let Some(text) = keystroke.key_char.as_deref() else {
+                    return;
+                };
+                if text.chars().any(char::is_control) || self.switcher_query.chars().count() >= 64 {
+                    return;
+                }
+                self.switcher_query.push_str(text);
+                self.switcher_highlight = 0;
+                self.refresh_switcher();
+                tracing::debug!(
+                    query = %self.switcher_query,
+                    rows = self.switcher_rows.len(),
+                    "quick switcher filtered"
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    /// The overlay card: one filter line over up to `MAX_ROWS` rows, each with
+    /// its name and one line of context.
+    fn switcher_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.switcher_query.clone();
+        let mut list = div()
+            .id("switcher-rows")
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .py(px(4.0));
+        if self.switcher_rows.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(12.0))
+                    .text_size(px(12.0))
+                    .text_color(rgb(MUTED))
+                    .child("No channel or VOD matches."),
+            );
+        }
+        for (index, row) in self.switcher_rows.iter().enumerate() {
+            let selected = index == self.switcher_highlight;
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("switcher-row-{index}")))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(rgb(if selected { SELECTED } else { PANEL }))
+                    .hover(|style| style.bg(rgb(HOVER)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.switcher_highlight = index;
+                        this.play_switcher_row(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(rgb(TEXT))
+                            .child(SharedString::from(row.label.clone())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(MUTED))
+                            .child(SharedString::from(row.context.clone())),
+                    ),
+            );
+        }
+
+        let card = div()
+            .track_focus(&self.switcher_focus)
+            .focus(focus::style)
+            .w(px(560.0))
+            .flex()
+            .flex_col()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .h(px(40.0))
+                    .px(px(12.0))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.0))
+                            .text_color(rgb(DIM))
+                            .child("Go to"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(13.0))
+                            .text_color(if query.is_empty() {
+                                rgb(MUTED)
+                            } else {
+                                rgb(TEXT)
+                            })
+                            .child(SharedString::from(if query.is_empty() {
+                                "Type to filter channels and VODs".to_string()
+                            } else {
+                                query
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.0))
+                            .text_color(rgb(DIM))
+                            .child("Esc"),
+                    ),
+            )
+            .child(list);
+
+        div()
+            .id("switcher-backdrop")
+            .occlude()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .flex()
+            .justify_center()
+            .pt(px(96.0))
+            .bg(rgba(0x000000aa))
+            .on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| this.close_switcher(window, cx)),
+            )
+            .child(
+                div()
+                    .id("switcher-card")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.stop_propagation()))
+                    .child(card),
+            )
+            .into_any_element()
+    }
+
     fn shortcuts_modal(&mut self, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
         // The list scrolls inside the card, so the whole panel still fits a
         // window at its smallest height.
@@ -4507,7 +4792,11 @@ impl SpectateApp {
     }
 
     fn restore_video(&mut self) {
-        if !self.video_started || self.login_open || self.shortcuts_open || self.settings.audio_only
+        if !self.video_started
+            || self.login_open
+            || self.shortcuts_open
+            || self.switcher_open
+            || self.settings.audio_only
         {
             return;
         }
@@ -4596,16 +4885,7 @@ impl SpectateApp {
                 // runs gets a notice. The first good refresh after launch
                 // records the baseline, and an error never reaches this arm.
                 let came_up = newly_live(&mut self.live_logins, live_logins(&self.followed));
-                if !came_up.is_empty() {
-                    self.announce_live(&came_up, cx);
-                }
-                if !came_up.is_empty()
-                    && self.settings.flash_live_follows
-                    && let Some(hwnd) = self.hwnd
-                    && win32::foreground_window() != Some(hwnd)
-                {
-                    win32::flash_taskbar_button(hwnd);
-                }
+                self.handle_live_edge(came_up, cx);
             }
             Err(spectate_twitch::Error::Unauthorized) => {
                 if let Some(auth) = self.auth.clone()
@@ -5839,6 +6119,14 @@ impl SpectateApp {
             return;
         }
 
+        // The quick switcher holds every key while it is up, so no transport or
+        // panel key runs behind it and Esc is always the way out.
+        if self.switcher_open {
+            self.on_switcher_key(event, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         // A focused bar control, drawer chip, or the quality button owns Enter,
         // Space, Tab, and its own arrows. The dialogs returned above, so this
         // only runs in the shell.
@@ -6010,6 +6298,17 @@ impl SpectateApp {
 
         let keystroke = &event.keystroke;
         let text_field_focused = self.text_field_focused(window);
+        // The switcher is one chord away from anywhere in the shell, including
+        // a focused player control. Nothing else binds Ctrl+F.
+        if keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.platform
+            && (keystroke.key.eq_ignore_ascii_case("k") || keystroke.key.eq_ignore_ascii_case("f"))
+        {
+            self.open_switcher(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if keystroke.key.eq_ignore_ascii_case("f1") {
             self.open_shortcuts(window, cx);
             cx.stop_propagation();
@@ -8354,6 +8653,125 @@ impl SpectateApp {
         self.sync_live_toasts(cx);
     }
 
+    /// The one place a live edge reaches the UI. The card, the optional Windows
+    /// toast, and the taskbar flash all read the same list, and the channel the
+    /// viewer is already on is left alone.
+    fn handle_live_edge(&mut self, came_up: Vec<String>, cx: &mut Context<Self>) {
+        if came_up.is_empty() {
+            return;
+        }
+        self.announce_live(&came_up, cx);
+
+        if self.settings.notify_live_toasts && self.window_out_of_sight() {
+            let watching = self
+                .session
+                .as_ref()
+                .filter(|session| !session.vod)
+                .map(|session| session.channel.as_str());
+            let ready: Vec<(String, String, Option<String>, u64)> = came_up
+                .iter()
+                .filter(|login| watching != Some(login.as_str()))
+                .filter_map(|login| {
+                    self.followed
+                        .iter()
+                        .find(|channel| channel.login.eq_ignore_ascii_case(login))
+                        .map(|channel| {
+                            (
+                                channel.login.clone(),
+                                channel.name.clone(),
+                                channel.game.clone(),
+                                channel.viewers,
+                            )
+                        })
+                })
+                .collect();
+            for (login, name, game, viewers) in ready {
+                self.live_notifications
+                    .show(&login, &name, game.as_deref(), viewers);
+            }
+        }
+
+        if self.settings.flash_live_follows
+            && let Some(hwnd) = self.hwnd
+            && win32::foreground_window() != Some(hwnd)
+        {
+            win32::flash_taskbar_button(hwnd);
+        }
+    }
+
+    fn window_out_of_sight(&self) -> bool {
+        let Some(hwnd) = self.hwnd else {
+            return false;
+        };
+        win32::is_window_minimized(hwnd) || win32::foreground_window() != Some(hwnd)
+    }
+
+    /// A click on a Windows toast brings the shell back and plays the channel
+    /// the toast named. An unknown login is still a valid channel to try.
+    fn apply_live_toast_activation(&mut self, cx: &mut Context<Self>) {
+        for login in self.live_notifications.take_activated() {
+            tracing::info!(login = %login, "live toast clicked");
+            if let Some(hwnd) = self.hwnd {
+                win32::raise_window(hwnd);
+            }
+            let channel = self
+                .followed
+                .iter()
+                .find(|channel| channel.login.eq_ignore_ascii_case(&login))
+                .map(|channel| channel.login.clone())
+                .unwrap_or(login);
+            self.play_followed(channel, cx);
+        }
+    }
+
+    /// Debug-only: make one followed channel newly live so the real edge path,
+    /// the toast, and the click can be checked without waiting for Twitch.
+    #[cfg(debug_assertions)]
+    fn fake_live_toast(&mut self, login: &str, cx: &mut Context<Self>) {
+        // A check can name a channel the account does not follow. Add it to
+        // the list for this run so the notice path still runs; the next follow
+        // refresh drops the synthetic row.
+        let index = match self
+            .followed
+            .iter()
+            .position(|channel| channel.login.eq_ignore_ascii_case(login))
+        {
+            Some(index) => index,
+            None => {
+                self.followed.push(FollowedChannel {
+                    id: String::new(),
+                    login: login.to_string(),
+                    name: login.to_string(),
+                    avatar_url: String::new(),
+                    live: true,
+                    title: Some("Fixture stream".to_string()),
+                    game: Some("Just Chatting".to_string()),
+                    viewers: 1234,
+                    thumbnail_url: None,
+                });
+                self.followed.len() - 1
+            }
+        };
+        {
+            let channel = &mut self.followed[index];
+            channel.live = true;
+            channel.title = Some("Fixture stream".to_string());
+            channel.game = Some("Just Chatting".to_string());
+            channel.viewers = 1234;
+        }
+        let login = self.followed[index].login.clone();
+        let mut known = self
+            .live_logins
+            .take()
+            .unwrap_or_else(|| live_logins(&self.followed));
+        known.remove(&login);
+        self.live_logins = Some(known);
+        self.sort_followed();
+        let came_up = newly_live(&mut self.live_logins, live_logins(&self.followed));
+        tracing::info!(login = %login, "fake live toast fired");
+        self.handle_live_edge(came_up, cx);
+    }
+
     /// Watch the channel on a card and drop the card. Both the card and its
     /// watch control reach this, and the second call in one press finds the
     /// card gone.
@@ -9895,7 +10313,7 @@ impl SpectateApp {
         }
         // The shortcut panel is drawn inside the shell too. A load that
         // finishes while it is up must not put the video back over it.
-        if show && self.shortcuts_open {
+        if show && (self.shortcuts_open || self.switcher_open) {
             return;
         }
         // A wake retry can start while the app is minimized. The video window
@@ -10160,6 +10578,27 @@ impl SpectateApp {
             tracing::info!(ms, "debug quit hook fired");
             cx.quit();
             return;
+        }
+
+        self.apply_live_toast_activation(cx);
+
+        #[cfg(debug_assertions)]
+        if !self.fake_live_toast_done
+            && self.boot_at.elapsed() >= Duration::from_secs(3)
+            && let Some(login) = crate::fake_input::live_toast_login()
+            && !self.followed.is_empty()
+        {
+            self.fake_live_toast_done = true;
+            self.fake_live_toast(&login, cx);
+        }
+
+        #[cfg(debug_assertions)]
+        if !self.fake_toast_click_done
+            && self.boot_at.elapsed() >= Duration::from_secs(12)
+            && let Ok(login) = std::env::var("SPECTATE_FAKE_TOAST_CLICK")
+        {
+            self.fake_toast_click_done = true;
+            self.live_notifications.simulate_click(login.trim());
         }
 
         // A daylight saving change while Spectate runs must not shift chat
@@ -14723,6 +15162,7 @@ impl SpectateApp {
         let vod_resume = self.settings.vod_resume;
         let flash_live = self.settings.flash_live_follows;
         let dvr = self.settings.dvr_window;
+        let notify_live = self.settings.notify_live_toasts;
         let remember_focus = self.settings_body_focus[0].clone();
         let hardware_focus = self.settings_body_focus[1].clone();
         let hardware_reset_focus = self.settings_body_focus[2].clone();
@@ -14731,6 +15171,7 @@ impl SpectateApp {
         let resume_focus = self.settings_body_focus[5].clone();
         let vod_resume_focus = self.settings_body_focus[6].clone();
         let flash_focus = self.settings_body_focus[7].clone();
+        let notify_focus = self.settings_body_focus[8].clone();
 
         let hardware_reset = settings_reset(
             SettingReset::HardwareDecode,
@@ -14953,6 +15394,26 @@ impl SpectateApp {
                             cx.notify();
                         })),
                         &flash_focus,
+                    )
+                    .into_any_element(),
+                    settings_focusable(
+                        setting_row(
+                            "Show a Windows notification when a followed channel goes live",
+                            Some(
+                                "Shows the channel, game, and viewers when Spectate is not focused or is minimised. Clicking it brings Spectate forward and plays the channel.",
+                            ),
+                            settings_control(None, settings_switch(notify_live)),
+                        )
+                        .id("settings-notify-live")
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(RAISED)))
+                        .active(|style| style.bg(rgb(HOVER)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.settings.notify_live_toasts = !this.settings.notify_live_toasts;
+                            this.persist_settings("live notification");
+                            cx.notify();
+                        })),
+                        &notify_focus,
                     )
                     .into_any_element(),
                 ],
@@ -18454,6 +18915,7 @@ impl Render for SpectateApp {
         let shortcuts_modal = self
             .shortcuts_open
             .then(|| self.shortcuts_modal(window_height, cx));
+        let switcher_modal = self.switcher_open.then(|| self.switcher_modal(cx));
 
         // The sheet stays in the tree while it animates out, so the closing
         // frame is drawn instead of the sheet snapping away.
@@ -18828,6 +19290,9 @@ impl Render for SpectateApp {
             root = root.child(modal);
         }
         if let Some(modal) = shortcuts_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = switcher_modal {
             root = root.child(modal);
         }
         if let Some(modal) = resume_modal {
@@ -23372,8 +23837,8 @@ mod tests {
         );
 
         // The quality memory row sits above decode and delivery, the DVR row
-        // follows the proxy, and the startup, VOD, and taskbar switches come
-        // last.
+        // follows the proxy, and the startup, VOD, taskbar, and live
+        // notification switches come last.
         assert_painted_in_order(
             SettingsSection::Playback,
             &[
@@ -23384,6 +23849,7 @@ mod tests {
                 "settings-resume-channel",
                 "settings-vod-resume",
                 "settings-flash-live",
+                "settings-notify-live",
             ],
         );
         let playback_rows = [
@@ -23394,6 +23860,7 @@ mod tests {
             "settings-resume-channel",
             "settings-vod-resume",
             "settings-flash-live",
+            "settings-notify-live",
         ];
         assert_tab_order_matches_paint(
             SettingsSection::Playback,
@@ -23403,13 +23870,13 @@ mod tests {
         );
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &settings, signed_in),
-            [0, 1, 3, 4, 5, 6, 7]
+            [0, 1, 3, 4, 5, 6, 7, 8]
         );
         let mut hardware_off = settings.clone();
         hardware_off.hardware_decode = !spectate_store::DEFAULT_HARDWARE_DECODE;
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &hardware_off, signed_in),
-            [0, 1, 2, 3, 4, 5, 6, 7]
+            [0, 1, 2, 3, 4, 5, 6, 7, 8]
         );
         assert_tab_order_matches_paint(
             SettingsSection::Playback,
