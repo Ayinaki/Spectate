@@ -50,7 +50,8 @@ use crate::login_warning::{self, TokenConsent};
 use crate::placement::{self, PlacementMode};
 use crate::resume::{self, LaunchCheck};
 use crate::shortcuts::{
-    PanelAction, TransportAction, panel_action, toggled_pause, transport_action_for,
+    PanelAction, TransportAction, channel_step, live_neighbour, panel_action, toggled_pause,
+    transport_action_for,
 };
 use crate::sleep_timer;
 use crate::time_display::{TimeDisplay, format_time_label};
@@ -5193,6 +5194,29 @@ impl SpectateApp {
                 }
             }
             cx.stop_propagation();
+        } else if !self.follow_menu
+            && self.vod_menu.is_none()
+            && !self.quality_open
+            && !self.channel_search_open
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.platform
+            && !text_field_focused
+            && let Some(step) = channel_step(&keystroke.key)
+        {
+            // `[` and `]` move to the previous and next followed channel that
+            // is live, in the order the sidebar shows them.
+            let live: Vec<String> = self
+                .followed
+                .iter()
+                .filter(|channel| channel.live)
+                .map(|channel| channel.login.clone())
+                .collect();
+            if let Some(login) = live_neighbour(&live, self.playing_channel.as_deref(), step) {
+                let login = login.to_string();
+                self.play_followed(login, cx);
+                cx.stop_propagation();
+            }
         } else if self.volume_focus.is_focused(window)
             && !keystroke.modifiers.control
             && !keystroke.modifiers.alt
