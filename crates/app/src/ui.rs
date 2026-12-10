@@ -12595,7 +12595,7 @@ impl SpectateApp {
             .border_color(rgb(BORDER))
             .child(
                 div()
-                    .text_size(px(15.0))
+                    .text_size(px(16.0))
                     .font_weight(FontWeight::BOLD)
                     .child("Settings"),
             )
@@ -16074,7 +16074,7 @@ impl Render for SpectateApp {
                         .justify_between()
                         .child(
                             div()
-                                .text_size(px(20.0))
+                                .text_size(px(16.0))
                                 .font_weight(FontWeight::BOLD)
                                 .child("Log in with Twitch"),
                         )
