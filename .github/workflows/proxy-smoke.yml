@@ -41,6 +41,97 @@ jobs:
       - name: Fetch mpv
         shell: bash
         run: bash scripts/fetch-mpv.sh
+      - name: Check the app opens a window
+        env:
+          GPUI_DISABLE_DIRECT_COMPOSITION: '1'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $log = Join-Path $env:APPDATA 'Spectate\spectate.log'
+          $fixtureOut = Join-Path $env:RUNNER_TEMP 'fixture.out'
+          $fixtureErr = Join-Path $env:RUNNER_TEMP 'fixture.err'
+          $appOut = Join-Path $env:RUNNER_TEMP 'spectate-app.out'
+          $appErr = Join-Path $env:RUNNER_TEMP 'spectate-app.err'
+          Remove-Item $log, $fixtureOut, $fixtureErr, $appOut, $appErr -ErrorAction SilentlyContinue
+          $env:SPECTATE_FIXTURE_MODE = 'loop'
+          $env:SPECTATE_WINDOW_PLACEMENT = 'saved'
+          $env:RUST_LOG = 'spectate=debug,gpui=debug'
+          $fixture = Start-Process -FilePath '.\target\debug\spectate-fixture.exe' `
+            -RedirectStandardOutput $fixtureOut -RedirectStandardError $fixtureErr `
+            -NoNewWindow -PassThru
+          try {
+            $url = $null
+            $deadline = (Get-Date).AddSeconds(30)
+            while (-not $url -and (Get-Date) -lt $deadline) {
+              if ($fixture.HasExited) { throw "the fixture exited with $($fixture.ExitCode)" }
+              if (Test-Path $fixtureOut) {
+                $match = Select-String -Path $fixtureOut -Pattern 'fixture url (http://\S+)' |
+                  Select-Object -First 1
+                if ($match) { $url = $match.Matches[0].Groups[1].Value }
+              }
+              if (-not $url) { Start-Sleep -Milliseconds 250 }
+            }
+            if (-not $url) { throw 'the fixture never printed a url' }
+            $env:SPECTATE_FIXTURE_URL = $url
+            $env:SPECTATE_HLS_PROXY = '1'
+            $env:SPECTATE_MPV = (Resolve-Path '.\tools\mpv\mpv.exe').Path
+            $appPath = Join-Path $PWD 'target\debug\spectate.exe'
+            if (-not (Test-Path -LiteralPath $appPath)) {
+              Fail "the app binary is missing at $appPath"
+              return
+            }
+            $app = Start-Process -FilePath $appPath `
+              -RedirectStandardOutput $appOut -RedirectStandardError $appErr -PassThru
+            try {
+              $opened = $false
+              $deadline = (Get-Date).AddSeconds(30)
+              while ((Get-Date) -lt $deadline) {
+                if ($app.HasExited) {
+                  throw "the app exited with $($app.ExitCode) before the window opened"
+                }
+                if (Test-Path $log) {
+                  if (Select-String -Path $log -Pattern 'window opened' -Quiet) {
+                    $opened = $true
+                    break
+                  }
+                }
+                Start-Sleep -Milliseconds 250
+              }
+              if (-not $opened) { throw 'the app never opened a window' }
+              Write-Output 'the app opened a window'
+            } finally {
+              Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
+              $app.WaitForExit(5000) | Out-Null
+            }
+          } catch {
+            Write-Output "cold app check failed: $($_.Exception.Message)"
+            if (Test-Path $log) {
+              Write-Output '--- spectate.log tail ---'
+              Get-Content $log -Tail 80
+            }
+            if (Test-Path $appOut) {
+              Write-Output '--- app output ---'
+              Get-Content $appOut -Tail 40
+            }
+            if (Test-Path $appErr) {
+              Write-Output '--- app errors ---'
+              Get-Content $appErr -Tail 40
+            }
+            if (Test-Path $fixtureOut) {
+              Write-Output '--- fixture output ---'
+              Get-Content $fixtureOut -Tail 10
+            }
+            if (Test-Path $fixtureErr) {
+              Write-Output '--- fixture errors ---'
+              Get-Content $fixtureErr -Tail 10
+            }
+            exit 1
+          } finally {
+            if ($fixture -and -not $fixture.HasExited) {
+              Stop-Process -Id $fixture.Id -Force -ErrorAction SilentlyContinue
+              $fixture.WaitForExit(5000) | Out-Null
+            }
+          }
       - name: Upload the binaries
         uses: actions/upload-artifact@v4
         with:
@@ -71,13 +162,22 @@ jobs:
         with:
           name: proxy-binaries
           path: .
+      - name: List the binaries
+        shell: pwsh
+        run: |
+          Get-ChildItem target/debug -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Output ("{0} {1}" -f $_.Name, $_.Length) }
       - name: Play the case through the proxy
+        env:
+          GPUI_DISABLE_DIRECT_COMPOSITION: '1'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $log = Join-Path $env:APPDATA 'Spectate\spectate.log'
           $fixtureOut = Join-Path $env:RUNNER_TEMP 'fixture.out'
           $fixtureErr = Join-Path $env:RUNNER_TEMP 'fixture.err'
+          $appOut = Join-Path $env:RUNNER_TEMP 'spectate-app.out'
+          $appErr = Join-Path $env:RUNNER_TEMP 'spectate-app.err'
           $failed = $false
 
           function Show-Log {
@@ -94,6 +194,14 @@ jobs:
             if (Test-Path $fixtureErr) {
               Write-Output '--- fixture errors ---'
               Get-Content $fixtureErr -Tail 20
+            }
+            if (Test-Path $appOut) {
+              Write-Output '--- app output ---'
+              Get-Content $appOut -Tail 40
+            }
+            if (Test-Path $appErr) {
+              Write-Output '--- app errors ---'
+              Get-Content $appErr -Tail 40
             }
           }
 
@@ -216,7 +324,7 @@ jobs:
             Write-Output "=== case: $Mode (fixture $FixtureMode) ==="
             try {
               Remove-Item $log -ErrorAction SilentlyContinue
-              Remove-Item $fixtureOut, $fixtureErr -ErrorAction SilentlyContinue
+              Remove-Item $fixtureOut, $fixtureErr, $appOut, $appErr -ErrorAction SilentlyContinue
 
               $env:SPECTATE_FIXTURE_MODE = $FixtureMode
               $fixture = Start-Process -FilePath '.\target\debug\spectate-fixture.exe' `
@@ -246,10 +354,16 @@ jobs:
               $env:SPECTATE_FIXTURE_URL = $url
               $env:SPECTATE_HLS_PROXY = '1'
               $env:SPECTATE_MPV = (Resolve-Path '.\tools\mpv\mpv.exe').Path
-              $env:RUST_LOG = 'spectate=debug'
+              $env:RUST_LOG = 'spectate=debug,gpui=debug'
               $env:SPECTATE_WINDOW_PLACEMENT = 'saved'
 
-              $app = Start-Process -FilePath '.\target\debug\spectate.exe' -PassThru
+              $appPath = Join-Path $PWD 'target\debug\spectate.exe'
+              if (-not (Test-Path -LiteralPath $appPath)) {
+                Fail "the app binary is missing at $appPath"
+                return
+              }
+              $app = Start-Process -FilePath $appPath `
+                -RedirectStandardOutput $appOut -RedirectStandardError $appErr -PassThru
 
               # The proxy start line must come before the first playback line, which is
               # the proof that mpv loaded the loopback playlist.

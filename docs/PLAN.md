@@ -456,6 +456,11 @@ The proxy job is a matrix of five entries, one per case. A `build` job compiles 
 and the fixture once and uploads them; each entry downloads them, so a cold build does not
 count against the six minute case timeout. Each entry writes its case and duration to the
 job summary.
+The build job opens one window with the fixture before it uploads, so a cold build
+that cannot start fails there with the app log. The build check and the proxy job set `GPUI_DISABLE_DIRECT_COMPOSITION=1` for the
+app process, so a runner with the basic display adapter uses GPUI's plain swap
+chain. The app itself never sets the variable, so local users keep the default
+renderer.
 
 The fixture has nine modes, picked by `SPECTATE_FIXTURE_MODE`:
 
