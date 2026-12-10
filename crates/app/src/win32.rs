@@ -876,6 +876,32 @@ pub fn restore_foreground_window(hwnd: isize) {
 #[cfg(not(windows))]
 pub fn restore_foreground_window(_: isize) {}
 
+/// Flash the taskbar button three times and stop. `FLASHW_TIMERNOFG` is absent
+/// on purpose: it would blink until the viewer returned, and the caller already
+/// checks that the window is in the background. The call moves nothing and
+/// takes no focus.
+#[cfg(windows)]
+pub fn flash_taskbar_button(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{FLASHW_TRAY, FLASHWINFO, FlashWindowEx};
+
+    let info = FLASHWINFO {
+        cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+        hwnd: HWND(hwnd),
+        dwFlags: FLASHW_TRAY,
+        uCount: 3,
+        dwTimeout: 0,
+    };
+    // SAFETY: `info` is a live, correctly sized FLASHWINFO naming the app's own
+    // top-level window. The call reads it and returns at once.
+    unsafe {
+        let _ = FlashWindowEx(&info);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn flash_taskbar_button(_: isize) {}
+
 #[cfg(windows)]
 pub fn toggle_maximize(hwnd: isize) {
     use windows::Win32::Foundation::HWND;

@@ -33,6 +33,9 @@ pub const DEFAULT_CHAT_WIDTH: f32 = 300.0;
 /// restored with confidence.
 pub const DEFAULT_HARDWARE_DECODE: bool = true;
 pub const DEFAULT_CHAT_TIMESTAMPS: bool = false;
+/// A followed channel that goes live flashes the taskbar button, because the
+/// window is often behind something else while the viewer waits.
+pub const DEFAULT_FLASH_LIVE_FOLLOWS: bool = true;
 /// Saved VOD positions are one f64 each, but an account that watches for
 /// years should not make every settings write grow without bound.
 const MAX_VOD_POSITIONS: usize = 200;
@@ -57,6 +60,10 @@ fn sane_chat_density(scale: f32) -> f32 {
 
 fn default_chat_width() -> f32 {
     DEFAULT_CHAT_WIDTH
+}
+
+fn default_flash_live_follows() -> bool {
+    DEFAULT_FLASH_LIVE_FOLLOWS
 }
 
 fn sane_chat_width(width: f32) -> f32 {
@@ -145,6 +152,11 @@ pub struct Settings {
     pub chat_timestamps: bool,
     /// Show the VOD time as time remaining instead of elapsed.
     pub time_remaining: bool,
+    /// Flash the taskbar button when a followed channel goes live while the
+    /// window is in the background. Older files without the key get the
+    /// documented default, which is on.
+    #[serde(default = "default_flash_live_follows")]
+    pub flash_live_follows: bool,
     /// Per-channel choices, keyed by the normalized channel login.
     #[serde(default)]
     pub channel_prefs: HashMap<String, ChannelPrefs>,
@@ -203,6 +215,7 @@ impl Default for Settings {
             chat_width: DEFAULT_CHAT_WIDTH,
             chat_timestamps: DEFAULT_CHAT_TIMESTAMPS,
             time_remaining: false,
+            flash_live_follows: DEFAULT_FLASH_LIVE_FOLLOWS,
             channel_prefs: HashMap::new(),
             favorite_channels: BTreeSet::new(),
         }
@@ -436,6 +449,7 @@ mod tests {
             chat_width: 360.0,
             chat_timestamps: true,
             time_remaining: true,
+            flash_live_follows: false,
             channel_prefs: HashMap::from([(
                 "tarik".to_string(),
                 ChannelPrefs {

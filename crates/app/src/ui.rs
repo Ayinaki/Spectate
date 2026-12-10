@@ -44,6 +44,7 @@ use crate::chat_style::{AuthorColors, ChatDensity};
 use crate::icons;
 use crate::image_cache::{FrameTiming, ImageCache};
 use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shell_layout};
+use crate::live_notice::newly_live;
 use crate::placement::{self, PlacementMode};
 use crate::shortcuts::{PanelAction, TransportAction, panel_action, transport_action};
 use crate::time_display::{TimeDisplay, format_time_label};
@@ -678,7 +679,7 @@ impl SettingsSection {
     fn blurb(self) -> &'static str {
         match self {
             Self::Account => "Your Twitch login and the settings file.",
-            Self::Playback => "Rendition, decoding, and the local proxy.",
+            Self::Playback => "Rendition, decoding, the local proxy, and taskbar alerts.",
             Self::Chat => "Text size, column width, and send times.",
             Self::Diagnostics => "Build, updates, and log files.",
         }
@@ -721,6 +722,7 @@ fn settings_control_slots(section: SettingsSection, settings: &Settings) -> Vec<
                 slots.push(2);
             }
             slots.push(1);
+            slots.push(3);
             slots
         }
         SettingsSection::Chat => {
@@ -1071,6 +1073,9 @@ struct SpectateApp {
     followed_loading: bool,
     followed_error: Option<SharedString>,
     followed_generation: u64,
+    /// Logins that were live at the last good refresh. `None` until one lands,
+    /// so the first refresh of a session records and flashes nothing.
+    live_logins: Option<BTreeSet<String>>,
     /// The scroll position of the followed list, kept across renders.
     follow_scroll: UniformListScrollHandle,
     /// The last followed-list offset, so a scroll closes the hover card.
@@ -1970,6 +1975,7 @@ impl SpectateApp {
             followed_loading: false,
             followed_error: None,
             followed_generation: 0,
+            live_logins: None,
             follow_scroll: UniformListScrollHandle::new(),
             follow_scroll_at: None,
             follow_cursor: None,
@@ -2874,6 +2880,9 @@ impl SpectateApp {
                 self.auth = Some(auth);
                 self.followed = followed;
                 self.sort_followed();
+                // The login snapshot is the baseline, so a channel that was
+                // already live at launch never flashes one refresh later.
+                self.live_logins = Some(live_logins(&self.followed));
                 self.followed_error = follow_error;
                 self.login_error = false;
                 self.login_status = SharedString::from("Logged in.");
@@ -3384,6 +3393,7 @@ impl SpectateApp {
         self.device_login = None;
         self.auth = None;
         self.followed.clear();
+        self.live_logins = None;
         self.followed_error = None;
         self.followed_loading = false;
         self.follow_hover = None;
@@ -3479,6 +3489,18 @@ impl SpectateApp {
                 self.sort_followed();
                 self.followed_error = None;
                 self.queue_avatar_images(cx);
+
+                // Only a channel that crosses offline to live while the app
+                // runs gets a notice. The first good refresh after launch
+                // records the baseline, and an error never reaches this arm.
+                let came_up = newly_live(&mut self.live_logins, live_logins(&self.followed));
+                if !came_up.is_empty()
+                    && self.settings.flash_live_follows
+                    && let Some(hwnd) = self.hwnd
+                    && win32::foreground_window() != Some(hwnd)
+                {
+                    win32::flash_taskbar_button(hwnd);
+                }
             }
             Err(spectate_twitch::Error::Unauthorized) => {
                 if let Some(auth) = self.auth.clone()
@@ -11251,9 +11273,11 @@ impl SpectateApp {
     fn settings_playback(&mut self, cx: &mut Context<Self>) -> Div {
         let hardware = self.settings.hardware_decode;
         let hls_proxy = self.settings.hls_proxy;
+        let flash_live = self.settings.flash_live_follows;
         let hardware_focus = self.settings_body_focus[0].clone();
         let proxy_focus = self.settings_body_focus[1].clone();
         let hardware_reset_focus = self.settings_body_focus[2].clone();
+        let flash_focus = self.settings_body_focus[3].clone();
 
         let hardware_reset = settings_reset(
             SettingReset::HardwareDecode,
@@ -11340,6 +11364,31 @@ impl SpectateApp {
                             cx.notify();
                         })),
                         &proxy_focus,
+                    )
+                    .into_any_element(),
+                ],
+            ))
+            .child(settings_group(
+                "NOTIFICATIONS",
+                vec![
+                    settings_focusable(
+                        setting_row(
+                            "Flash the taskbar when a followed channel goes live",
+                            Some(
+                                "Flashes the Spectate button while the window is in the background. It takes no focus and plays no sound.",
+                            ),
+                            settings_control(None, settings_switch(flash_live)),
+                        )
+                        .id("settings-flash-live")
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(RAISED)))
+                        .active(|style| style.bg(rgb(HOVER)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.settings.flash_live_follows = !this.settings.flash_live_follows;
+                            this.persist_settings("taskbar flash");
+                            cx.notify();
+                        })),
+                        &flash_focus,
                     )
                     .into_any_element(),
                 ],
@@ -16110,6 +16159,15 @@ fn sort_followed_channels(favorites: &BTreeSet<String>, followed: &mut [Followed
             })
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
+}
+
+/// The logins that are live in this list, as the transition set compares them.
+fn live_logins(followed: &[FollowedChannel]) -> BTreeSet<String> {
+    followed
+        .iter()
+        .filter(|channel| channel.live)
+        .map(|channel| channel.login.clone())
+        .collect()
 }
 
 /// One row of the followed list. The uniform list renders only the visible rows,
