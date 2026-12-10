@@ -864,8 +864,9 @@ impl Pane {
     }
 }
 
-/// The second player of a split view. It streams the direct playlist, so the
-/// local proxy stays with the primary pane and the two never share a port.
+/// The second player of a split view. It runs its own local HLS proxy, so a
+/// break in this pane is spliced the same way the primary's is and the DVR
+/// window setting applies here too. Each proxy binds its own port.
 struct SecondPane {
     channel: String,
     /// The channel's numeric id, for the 7TV set when its chat is showing.
@@ -889,6 +890,37 @@ struct SecondPane {
     recovery: RecoveryBackoff,
     /// When the current load started, for the watchdog.
     load_since: Option<Instant>,
+    /// The master playlist text, so a quality change can start a new proxy.
+    master_text: String,
+    master: MasterPlaylist,
+    /// The rendition URL, kept for the direct fallback when the proxy stops.
+    direct_url: Option<Url>,
+    /// This pane's own local HLS proxy. Never shared with the primary pane.
+    proxy: Option<Proxy>,
+    /// The DVR window its proxy reports, mirrored from the poll.
+    proxy_seekable: bool,
+    proxy_window_seconds: f64,
+    /// Whether its proxy is inside a break, for the status line.
+    in_break: bool,
+}
+
+/// Stop a pane's proxy off the UI thread. Its drop joins the accept thread,
+/// which can wait on a socket, so it never runs on a paint.
+fn retire_second_proxy(pane: &mut SecondPane, cx: &mut Context<SpectateApp>) {
+    let Some(proxy) = pane.proxy.take() else {
+        return;
+    };
+    let port = proxy.playlist_url().port();
+    let channel = pane.channel.clone();
+    cx.background_executor()
+        .spawn(async move { drop(proxy) })
+        .detach();
+    tracing::info!(
+        channel = %channel,
+        port = ?port,
+        pane = 2,
+        "second pane proxy closed"
+    );
 }
 
 /// The settings a reset answer keeps. Keeping is the cancel path and returns
@@ -5832,8 +5864,8 @@ impl SpectateApp {
     fn player_bar_shape(&self, window: &Window) -> player_bar_keys::PlayerBarShape {
         player_bar_keys::PlayerBarShape {
             is_vod: self.current_vod.is_some(),
-            dvr_seekable: self.proxy_seekable,
-            dvr_pending: self.proxy.is_some() && !self.proxy_seekable,
+            dvr_seekable: self.focused_dvr_seekable(),
+            dvr_pending: self.focused_proxy().is_some() && !self.focused_dvr_seekable(),
             tiny: player_bar_layout(self.video_pane_width(window)) == PlayerBarLayout::Tiny,
             fullscreen: self.fullscreen,
             fullscreen_chat_available: self.chat_available(),
@@ -9940,8 +9972,14 @@ impl SpectateApp {
         if self.current_vod.is_some() || self.session.is_none() {
             return;
         }
-        let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
-        let behind = self.live_behind;
+        // Each pane jumps inside its own proxy playlist. A relative step back
+        // is only tracked for the primary pane, so only it carries one.
+        let stats = self.focused_stats();
+        let behind = if self.focus == Pane::Primary {
+            self.live_behind
+        } else {
+            None
+        };
         if live_edge::delay(stats.duration, stats.time_pos).is_none() && behind.is_none() {
             if stats.duration.is_some() && stats.time_pos.is_some() {
                 // Measured, and the viewer is already at the edge.
@@ -9952,7 +9990,7 @@ impl SpectateApp {
             self.go_live(cx);
             return;
         }
-        let result = match self.mpv.as_mut() {
+        let result = match self.focused_mpv_mut() {
             Some(mpv) => match (live_edge::target(stats.duration), behind) {
                 (Some(target), _) => Some(mpv.seek(target)),
                 (None, Some(behind)) => Some(mpv.seek_relative(behind)),
@@ -10000,12 +10038,17 @@ impl SpectateApp {
         if self.current_vod.is_some() {
             return;
         }
-        let Some(behind) = live_seek_target(
-            self.proxy_seekable,
-            self.live_behind,
-            self.proxy_window_seconds,
-        ) else {
-            self.status = SharedString::from(if self.proxy_seekable {
+        // The focused pane owns the controls, so its proxy window and its
+        // player are the ones this step reads.
+        let seekable = self.focused_dvr_seekable();
+        let behind = if self.focus == Pane::Primary {
+            self.live_behind
+        } else {
+            None
+        };
+        let Some(behind) = live_seek_target(seekable, behind, self.focused_dvr_window_seconds())
+        else {
+            self.status = SharedString::from(if seekable {
                 "This is the oldest point you can rewind to."
             } else {
                 "Rewind is not ready yet. It fills as the stream plays."
@@ -10014,10 +10057,17 @@ impl SpectateApp {
             cx.notify();
             return;
         };
-        let result = self.mpv.as_mut().map(|mpv| mpv.seek_relative(-10.0));
+        let result = self.focused_mpv_mut().map(|mpv| mpv.seek_relative(-10.0));
         match result {
             Some(Ok(())) => {
-                self.live_behind = Some(behind);
+                if self.focus == Pane::Primary {
+                    self.live_behind = Some(behind);
+                }
+                tracing::info!(
+                    pane = self.focus.label(),
+                    behind_seconds = behind,
+                    "stepped back in the DVR window"
+                );
                 self.status = SharedString::from("Playing behind live.");
                 self.status_is_error = false;
             }
@@ -10583,6 +10633,92 @@ impl SpectateApp {
         master: &MasterPlaylist,
         selected: &Variant,
     ) -> Option<Url> {
+        let config = self.hls_proxy_config(channel, master_text, master, selected)?;
+        // The debug self check injects one fault. An ordinary launch never
+        // sets it, and a release build does not have the field.
+        #[cfg(debug_assertions)]
+        let config = {
+            let mut config = config;
+            config.fault_after = self.proxy_fault.take();
+            config
+        };
+
+        match Proxy::start(config) {
+            Ok(proxy) => {
+                let url = proxy.playlist_url().clone();
+                let port = url.port();
+                tracing::info!(
+                    channel = %channel,
+                    variant = %selected.id,
+                    port = ?port,
+                    pane = 1,
+                    "local HLS proxy started"
+                );
+                self.proxy = Some(proxy);
+                self.proxy_shown = Some((false, false));
+                self.proxy_seekable = false;
+                self.proxy_window_seconds = 0.0;
+                Some(url)
+            }
+            Err(err) => {
+                // A proxy failure must not take playback down: the direct
+                // URL remains a working fallback.
+                tracing::warn!(error = %err, pane = 1, "local HLS proxy failed; streaming directly");
+                None
+            }
+        }
+    }
+
+    /// Start the second pane's own proxy. It uses the same settings as the
+    /// primary pane's, including the DVR window, but its own port. A start
+    /// failure returns None and the pane streams the direct rendition.
+    fn start_second_proxy_with(
+        &mut self,
+        channel: &str,
+        master_text: &str,
+        master: &MasterPlaylist,
+        selected: &Variant,
+        cx: &mut Context<Self>,
+    ) -> Option<Url> {
+        let config = self.hls_proxy_config(channel, master_text, master, selected)?;
+
+        match Proxy::start(config) {
+            Ok(proxy) => {
+                let url = proxy.playlist_url().clone();
+                let port = url.port();
+                if let Some(pane) = self.split.as_mut() {
+                    retire_second_proxy(pane, cx);
+                    pane.proxy = Some(proxy);
+                    pane.proxy_seekable = false;
+                    pane.proxy_window_seconds = 0.0;
+                    pane.in_break = false;
+                }
+                tracing::info!(
+                    channel = %channel,
+                    variant = %selected.id,
+                    port = ?port,
+                    pane = 2,
+                    "local HLS proxy started"
+                );
+                Some(url)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, pane = 2, "local HLS proxy failed; streaming directly");
+                None
+            }
+        }
+    }
+
+    /// The proxy settings both panes use. The DVR window is the viewer's
+    /// setting, so a break in either pane hides the same way and both windows
+    /// are the same length.
+    fn hls_proxy_config(
+        &mut self,
+        channel: &str,
+        master_text: &str,
+        master: &MasterPlaylist,
+        selected: &Variant,
+    ) -> Option<ProxyConfig> {
         if !hls_proxy_enabled(&self.settings) {
             return None;
         }
@@ -10620,27 +10756,7 @@ impl SpectateApp {
             config
         };
 
-        match Proxy::start(config) {
-            Ok(proxy) => {
-                let url = proxy.playlist_url().clone();
-                tracing::info!(
-                    channel = %channel,
-                    variant = %selected.id,
-                    "local HLS proxy started"
-                );
-                self.proxy = Some(proxy);
-                self.proxy_shown = Some((false, false));
-                self.proxy_seekable = false;
-                self.proxy_window_seconds = 0.0;
-                Some(url)
-            }
-            Err(err) => {
-                // A proxy failure must not take playback down: the direct
-                // URL remains a working fallback.
-                tracing::warn!(error = %err, "local HLS proxy failed; streaming directly");
-                None
-            }
-        }
+        Some(config)
     }
 
     /// Mirror the proxy's break state into the status bar, and fall back to
@@ -10733,6 +10849,32 @@ impl SpectateApp {
         mpv.map(|mpv| mpv.stats()).unwrap_or_default()
     }
 
+    /// The focused pane's own proxy, when it runs one. The DVR controls and
+    /// the live edge number belong to the pane that has the focus.
+    fn focused_proxy(&self) -> Option<&Proxy> {
+        match self.focus {
+            Pane::Second => self.split.as_ref().and_then(|pane| pane.proxy.as_ref()),
+            Pane::Primary => self.proxy.as_ref(),
+        }
+    }
+
+    fn focused_dvr_seekable(&self) -> bool {
+        match self.focus {
+            Pane::Second => self.split.as_ref().is_some_and(|pane| pane.proxy_seekable),
+            Pane::Primary => self.proxy_seekable,
+        }
+    }
+
+    fn focused_dvr_window_seconds(&self) -> f64 {
+        match self.focus {
+            Pane::Second => self
+                .split
+                .as_ref()
+                .map_or(0.0, |pane| pane.proxy_window_seconds),
+            Pane::Primary => self.proxy_window_seconds,
+        }
+    }
+
     fn focused_mpv_mut(&mut self) -> Option<&mut Mpv> {
         match self.focus {
             Pane::Second => self.split.as_mut().and_then(|pane| pane.mpv.as_mut()),
@@ -10784,15 +10926,18 @@ impl SpectateApp {
     /// pane. Nothing here touches the primary session or its player.
     fn close_split(&mut self, cx: &mut Context<Self>) {
         self.second_generation = self.second_generation.wrapping_add(1);
-        let Some(pane) = self.split.take() else {
+        let Some(mut pane) = self.split.take() else {
             return;
         };
-        if let Some(mpv) = pane.mpv {
+        if let Some(mpv) = pane.mpv.take() {
             self.retire_mpv(mpv, cx);
         }
         if let Some(video) = pane.video {
             win32::destroy_video_window(video);
         }
+        // The pane's proxy stops here. The primary pane's proxy is a separate
+        // instance and keeps running.
+        retire_second_proxy(&mut pane, cx);
         tracing::info!(channel = %pane.channel, "second pane closed");
         self.focus = Pane::Primary;
         if let Some(channel) = self.playing_channel.clone() {
@@ -10821,13 +10966,14 @@ impl SpectateApp {
         // A restart keeps the ladder, so a pane that keeps failing backs off
         // instead of starting again at one second.
         let mut recovery = RecoveryBackoff::default();
-        if let Some(old) = self.split.take() {
-            if let Some(mpv) = old.mpv {
+        if let Some(mut old) = self.split.take() {
+            if let Some(mpv) = old.mpv.take() {
                 self.retire_mpv(mpv, cx);
             }
             if let Some(video) = old.video {
                 win32::destroy_video_window(video);
             }
+            retire_second_proxy(&mut old, cx);
             recovery = old.recovery;
         }
         self.split = Some(SecondPane {
@@ -10845,6 +10991,15 @@ impl SpectateApp {
             profile: None,
             recovery,
             load_since: Some(Instant::now()),
+            master_text: String::new(),
+            master: MasterPlaylist {
+                variants: Vec::new(),
+            },
+            direct_url: None,
+            proxy: None,
+            proxy_seekable: false,
+            proxy_window_seconds: 0.0,
+            in_break: false,
         });
         self.fit_video();
 
@@ -10855,6 +11010,18 @@ impl SpectateApp {
             .as_ref()
             .is_some_and(|auth| is_web_login(&auth.client_id));
         tracing::info!(channel = %channel, pane = 2, "second pane resolving");
+
+        // The fixture source serves the second pane too, so an ad-break check
+        // can run both panes on loopback with no Twitch resolve.
+        #[cfg(debug_assertions)]
+        if let Some(url) = crate::fixture::playlist_url()
+            && let Some(resolved) = crate::fixture::resolved(&channel, url)
+        {
+            tracing::info!(url = %resolved.selected.url, pane = 2, "fixture playback");
+            self.begin_second_pane(resolved, cx);
+            cx.notify();
+            return;
+        }
 
         cx.spawn(async move |this, cx| {
             let resolved = cx
@@ -10940,6 +11107,9 @@ impl SpectateApp {
             pane.channel = channel.clone();
             pane.channel_id = channel_id;
             pane.variants = variants;
+            pane.master = resolved.master.clone();
+            pane.master_text = resolved.master_text.clone();
+            pane.direct_url = Some(selected.url.clone());
             pane.selected = selected.id.clone();
             pane.video = Some(video);
             pane.volume = volume;
@@ -10951,9 +11121,19 @@ impl SpectateApp {
         self.apply_channel_volume(&channel);
         self.set_channel_input(channel.clone());
         self.fit_video();
-        // Pane 2 streams the direct playlist. The local proxy stays with the
-        // primary pane, so two proxies never fight over a port.
-        self.load_second_pane(&selected.url, cx);
+        // The pane gets its own local proxy, so a Twitch break in it is
+        // spliced like the primary's. A start failure falls back to the
+        // direct rendition, so the pane still plays.
+        let url = self
+            .start_second_proxy_with(
+                &resolved.channel,
+                &resolved.master_text,
+                &resolved.master,
+                &resolved.selected,
+                cx,
+            )
+            .unwrap_or_else(|| selected.url.clone());
+        self.load_second_pane(&url, cx);
         self.focus_chat_on(Pane::Second, cx);
         cx.notify();
     }
@@ -11152,7 +11332,17 @@ impl SpectateApp {
         else {
             return;
         };
-        let channel = pane.channel.clone();
+        let (channel, had_proxy, master, master_text) = {
+            let Some(pane) = self.split.as_ref() else {
+                return;
+            };
+            (
+                pane.channel.clone(),
+                pane.proxy.is_some(),
+                pane.master.clone(),
+                pane.master_text.clone(),
+            )
+        };
         if let Some(pane) = self.split.as_mut() {
             pane.selected = variant.id.clone();
         }
@@ -11160,7 +11350,14 @@ impl SpectateApp {
         self.persist_settings("quality");
         self.set_quality_open(false, cx);
         tracing::info!(channel = %channel, variant = %variant.id, pane = 2, "second pane switching quality");
-        self.load_second_pane(&variant.url, cx);
+        // A proxy serves one rendition, so the pane starts a new one for this
+        // rendition and leaves the primary pane's proxy alone.
+        let url = if had_proxy {
+            self.start_second_proxy_with(&channel, &master_text, &master, &variant, cx)
+        } else {
+            None
+        };
+        self.load_second_pane(url.as_ref().unwrap_or(&variant.url), cx);
         cx.notify();
     }
 
@@ -11232,15 +11429,84 @@ impl SpectateApp {
         self.toggle_pause(cx);
     }
 
+    /// Mirror the second pane's own proxy: its break state for the status
+    /// line, and its DVR window for the bar. A proxy that gives up leaves the
+    /// pane on the rendition it resolved, the way the primary pane falls back.
+    fn poll_second_proxy(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(status) = self
+            .split
+            .as_ref()
+            .and_then(|pane| pane.proxy.as_ref())
+            .map(Proxy::status)
+        else {
+            return false;
+        };
+        let mut notify = false;
+        let Some(pane) = self.split.as_mut() else {
+            return false;
+        };
+        if pane.proxy_seekable != status.window.seekable
+            || pane.proxy_window_seconds != status.window.seconds
+        {
+            pane.proxy_seekable = status.window.seekable;
+            pane.proxy_window_seconds = status.window.seconds;
+            notify = true;
+        }
+
+        if let Some(fatal) = status.fatal.clone() {
+            let channel = pane.channel.clone();
+            let direct = pane.direct_url.clone();
+            retire_second_proxy(pane, cx);
+            pane.in_break = false;
+            tracing::warn!(
+                error = %fatal,
+                channel = %channel,
+                pane = 2,
+                "second pane proxy stopped; streaming directly"
+            );
+            if self.focus == Pane::Second {
+                self.status = SharedString::from(
+                    "Second pane: the ad splice stopped. Playing the direct stream.",
+                );
+                self.status_is_error = false;
+            }
+            if let Some(direct) = direct {
+                self.load_second_pane(&direct, cx);
+            }
+            return true;
+        }
+
+        if pane.in_break != status.in_break {
+            pane.in_break = status.in_break;
+            tracing::info!(
+                channel = %pane.channel,
+                in_break = status.in_break,
+                pane = 2,
+                "second pane proxy break"
+            );
+            if self.focus == Pane::Second {
+                self.status = SharedString::from(if status.in_break {
+                    "Second pane: ad break. Playing a clean stream through the break."
+                } else {
+                    "Second pane: ad break over."
+                });
+                self.status_is_error = false;
+            }
+            notify = true;
+        }
+
+        notify
+    }
+
     /// Read the second player's events and recover it the way the primary
     /// recovers: a stop, a load that never arrives, and a player that stops
     /// reporting all go back on the ladder, and a retry is a full resolve so a
     /// dead pane comes back on a fresh live edge.
     fn poll_second_pane(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut notify = self.poll_second_proxy(cx);
         let Some(mut pane) = self.split.take() else {
-            return false;
+            return notify;
         };
-        let mut notify = false;
         let mut stopped = false;
 
         let mut events = Vec::new();
@@ -16176,17 +16442,24 @@ impl SpectateApp {
             // The gap comes from mpv: `duration` is the end of the seekable
             // range and `time-pos` is the playhead. A paused player hides the
             // number, because it would only stand still.
-            // The second pane streams the direct playlist and keeps no live
-            // edge of its own, so it shows the label without a number it
-            // cannot measure.
+            // Each pane measures its own live edge through its own proxy. A
+            // pane whose proxy is down has no edge it can back up, so it shows
+            // the label without a number.
             let primary = self.focus == Pane::Primary;
+            let measured = primary || self.focused_proxy().is_some();
             let live_delay = live_edge::delay(stats.duration, stats.time_pos);
-            let shown_delay = if paused || !primary { None } else { live_delay };
+            let shown_delay = if paused || !measured {
+                None
+            } else {
+                live_delay
+            };
             // With no range to measure the control cannot tell the edge from
             // the gap, so it stays clickable and reloads, as it used to.
             let range_known = stats.duration.is_some() && stats.time_pos.is_some();
-            let can_jump =
-                primary && (live_delay.is_some() || self.live_behind.is_some() || !range_known);
+            let can_jump = measured
+                && (live_delay.is_some()
+                    || (primary && self.live_behind.is_some())
+                    || !range_known);
             let label = match shown_delay {
                 Some(seconds) => format!("Live {seconds}s"),
                 None => "Live".to_string(),
@@ -16206,7 +16479,7 @@ impl SpectateApp {
                 live = live.text_color(rgb(MUTED)).cursor_default();
             }
             buttons = buttons.child(live);
-            let seekable = self.proxy_seekable;
+            let seekable = self.focused_dvr_seekable();
             if seekable {
                 let back = if tiny {
                     player_icon_button(icons::REWIND)
@@ -16221,10 +16494,10 @@ impl SpectateApp {
                             cx.listener(|this, _: &ClickEvent, _, cx| this.live_seek_back(cx)),
                         ),
                 );
-            } else if self.proxy.is_some() {
-                // The proxy is up but its playlist is still filling; keep the
-                // control visible so the DVR window can be found before it is
-                // ready to seek.
+            } else if self.focused_proxy().is_some() {
+                // The focused pane's proxy is up but its playlist is still
+                // filling; keep the control visible so the DVR window can be
+                // found before it is ready to seek.
                 buttons = buttons.child(
                     player_button("DVR")
                         .id("live-back")

@@ -1055,8 +1055,10 @@ impl Proxy {
         };
 
         tracing::info!(
+            channel = %shared.channel,
             window_seconds = window.as_secs(),
             index = config.index,
+            port = addr.port(),
             "local HLS proxy started"
         );
 
