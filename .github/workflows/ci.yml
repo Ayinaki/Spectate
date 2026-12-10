@@ -801,8 +801,8 @@ jobs:
               }
 
               # A start alone is not proof: a load that hits the stalled window
-              # starts and then freezes. The picture must last four seconds, or
-              # the app's own stall watchdog must have spoken.
+              # starts and then freezes. Wait for a start that lasts four
+              # seconds or for the app's own stall watchdog line.
               if ($resumed -and -not $failed) {
                 $starts = Count-Log 'playback started'
                 $watchdogBefore = Count-Log 'the player stopped reporting; recovering'
@@ -827,18 +827,21 @@ jobs:
                 if ($reaction) {
                   Write-Output "the app reacted: $reaction"
                   $started = @(Select-String -Path $log -Pattern 'playback started') | Select-Object -Last 1
-                  Write-Output "last playback start: $($started.Line)"
+                  if ($started) { Write-Output "last playback start: $($started.Line)" }
                   $watch = @(Select-String -Path $log -Pattern 'the player stopped reporting; recovering') | Select-Object -Last 1
                   if ($watch) { Write-Output "stall watchdog: $($watch.Line)" }
                 } else {
-                  Write-Output 'the app did not react within 30 seconds of the resume'
-                  $failed = $true
+                  Write-Output 'no new load or watchdog line within 30 seconds of the resume'
                 }
               }
 
-              # The still frames prove the picture moved, not just the log.
-              if (-not $failed) {
-                Start-Sleep -Seconds 3
+              # A still frame from the stall against one after the resume. mpv
+              # can pick the new window up without a new load, so the picture
+              # is the only witness in that case.
+              if ($resumed -and -not $failed) {
+                # A watchdog line starts a recovery that needs a few seconds to
+                # put a new frame up, so give it that before the capture.
+                if ($reaction -eq 'watchdog') { Start-Sleep -Seconds 5 }
                 Save-VideoCapture -AppId $app.Id -Path (Join-Path $root 'stall-frame-2.png')
                 $firstPath = Join-Path $root 'stall-frame.png'
                 $secondPath = Join-Path $root 'stall-frame-2.png'
@@ -853,8 +856,10 @@ jobs:
                   $diff = [StallCapture]::CentreDiff($a.Bytes, $a.Stride, $b.Bytes, $b.Stride, $w, $h)
                   Write-Output "stall frames differ in $diff pixels of the centre half"
                   if ($diff -eq 0) {
-                    Write-Output 'the video is still frozen: the two frames are identical'
+                    Write-Output 'the video stayed on the same frame: the picture is still frozen'
                     $failed = $true
+                  } elseif ($reaction -eq '') {
+                    Write-Output 'the picture moved after the resume: playback recovered in place'
                   }
                 }
               }
