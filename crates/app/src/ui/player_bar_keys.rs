@@ -16,6 +16,8 @@ pub(super) enum PlayerBarControl {
     SkipMuted,
     Replay,
     Mute,
+    Sleep,
+    SleepOff,
     Fullscreen,
     Fill,
     Chat,
@@ -23,7 +25,7 @@ pub(super) enum PlayerBarControl {
 
 /// Every control the bar can show, so the shell can hand each one a focus
 /// handle before the first paint knows which controls exist.
-pub(super) const ALL: [PlayerBarControl; 12] = [
+pub(super) const ALL: [PlayerBarControl; 14] = [
     PlayerBarControl::Pause,
     PlayerBarControl::GoLive,
     PlayerBarControl::BackToLive,
@@ -33,6 +35,8 @@ pub(super) const ALL: [PlayerBarControl; 12] = [
     PlayerBarControl::SkipMuted,
     PlayerBarControl::Replay,
     PlayerBarControl::Mute,
+    PlayerBarControl::Sleep,
+    PlayerBarControl::SleepOff,
     PlayerBarControl::Fullscreen,
     PlayerBarControl::Fill,
     PlayerBarControl::Chat,
@@ -50,6 +54,8 @@ pub(super) struct PlayerBarShape {
     pub tiny: bool,
     pub fullscreen: bool,
     pub fullscreen_chat_available: bool,
+    /// A sleep timer is running, so the Off button is in the bar.
+    pub sleep_running: bool,
 }
 
 /// The controls the bar can show, with the ones this shape hides left out.
@@ -72,6 +78,10 @@ pub(super) fn controls(shape: PlayerBarShape) -> Vec<PlayerBarControl> {
     }
 
     order.push(PlayerBarControl::Mute);
+    order.push(PlayerBarControl::Sleep);
+    if shape.sleep_running {
+        order.push(PlayerBarControl::SleepOff);
+    }
     order.push(PlayerBarControl::Fullscreen);
     if shape.fullscreen && shape.fullscreen_chat_available {
         order.push(PlayerBarControl::Chat);
@@ -100,6 +110,7 @@ mod tests {
             tiny: false,
             fullscreen: false,
             fullscreen_chat_available: false,
+            sleep_running: false,
         }
     }
 
@@ -115,14 +126,14 @@ mod tests {
         for control in ALL {
             assert!(ALL.contains(&control));
         }
-        assert_eq!(ALL.len(), 12);
+        assert_eq!(ALL.len(), 14);
     }
 
     #[test]
     fn a_live_bar_offers_pause_live_dvr_mute_fullscreen_and_fill() {
         assert_eq!(
             controls(live()),
-            vec![Pause, GoLive, BackToLive, Mute, Fullscreen, Fill]
+            vec![Pause, GoLive, BackToLive, Mute, Sleep, Fullscreen, Fill]
         );
     }
 
@@ -138,6 +149,7 @@ mod tests {
                 SkipMuted,
                 Replay,
                 Mute,
+                Sleep,
                 Fullscreen,
                 Fill
             ]
@@ -188,6 +200,20 @@ mod tests {
             ..live()
         };
         assert!(!controls(no_chat).contains(&Chat));
+    }
+
+    #[test]
+    fn the_off_button_joins_the_bar_only_while_a_timer_runs() {
+        assert!(!controls(live()).contains(&SleepOff));
+
+        let running = PlayerBarShape {
+            sleep_running: true,
+            ..live()
+        };
+        let order = controls(running);
+        let sleep = order.iter().position(|control| *control == Sleep);
+        let off = order.iter().position(|control| *control == SleepOff);
+        assert_eq!(off, sleep.map(|index| index + 1));
     }
 
     #[test]

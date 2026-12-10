@@ -51,6 +51,7 @@ use crate::resume::{self, LaunchCheck};
 use crate::shortcuts::{
     PanelAction, TransportAction, panel_action, toggled_pause, transport_action_for,
 };
+use crate::sleep_timer;
 use crate::time_display::{TimeDisplay, format_time_label};
 use crate::update::{self, UpdateInfo};
 use crate::wake;
@@ -271,9 +272,10 @@ const HOVER: u32 = 0x212124;
 const SELECTED: u32 = 0x2a2926;
 const CHAT_ALT: u32 = 0x161618;
 const BORDER: u32 = 0x27272b;
-/// A boundary that carries meaning: the outline of a text field, which nothing
-/// else on the panel marks. It clears 3:1 on every surface a field sits on, so
-/// the box stays visible without a fill of its own. Dividers keep BORDER.
+/// A boundary that carries meaning: the outline of a text field or a secondary
+/// control, which nothing else on the panel marks. It clears 3:1 on every
+/// surface one of those sits on, so the box stays visible without a fill of its
+/// own. Dividers keep BORDER.
 const EDGE: u32 = 0x767068;
 const TRACK: u32 = 0x2d2c29;
 const TEXT: u32 = 0xf4f1ea;
@@ -1026,6 +1028,12 @@ struct SpectateApp {
     pending_drag: Option<(i32, i32, i32, i32)>,
     /// When the shell move loop was requested for the pending press.
     move_requested_at: Option<Instant>,
+    /// The sleep timer pauses playback at a deadline set from the player bar.
+    /// It lives in memory only, so a restart clears it.
+    sleep_timer: sleep_timer::SleepTimer,
+    /// The countdown text the poll painted last, so a tick repaints only when
+    /// the label changes.
+    sleep_label: Option<String>,
     quality_open: bool,
     /// 0 is closed and 1 is fully open. The drawer height and the video
     /// margins animate on the same value so the player does not jump.
@@ -1068,6 +1076,9 @@ struct SpectateApp {
     chat_wait_seconds: u64,
     chat_composer: Composer,
     chat_focus: FocusHandle,
+    /// The composer's horizontal scroll, so a message longer than the field
+    /// keeps its newest text and caret in view.
+    chat_composer_scroll: ScrollHandle,
     /// The message the last click landed on, so Ctrl+C and the copy menu know
     /// which row the user meant. Cleared with the rows.
     chat_focused: Option<String>,
@@ -1318,6 +1329,29 @@ struct EmoteHover {
     point: Point<Pixels>,
     since: Instant,
     shown: bool,
+}
+
+/// The full stream title, shown on hover when the channel bar has to shorten
+/// it. The bar keeps one line, so this is the only place the whole title is
+/// readable.
+struct TitleTooltip {
+    text: SharedString,
+}
+
+impl Render for TitleTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(480.0))
+            .px(px(8.0))
+            .py(px(5.0))
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(RAISED))
+            .text_size(px(12.0))
+            .text_color(rgb(TEXT))
+            .child(self.text.clone())
+    }
 }
 
 struct EmoteCardView {
@@ -2172,6 +2206,8 @@ impl SpectateApp {
             window_drag: None,
             pending_drag: None,
             move_requested_at: None,
+            sleep_timer: sleep_timer::SleepTimer::default(),
+            sleep_label: None,
             quality_open: false,
             quality_amount: 0.0,
             quality_anim: None,
@@ -2199,6 +2235,7 @@ impl SpectateApp {
             chat_wait_seconds: 0,
             chat_composer: Composer::default(),
             chat_focus: cx.focus_handle(),
+            chat_composer_scroll: ScrollHandle::new(),
             volume_focus: cx.focus_handle(),
             chat_focused: None,
             chat_menu: false,
@@ -4472,6 +4509,7 @@ impl SpectateApp {
             tiny: player_bar_layout(self.video_pane_width(window)) == PlayerBarLayout::Tiny,
             fullscreen: self.fullscreen,
             fullscreen_chat_available: self.chat_available(),
+            sleep_running: self.sleep_timer.running(),
         }
     }
 
@@ -4602,6 +4640,8 @@ impl SpectateApp {
             PlayerBarControl::SkipMuted => self.toggle_skip_muted(cx),
             PlayerBarControl::Replay => self.toggle_vod_chat(cx),
             PlayerBarControl::Mute => self.toggle_mute(cx),
+            PlayerBarControl::Sleep => self.cycle_sleep_timer(cx),
+            PlayerBarControl::SleepOff => self.cancel_sleep_timer(cx),
             PlayerBarControl::Fullscreen => self.toggle_fullscreen(window, cx),
             PlayerBarControl::Fill => self.toggle_fill_window(window, cx),
             PlayerBarControl::Chat => self.toggle_fullscreen_chat(cx),
@@ -5662,6 +5702,8 @@ impl SpectateApp {
         self.status = SharedString::from(format!("Resolving {channel}..."));
         self.status_is_error = false;
         self.stop_playback(cx);
+        // A new channel must not pause at the old deadline.
+        self.sleep_timer.channel_switched();
         self.session = None;
         // A channel switch is a fresh session, not a retry of the old one.
         self.recovery_backoff.reset();
@@ -7518,6 +7560,31 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// Start the next sleep duration, or turn the timer off after 90 minutes.
+    /// A manual pause does not cancel it; only the deadline, this button, or a
+    /// channel switch clears it.
+    fn cycle_sleep_timer(&mut self, cx: &mut Context<Self>) {
+        if self.mpv.is_none() {
+            return;
+        }
+        self.sleep_timer.cycle(Instant::now());
+        self.status = match self.sleep_timer.minutes_left(Instant::now()) {
+            Some(minutes) => SharedString::from(format!(
+                "Sleep timer set for {minutes} minutes. Playback then pauses and the stream stays connected."
+            )),
+            None => SharedString::from("Sleep timer off."),
+        };
+        self.status_is_error = false;
+        cx.notify();
+    }
+
+    fn cancel_sleep_timer(&mut self, cx: &mut Context<Self>) {
+        self.sleep_timer.cancel();
+        self.status = SharedString::from("Sleep timer off.");
+        self.status_is_error = false;
+        cx.notify();
+    }
+
     /// Tell the viewer once that space pauses and resumes. The status line is
     /// the only hint surface the shell has, so the note reuses it. It lives in
     /// the channel bar, a sibling of the sidebar, so a rail cannot hide it.
@@ -8766,6 +8833,38 @@ impl SpectateApp {
             notify = true;
         }
 
+        // The deadline check clears the timer, so it can fire once. A manual
+        // pause is not a cancel, so it still fires while playback is paused and
+        // leaves an already paused player alone.
+        let paused = self
+            .mpv
+            .as_ref()
+            .and_then(|mpv| mpv.stats().paused)
+            .unwrap_or(false);
+        if let Some(pause_now) =
+            sleep_timer::pause_due(&mut self.sleep_timer, Instant::now(), paused)
+        {
+            if pause_now
+                && let Some(mpv) = self.mpv.as_mut()
+                && let Err(err) = mpv.set_paused(true)
+            {
+                tracing::warn!(error = %err, "could not pause for the sleep timer");
+            }
+            self.status = SharedString::from(
+                "Sleep timer ended. Playback is paused and the stream stays connected.",
+            );
+            self.status_is_error = false;
+            notify = true;
+        }
+
+        // The countdown label counts whole minutes, so repaint only when the
+        // text changes.
+        let sleep_label = self.sleep_timer.label(Instant::now());
+        if sleep_label != self.sleep_label {
+            self.sleep_label = sleep_label;
+            notify = true;
+        }
+
         // mpv can exit without an end-file event. Without this check the shell
         // keeps saying playing over a black surface forever.
         if self.mpv.as_mut().is_some_and(|mpv| !mpv.is_running()) {
@@ -9568,6 +9667,13 @@ impl SpectateApp {
         self.reset_chat_follow();
     }
 
+    /// Keep the newest text and the caret in the composer's window. The offset
+    /// goes past the end and the next paint clamps it to the real right edge.
+    fn keep_chat_composer_in_view(&self) {
+        self.chat_composer_scroll
+            .set_offset(point(px(-1_000_000.0), px(0.0)));
+    }
+
     fn on_chat_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         if keystroke.modifiers.control
@@ -9578,6 +9684,7 @@ impl SpectateApp {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
                 && self.chat_composer.input(&text)
             {
+                self.keep_chat_composer_in_view();
                 cx.notify();
             }
             cx.stop_propagation();
@@ -9608,6 +9715,7 @@ impl SpectateApp {
         }
         if keystroke.key.eq_ignore_ascii_case("backspace") {
             if self.chat_composer.backspace() {
+                self.keep_chat_composer_in_view();
                 cx.notify();
             }
             cx.stop_propagation();
@@ -9619,6 +9727,7 @@ impl SpectateApp {
         if let Some(text) = keystroke.key_char.as_deref()
             && self.chat_composer.input(text)
         {
+            self.keep_chat_composer_in_view();
             cx.notify();
         }
         cx.stop_propagation();
@@ -10305,6 +10414,7 @@ impl SpectateApp {
             .px(px(8.0))
             .py(px(density.row_padding()))
             .w(px((chat_width - 18.0).max(1.0)))
+            .overflow_hidden()
             .pb(px(CHAT_ROW_GAP))
             .text_size(px(density.font_size()))
             .line_height(px(density.line_height()));
@@ -10419,10 +10529,15 @@ impl SpectateApp {
             }
         };
         let mut previous_emote = false;
+        // The row width without its 8px side padding. A text span capped here
+        // gets a definite width to wrap inside, so a URL or a long word breaks
+        // in the column instead of running under the panel border.
+        let text_max = px((chat_width - 34.0).max(1.0));
         let text_span = |text: &str, color: u32| {
             div()
                 .flex_shrink()
                 .min_w(px(0.0))
+                .max_w(text_max)
                 .text_color(rgb(color))
                 .child(SharedString::from(text.to_string()))
         };
@@ -12239,6 +12354,36 @@ impl SpectateApp {
                 }));
         }
         buttons = buttons.child(time_label);
+        // The sleep timer cycles Off, 15, 30, 60, and 90 minutes. Off appears
+        // as its own button while a timer runs so it can be cancelled at once.
+        let sleep = self.sleep_timer.label(Instant::now());
+        let sleep_text = match &sleep {
+            Some(left) => SharedString::from(format!("Sleep {left}")),
+            None => SharedString::from("Sleep"),
+        };
+        buttons = buttons.child(
+            player_button(sleep_text)
+                .id("sleep-timer")
+                .track_focus(self.player_bar_handle(PlayerBarControl::Sleep))
+                .focus(focus::style)
+                .bg(if sleep.is_some() {
+                    rgb(SELECTED)
+                } else {
+                    rgb(RAISED)
+                })
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cycle_sleep_timer(cx))),
+        );
+        if sleep.is_some() {
+            buttons = buttons.child(
+                player_button("Off")
+                    .id("sleep-off")
+                    .track_focus(self.player_bar_handle(PlayerBarControl::SleepOff))
+                    .focus(focus::style)
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_sleep_timer(cx)),
+                    ),
+            );
+        }
         if !is_vod && self.proxy.is_none() && !self.settings.hls_proxy {
             // Make the missing DVR window visible without opening Stats. The
             // proxy toggle and the window length live in the settings sheet.
@@ -14589,15 +14734,29 @@ impl Render for SpectateApp {
         );
         // Keep the full title on one line and let the identity column clip its
         // tail. A truncate container here was collapsing to just its ellipsis.
+        // The ellipsis makes the cut read as deliberate, and the tooltip is
+        // where the rest of the title is read.
         let title_line = match channel_title {
             Some(title) => div()
+                .id("channel-title")
                 .w_full()
                 .flex_none()
                 .whitespace_nowrap()
                 .overflow_hidden()
+                .text_ellipsis()
                 .text_size(px(12.0))
                 .text_color(rgb(TEXT))
-                .child(SharedString::from(title)),
+                .tooltip({
+                    let title = title.clone();
+                    move |_, cx| {
+                        cx.new(|_| TitleTooltip {
+                            text: SharedString::from(title.clone()),
+                        })
+                        .into()
+                    }
+                })
+                .child(SharedString::from(title))
+                .into_any_element(),
             None => div()
                 .w_full()
                 .flex_none()
@@ -14605,7 +14764,8 @@ impl Render for SpectateApp {
                 .overflow_hidden()
                 .text_size(px(12.0))
                 .text_color(rgb(MUTED))
-                .child("Not streaming right now."),
+                .child("Not streaming right now.")
+                .into_any_element(),
         };
         identity = identity.child(title_line);
         if channel_game.is_some() || joined.is_some() {
@@ -14938,7 +15098,10 @@ impl Render for SpectateApp {
                 .h_full()
                 .flex()
                 .items_center()
-                .overflow_hidden()
+                // The field scrolls sideways instead of cutting the message at
+                // an ellipsis, so the newest text stays readable while typing.
+                .overflow_x_scroll()
+                .track_scroll(&self.chat_composer_scroll)
                 .track_focus(&self.chat_focus)
                 .on_key_down(cx.listener(Self::on_chat_key))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -14956,8 +15119,8 @@ impl Render for SpectateApp {
             } else {
                 input = input.child(
                     div()
-                        .min_w(px(0.0))
-                        .truncate()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .text_color(rgb(TEXT))
                         .child(SharedString::from(self.chat_composer.text().to_string())),
                 );
@@ -16755,12 +16918,13 @@ fn settings_reset(
         .justify_center()
         .rounded(px(4.0))
         .border_1()
-        // The ring's 1px is always laid out; only its colour changes, and only
-        // the keyboard cursor brings it in.
+        // The 1px outline is always laid out. The quiet EDGE outline reads on
+        // the panel at 3:1, so the control is one box rather than a word beside
+        // the value, and only the keyboard cursor lifts it to the accent ring.
         .border_color(if keyboard_focus {
             rgb(ACCENT_RING)
         } else {
-            rgba(0x00000000)
+            rgb(EDGE)
         })
         .text_size(px(9.5))
         .text_color(rgb(if keyboard_focus {
