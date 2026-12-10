@@ -42,7 +42,7 @@ pub const DEFAULT_REMEMBER_QUALITY: bool = true;
 /// years should not make every settings write grow without bound.
 const MAX_VOD_POSITIONS: usize = 200;
 /// The per-channel map has the same growth problem: one entry per channel
-/// ever tuned. Past this many the lowest logins go.
+/// ever tuned. Past this many the entry used longest ago goes.
 const MAX_CHANNEL_PREFS: usize = 200;
 /// Twitch logins are at most 25 characters.
 const MAX_CHANNEL_CHARS: usize = 25;
@@ -171,6 +171,10 @@ pub struct Settings {
     /// prunes it, and a save writes at most `MAX_CHANNEL_PREFS` of it.
     #[serde(default)]
     pub channel_prefs: BTreeMap<String, ChannelPrefs>,
+    /// The last stamp handed to a `ChannelPrefs` entry. It only orders the
+    /// per-channel map, so the cap can drop the channel used longest ago.
+    #[serde(default)]
+    pub channel_clock: u64,
     /// Start each channel on the quality last picked there. Off starts every
     /// channel on Auto.
     pub remember_quality: bool,
@@ -189,6 +193,10 @@ pub struct ChannelPrefs {
     pub volume: Option<f32>,
     /// This channel's own mute. It overrides the global mute when set.
     pub muted: Option<bool>,
+    /// The `Settings::channel_clock` stamp of the last write here. A file from
+    /// before the stamp existed loads as zero, which makes it the first entry
+    /// the cap drops.
+    pub used: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -233,6 +241,7 @@ impl Default for Settings {
             resume_last_channel: true,
             flash_live_follows: DEFAULT_FLASH_LIVE_FOLLOWS,
             channel_prefs: BTreeMap::new(),
+            channel_clock: 0,
             remember_quality: DEFAULT_REMEMBER_QUALITY,
             favorite_channels: BTreeSet::new(),
         }
@@ -281,7 +290,8 @@ impl Settings {
         self.prune_vod_positions(Some(id));
     }
 
-    /// The map is unordered, so beyond the cap an arbitrary old entry goes.
+    /// The map is unordered, so beyond the cap an entry with a zero or old
+    /// stamp goes.
     /// The UI intentionally keeps a position after its history row is removed,
     /// which is why this is not pruned by `vod_history`.
     fn prune_vod_positions(&mut self, keep: Option<&str>) {
@@ -301,22 +311,55 @@ impl Settings {
     }
 
     /// One entry per channel ever tuned would grow the settings file for the
-    /// life of the install. The map keeps no insertion order, so past the cap
-    /// the lowest logins go. The channel being played is never the one removed.
+    /// life of the install. Past the cap the least recently used entry goes,
+    /// which keeps the channels the viewer actually watches. The channel being
+    /// played is never the one removed.
     fn prune_channel_prefs(&mut self) {
         let keep = self.channel.clone();
         while self.channel_prefs.len() > MAX_CHANNEL_PREFS {
             let old = self
                 .channel_prefs
-                .keys()
-                .find(|key| Some(key.as_str()) != Some(keep.as_str()))
-                .cloned();
+                .iter()
+                .filter(|(key, _)| key.as_str() != keep.as_str())
+                .min_by_key(|(key, prefs)| (prefs.used, key.as_str()))
+                .map(|(key, _)| key.clone());
             match old {
                 Some(key) => {
                     self.channel_prefs.remove(&key);
                 }
                 None => break,
             }
+        }
+    }
+
+    /// The prefs for one channel, stamped as just used. Every write goes
+    /// through here so the cap drops the channel nobody has touched for the
+    /// longest rather than an arbitrary one.
+    pub fn channel_prefs_mut(&mut self, channel: &str) -> &mut ChannelPrefs {
+        self.channel_clock = self.channel_clock.saturating_add(1);
+        let stamp = self.channel_clock;
+        let prefs = self.channel_prefs.entry(channel_key(channel)).or_default();
+        prefs.used = stamp;
+        prefs
+    }
+
+    /// Save the rendition the viewer picked on a channel. It is this channel's
+    /// starting quality until the pick is cleared.
+    pub fn remember_quality(&mut self, channel: &str, quality: &str) {
+        self.channel_prefs_mut(channel).quality = Some(quality.to_string());
+        self.prune_channel_prefs();
+    }
+
+    /// Drop one channel's saved rendition, so its next watch starts on the
+    /// automatic pick. A volume or mute set on the channel stays.
+    pub fn forget_quality(&mut self, channel: &str) {
+        let key = channel_key(channel);
+        let Some(prefs) = self.channel_prefs.get_mut(&key) else {
+            return;
+        };
+        prefs.quality = None;
+        if prefs.volume.is_none() && prefs.muted.is_none() {
+            self.channel_prefs.remove(&key);
         }
     }
 
@@ -333,6 +376,7 @@ impl Settings {
             vod_positions: kept.vod_positions,
             vod_history: kept.vod_history,
             channel_prefs: kept.channel_prefs,
+            channel_clock: kept.channel_clock,
             favorite_channels: kept.favorite_channels,
             ..Self::default()
         };
@@ -547,8 +591,10 @@ mod tests {
                     quality: Some("720p60".to_string()),
                     volume: Some(55.0),
                     muted: Some(false),
+                    used: 1,
                 },
             )]),
+            channel_clock: 1,
             remember_quality: false,
             favorite_channels: BTreeSet::from(["Tarik".to_string()]),
         };
@@ -722,6 +768,7 @@ mod tests {
                 format!("channel-{index:03}"),
                 ChannelPrefs {
                     quality: Some("720p60".to_string()),
+                    used: index as u64,
                     ..ChannelPrefs::default()
                 },
             );
@@ -739,7 +786,7 @@ mod tests {
     }
 
     #[test]
-    fn the_oldest_channel_prefs_are_the_ones_dropped() {
+    fn the_least_recently_used_channel_prefs_are_the_ones_dropped() {
         let mut settings = many_channel_prefs();
 
         settings.sanitize();
@@ -763,6 +810,104 @@ mod tests {
         assert_eq!(loaded.channel_prefs.len(), MAX_CHANNEL_PREFS);
         assert!(loaded.channel_prefs.contains_key("channel-249"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The rendition picked on a channel comes back after a restart, and a
+    /// clear is gone after one.
+    #[test]
+    fn a_picked_quality_survives_a_save_and_a_load() {
+        let dir = temp_dir("quality-round-trip");
+        let path = dir.join("settings.json");
+        let mut settings = Settings::default();
+        settings.remember_quality("Tarik", "720p60");
+        settings.remember_quality("shroud", "1080p60");
+
+        save(&path, &settings).unwrap();
+        let loaded = load(&path).unwrap();
+
+        assert_eq!(
+            loaded.channel_prefs["tarik"].quality.as_deref(),
+            Some("720p60")
+        );
+        assert_eq!(
+            loaded.channel_prefs["shroud"].quality.as_deref(),
+            Some("1080p60")
+        );
+
+        settings.forget_quality("tarik");
+        save(&path, &settings).unwrap();
+        let cleared = load(&path).unwrap();
+
+        assert!(!cleared.channel_prefs.contains_key("tarik"));
+        assert_eq!(
+            cleared.channel_prefs["shroud"].quality.as_deref(),
+            Some("1080p60")
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Past the cap the channel used longest ago goes, not the lowest login.
+    #[test]
+    fn the_quality_map_keeps_the_two_hundred_most_recent_channels() {
+        let mut settings = Settings::default();
+        for index in 0..MAX_CHANNEL_PREFS + 50 {
+            settings.remember_quality(&format!("channel-{index:03}"), "720p60");
+        }
+
+        assert_eq!(settings.channel_prefs.len(), MAX_CHANNEL_PREFS);
+        assert!(!settings.channel_prefs.contains_key("channel-000"));
+        assert!(!settings.channel_prefs.contains_key("channel-049"));
+        assert!(settings.channel_prefs.contains_key("channel-249"));
+
+        // A channel watched again becomes the newest entry, so the next
+        // eviction takes the one after it instead.
+        settings.remember_quality("channel-000", "480p");
+        assert_eq!(settings.channel_prefs.len(), MAX_CHANNEL_PREFS);
+        assert!(settings.channel_prefs.contains_key("channel-000"));
+        assert!(!settings.channel_prefs.contains_key("channel-050"));
+    }
+
+    /// The channel being played is never the entry the cap drops.
+    #[test]
+    fn the_channel_being_played_keeps_its_quality() {
+        let mut settings = Settings {
+            channel: "channel-000".to_string(),
+            ..Settings::default()
+        };
+        for index in 0..MAX_CHANNEL_PREFS + 5 {
+            settings.remember_quality(&format!("channel-{index:03}"), "720p60");
+        }
+
+        assert_eq!(settings.channel_prefs.len(), MAX_CHANNEL_PREFS);
+        assert!(settings.channel_prefs.contains_key("channel-000"));
+    }
+
+    /// Best available drops the rendition and leaves the rest of the channel.
+    #[test]
+    fn clearing_a_quality_keeps_the_volume_and_mute() {
+        let mut settings = Settings::default();
+        settings.remember_quality("tarik", "720p60");
+        {
+            let prefs = settings.channel_prefs_mut("tarik");
+            prefs.volume = Some(40.0);
+            prefs.muted = Some(true);
+        }
+
+        settings.forget_quality("Tarik");
+
+        let prefs = &settings.channel_prefs["tarik"];
+        assert_eq!(prefs.quality, None);
+        assert_eq!(prefs.volume, Some(40.0));
+        assert_eq!(prefs.muted, Some(true));
+
+        let mut only_quality = Settings::default();
+        only_quality.remember_quality("shroud", "1080p60");
+        only_quality.forget_quality("shroud");
+        assert!(only_quality.channel_prefs.is_empty());
+
+        // Clearing a channel with nothing saved is not an error.
+        only_quality.forget_quality("nobody");
+        assert!(only_quality.channel_prefs.is_empty());
     }
 
     #[test]
@@ -889,6 +1034,7 @@ mod tests {
                 quality: Some("1080p60".to_string()),
                 volume: Some(70.0),
                 muted: Some(true),
+                used: 1,
             },
         );
         original.favorite_channels.insert("tarik".to_string());
@@ -1106,6 +1252,7 @@ mod tests {
                 quality: None,
                 volume: Some(0.0),
                 muted: None,
+                used: 1,
             },
         );
 
@@ -1164,6 +1311,7 @@ mod tests {
                 quality: Some("720p60".to_string()),
                 volume: Some(35.0),
                 muted: Some(false),
+                used: 1,
             },
         );
 
@@ -1273,8 +1421,10 @@ mod tests {
                     quality: Some("720p60".to_string()),
                     volume: Some(55.0),
                     muted: Some(false),
+                    used: 1,
                 },
             )]),
+            channel_clock: 1,
             remember_quality: false,
             favorite_channels: BTreeSet::from(["tarik".to_string()]),
         }
@@ -1291,6 +1441,7 @@ mod tests {
             vod_positions: before.vod_positions.clone(),
             vod_history: before.vod_history.clone(),
             channel_prefs: before.channel_prefs.clone(),
+            channel_clock: before.channel_clock,
             favorite_channels: before.favorite_channels.clone(),
             ..Settings::default()
         }
