@@ -1,0 +1,10 @@
+2026-12-10T17:24:14.862723Z  INFO spectate::ui: playback session starting channel=kaicenat variant=1080p60 resolution=Some((1920, 1080)) web_session=false vod=false
+2026-12-10T17:24:14.863243Z  INFO spectate_proxy::server: local HLS proxy started channel=kaicenat window_seconds=180 index=0 port=10935
+2026-12-10T17:24:14.863267Z  INFO spectate::ui: local HLS proxy started channel=kaicenat variant=1080p60 port=Some(10935) pane=1
+2026-12-10T17:24:17.864344Z  INFO spectate_proxy::server: media playlist waited for the first segments waited_ms=2898 status=200 fatal=false
+2026-12-10T17:24:18.236134Z  INFO spectate::ui: playback started channel="kaicenat" width=Some(1920) height=Some(1080) fps=None codec=Some("H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10") bitrate=None chat_rows=17 chat_channels=0
+2026-12-10T17:26:03.350766Z  INFO spectate::ui: playback session starting channel=kaicenat variant=1080p60 resolution=Some((1920, 1080)) web_session=false vod=false
+2026-12-10T17:26:03.351172Z  INFO spectate_proxy::server: local HLS proxy started channel=kaicenat window_seconds=300 index=0 port=11502
+2026-12-10T17:26:03.351195Z  INFO spectate::ui: local HLS proxy started channel=kaicenat variant=1080p60 port=Some(11502) pane=1
+2026-12-10T17:26:06.352382Z  INFO spectate_proxy::server: media playlist waited for the first segments waited_ms=2919 status=200 fatal=false
+2026-12-10T17:26:06.827353Z  INFO spectate::ui: playback started channel="kaicenat" width=Some(1920) height=Some(1080) fps=Some(59.94006) codec=Some("H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10") bitrate=None chat_rows=200 chat_channels=0
