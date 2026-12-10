@@ -22,6 +22,7 @@ mod live_edge;
 mod live_notice;
 mod logging;
 mod login_warning;
+mod notify;
 mod placement;
 mod resume;
 mod shortcuts;

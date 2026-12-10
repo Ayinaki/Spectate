@@ -159,11 +159,21 @@ pub(super) const SHORTCUTS: &[Shortcut] = &[
         keys: "[ / ]",
         action: "Previous or next live followed channel",
     },
+    Shortcut {
+        group: Group::Channel,
+        keys: "Ctrl+K / Ctrl+F",
+        action: "Open the quick switcher",
+    },
     // Window
     Shortcut {
         group: Group::Window,
         keys: "F1",
         action: "Show or hide this panel",
+    },
+    Shortcut {
+        group: Group::Window,
+        keys: "P",
+        action: "Split the video into two panes, or close the second one",
     },
     Shortcut {
         group: Group::Window,

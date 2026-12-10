@@ -53,6 +53,7 @@ pub enum PanelAction {
     Chat,
     Fill,
     Stats,
+    Split,
 }
 
 /// Map a bare key press to the panel its button toggles. The shell checks
@@ -65,6 +66,8 @@ pub fn panel_action(key: &str) -> Option<PanelAction> {
         Some(PanelAction::Fill)
     } else if key.eq_ignore_ascii_case("s") {
         Some(PanelAction::Stats)
+    } else if key.eq_ignore_ascii_case("p") {
+        Some(PanelAction::Split)
     } else {
         None
     }
@@ -166,11 +169,13 @@ mod tests {
         assert_eq!(panel_action("C"), Some(PanelAction::Chat));
         assert_eq!(panel_action("f"), Some(PanelAction::Fill));
         assert_eq!(panel_action("s"), Some(PanelAction::Stats));
+        assert_eq!(panel_action("p"), Some(PanelAction::Split));
+        assert_eq!(panel_action("P"), Some(PanelAction::Split));
     }
 
     #[test]
     fn panel_and_transport_keys_never_share_a_letter() {
-        for key in ["c", "f", "s"] {
+        for key in ["c", "f", "s", "p"] {
             assert_eq!(transport_action(key, false), None);
         }
         for key in [

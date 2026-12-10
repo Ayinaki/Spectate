@@ -120,6 +120,33 @@ fn next_playlist(elapsed: Duration) -> String {
     )
 }
 
+/// A window that never stops. The sequence advances every two seconds, and the
+/// media index advances every second sequence, so each segment URI is listed
+/// twice in a row. The proxy fetches the first listing and serves the second
+/// from its segment cache, which is what the proxy smoke job checks.
+fn loop_playlist(elapsed: Duration) -> String {
+    let sequence = 2 + elapsed.as_secs() / 2;
+    let index = (sequence / 2) as usize % SEGMENTS.len();
+    let mut text = String::from(
+        "#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:2
+",
+    );
+    text.push_str(&format!(
+        "#EXT-X-MEDIA-SEQUENCE:{sequence}
+"
+    ));
+    text.push_str(&format!(
+        "#EXT-X-PROGRAM-DATE-TIME:{}
+#EXTINF:2.000,
+seg-{index:02}.ts
+",
+        stamp(sequence)
+    ));
+    text
+}
+
 /// Where the end-mode timeline stands. The clock starts at the first playlist
 /// request, so the app's own start times the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +173,11 @@ enum Scenario {
     End,
     Stall,
     StallLong,
+    /// A window that never stops and lists each segment twice, so the proxy
+    /// serves the repeat from its segment cache.
+    Loop,
+    /// The stream goes offline after `END_AT` and every playlist request
+    /// answers the usher's 404.
     Offline,
 }
 
@@ -177,6 +209,7 @@ fn scenario() -> Scenario {
         Ok(mode) if mode.trim() == "end" => Scenario::End,
         Ok(mode) if mode.trim() == "stall" => Scenario::Stall,
         Ok(mode) if mode.trim() == "stall-long" => Scenario::StallLong,
+        Ok(mode) if mode.trim() == "loop" => Scenario::Loop,
         Ok(mode) if mode.trim() == "offline" => Scenario::Offline,
         _ => Scenario::Live,
     })
@@ -210,6 +243,9 @@ fn media_playlist(started: Instant) -> String {
     if scenario == Scenario::Live {
         return live_playlist(started.elapsed());
     }
+    if scenario == Scenario::Loop {
+        return loop_playlist(started.elapsed());
+    }
     let first = *FIRST_PLAYLIST.get_or_init(Instant::now);
     let elapsed = first.elapsed();
     let resume = resume_at(scenario);
@@ -230,11 +266,16 @@ fn media_playlist(started: Instant) -> String {
                 }
                 stalled_playlist()
             }
-            Scenario::Live | Scenario::Offline => live_playlist(elapsed),
+            Scenario::Live | Scenario::Loop | Scenario::Offline => live_playlist(elapsed),
         },
         Phase::Resumed => {
             if !RESUMED_ONCE.swap(true, Ordering::Relaxed) {
-                println!("fixture resumed");
+                // The job compares its timestamp with the app's own start line.
+                let at_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                println!("fixture resumed at_ms={at_ms}");
                 let _ = io::stdout().flush();
             }
             resumed_playlist(elapsed, resume)
@@ -267,14 +308,16 @@ fn stalled_playlist() -> String {
 }
 
 /// A fresh live window after the end: new sequence numbers, a discontinuity,
-/// and a timestamp an hour later, so nothing jumps backwards. It grows one
-/// segment every two seconds, the way the first window does.
+/// and a timestamp an hour later, so nothing jumps backwards. It advances one
+/// segment every two seconds and never stops, so the window does not turn into
+/// a stall after the resume. The committed segments repeat once the index
+/// passes them, which keeps a long run fed.
 fn resumed_playlist(elapsed: Duration, resume_at: Duration) -> String {
-    let last = SEGMENTS.len() as u64 - 1;
-    let index = ((elapsed.saturating_sub(resume_at)).as_secs() / 2).min(last);
+    let index = elapsed.saturating_sub(resume_at).as_secs() / 2;
     let sequence = RESUME_SEQUENCE + index;
+    let file = index as usize % SEGMENTS.len();
     format!(
-        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{sequence}\n#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:2.000,\nseg-{index:02}.ts\n",
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{sequence}\n#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:2.000,\nseg-{file:02}.ts\n",
         stamp_at(11 * 3_600, index)
     )
 }
@@ -396,7 +439,7 @@ fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8],
 mod tests {
     use super::{
         MASTER, Phase, RESUME_AT, STALL_LONG_RESUME_AT, Scenario, ended_playlist, live_playlist,
-        phase, resume_at, resumed_playlist, segment_index, stalled_playlist, stamp,
+        loop_playlist, phase, resume_at, resumed_playlist, segment_index, stalled_playlist, stamp,
     };
     use std::time::Duration;
 
@@ -485,9 +528,15 @@ mod tests {
         assert!(text.contains("2026-12-10T11:00:04.000Z"));
         assert!(!text.contains("#EXT-X-ENDLIST"));
 
-        let last = resumed_playlist(Duration::from_secs(600), RESUME_AT);
-        assert!(last.contains("#EXT-X-MEDIA-SEQUENCE:111"));
-        assert!(last.contains("seg-11.ts"));
+        // Past the committed media the window keeps advancing, and the
+        // segment files cycle, so a long run never stops growing.
+        let late = resumed_playlist(Duration::from_secs(600), RESUME_AT);
+        assert!(late.contains("#EXT-X-MEDIA-SEQUENCE:387"));
+        assert!(late.contains("seg-11.ts"));
+
+        let later = resumed_playlist(Duration::from_secs(602), RESUME_AT);
+        assert!(later.contains("#EXT-X-MEDIA-SEQUENCE:388"));
+        assert!(later.contains("seg-00.ts"));
     }
 
     #[test]
@@ -515,6 +564,34 @@ mod tests {
         assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:100"));
         assert!(text.contains("#EXT-X-DISCONTINUITY"));
         assert!(text.contains("seg-00.ts"));
+    }
+
+    #[test]
+    fn the_loop_playlist_repeats_a_segment_once() {
+        let first = loop_playlist(Duration::ZERO);
+        let second = loop_playlist(Duration::from_secs(2));
+
+        assert!(first.contains("#EXT-X-MEDIA-SEQUENCE:2"));
+        assert!(second.contains("#EXT-X-MEDIA-SEQUENCE:3"));
+        assert!(first.contains("seg-01.ts"));
+        assert!(second.contains("seg-01.ts"));
+        assert_ne!(
+            first
+                .lines()
+                .find(|line| line.contains("PROGRAM-DATE-TIME")),
+            second
+                .lines()
+                .find(|line| line.contains("PROGRAM-DATE-TIME"))
+        );
+    }
+
+    #[test]
+    fn the_loop_playlist_keeps_moving_past_the_segment_count() {
+        let text = loop_playlist(Duration::from_secs(70));
+
+        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:37"));
+        assert!(text.contains("seg-06.ts"));
+        assert!(!text.contains("#EXT-X-ENDLIST"));
     }
 
     #[test]

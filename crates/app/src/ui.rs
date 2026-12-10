@@ -50,6 +50,7 @@ use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shel
 use crate::live_edge;
 use crate::live_notice::newly_live;
 use crate::login_warning::{self, TokenConsent};
+use crate::notify::LiveNotifications;
 use crate::placement::{self, PlacementMode};
 use crate::resume::{self, LaunchCheck};
 use crate::shortcuts::{
@@ -71,6 +72,7 @@ mod follow_menu_keys;
 mod modals;
 mod player_bar_keys;
 mod quality_drawer;
+mod quick_switch;
 mod shortcuts_panel;
 
 use player_bar_keys::PlayerBarControl;
@@ -216,6 +218,9 @@ const CHAT_OVERDRAW: f32 = 320.0;
 const VOD_ROW_OVERDRAW: f32 = 120.0;
 const SETTINGS_SAVE_DELAY: Duration = Duration::from_millis(500);
 const CONTROLS_IDLE: Duration = Duration::from_millis(2500);
+/// The switcher's public search waits this long after the last key, so a typed
+/// word is one request, and only asks when the local lists had no match.
+const SWITCHER_SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 const CONTROLS_ANIMATION: Duration = Duration::from_millis(240);
 const FILL_ANIMATION: Duration = Duration::from_millis(280);
 const QUALITY_ANIMATION: Duration = Duration::from_millis(180);
@@ -263,6 +268,12 @@ const FOLLOW_CARD_IMAGE_HEIGHT: f32 = FOLLOW_CARD_WIDTH * 9.0 / 16.0;
 const FOLLOW_CARD_BODY_HEIGHT: f32 = 78.0;
 const FOLLOW_CARD_HEIGHT: f32 = FOLLOW_CARD_IMAGE_HEIGHT + FOLLOW_CARD_BODY_HEIGHT;
 const VOD_HISTORY_LIMIT: usize = 50;
+/// The divider between two video panes, in logical pixels.
+const PANE_GAP: f32 = 2.0;
+/// How far a pane's video sits inside its half, so the frame shows around it.
+const PANE_BORDER: f32 = 3.0;
+/// How long a stopped second pane waits before it resolves again.
+const SECOND_PANE_RETRY: Duration = Duration::from_secs(10);
 /// A saved playhead this close to either end is not worth resuming: the first
 /// ten seconds are the start, and the last thirty count as finished.
 const VOD_RESUME_LEADING_SECONDS: f64 = 10.0;
@@ -818,6 +829,42 @@ enum Confirmation {
     ResetSettings,
 }
 
+/// Which pane the shell follows: the audio, the quality list, the transport,
+/// and the chat all read it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pane {
+    Primary,
+    Second,
+}
+
+impl Pane {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Primary => "1",
+            Self::Second => "2",
+        }
+    }
+}
+
+/// The second player of a split view. It streams the direct playlist, so the
+/// local proxy stays with the primary pane and the two never share a port.
+struct SecondPane {
+    channel: String,
+    /// The channel's numeric id, for the 7TV set when its chat is showing.
+    channel_id: Option<String>,
+    variants: Vec<Variant>,
+    selected: String,
+    /// The pane's own host window. mpv draws into it.
+    video: Option<isize>,
+    mpv: Option<Mpv>,
+    ready: bool,
+    /// When to retry after the player stopped.
+    retry_at: Option<Instant>,
+    /// The volume its player runs at, from this channel's preferences.
+    volume: f32,
+    muted: bool,
+}
+
 /// The settings a reset answer keeps. Keeping is the cancel path and returns
 /// nothing, so the settings file is only reached when the viewer accepts.
 fn reset_answered(accepted: bool, current: &Settings) -> Option<Settings> {
@@ -863,7 +910,7 @@ impl SettingsSection {
         match self {
             Self::Account => "Your Twitch login and the settings file.",
             Self::Playback => {
-                "Quality, decoding, startup, the local proxy, taskbar alerts, and what happens when a stream ends."
+                "Quality, decoding, startup, the local proxy, taskbar alerts, live notifications, and what happens when a stream ends."
             }
             Self::Chat => "Text size, column width, and send times.",
             Self::Diagnostics => "Build, updates, and log files.",
@@ -926,8 +973,9 @@ fn settings_control_slots(
         SettingsSection::Playback => {
             // Painted top to bottom: the quality memory row, then hardware
             // decode with its reset, then the proxy, then the startup switch,
-            // then the VOD resume switch. A reset that would change nothing is
-            // inert and so not a tab stop.
+            // then the VOD resume switch, the taskbar flash, live toasts, and
+            // the stream end move. A reset that would change nothing is inert
+            // and so not a tab stop.
             let mut slots = vec![0, 1];
             if SettingReset::HardwareDecode.changes(settings) {
                 slots.push(2);
@@ -937,6 +985,7 @@ fn settings_control_slots(
             slots.push(5);
             slots.push(6);
             slots.push(7);
+            slots.push(8);
             slots
         }
         SettingsSection::Chat => {
@@ -1017,6 +1066,21 @@ struct SpectateApp {
     /// while it is.
     shortcuts_open: bool,
     shortcuts_focus: FocusHandle,
+    /// The quick switcher: whether it is up, its filter text, the rows built
+    /// from memory, the highlighted row, and the handle that holds its keys.
+    switcher_open: bool,
+    switcher_query: String,
+    switcher_rows: Vec<quick_switch::Row>,
+    switcher_highlight: usize,
+    switcher_focus: FocusHandle,
+    /// The Twitch search behind the switcher: the text its hits or its request
+    /// belong to, the hits, whether it is waiting or in flight, and the
+    /// generation that drops an answer for text the viewer typed past.
+    switcher_search_query: String,
+    switcher_search_hits: Vec<ChannelHit>,
+    switcher_search_busy: bool,
+    switcher_search_generation: u64,
+    switcher_search_cancel: Option<Arc<AtomicBool>>,
     /// The confirm dialog's stops: cancel, then accept.
     confirm_focus: Vec<FocusHandle>,
     /// The stop an open dialog gives the keyboard back to.
@@ -1074,6 +1138,16 @@ struct SpectateApp {
     /// second automatic attempt.
     wake_retry: bool,
     playing_channel: Option<String>,
+    /// The second player of the split view, when one is open.
+    split: Option<SecondPane>,
+    /// The pane the shell, the audio, and the chat follow.
+    focus: Pane,
+    /// Bumped for every second-pane start, so a late start cannot replace a
+    /// newer one.
+    second_generation: u64,
+    /// Whether the debug split hook has already run.
+    #[cfg(debug_assertions)]
+    debug_split_opened: bool,
     /// Set when file-loaded arrived before mpv reported a frame rate.
     fps_log_pending: bool,
     stream_info: Option<StreamMetadata>,
@@ -1421,10 +1495,18 @@ struct SpectateApp {
     follow_card: Option<WindowHandle<FollowCardView>>,
     /// Cards for followed channels that went live while the app runs.
     toasts: Toasts,
+    /// Windows toasts for the same edge, when the window is out of sight.
+    live_notifications: LiveNotifications,
     /// True once the debug-only mention row and live card went in, so a busy
     /// chat adds them once. A release build has no such input.
     #[cfg(debug_assertions)]
     fake_input_done: bool,
+    /// True once the debug-only live toast hook fired, so it fires once.
+    #[cfg(debug_assertions)]
+    fake_live_toast_done: bool,
+    /// True once the debug-only toast click hook fired, so it fires once.
+    #[cfg(debug_assertions)]
+    fake_toast_click_done: bool,
     /// The card stack's own window. The video window covers the client area,
     /// so nothing painted in the shell would show above the video.
     toast_window: Option<WindowHandle<LiveToastView>>,
@@ -1481,6 +1563,10 @@ struct VideoFit {
     top: f32,
     right: f32,
     bottom: f32,
+    /// Whether the second pane holds the right half.
+    split: bool,
+    /// The focused pane, which decides the frame colour.
+    focus: Pane,
 }
 
 struct FollowHover {
@@ -2628,6 +2714,16 @@ impl SpectateApp {
             confirm_focus: (0..2).map(|_| cx.focus_handle()).collect(),
             shortcuts_open: false,
             shortcuts_focus: cx.focus_handle(),
+            switcher_open: false,
+            switcher_query: String::new(),
+            switcher_rows: Vec::new(),
+            switcher_highlight: 0,
+            switcher_focus: cx.focus_handle(),
+            switcher_search_query: String::new(),
+            switcher_search_hits: Vec::new(),
+            switcher_search_busy: false,
+            switcher_search_generation: 0,
+            switcher_search_cancel: None,
             focus_return: FocusStop::Field,
             confirm_held: false,
             login_held: false,
@@ -2657,6 +2753,11 @@ impl SpectateApp {
             wake: wake::Watch::new(),
             wake_retry: false,
             playing_channel: None,
+            split: None,
+            focus: Pane::Primary,
+            second_generation: 0,
+            #[cfg(debug_assertions)]
+            debug_split_opened: false,
             fps_log_pending: false,
             stream_info: None,
             stream_info_error: None,
@@ -2719,7 +2820,7 @@ impl SpectateApp {
                 .iter()
                 .map(|_| cx.focus_handle())
                 .collect(),
-            settings_body_focus: (0..8).map(|_| cx.focus_handle()).collect(),
+            settings_body_focus: (0..9).map(|_| cx.focus_handle()).collect(),
             settings_close_focus: cx.focus_handle(),
             local_utc_offset: win32::local_utc_offset_seconds(),
             settings_scroll: ScrollHandle::new(),
@@ -2854,8 +2955,13 @@ impl SpectateApp {
             follow_hover: None,
             follow_card: None,
             toasts: Toasts::default(),
+            live_notifications: LiveNotifications::new(),
             #[cfg(debug_assertions)]
             fake_input_done: false,
+            #[cfg(debug_assertions)]
+            fake_live_toast_done: false,
+            #[cfg(debug_assertions)]
+            fake_toast_click_done: false,
             toast_window: None,
             toast_window_count: 0,
             toast_suppressed: false,
@@ -4352,6 +4458,345 @@ impl SpectateApp {
     /// The shortcut panel: the one table in `shortcuts_panel`, grouped by where
     /// each key works. It reads the table directly, so a key cannot be listed
     /// here without being in the handlers' table.
+    /// Open the quick switcher on the lists the app already holds. The video is
+    /// its own window above the shell, so it steps aside while the overlay is
+    /// up, exactly as the shortcut panel and the settings sheet do.
+    fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.switcher_open {
+            return;
+        }
+        self.close_channel_search(cx);
+        self.switcher_open = true;
+        self.switcher_query.clear();
+        self.switcher_highlight = 0;
+        self.cancel_switcher_search();
+        self.refresh_switcher(cx);
+        self.show_video(false);
+        self.switcher_focus.focus(window);
+        tracing::debug!(rows = self.switcher_rows.len(), "quick switcher opened");
+        cx.notify();
+    }
+
+    fn close_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.switcher_open {
+            return;
+        }
+        self.switcher_open = false;
+        self.cancel_switcher_search();
+        self.screen_focus.focus(window);
+        self.restore_video();
+        cx.notify();
+    }
+
+    /// Rebuild the list from memory, and ask Twitch when nothing local matches.
+    /// The local scan is a substring test over a few hundred names at most, so
+    /// it stays on this thread; a worker would add a frame of latency and a
+    /// stale-list race for no measurable saving.
+    fn refresh_switcher(&mut self, cx: &mut Context<Self>) {
+        let query = self.switcher_query.trim().to_string();
+        let local = quick_switch::rows(
+            &self.switcher_query,
+            &self.followed,
+            &self.settings.channel,
+            &self.vods,
+            &self.vods_channel,
+            &self.settings.vod_history,
+        );
+        let searchable = local.is_empty() && channel_search_query(&query).is_some();
+        if !searchable {
+            self.cancel_switcher_search();
+        } else if self.switcher_search_query != query {
+            // The hits in hand belong to text the viewer has typed past.
+            self.cancel_switcher_search();
+            self.switcher_search_query = query.clone();
+            self.queue_switcher_search(query, cx);
+        }
+        self.switcher_rows = if searchable {
+            quick_switch::remote_rows(&self.switcher_search_hits, &self.followed)
+        } else {
+            local
+        };
+        if self.switcher_highlight >= self.switcher_rows.len() {
+            self.switcher_highlight = self.switcher_rows.len().saturating_sub(1);
+        }
+    }
+
+    /// One public channel search for a query nothing local matched. The timer
+    /// is the debounce: a newer query cancels this one and bumps the
+    /// generation, so a typed word sends one request and an answer for old
+    /// text is dropped when it lands.
+    fn queue_switcher_search(&mut self, query: String, cx: &mut Context<Self>) {
+        self.switcher_search_generation += 1;
+        let generation = self.switcher_search_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.switcher_search_cancel = Some(cancel.clone());
+        self.switcher_search_busy = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(SWITCHER_SEARCH_DEBOUNCE)
+                .await;
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            tracing::debug!(query = %query, "quick switcher search sent");
+            let limit = quick_switch::REMOTE_ROWS;
+            let result = cx
+                .background_executor()
+                .spawn(async move { Client::for_metadata().search_channels(&query, limit) })
+                .await;
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                if this.switcher_search_generation != generation {
+                    return;
+                }
+                this.switcher_search_busy = false;
+                match result {
+                    Ok(hits) => {
+                        tracing::debug!(hits = hits.len(), "quick switcher search answered");
+                        this.switcher_search_hits = hits;
+                    }
+                    Err(spectate_twitch::Error::InvalidSearch) => {
+                        this.switcher_search_hits.clear();
+                    }
+                    Err(err) => {
+                        this.switcher_search_hits.clear();
+                        tracing::warn!(error = %err, "quick switcher search failed");
+                    }
+                }
+                this.refresh_switcher(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Drop the request in flight and any hits for it.
+    fn cancel_switcher_search(&mut self) {
+        if let Some(cancel) = self.switcher_search_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.switcher_search_generation += 1;
+        self.switcher_search_query.clear();
+        self.switcher_search_hits.clear();
+        self.switcher_search_busy = false;
+    }
+
+    fn play_switcher_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.switcher_rows.get(self.switcher_highlight).cloned() else {
+            return;
+        };
+        self.close_switcher(window, cx);
+        match row.target {
+            quick_switch::Target::Channel(login) => {
+                tracing::info!(channel = %login, "quick switcher chose a channel");
+                self.watch_channel(login, cx);
+            }
+            quick_switch::Target::Vod(vod) => {
+                tracing::info!(vod = %vod.id, "quick switcher chose a VOD");
+                self.play_vod(vod, cx);
+            }
+        }
+    }
+
+    /// The overlay owns the keyboard while it is up: Esc closes it, Enter plays
+    /// the highlight, the arrows move it, and text filters the rows.
+    fn on_switcher_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        match keystroke.key.to_ascii_lowercase().as_str() {
+            "escape" => self.close_switcher(window, cx),
+            "enter" => self.play_switcher_row(window, cx),
+            "up" => {
+                if self.switcher_highlight > 0 {
+                    self.switcher_highlight -= 1;
+                }
+                cx.notify();
+            }
+            "down" => {
+                if self.switcher_highlight + 1 < self.switcher_rows.len() {
+                    self.switcher_highlight += 1;
+                }
+                cx.notify();
+            }
+            "backspace" => {
+                if self.switcher_query.pop().is_some() {
+                    self.switcher_highlight = 0;
+                    self.refresh_switcher(cx);
+                    tracing::debug!(
+                        query = %self.switcher_query,
+                        rows = self.switcher_rows.len(),
+                        "quick switcher filtered"
+                    );
+                }
+                cx.notify();
+            }
+            _ => {
+                if keystroke.modifiers.control
+                    || keystroke.modifiers.alt
+                    || keystroke.modifiers.platform
+                {
+                    return;
+                }
+                let Some(text) = keystroke.key_char.as_deref() else {
+                    return;
+                };
+                if text.chars().any(char::is_control) || self.switcher_query.chars().count() >= 64 {
+                    return;
+                }
+                self.switcher_query.push_str(text);
+                self.switcher_highlight = 0;
+                self.refresh_switcher(cx);
+                tracing::debug!(
+                    query = %self.switcher_query,
+                    rows = self.switcher_rows.len(),
+                    "quick switcher filtered"
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    /// The overlay card: one filter line over up to `MAX_ROWS` rows, each with
+    /// its name and one line of context.
+    fn switcher_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.switcher_query.clone();
+        let mut list = div()
+            .id("switcher-rows")
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .py(px(4.0));
+        if self.switcher_rows.is_empty() {
+            let line = if self.switcher_search_busy {
+                "Searching Twitch..."
+            } else {
+                "No channel or VOD matches."
+            };
+            list = list.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(12.0))
+                    .text_size(px(12.0))
+                    .text_color(rgb(MUTED))
+                    .child(line),
+            );
+        }
+        for (index, row) in self.switcher_rows.iter().enumerate() {
+            let selected = index == self.switcher_highlight;
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("switcher-row-{index}")))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(rgb(if selected { SELECTED } else { PANEL }))
+                    .hover(|style| style.bg(rgb(HOVER)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.switcher_highlight = index;
+                        this.play_switcher_row(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(rgb(TEXT))
+                            .child(SharedString::from(row.label.clone())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(MUTED))
+                            .child(SharedString::from(row.context.clone())),
+                    ),
+            );
+        }
+
+        let card = div()
+            .track_focus(&self.switcher_focus)
+            .focus(focus::style)
+            .w(px(560.0))
+            .flex()
+            .flex_col()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .h(px(40.0))
+                    .px(px(12.0))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.0))
+                            .text_color(rgb(DIM))
+                            .child("Go to"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(13.0))
+                            .text_color(if query.is_empty() {
+                                rgb(MUTED)
+                            } else {
+                                rgb(TEXT)
+                            })
+                            .child(SharedString::from(if query.is_empty() {
+                                "Type to filter channels and VODs".to_string()
+                            } else {
+                                query
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.0))
+                            .text_color(rgb(DIM))
+                            .child("Esc"),
+                    ),
+            )
+            .child(list);
+
+        div()
+            .id("switcher-backdrop")
+            .occlude()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .flex()
+            .justify_center()
+            .pt(px(96.0))
+            .bg(rgba(0x000000aa))
+            .on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| this.close_switcher(window, cx)),
+            )
+            .child(
+                div()
+                    .id("switcher-card")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.stop_propagation()))
+                    .child(card),
+            )
+            .into_any_element()
+    }
+
     fn shortcuts_modal(&mut self, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
         // The list scrolls inside the card, so the whole panel still fits a
         // window at its smallest height.
@@ -4533,7 +4978,11 @@ impl SpectateApp {
     }
 
     fn restore_video(&mut self) {
-        if !self.video_started || self.login_open || self.shortcuts_open || self.settings.audio_only
+        if !self.video_started
+            || self.login_open
+            || self.shortcuts_open
+            || self.switcher_open
+            || self.settings.audio_only
         {
             return;
         }
@@ -4632,16 +5081,7 @@ impl SpectateApp {
                 // runs gets a notice. The first good refresh after launch
                 // records the baseline, and an error never reaches this arm.
                 let came_up = newly_live(&mut self.live_logins, live_logins(&self.followed));
-                if !came_up.is_empty() {
-                    self.announce_live(&came_up, cx);
-                }
-                if !came_up.is_empty()
-                    && self.settings.flash_live_follows
-                    && let Some(hwnd) = self.hwnd
-                    && win32::foreground_window() != Some(hwnd)
-                {
-                    win32::flash_taskbar_button(hwnd);
-                }
+                self.handle_live_edge(came_up, cx);
                 // A stream ended while this list was on its way; now the app
                 // can pick from fresh rows.
                 if let Some(ended) = self.auto_next_pending.take() {
@@ -5881,6 +6321,14 @@ impl SpectateApp {
             return;
         }
 
+        // The quick switcher holds every key while it is up, so no transport or
+        // panel key runs behind it and Esc is always the way out.
+        if self.switcher_open {
+            self.on_switcher_key(event, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         // A focused bar control, drawer chip, or the quality button owns Enter,
         // Space, Tab, and its own arrows. The dialogs returned above, so this
         // only runs in the shell.
@@ -6052,6 +6500,17 @@ impl SpectateApp {
 
         let keystroke = &event.keystroke;
         let text_field_focused = self.text_field_focused(window);
+        // The switcher is one chord away from anywhere in the shell, including
+        // a focused player control. Nothing else binds Ctrl+F.
+        if keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.platform
+            && (keystroke.key.eq_ignore_ascii_case("k") || keystroke.key.eq_ignore_ascii_case("f"))
+        {
+            self.open_switcher(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if keystroke.key.eq_ignore_ascii_case("f1") {
             self.open_shortcuts(window, cx);
             cx.stop_propagation();
@@ -6103,6 +6562,7 @@ impl SpectateApp {
                 }
                 PanelAction::Fill => self.toggle_fill_window(window, cx),
                 PanelAction::Stats => self.toggle_stats(cx),
+                PanelAction::Split => self.toggle_split(cx),
             }
             cx.stop_propagation();
         } else if !self.follow_menu
@@ -6629,6 +7089,20 @@ impl SpectateApp {
     }
 
     fn watch_channel(&mut self, channel: String, cx: &mut Context<Self>) {
+        // With a split open, the channel field, the search, and the followed
+        // list fill the focused pane, so each pane keeps its own channel.
+        if self.focus == Pane::Second && self.split.is_some() {
+            self.set_channel_input(channel.clone());
+            self.close_channel_search(cx);
+            self.settings.channel = channel.clone();
+            self.persist_settings("channel");
+            tracing::info!(channel = %channel, pane = 2, "watching channel in the second pane");
+            self.status = SharedString::from(format!("Second pane: resolving {channel}..."));
+            self.status_is_error = false;
+            self.start_second_pane(channel, cx);
+            cx.notify();
+            return;
+        }
         self.set_channel_input(channel.clone());
         self.close_channel_search(cx);
         self.settings.channel = channel.clone();
@@ -7330,12 +7804,12 @@ impl SpectateApp {
         cx.notify();
     }
 
-    /// Send the current channel audio state to a running player.
+    /// Send the focused pane's audio state to its player.
     fn sync_player_volume(&mut self) {
-        let Some(mpv) = self.mpv.as_mut() else {
+        let volume = if self.muted { 0.0 } else { self.last_volume };
+        let Some(mpv) = self.focused_mpv_mut() else {
             return;
         };
-        let volume = if self.muted { 0.0 } else { self.last_volume };
         if let Err(err) = mpv.set_volume(volume) {
             tracing::warn!(error = %err, "could not set volume");
         }
@@ -8410,6 +8884,125 @@ impl SpectateApp {
         self.sync_live_toasts(cx);
     }
 
+    /// The one place a live edge reaches the UI. The card, the optional Windows
+    /// toast, and the taskbar flash all read the same list, and the channel the
+    /// viewer is already on is left alone.
+    fn handle_live_edge(&mut self, came_up: Vec<String>, cx: &mut Context<Self>) {
+        if came_up.is_empty() {
+            return;
+        }
+        self.announce_live(&came_up, cx);
+
+        if self.settings.notify_live_toasts && self.window_out_of_sight() {
+            let watching = self
+                .session
+                .as_ref()
+                .filter(|session| !session.vod)
+                .map(|session| session.channel.as_str());
+            let ready: Vec<(String, String, Option<String>, u64)> = came_up
+                .iter()
+                .filter(|login| watching != Some(login.as_str()))
+                .filter_map(|login| {
+                    self.followed
+                        .iter()
+                        .find(|channel| channel.login.eq_ignore_ascii_case(login))
+                        .map(|channel| {
+                            (
+                                channel.login.clone(),
+                                channel.name.clone(),
+                                channel.game.clone(),
+                                channel.viewers,
+                            )
+                        })
+                })
+                .collect();
+            for (login, name, game, viewers) in ready {
+                self.live_notifications
+                    .show(&login, &name, game.as_deref(), viewers);
+            }
+        }
+
+        if self.settings.flash_live_follows
+            && let Some(hwnd) = self.hwnd
+            && win32::foreground_window() != Some(hwnd)
+        {
+            win32::flash_taskbar_button(hwnd);
+        }
+    }
+
+    fn window_out_of_sight(&self) -> bool {
+        let Some(hwnd) = self.hwnd else {
+            return false;
+        };
+        win32::is_window_minimized(hwnd) || win32::foreground_window() != Some(hwnd)
+    }
+
+    /// A click on a Windows toast brings the shell back and plays the channel
+    /// the toast named. An unknown login is still a valid channel to try.
+    fn apply_live_toast_activation(&mut self, cx: &mut Context<Self>) {
+        for login in self.live_notifications.take_activated() {
+            tracing::info!(login = %login, "live toast clicked");
+            if let Some(hwnd) = self.hwnd {
+                win32::raise_window(hwnd);
+            }
+            let channel = self
+                .followed
+                .iter()
+                .find(|channel| channel.login.eq_ignore_ascii_case(&login))
+                .map(|channel| channel.login.clone())
+                .unwrap_or(login);
+            self.play_followed(channel, cx);
+        }
+    }
+
+    /// Debug-only: make one followed channel newly live so the real edge path,
+    /// the toast, and the click can be checked without waiting for Twitch.
+    #[cfg(debug_assertions)]
+    fn fake_live_toast(&mut self, login: &str, cx: &mut Context<Self>) {
+        // A check can name a channel the account does not follow. Add it to
+        // the list for this run so the notice path still runs; the next follow
+        // refresh drops the synthetic row.
+        let index = match self
+            .followed
+            .iter()
+            .position(|channel| channel.login.eq_ignore_ascii_case(login))
+        {
+            Some(index) => index,
+            None => {
+                self.followed.push(FollowedChannel {
+                    id: String::new(),
+                    login: login.to_string(),
+                    name: login.to_string(),
+                    avatar_url: String::new(),
+                    live: true,
+                    title: Some("Fixture stream".to_string()),
+                    game: Some("Just Chatting".to_string()),
+                    viewers: 1234,
+                    thumbnail_url: None,
+                });
+                self.followed.len() - 1
+            }
+        };
+        {
+            let channel = &mut self.followed[index];
+            channel.live = true;
+            channel.title = Some("Fixture stream".to_string());
+            channel.game = Some("Just Chatting".to_string());
+            channel.viewers = 1234;
+        }
+        let login = self.followed[index].login.clone();
+        let mut known = self
+            .live_logins
+            .take()
+            .unwrap_or_else(|| live_logins(&self.followed));
+        known.remove(&login);
+        self.live_logins = Some(known);
+        self.sort_followed();
+        let came_up = newly_live(&mut self.live_logins, live_logins(&self.followed));
+        tracing::info!(login = %login, "fake live toast fired");
+        self.handle_live_edge(came_up, cx);
+    }
+
     /// Watch the channel on a card and drop the card. Both the card and its
     /// watch control reach this, and the second call in one press finds the
     /// card gone.
@@ -8817,12 +9410,8 @@ impl SpectateApp {
 
     fn toggle_pause(&mut self, cx: &mut Context<Self>) {
         self.playback_touched_at = Some(Instant::now());
-        let paused = self
-            .mpv
-            .as_ref()
-            .and_then(|mpv| mpv.stats().paused)
-            .unwrap_or(false);
-        if let Some(mpv) = self.mpv.as_mut()
+        let paused = self.focused_stats().paused.unwrap_or(false);
+        if let Some(mpv) = self.focused_mpv_mut()
             && let Err(err) = mpv.set_paused(toggled_pause(paused))
         {
             tracing::warn!(error = %err, "could not toggle pause");
@@ -8875,6 +9464,17 @@ impl SpectateApp {
     /// returns a fresh edge, and start_chat keeps the same channel connected.
     fn go_live(&mut self, cx: &mut Context<Self>) {
         if self.current_vod.is_some() {
+            return;
+        }
+        // The second pane has no proxy and no playlist poll, so its way back
+        // to a live edge is a fresh resolve of its own channel.
+        if self.focus == Pane::Second
+            && let Some(channel) = self.split.as_ref().map(|pane| pane.channel.clone())
+        {
+            self.status = SharedString::from("Second pane: returning to live...");
+            self.status_is_error = false;
+            self.start_second_pane(channel, cx);
+            cx.notify();
             return;
         }
         self.close_channel_search(cx);
@@ -9655,6 +10255,504 @@ impl SpectateApp {
         self.loading_since = Some(Instant::now());
     }
 
+    fn focused_channel(&self) -> Option<String> {
+        match self.focus {
+            Pane::Second => self.split.as_ref().map(|pane| pane.channel.clone()),
+            Pane::Primary => self.playing_channel.clone(),
+        }
+    }
+
+    /// The quality chips of the focused pane. The second pane resolved its own
+    /// variants, so its list comes from the pane, not from the primary session.
+    fn focused_quality_chips(&self) -> Option<Arc<Vec<(String, String)>>> {
+        match self.focus {
+            Pane::Second => self
+                .split
+                .as_ref()
+                .map(|pane| Arc::new(secondary_quality_chips(&pane.variants))),
+            Pane::Primary => self.session.as_ref().map(PlaybackSession::quality_chips),
+        }
+    }
+
+    /// The player bar and the transport keys read the focused pane.
+    fn focused_stats(&self) -> BackendStats {
+        let mpv = match self.focus {
+            Pane::Second => self.split.as_ref().and_then(|pane| pane.mpv.as_ref()),
+            Pane::Primary => self.mpv.as_ref(),
+        };
+        mpv.map(|mpv| mpv.stats()).unwrap_or_default()
+    }
+
+    fn focused_mpv_mut(&mut self) -> Option<&mut Mpv> {
+        match self.focus {
+            Pane::Second => self.split.as_mut().and_then(|pane| pane.mpv.as_mut()),
+            Pane::Primary => self.mpv.as_mut(),
+        }
+    }
+
+    fn toggle_split(&mut self, cx: &mut Context<Self>) {
+        if self.split.is_some() {
+            self.close_split(cx);
+        } else {
+            self.open_split(cx);
+        }
+    }
+
+    /// Open the second pane on the next live followed channel that is not
+    /// already playing, so a split always shows two different streams.
+    fn open_split(&mut self, cx: &mut Context<Self>) {
+        if self.split.is_some() {
+            return;
+        }
+        let current = self.playing_channel.clone().unwrap_or_default();
+        let next = self
+            .followed
+            .iter()
+            .filter(|followed| followed.live && followed.login != current)
+            .map(|followed| followed.login.clone())
+            .next();
+        let channel = next.or_else(|| (!current.is_empty()).then(|| current.clone()));
+        // A debug run can name the second pane's channel, the way
+        // SPECTATE_AUTOPLAY names the first one.
+        #[cfg(debug_assertions)]
+        let channel = std::env::var("SPECTATE_SECOND_CHANNEL")
+            .ok()
+            .map(|value| value.trim().trim_start_matches('#').to_string())
+            .filter(|value| !value.is_empty())
+            .or(channel);
+        let Some(channel) = channel else {
+            self.status = SharedString::from("Watch a channel before opening a second pane.");
+            self.status_is_error = true;
+            cx.notify();
+            return;
+        };
+        tracing::info!(channel = %channel, "second pane opening");
+        self.start_second_pane(channel, cx);
+    }
+
+    /// Stop the second player and give the right half back to the primary
+    /// pane. Nothing here touches the primary session or its player.
+    fn close_split(&mut self, cx: &mut Context<Self>) {
+        self.second_generation = self.second_generation.wrapping_add(1);
+        let Some(pane) = self.split.take() else {
+            return;
+        };
+        if let Some(mpv) = pane.mpv {
+            self.retire_mpv(mpv, cx);
+        }
+        if let Some(video) = pane.video {
+            win32::destroy_video_window(video);
+        }
+        tracing::info!(channel = %pane.channel, "second pane closed");
+        self.focus = Pane::Primary;
+        if let Some(channel) = self.playing_channel.clone() {
+            self.apply_channel_volume(&channel);
+            self.sync_player_volume();
+            self.start_chat(&channel, cx);
+        }
+        self.set_quality_open(false, cx);
+        self.fit_video();
+        cx.notify();
+    }
+
+    /// Resolve a channel for the second pane. The pane is set up before the
+    /// request leaves, so the layout keeps its right half while it loads.
+    fn start_second_pane(&mut self, channel: String, cx: &mut Context<Self>) {
+        let Ok(channel) = spectate_twitch::normalize_channel(&channel) else {
+            self.status =
+                SharedString::from("Channel names use 1-25 letters, numbers, or underscores.");
+            self.status_is_error = true;
+            cx.notify();
+            return;
+        };
+        self.second_generation = self.second_generation.wrapping_add(1);
+        let generation = self.second_generation;
+        if let Some(old) = self.split.take() {
+            if let Some(mpv) = old.mpv {
+                self.retire_mpv(mpv, cx);
+            }
+            if let Some(video) = old.video {
+                win32::destroy_video_window(video);
+            }
+        }
+        self.split = Some(SecondPane {
+            channel: channel.clone(),
+            channel_id: None,
+            variants: Vec::new(),
+            selected: String::new(),
+            video: None,
+            mpv: None,
+            ready: false,
+            retry_at: None,
+            volume: self.last_volume,
+            muted: self.muted,
+        });
+        self.fit_video();
+
+        let quality = self.quality_for(&channel);
+        let auth = self.auth.as_ref().map(|auth| auth.token.clone());
+        let web_login = self
+            .auth
+            .as_ref()
+            .is_some_and(|auth| is_web_login(&auth.client_id));
+        tracing::info!(channel = %channel, pane = 2, "second pane resolving");
+
+        cx.spawn(async move |this, cx| {
+            let resolved = cx
+                .background_executor()
+                .spawn(async move {
+                    playback_client(auth, web_login).resolve_quality(&channel, quality.as_deref())
+                })
+                .await;
+
+            this.update(cx, |this, cx| {
+                if this.second_generation != generation {
+                    return;
+                }
+                match resolved {
+                    Ok(resolved) => this.begin_second_pane(resolved, cx),
+                    Err(err) => {
+                        tracing::warn!(error = %err, pane = 2, "could not resolve the second pane");
+                        this.status = SharedString::from(format!(
+                            "Second pane: could not resolve the channel: {err}"
+                        ));
+                        this.status_is_error = true;
+                        this.close_split(cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn begin_second_pane(&mut self, resolved: Resolved, cx: &mut Context<Self>) {
+        let Some(owner) = self.hwnd else {
+            self.status = SharedString::from("Could not open the second pane. Restart Spectate.");
+            self.status_is_error = true;
+            self.close_split(cx);
+            return;
+        };
+        let Some(video) = win32::create_video_window(owner) else {
+            self.status = SharedString::from("Could not open the second pane. Restart Spectate.");
+            self.status_is_error = true;
+            self.close_split(cx);
+            return;
+        };
+
+        let channel = resolved.channel.clone();
+        let selected = resolved.selected.clone();
+        let variants = resolved.master.variants.clone();
+        let channel_id = resolved.info.channel_id.clone();
+        tracing::info!(
+            channel = %channel,
+            variant = %selected.id,
+            video,
+            pane = 2,
+            "second pane session starting"
+        );
+
+        // The pane keeps this channel's own audio choice, the same way the
+        // primary pane does.
+        let channel_prefs = self
+            .settings
+            .channel_prefs
+            .get(&spectate_store::channel_key(&channel))
+            .cloned();
+        let audio = resolve_audio(
+            self.settings.sane_volume(),
+            self.settings.muted,
+            self.last_volume,
+            channel_prefs,
+        );
+        let volume = if audio.muted {
+            0.0
+        } else {
+            audio.last_volume.max(1.0)
+        };
+
+        if let Some(pane) = self.split.as_mut() {
+            pane.channel = channel.clone();
+            pane.channel_id = channel_id;
+            pane.variants = variants;
+            pane.selected = selected.id.clone();
+            pane.video = Some(video);
+            pane.volume = volume;
+            pane.muted = audio.muted;
+        }
+        self.focus = Pane::Second;
+        self.apply_channel_volume(&channel);
+        self.set_channel_input(channel.clone());
+        self.fit_video();
+        // Pane 2 streams the direct playlist. The local proxy stays with the
+        // primary pane, so two proxies never fight over a port.
+        self.load_second_pane(&selected.url, cx);
+        self.focus_chat_on(Pane::Second, cx);
+        cx.notify();
+    }
+
+    /// Start mpv for the second pane on one rendition URL, in the pane's own
+    /// window. The primary player is not touched.
+    fn load_second_pane(&mut self, url: &Url, cx: &mut Context<Self>) {
+        let Some(video) = self.split.as_ref().and_then(|pane| pane.video) else {
+            return;
+        };
+        let volume = self
+            .split
+            .as_ref()
+            .map(|pane| {
+                if pane.muted {
+                    0.0
+                } else {
+                    pane.volume.max(1.0)
+                }
+            })
+            .unwrap_or(0.0);
+        if let Some(mpv) = self.split.as_mut().and_then(|pane| pane.mpv.take()) {
+            self.retire_mpv(mpv, cx);
+        }
+        self.second_generation = self.second_generation.wrapping_add(1);
+        let generation = self.second_generation;
+        if let Some(pane) = self.split.as_mut() {
+            pane.ready = false;
+            pane.retry_at = None;
+        }
+
+        let options = playback_options(self.mpv_path.clone(), video as u64, &self.settings);
+        let url = url.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut mpv = Mpv::spawn(options)?;
+                    mpv.load(&url, false)?;
+                    if let Err(err) = mpv.set_volume(volume) {
+                        tracing::warn!(error = %err, pane = 2, "could not set the second pane volume");
+                    }
+                    Ok::<Mpv, spectate_player::Error>(mpv)
+                })
+                .await;
+            this.update(cx, |this, cx| this.finish_second_start(generation, result, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Bring the second pane's host up on its own first frame, under the same
+    /// conditions the primary pane's host waits for. The host stays hidden
+    /// until then, so it never shows an unpainted window.
+    fn show_second_first_frame(&self, video: isize) {
+        if !self.video_visible || self.settings.audio_only {
+            return;
+        }
+        let Some(owner) = self.hwnd else {
+            return;
+        };
+        if self.settings_open
+            || self.login_open
+            || self.shortcuts_open
+            || win32::is_window_minimized(owner)
+        {
+            return;
+        }
+        win32::show_video_window(owner, video, true);
+        win32::refresh_video_window(video);
+    }
+
+    fn finish_second_start(
+        &mut self,
+        generation: u64,
+        result: Result<Mpv, spectate_player::Error>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.second_generation != generation {
+            if let Ok(mpv) = result {
+                self.retire_mpv(mpv, cx);
+            }
+            return;
+        }
+        match result {
+            Ok(mpv) => {
+                if let Some(pane) = self.split.as_mut() {
+                    pane.mpv = Some(mpv);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, pane = 2, "could not start the second player");
+                self.status =
+                    SharedString::from(format!("Second pane: could not start the player: {err}"));
+                self.status_is_error = true;
+                if let Some(pane) = self.split.as_mut() {
+                    pane.retry_at = Some(Instant::now() + SECOND_PANE_RETRY);
+                }
+            }
+        }
+    }
+
+    /// Switch the second pane's rendition without touching the primary one.
+    fn apply_second_quality(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(pane) = self.split.as_ref() else {
+            return;
+        };
+        let Some(variant) = pane
+            .variants
+            .iter()
+            .find(|variant| variant.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let channel = pane.channel.clone();
+        if let Some(pane) = self.split.as_mut() {
+            pane.selected = variant.id.clone();
+        }
+        self.remember_channel_quality(&channel, &variant.id);
+        self.persist_settings("quality");
+        self.set_quality_open(false, cx);
+        tracing::info!(channel = %channel, variant = %variant.id, pane = 2, "second pane switching quality");
+        self.load_second_pane(&variant.url, cx);
+        cx.notify();
+    }
+
+    /// Point the shell at a pane: its audio, its quality list, its chat, and
+    /// the frame that marks it. The surface keeps its even split either way.
+    fn set_pane_focus(&mut self, pane: Pane, cx: &mut Context<Self>) {
+        if self.focus == pane || (pane == Pane::Second && self.split.is_none()) {
+            return;
+        }
+        self.focus = pane;
+        if let Some(channel) = self.focused_channel() {
+            self.apply_channel_volume(&channel);
+            self.set_channel_input(channel.clone());
+            tracing::info!(pane = pane.label(), channel = %channel, "pane focused");
+        }
+        self.focus_chat_on(pane, cx);
+        self.sync_player_volume();
+        self.set_quality_open(false, cx);
+        self.fit_video();
+        cx.notify();
+    }
+
+    /// Point the chat column at a pane's channel. The 7TV set follows when the
+    /// second pane knows its channel id.
+    fn focus_chat_on(&mut self, pane: Pane, cx: &mut Context<Self>) {
+        match pane {
+            Pane::Second => {
+                let Some((channel, id)) = self
+                    .split
+                    .as_ref()
+                    .map(|pane| (pane.channel.clone(), pane.channel_id.clone()))
+                else {
+                    return;
+                };
+                self.start_chat(&channel, cx);
+                if let Some(id) = id {
+                    self.start_seven_tv(id, cx);
+                }
+            }
+            Pane::Primary => {
+                if let Some(channel) = self.playing_channel.clone() {
+                    self.start_chat(&channel, cx);
+                }
+            }
+        }
+    }
+
+    /// A click on the video surface focuses the pane under the pointer. A click
+    /// on the pane that already has the focus toggles its pause, which is what
+    /// the surface did before the split.
+    fn click_video_area(&mut self, x: f32, window: &Window, cx: &mut Context<Self>) {
+        let width = f32::from(window.bounds().size.width);
+        let area_left = if self.video_fills_window() {
+            0.0
+        } else {
+            self.sidebar_width_for(width)
+        };
+        let second = crate::layout::pane_at_point(
+            x,
+            area_left,
+            self.video_pane_width(window),
+            self.split.is_some(),
+        );
+        let target = if second { Pane::Second } else { Pane::Primary };
+        if target != self.focus {
+            self.set_pane_focus(target, cx);
+            return;
+        }
+        self.toggle_pause(cx);
+    }
+
+    /// Read the second player's events and restart it after a stop. A retry is
+    /// a full resolve, so a dead pane comes back on a fresh live edge.
+    fn poll_second_pane(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(mut pane) = self.split.take() else {
+            return false;
+        };
+        let mut notify = false;
+        let mut stopped = false;
+
+        let mut events = Vec::new();
+        if let Some(mpv) = pane.mpv.as_mut() {
+            while let Some(event) = mpv.try_event() {
+                events.push(event);
+            }
+            if !mpv.is_running() {
+                stopped = true;
+            }
+        }
+        for event in events {
+            match event {
+                Event::FileLoaded => {
+                    if !pane.ready {
+                        pane.ready = true;
+                        pane.retry_at = None;
+                        tracing::info!(channel = %pane.channel, pane = 2, "second pane playing");
+                        if let Some(video) = pane.video {
+                            self.show_second_first_frame(video);
+                        }
+                        notify = true;
+                    }
+                }
+                Event::EndFile { reason } => {
+                    tracing::warn!(reason = %reason, channel = %pane.channel, pane = 2, "second pane ended the file");
+                    pane.ready = false;
+                    stopped = true;
+                }
+                _ => {}
+            }
+        }
+        if stopped {
+            pane.ready = false;
+        }
+
+        if stopped {
+            if let Some(mpv) = pane.mpv.take() {
+                self.retire_mpv(mpv, cx);
+            }
+            if pane.retry_at.is_none() {
+                pane.retry_at = Some(Instant::now() + SECOND_PANE_RETRY);
+                self.status = SharedString::from(format!(
+                    "Second pane stopped. Retrying {} in {}s.",
+                    pane.channel,
+                    SECOND_PANE_RETRY.as_secs()
+                ));
+                self.status_is_error = true;
+            }
+            notify = true;
+        }
+
+        let restart = pane.mpv.is_none() && pane.retry_at.is_some_and(|at| at <= Instant::now());
+        let channel = pane.channel.clone();
+        self.split = Some(pane);
+        if restart {
+            self.start_second_pane(channel, cx);
+            notify = true;
+        }
+        notify
+    }
+
     fn start_playback(&mut self, url: &Url, channel: &str, cx: &mut Context<Self>) {
         self.playing_channel = Some(channel.to_string());
         self.failure = None;
@@ -9951,7 +11049,7 @@ impl SpectateApp {
         }
         // The shortcut panel is drawn inside the shell too. A load that
         // finishes while it is up must not put the video back over it.
-        if show && self.shortcuts_open {
+        if show && (self.shortcuts_open || self.switcher_open) {
             return;
         }
         // A wake retry can start while the app is minimized. The video window
@@ -9970,6 +11068,11 @@ impl SpectateApp {
             // two apart in the log.
             let minimized = win32::is_window_minimized(owner);
             win32::show_video_window(owner, video, show);
+            // The second pane follows the primary one, so a sheet, a minimize,
+            // or the audio-only switch covers both halves.
+            if let Some(second) = self.split.as_ref().and_then(|pane| pane.video) {
+                win32::show_video_window(owner, second, show);
+            }
             tracing::info!(show, minimized, "video window visibility");
         }
     }
@@ -10204,6 +11307,7 @@ impl SpectateApp {
         };
         let bottom = self.bottom_margin(fill);
 
+        let split = self.split.as_ref().and_then(|pane| pane.video).is_some();
         let fit = VideoFit {
             dpi: win32::window_dpi(owner),
             window_x: f32::from(self.window_bounds.origin.x),
@@ -10214,12 +11318,32 @@ impl SpectateApp {
             top,
             right,
             bottom,
+            split,
+            focus: self.focus,
         };
         if self.video_fit == Some(fit) {
             return;
         }
 
-        if let Some(rect) = win32::fit_video_window(owner, video, left, top, right, bottom) {
+        // A split gives each pane half the surface with one fixed divider, so
+        // the focused pane never grows at the other's cost. Each video sits a
+        // few pixels inside its half, and GPUI paints that margin as the pane's
+        // frame: the accent for the focused pane, the border for the other.
+        let insets = if split {
+            crate::layout::split_insets(left, right, width, PANE_GAP)
+        } else {
+            [(left, right), (0.0, 0.0)]
+        };
+        let border = if split { PANE_BORDER } else { 0.0 };
+
+        if let Some(rect) = win32::fit_video_window(
+            owner,
+            video,
+            insets[0].0 + border,
+            top + border,
+            insets[0].1 + border,
+            bottom + border,
+        ) {
             if !self.video_fitted {
                 tracing::info!(
                     x = rect.x,
@@ -10228,11 +11352,32 @@ impl SpectateApp {
                     height = rect.height,
                     visible = rect.visible,
                     no_activate = rect.no_activate,
+                    split,
                     "video window fitted"
                 );
             }
             self.video_fitted = true;
             self.video_fit = Some(fit);
+        }
+        if split
+            && let Some(second) = self.split.as_ref().and_then(|pane| pane.video)
+            && let Some(rect) = win32::fit_video_window(
+                owner,
+                second,
+                insets[1].0 + border,
+                top + border,
+                insets[1].1 + border,
+                bottom + border,
+            )
+        {
+            tracing::info!(
+                x = rect.x,
+                y = rect.y,
+                width = rect.width,
+                height = rect.height,
+                pane = 2,
+                "second video window fitted"
+            );
         }
     }
 
@@ -10280,6 +11425,27 @@ impl SpectateApp {
             return;
         }
 
+        self.apply_live_toast_activation(cx);
+
+        #[cfg(debug_assertions)]
+        if !self.fake_live_toast_done
+            && self.boot_at.elapsed() >= Duration::from_secs(3)
+            && let Some(login) = crate::fake_input::live_toast_login()
+            && !self.followed.is_empty()
+        {
+            self.fake_live_toast_done = true;
+            self.fake_live_toast(&login, cx);
+        }
+
+        #[cfg(debug_assertions)]
+        if !self.fake_toast_click_done
+            && self.boot_at.elapsed() >= Duration::from_secs(12)
+            && let Ok(login) = std::env::var("SPECTATE_FAKE_TOAST_CLICK")
+        {
+            self.fake_toast_click_done = true;
+            self.live_notifications.simulate_click(login.trim());
+        }
+
         // A daylight saving change while Spectate runs must not shift chat
         // times until the next launch, so the clock offset follows the poll.
         self.local_utc_offset = win32::local_utc_offset_seconds();
@@ -10287,6 +11453,19 @@ impl SpectateApp {
         // A dead proxy restarts mpv on the direct stream, so settle that before
         // reading events from the player it replaced.
         let mut notify = self.update_proxy(cx);
+        notify |= self.poll_second_pane(cx);
+
+        // Debug hook: SPECTATE_SPLIT=1 opens the second pane once a channel is
+        // playing, so a run can check the split without clicking.
+        #[cfg(debug_assertions)]
+        if !self.debug_split_opened
+            && std::env::var_os("SPECTATE_SPLIT").is_some()
+            && self.playing_channel.is_some()
+        {
+            self.debug_split_opened = true;
+            self.open_split(cx);
+            notify = true;
+        }
 
         // file-loaded can arrive before mpv reports estimated-vf-fps. The first
         // playback started line then has no rate; log it once when it arrives.
@@ -13211,6 +14390,7 @@ impl SpectateApp {
         &mut self,
         id_prefix: &'static str,
         show_label: bool,
+        follow_focus: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut chips = div()
@@ -13229,13 +14409,22 @@ impl SpectateApp {
                     .child("QUALITY"),
             );
         }
-        let chips_list = self.session.as_ref().map(PlaybackSession::quality_chips);
-        let auto_selected = self.quality_auto();
+        // The channel bar drawer follows the focused pane. The settings sheet
+        // describes the primary session, wherever the focus is.
+        let second = follow_focus && self.focus == Pane::Second;
+        let chips_list = if follow_focus {
+            self.focused_quality_chips()
+        } else {
+            self.session.as_ref().map(PlaybackSession::quality_chips)
+        };
+        let auto_selected = !second && self.quality_auto();
         // The automatic row leads the list, so a chip's index is also the row
         // the keyboard cursor names. With nothing playing there is nothing to
         // pick, so the settings list shows no chip at all.
         let mut rows: Vec<(&str, &str)> = Vec::new();
-        if self.session.is_some() {
+        // The automatic pick needs a session to pick from, and the second pane
+        // has no adaptive quality of its own.
+        if !second && self.session.is_some() {
             rows.push((
                 quality_drawer::BEST_AVAILABLE,
                 quality_drawer::BEST_AVAILABLE_LABEL,
@@ -13249,21 +14438,27 @@ impl SpectateApp {
         while self.quality_focus.len() < rows.len() {
             self.quality_focus.push(cx.focus_handle());
         }
-        let selected = self
-            .session
-            .as_ref()
-            .map(|session| session.selected.clone())
-            .unwrap_or_default();
+        let selected = if second {
+            self.split
+                .as_ref()
+                .map(|pane| pane.selected.clone())
+                .unwrap_or_default()
+        } else {
+            self.session
+                .as_ref()
+                .map(|session| session.selected.clone())
+                .unwrap_or_default()
+        };
         for (index, (variant_id, label)) in rows.into_iter().enumerate() {
+            let auto_row = !second && index == 0;
             let is_selected = chip_selected(
                 auto_selected,
-                index == 0,
+                auto_row,
                 quality_drawer::is_current(variant_id, Some(selected.as_str())),
             );
             let variant_id = variant_id.to_string();
             let chip_id = SharedString::from(format!("{id_prefix}-{variant_id}"));
             let chip_focus = self.quality_focus[index].clone();
-            let auto_row = index == 0;
             let picked = variant_id.clone();
             let mut chip = div()
                 .id(chip_id)
@@ -13329,6 +14524,12 @@ impl SpectateApp {
     /// A rendition picked by hand replaces the automatic one and stays picked:
     /// the adaptive step never argues with it.
     fn select_quality(&mut self, id: String, cx: &mut Context<Self>) {
+        // The drawer lists the focused pane's renditions, so a pick switches
+        // that pane and leaves the other one playing.
+        if self.focus == Pane::Second && self.split.is_some() {
+            self.apply_second_quality(id, cx);
+            return;
+        }
         self.quality_pinned = true;
         self.adaptive_note = None;
         self.adaptive.reset();
@@ -13589,9 +14790,11 @@ impl SpectateApp {
         }
         self.muted = target <= 0.0;
 
-        // A saved channel choice must not leak into the global fallback. When
-        // no channel is active, the global setting is the only place to write.
-        if let Some(channel) = self.playing_channel.clone() {
+        // The bar writes the focused pane's channel, so a split keeps two
+        // independent levels in the channel preferences. A saved channel
+        // choice must not leak into the global fallback: when no channel is
+        // active, the global setting is the only place to write.
+        if let Some(channel) = self.focused_channel() {
             let prefs = self.settings.channel_prefs_mut(&channel);
             prefs.muted = Some(self.muted);
             if target > 0.0 {
@@ -13603,8 +14806,14 @@ impl SpectateApp {
             }
             self.settings.muted = self.muted;
         }
+        if let Some(pane) = self.split.as_mut()
+            && self.focus == Pane::Second
+        {
+            pane.volume = self.last_volume;
+            pane.muted = self.muted;
+        }
 
-        if let Some(mpv) = self.mpv.as_mut()
+        if let Some(mpv) = self.focused_mpv_mut()
             && let Err(err) = mpv.set_volume(target)
         {
             tracing::warn!(error = %err, "could not set volume");
@@ -13864,7 +15073,8 @@ impl SpectateApp {
     }
 
     fn render_player_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
+        // The bar, the transport, and the volume slider read the focused pane.
+        let stats = self.focused_stats();
         let paused = stats.paused.unwrap_or(false);
         let muted = self.muted;
         let shown_volume = if muted {
@@ -13872,7 +15082,7 @@ impl SpectateApp {
         } else {
             stats.volume.unwrap_or(self.last_volume)
         };
-        let is_vod = self.current_vod.is_some();
+        let is_vod = self.focus == Pane::Primary && self.current_vod.is_some();
         let pane_width = self.video_pane_width(window);
         let layout = player_bar_layout(pane_width);
         let full = layout == PlayerBarLayout::Full;
@@ -14325,6 +15535,20 @@ impl SpectateApp {
                     ),
             );
         }
+        buttons = buttons.child(
+            player_button(if self.split.is_some() {
+                "Single"
+            } else {
+                "Split"
+            })
+            .id("toggle-split")
+            .bg(if self.split.is_some() {
+                rgb(SELECTED)
+            } else {
+                rgb(RAISED)
+            })
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_split(cx))),
+        );
         let fill_icon = if self.fill_window {
             icons::COLLAPSE
         } else {
@@ -14831,6 +16055,7 @@ impl SpectateApp {
         let remember = self.settings.remember_quality;
         let vod_resume = self.settings.vod_resume;
         let flash_live = self.settings.flash_live_follows;
+        let notify_live = self.settings.notify_live_toasts;
         let auto_next = self.settings.auto_next;
         let remember_focus = self.settings_body_focus[0].clone();
         let hardware_focus = self.settings_body_focus[1].clone();
@@ -14839,7 +16064,8 @@ impl SpectateApp {
         let resume_focus = self.settings_body_focus[4].clone();
         let vod_resume_focus = self.settings_body_focus[5].clone();
         let flash_focus = self.settings_body_focus[6].clone();
-        let auto_next_focus = self.settings_body_focus[7].clone();
+        let notify_focus = self.settings_body_focus[7].clone();
+        let auto_next_focus = self.settings_body_focus[8].clone();
 
         let hardware_reset = settings_reset(
             SettingReset::HardwareDecode,
@@ -14866,7 +16092,7 @@ impl SpectateApp {
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .child(self.quality_chip_list("settings-quality", false, cx));
+                .child(self.quality_chip_list("settings-quality", false, false, cx));
             if !self
                 .session
                 .as_ref()
@@ -15018,6 +16244,26 @@ impl SpectateApp {
                             cx.notify();
                         })),
                         &flash_focus,
+                    )
+                    .into_any_element(),
+                    settings_focusable(
+                        setting_row(
+                            "Show a Windows notification when a followed channel goes live",
+                            Some(
+                                "Shows the channel, game, and viewers when Spectate is not focused or is minimised. Clicking it brings Spectate forward and plays the channel.",
+                            ),
+                            settings_control(None, settings_switch(notify_live)),
+                        )
+                        .id("settings-notify-live")
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(RAISED)))
+                        .active(|style| style.bg(rgb(HOVER)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.settings.notify_live_toasts = !this.settings.notify_live_toasts;
+                            this.persist_settings("live notification");
+                            cx.notify();
+                        })),
+                        &notify_focus,
                     )
                     .into_any_element(),
                 ],
@@ -16654,8 +17900,49 @@ impl Render for SpectateApp {
             "Starting playback...".to_string()
         };
 
+        // The two halves are one width each, with the divider between them. The
+        // frame behind each video is painted here, because GPUI cannot draw
+        // over the native video windows.
+        let pane_frames = self.split.is_some().then(|| {
+            let width = self.video_pane_width(window);
+            let half = ((width - PANE_GAP) / 2.0).max(1.0);
+            let focus = self.focus;
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .w(px(half))
+                        .h_full()
+                        .bg(rgb(if focus == Pane::Primary {
+                            ACCENT
+                        } else {
+                            BORDER
+                        })),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(half + PANE_GAP))
+                        .w(px(half))
+                        .h_full()
+                        .bg(rgb(if focus == Pane::Second {
+                            ACCENT
+                        } else {
+                            BORDER
+                        })),
+                )
+        });
+
         let video_surface = div()
             .id("video-surface")
+            .relative()
             .flex_1()
             .min_w(px(0.0))
             .min_h(px(0.0))
@@ -16665,10 +17952,11 @@ impl Render for SpectateApp {
             .justify_center()
             .gap(px(6.0))
             .bg(rgb(0x000000))
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                 this.screen_focus.focus(window);
-                this.toggle_pause(cx);
+                this.click_video_area(f32::from(event.position().x), window, cx);
             }))
+            .children(pane_frames)
             .child(
                 div()
                     .text_size(px(20.0))
@@ -16697,12 +17985,20 @@ impl Render for SpectateApp {
             .as_ref()
             .is_some_and(|session| session.in_break);
 
-        let quality_chips = self.session.as_ref().map(PlaybackSession::quality_chips);
-        let selected_quality = self
-            .session
-            .as_ref()
-            .map(|session| session.selected.clone())
-            .unwrap_or_default();
+        // The drawer lists the focused pane's renditions, so a pick switches
+        // that pane and leaves the other one playing.
+        let quality_chips = self.focused_quality_chips();
+        let selected_quality = if self.focus == Pane::Second {
+            self.split
+                .as_ref()
+                .map(|pane| pane.selected.clone())
+                .unwrap_or_default()
+        } else {
+            self.session
+                .as_ref()
+                .map(|session| session.selected.clone())
+                .unwrap_or_default()
+        };
         let selected_quality_label = quality_chips.as_ref().and_then(|chips| {
             chips
                 .iter()
@@ -16712,11 +18008,16 @@ impl Render for SpectateApp {
         let quality_label = selected_quality_label
             .clone()
             .unwrap_or_else(|| "Quality".to_string());
-        let drawer_open = self.session.is_some() && self.quality_amount > 0.001;
-        let web_session = self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.web_session);
+        let focused_session = match self.focus {
+            Pane::Second => self.split.is_some(),
+            Pane::Primary => self.session.is_some(),
+        };
+        let drawer_open = focused_session && self.quality_amount > 0.001;
+        let web_session = self.focus == Pane::Primary
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.web_session);
         let drawer_height = self.quality_drawer_height();
 
         // The day buttons share this row with the quality and VODs actions, so
@@ -17015,7 +18316,7 @@ impl Render for SpectateApp {
                 .px(px(18.0))
                 .py(px(8.0))
                 .overflow_hidden()
-                .child(self.quality_chip_list("quality", true, cx));
+                .child(self.quality_chip_list("quality", true, true, cx));
             let mut drawer = div()
                 .w_full()
                 .h(px(drawer_height))
@@ -17131,6 +18432,20 @@ impl Render for SpectateApp {
                             .font_weight(FontWeight::BOLD)
                             .child("Chat"),
                     )
+                    // With a split open the chat follows one pane, so it names
+                    // that pane here.
+                    .children(self.split.is_some().then(|| {
+                        div()
+                            .flex_none()
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(SELECTED))
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(ACCENT_ON_DARK))
+                            .child(SharedString::from(format!("Pane {}", self.focus.label())))
+                    }))
                     .child(
                         div()
                             .max_w(px(70.0))
@@ -18544,6 +19859,7 @@ impl Render for SpectateApp {
         let shortcuts_modal = self
             .shortcuts_open
             .then(|| self.shortcuts_modal(window_height, cx));
+        let switcher_modal = self.switcher_open.then(|| self.switcher_modal(cx));
 
         // The sheet stays in the tree while it animates out, so the closing
         // frame is drawn instead of the sheet snapping away.
@@ -18918,6 +20234,9 @@ impl Render for SpectateApp {
             root = root.child(modal);
         }
         if let Some(modal) = shortcuts_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = switcher_modal {
             root = root.child(modal);
         }
         if let Some(modal) = resume_modal {
@@ -21522,6 +22841,17 @@ fn is_web_login(client_id: &str) -> bool {
     client_id == spectate_twitch::CLIENT_ID
 }
 
+/// The second pane builds its chip list from the variants it resolved, in the
+/// same order and with the same short labels as the primary session.
+fn secondary_quality_chips(variants: &[Variant]) -> Vec<(String, String)> {
+    let mut ordered = variants.to_vec();
+    ordered.sort_by_key(|variant| std::cmp::Reverse(quality_rank(variant)));
+    ordered
+        .iter()
+        .map(|variant| (variant.id.clone(), variant_short_label(variant)))
+        .collect()
+}
+
 fn variant_label(variant: &Variant) -> String {
     if variant.id == "audio_only" {
         return "Audio only".to_string();
@@ -23429,7 +24759,8 @@ mod tests {
         );
 
         // The quality memory row sits above decode and delivery, and the
-        // startup, VOD, and taskbar switches come last.
+        // startup, VOD, taskbar, live notification, and stream end switches
+        // come last.
         assert_painted_in_order(
             SettingsSection::Playback,
             &[
@@ -23439,6 +24770,7 @@ mod tests {
                 "settings-resume-channel",
                 "settings-vod-resume",
                 "settings-flash-live",
+                "settings-notify-live",
                 "settings-auto-next",
             ],
         );
@@ -23449,6 +24781,7 @@ mod tests {
             "settings-resume-channel",
             "settings-vod-resume",
             "settings-flash-live",
+            "settings-notify-live",
             "settings-auto-next",
         ];
         assert_tab_order_matches_paint(
@@ -23459,13 +24792,13 @@ mod tests {
         );
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &settings, signed_in),
-            [0, 1, 3, 4, 5, 6, 7]
+            [0, 1, 3, 4, 5, 6, 7, 8]
         );
         let mut hardware_off = settings.clone();
         hardware_off.hardware_decode = !spectate_store::DEFAULT_HARDWARE_DECODE;
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &hardware_off, signed_in),
-            [0, 1, 2, 3, 4, 5, 6, 7]
+            [0, 1, 2, 3, 4, 5, 6, 7, 8]
         );
         assert_tab_order_matches_paint(
             SettingsSection::Playback,
