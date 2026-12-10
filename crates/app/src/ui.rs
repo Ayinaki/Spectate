@@ -19,8 +19,8 @@ use gpui::{
 };
 use spectate_chat::{
     Bttv, ChatConnection, ChatCredentials, ChatEvent, ChatMessage, ChatReplay, Composer, Emote,
-    EmoteSet, Ffz, Fragment, LocalHighlight, ReplayMessage, RoomModes, SendBudget, SevenTv,
-    SevenTvEvents, emotes_only, next_page_offset, probe_page_offset, resolve,
+    EmoteSet, Ffz, Fragment, LinkRun, LocalHighlight, ReplayMessage, RoomModes, SendBudget,
+    SevenTv, SevenTvEvents, emotes_only, next_page_offset, probe_page_offset, resolve, split_links,
 };
 use spectate_player::{
     BackendStats, Event, Mpv, MpvOptions, Url, VideoBackend, compact_label, next_speed,
@@ -307,6 +307,9 @@ const ACCENT_SELECTION: u32 = (ACCENT << 8) | 0x55;
 const ACCENT_RING: u32 = accent_on(PANEL);
 /// The accent as text or an icon on the graphite chrome.
 const ACCENT_ON_DARK: u32 = accent_on(BG);
+/// A chat link: the accent lifted until it reads as ordinary text on every row
+/// stripe, so a link stays in the accent family without sinking into the panel.
+const LINK: u32 = mix(ACCENT, 0xffffff, 55);
 /// Destructive chrome. A deeper red than anything the accent could mix to, so a
 /// control that deletes never wears the accent. Failure text keeps ERROR.
 const DANGER: u32 = 0xb3261e;
@@ -10490,6 +10493,7 @@ impl SpectateApp {
             }
         };
         let mut previous_emote = false;
+        let mut link_ordinal = 0usize;
         // The row width without its 8px side padding. A text span capped here
         // gets a definite width to wrap inside, so a URL or a long word breaks
         // in the column instead of running under the panel border.
@@ -10506,29 +10510,62 @@ impl SpectateApp {
             match part {
                 ChatPart::Text(text) => {
                     previous_emote = false;
-                    // Another user naming the viewer gets the name in the
-                    // accent colour. The rest of the line keeps the normal
-                    // text colour.
-                    let login = viewer
-                        .filter(|_| !own_row)
-                        .map(|auth| auth.login.as_str())
-                        .filter(|login| !login.is_empty());
-                    let ranges = login
-                        .map(|login| mention_ranges(text, login))
-                        .unwrap_or_default();
-                    if ranges.is_empty() {
-                        row = row.child(text_span(text, TEXT));
-                    } else {
-                        let mut cursor = 0;
-                        for range in ranges {
-                            if cursor < range.start {
-                                row = row.child(text_span(&text[cursor..range.start], TEXT));
+                    for run in split_links(text) {
+                        match run {
+                            LinkRun::Text(text) => {
+                                // Another user naming the viewer gets the name
+                                // in the accent colour. The rest of the line
+                                // keeps the normal text colour.
+                                let login = viewer
+                                    .filter(|_| !own_row)
+                                    .map(|auth| auth.login.as_str())
+                                    .filter(|login| !login.is_empty());
+                                let ranges = login
+                                    .map(|login| mention_ranges(text, login))
+                                    .unwrap_or_default();
+                                if ranges.is_empty() {
+                                    row = row.child(text_span(text, TEXT));
+                                } else {
+                                    let mut cursor = 0;
+                                    for range in ranges {
+                                        if cursor < range.start {
+                                            row = row
+                                                .child(text_span(&text[cursor..range.start], TEXT));
+                                        }
+                                        row = row.child(text_span(
+                                            &text[range.start..range.end],
+                                            ACCENT,
+                                        ));
+                                        cursor = range.end;
+                                    }
+                                    if cursor < text.len() {
+                                        row = row.child(text_span(&text[cursor..], TEXT));
+                                    }
+                                }
                             }
-                            row = row.child(text_span(&text[range.start..range.end], ACCENT));
-                            cursor = range.end;
-                        }
-                        if cursor < text.len() {
-                            row = row.child(text_span(&text[cursor..], TEXT));
+                            LinkRun::Link(url) => {
+                                // A click opens the link and stops there: the
+                                // row has no selection of its own, and the
+                                // channel stays as it is.
+                                let ordinal = link_ordinal;
+                                link_ordinal += 1;
+                                let opened = url.to_string();
+                                row = row.child(
+                                    text_span(url, LINK)
+                                        .id(SharedString::from(format!(
+                                            "chat-link:{sequence}:{ordinal}"
+                                        )))
+                                        .cursor_pointer()
+                                        .underline()
+                                        .hover(|style| style.text_color(rgb(TEXT)))
+                                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            if !win32::open_url(&opened) {
+                                                tracing::warn!("could not open a chat link");
+                                            }
+                                        })),
+                                );
+                            }
                         }
                     }
                 }
