@@ -17374,7 +17374,7 @@ impl SpectateApp {
                     .child(settings_dvr_choice(
                         180,
                         "Normal",
-                        "About 180 s back. 313 MB in use, 192 MiB cache.",
+                        "About 180 s back. 328 MB in use, 192 MiB cache.",
                         dvr == 180,
                         cx,
                     ))
