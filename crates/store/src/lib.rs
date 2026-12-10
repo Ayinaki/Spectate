@@ -33,6 +33,9 @@ pub const DEFAULT_CHAT_WIDTH: f32 = 300.0;
 /// restored with confidence.
 pub const DEFAULT_HARDWARE_DECODE: bool = true;
 pub const DEFAULT_CHAT_TIMESTAMPS: bool = false;
+/// A followed channel that goes live flashes the taskbar button, because the
+/// window is often behind something else while the viewer waits.
+pub const DEFAULT_FLASH_LIVE_FOLLOWS: bool = true;
 /// Start each channel on the quality last picked there.
 pub const DEFAULT_REMEMBER_QUALITY: bool = true;
 /// Saved VOD positions are one f64 each, but an account that watches for
@@ -62,6 +65,10 @@ fn sane_chat_density(scale: f32) -> f32 {
 
 fn default_chat_width() -> f32 {
     DEFAULT_CHAT_WIDTH
+}
+
+fn default_flash_live_follows() -> bool {
+    DEFAULT_FLASH_LIVE_FOLLOWS
 }
 
 fn sane_chat_width(width: f32) -> f32 {
@@ -155,6 +162,11 @@ pub struct Settings {
     pub time_remaining: bool,
     /// Reopen the channel from the last session when the app starts.
     pub resume_last_channel: bool,
+    /// Flash the taskbar button when a followed channel goes live while the
+    /// window is in the background. Older files without the key get the
+    /// documented default, which is on.
+    #[serde(default = "default_flash_live_follows")]
+    pub flash_live_follows: bool,
     /// Per-channel choices, keyed by the normalized channel login. A load
     /// prunes it, and a save writes at most `MAX_CHANNEL_PREFS` of it.
     #[serde(default)]
@@ -219,6 +231,7 @@ impl Default for Settings {
             chat_timestamps: DEFAULT_CHAT_TIMESTAMPS,
             time_remaining: false,
             resume_last_channel: true,
+            flash_live_follows: DEFAULT_FLASH_LIVE_FOLLOWS,
             channel_prefs: BTreeMap::new(),
             remember_quality: DEFAULT_REMEMBER_QUALITY,
             favorite_channels: BTreeSet::new(),
@@ -527,6 +540,7 @@ mod tests {
             chat_timestamps: true,
             time_remaining: true,
             resume_last_channel: false,
+            flash_live_follows: false,
             channel_prefs: BTreeMap::from([(
                 "tarik".to_string(),
                 ChannelPrefs {
@@ -1252,6 +1266,7 @@ mod tests {
             chat_timestamps: true,
             time_remaining: true,
             resume_last_channel: false,
+            flash_live_follows: false,
             channel_prefs: BTreeMap::from([(
                 "shroud".to_string(),
                 ChannelPrefs {
