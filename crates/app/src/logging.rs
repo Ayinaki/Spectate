@@ -48,17 +48,68 @@ pub fn init() -> Option<PathBuf> {
     Some(path)
 }
 
-/// A panic in an event handler otherwise leaves a debug console line and
-/// nothing in the log, and a release build has no console at all. Appending the
-/// message and backtrace to the log names the failure the next time it is
-/// reported.
+/// Backtrace lines kept in a panic report. The standard library lists the
+/// innermost frame first, so the first lines are the ones that name the crash;
+/// the rest makes the log hard to read and adds nothing.
+const MAX_BACKTRACE_LINES: usize = 12;
+
+/// The one line every panic writes: message, file and line, thread, version.
+/// Newlines in the message become literal `\n` so the line stays one line.
+fn panic_line(
+    message: &str,
+    location: Option<(&str, u32)>,
+    thread: Option<&str>,
+    version: &str,
+) -> String {
+    let message = message.replace(['\n', '\r'], "\\n");
+    let at = match location {
+        Some((file, line)) => format!("{file}:{line}"),
+        None => "an unknown location".to_string(),
+    };
+    let thread = thread.unwrap_or("<unnamed>");
+    format!("panic: {message} at {at} (thread \"{thread}\", spectate {version})")
+}
+
+/// Keep the frames nearest the panic, capped so one crash cannot fill the log.
+fn cap_backtrace(text: &str) -> String {
+    let mut out = String::new();
+    let mut lines = text.lines();
+    for line in lines.by_ref().take(MAX_BACKTRACE_LINES) {
+        out.push_str(line);
+        out.push('\n');
+    }
+    if lines.next().is_some() {
+        out.push_str("    ...\n");
+    }
+    out
+}
+
+/// Logs a panic and then hands it to the hook that was installed before this
+/// one, so the default message and exit behaviour stay.
+///
+/// The hook runs while a panic is unwinding, so it avoids anything that can
+/// deadlock: it never takes the tracing writer's mutex and writes with its own
+/// append-only file handle. Formatting goes into a `String`, which cannot fail;
+/// only the file write can, and its error falls back to stderr. The payload is
+/// read by downcast, never through a formatter that could panic on an unknown
+/// type.
 pub fn install_panic_hook(log: Option<&Path>) {
     let log = log.map(Path::to_path_buf);
+    let previous = std::panic::take_hook();
 
     std::panic::set_hook(Box::new(move |info| {
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<panic payload is not a string>");
+        let location = info.location().map(|loc| (loc.file(), loc.line()));
+        let thread = std::thread::current();
         let report = format!(
-            "panic: {info}\n{}",
-            std::backtrace::Backtrace::force_capture()
+            "{}\n{}",
+            panic_line(message, location, thread.name(), env!("CARGO_PKG_VERSION")),
+            cap_backtrace(&std::backtrace::Backtrace::force_capture().to_string())
         );
         let written = log
             .as_ref()
@@ -66,12 +117,19 @@ pub fn install_panic_hook(log: Option<&Path>) {
         if !written {
             eprintln!("{report}");
         }
+        previous(info);
     }));
 }
 
 /// Append one report to the live log. Kept separate from the tracing writer so
-/// the hook does not depend on the subscriber being installed.
+/// the hook does not depend on the subscriber being installed, and so a panic
+/// inside the writer's lock cannot deadlock the hook.
 fn append(path: &Path, text: &str) -> io::Result<()> {
+    // The hook can run before `init` creates the config directory on a fresh
+    // install. Best effort only: a missing directory falls back to stderr.
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
     let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -255,6 +313,48 @@ mod tests {
 
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("RefCell already borrowed"));
+    }
+
+    #[test]
+    fn a_panic_line_names_the_message_location_thread_and_version() {
+        let line = super::panic_line(
+            "index out of bounds",
+            Some(("crates/app/src/ui.rs", 1234)),
+            Some("main"),
+            "0.1.17",
+        );
+
+        assert_eq!(
+            line,
+            "panic: index out of bounds at crates/app/src/ui.rs:1234 \
+             (thread \"main\", spectate 0.1.17)"
+        );
+    }
+
+    #[test]
+    fn a_panic_line_stays_one_line_and_names_missing_details() {
+        let line = super::panic_line("first\nsecond", None, None, "0.1.17");
+
+        assert!(!line.contains('\n'), "the report must stay one line");
+        assert!(line.contains("first\\nsecond"));
+        assert!(line.contains("at an unknown location"));
+        assert!(line.contains("thread \"<unnamed>\""));
+    }
+
+    #[test]
+    fn the_backtrace_cap_keeps_the_frames_nearest_the_panic() {
+        let full = (0..40)
+            .map(|frame| format!("   {frame}: frame{frame}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let capped = super::cap_backtrace(&full);
+
+        assert_eq!(capped.lines().count(), MAX_BACKTRACE_LINES + 1);
+        assert!(capped.contains("0: frame0"));
+        assert!(capped.contains("11: frame11"));
+        assert!(!capped.contains("12: frame12"));
+        assert!(capped.ends_with("...\n"));
     }
 
     #[test]
