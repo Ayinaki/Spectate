@@ -12871,12 +12871,10 @@ impl SpectateApp {
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.jump_to_live(cx)));
             } else {
-                // At the edge the control is a label: it stays quiet and does
-                // not look like it would do anything.
-                live = live
-                    .text_color(rgb(MUTED))
-                    .cursor_default()
-                    .hover(|style| style.bg(rgb(RAISED)));
+                // At the edge the control is a label: muted, a default cursor,
+                // and no click. It keeps the shared hover that player_control
+                // already sets, because gpui allows one hover style per element.
+                live = live.text_color(rgb(MUTED)).cursor_default();
             }
             buttons = buttons.child(live);
             let seekable = self.proxy_seekable;
