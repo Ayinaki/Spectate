@@ -52,7 +52,8 @@ There is one proxy start for 300 seconds and one playback start after the click.
 The log has one `playback started` for the initial 180 second session and one for
 the new 300 second session. It has no `playback stopped` line on this path, no
 fatal, and no second restart. The screenshot shows Long selected and the player
-bar back on `-10s` once the new proxy is ready.
+bar back on `-10s` once the new proxy is ready. It was taken before the measured
+memory cost was added under each choice.
 
 ## Discarded run
 

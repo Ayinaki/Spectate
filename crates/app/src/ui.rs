@@ -17098,21 +17098,21 @@ impl SpectateApp {
                     .child(settings_dvr_choice(
                         60,
                         "Short",
-                        "60 s back. Up to 64 MiB cache. Seek reached 58 s.",
+                        "About 60 s back. 213 MB in use, 64 MiB cache.",
                         dvr == 60,
                         cx,
                     ))
                     .child(settings_dvr_choice(
                         180,
                         "Normal",
-                        "180 s back. Up to 192 MiB cache. Seek reached 180 s.",
+                        "About 180 s back. 313 MB in use, 192 MiB cache.",
                         dvr == 180,
                         cx,
                     ))
                     .child(settings_dvr_choice(
                         300,
                         "Long",
-                        "300 s back. Up to 320 MiB cache. Seek reached 300 s.",
+                        "About 300 s back. 415 MB in use, 320 MiB cache.",
                         dvr == 300,
                         cx,
                     )),
