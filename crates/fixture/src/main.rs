@@ -19,6 +19,8 @@
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -103,10 +105,104 @@ fn live_playlist(elapsed: Duration) -> String {
     text
 }
 
+/// Where the end-mode timeline stands. The clock starts at the first playlist
+/// request, so the app's own start times the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Live,
+    Ended,
+    Resumed,
+}
+
+const END_AT: Duration = Duration::from_secs(15);
+const RESUME_AT: Duration = Duration::from_secs(25);
+const END_SEQUENCE: u64 = 9;
+const RESUME_SEQUENCE: u64 = 100;
+
+static END_MODE: OnceLock<bool> = OnceLock::new();
+static FIRST_PLAYLIST: OnceLock<Instant> = OnceLock::new();
+static ENDED_ONCE: AtomicBool = AtomicBool::new(false);
+static RESUMED_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// `SPECTATE_FIXTURE_MODE=end` turns on the end and resume timeline. Any other
+/// value keeps the plain live window the smoke job uses.
+fn end_mode() -> bool {
+    *END_MODE.get_or_init(|| {
+        std::env::var("SPECTATE_FIXTURE_MODE").is_ok_and(|mode| mode.trim() == "end")
+    })
+}
+
+fn phase(elapsed: Duration) -> Phase {
+    if elapsed < END_AT {
+        Phase::Live
+    } else if elapsed < RESUME_AT {
+        Phase::Ended
+    } else {
+        Phase::Resumed
+    }
+}
+
+/// The media playlist at this request. In end mode the first request starts
+/// the clock: fifteen seconds of live window, ten seconds of a playlist that
+/// ends with `#EXT-X-ENDLIST`, then a fresh window. The ENDLIST is what makes
+/// the player report a real end of stream; a playlist that only stops growing
+/// looks like a stalled one.
+fn media_playlist(started: Instant) -> String {
+    if !end_mode() {
+        return live_playlist(started.elapsed());
+    }
+    let first = *FIRST_PLAYLIST.get_or_init(Instant::now);
+    match phase(first.elapsed()) {
+        Phase::Live => live_playlist(first.elapsed()),
+        Phase::Ended => {
+            if !ENDED_ONCE.swap(true, Ordering::Relaxed) {
+                println!("fixture ended");
+                let _ = io::stdout().flush();
+            }
+            ended_playlist()
+        }
+        Phase::Resumed => {
+            if !RESUMED_ONCE.swap(true, Ordering::Relaxed) {
+                println!("fixture resumed");
+                let _ = io::stdout().flush();
+            }
+            resumed_playlist()
+        }
+    }
+}
+
+/// The last live segment, frozen with `#EXT-X-ENDLIST`. A playlist that carries
+/// ENDLIST must not change, so the sequence stays at the one the clock reached.
+fn ended_playlist() -> String {
+    format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{END_SEQUENCE}\n#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:2.000,\nseg-{END_SEQUENCE:02}.ts\n#EXT-X-ENDLIST\n",
+        stamp(END_SEQUENCE)
+    )
+}
+
+/// A fresh window after the end: new sequence numbers, a discontinuity, and a
+/// timestamp an hour later, so nothing jumps backwards.
+fn resumed_playlist() -> String {
+    let mut text = format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{RESUME_SEQUENCE}\n#EXT-X-DISCONTINUITY\n"
+    );
+    for entry in 0..SEGMENTS.len() as u64 {
+        text.push_str(&format!(
+            "#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:2.000,\nseg-{entry:02}.ts\n",
+            stamp_at(11 * 3_600, entry)
+        ));
+    }
+    text
+}
+
 /// A wall-clock stamp for one entry. The fixture only runs for minutes, so
 /// the date is fixed and the time of day advances two seconds per entry.
 fn stamp(entry: u64) -> String {
-    let seconds = (10 * 3_600 + entry * 2) % 86_400;
+    stamp_at(10 * 3_600, entry)
+}
+
+fn stamp_at(base: u64, entry: u64) -> String {
+    let seconds = (base + entry * 2) % 86_400;
     format!(
         "2026-12-10T{:02}:{:02}:{:02}.000Z",
         seconds / 3_600,
@@ -168,11 +264,7 @@ fn serve(mut stream: TcpStream, started: Instant) {
     let path = target.split('?').next().unwrap_or(target);
     let (status, content_type, body) = match path {
         "/master.m3u8" => (200, PLAYLIST_TYPE, MASTER.as_bytes().to_vec()),
-        "/live.m3u8" => (
-            200,
-            PLAYLIST_TYPE,
-            live_playlist(started.elapsed()).into_bytes(),
-        ),
+        "/live.m3u8" => (200, PLAYLIST_TYPE, media_playlist(started).into_bytes()),
         _ => match segment_index(path) {
             Some(index) if index < SEGMENTS.len() => (200, "video/mp2t", SEGMENTS[index].to_vec()),
             _ => (404, "text/plain", b"not found".to_vec()),
@@ -202,7 +294,9 @@ fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8],
 
 #[cfg(test)]
 mod tests {
-    use super::{MASTER, live_playlist, segment_index, stamp};
+    use super::{
+        MASTER, Phase, ended_playlist, live_playlist, phase, resumed_playlist, segment_index, stamp,
+    };
     use std::time::Duration;
 
     #[test]
@@ -247,6 +341,36 @@ mod tests {
         assert_eq!(segment_index("/seg-12.ts"), Some(12));
         assert_eq!(segment_index("/seg-x.ts"), None);
         assert_eq!(segment_index("/other.ts"), None);
+    }
+
+    #[test]
+    fn the_end_playlist_is_a_real_end() {
+        let text = ended_playlist();
+
+        assert!(text.contains("#EXT-X-ENDLIST"));
+        assert_eq!(text.matches("#EXTINF").count(), 1);
+        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:9"));
+        assert!(text.contains("seg-09.ts"));
+    }
+
+    #[test]
+    fn the_resume_playlist_starts_a_new_window() {
+        let text = resumed_playlist();
+
+        assert_eq!(text.matches("#EXTINF").count(), 12);
+        assert!(!text.contains("#EXT-X-ENDLIST"));
+        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:100"));
+        assert!(text.contains("#EXT-X-DISCONTINUITY"));
+        assert!(text.contains("2026-12-10T11:00:00.000Z"));
+        assert!(text.contains("seg-11.ts"));
+    }
+
+    #[test]
+    fn the_end_mode_switches_after_ten_seconds() {
+        assert_eq!(phase(Duration::from_secs(14)), Phase::Live);
+        assert_eq!(phase(Duration::from_secs(15)), Phase::Ended);
+        assert_eq!(phase(Duration::from_secs(24)), Phase::Ended);
+        assert_eq!(phase(Duration::from_secs(25)), Phase::Resumed);
     }
 
     #[test]
