@@ -1,0 +1,385 @@
+//! What the viewer is told when playback cannot start, and the one action that
+//! helps.
+//!
+//! The old lines said only that the stream did not start. A viewer could not
+//! tell a dead network from a refused login, an offline channel, or a player
+//! that would not launch, and no case offered a way out. This module names the
+//! cause in plain words and picks the action, so the shell only paints it.
+//!
+//! The rules the tests hold:
+//! - Every failure ends in a message, so nothing spins without a word.
+//! - A Twitch problem is not blamed on the viewer.
+//! - A message names what happened, not just that something went wrong.
+//!
+//! Pure: the app passes the error and the channel in, and paints the answer.
+
+use spectate_twitch::Error;
+
+/// The one control a failure offers. A failure that no action can fix offers
+/// none, so the bar cannot show a button that does nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Retry,
+    OpenInBrowser,
+    DirectPath,
+    SignIn,
+}
+
+impl Action {
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::Retry => "Retry",
+            Action::OpenInBrowser => "Open in browser",
+            Action::DirectPath => "Use the direct path",
+            Action::SignIn => "Sign in again",
+        }
+    }
+}
+
+/// A failure line and its action, kept until the next attempt or a success.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    text: String,
+    action: Option<Action>,
+    /// Seconds until the recovery ladder tries again, when one is waiting.
+    retry_in: Option<u64>,
+}
+
+impl Notice {
+    fn new(text: impl Into<String>, action: Option<Action>) -> Self {
+        Self {
+            text: text.into(),
+            action,
+            retry_in: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn action(&self) -> Option<Action> {
+        self.action
+    }
+
+    /// The line as painted: the cause, then the wait when one is running.
+    pub fn display(&self) -> String {
+        match self.retry_in {
+            Some(seconds) => format!("{} Retrying in {seconds}s.", self.text),
+            None => self.text.clone(),
+        }
+    }
+
+    pub fn set_retry_in(&mut self, seconds: u64) {
+        self.retry_in = Some(seconds);
+    }
+
+    pub fn clear_retry(&mut self) {
+        self.retry_in = None;
+    }
+}
+
+/// The wait is part of the retry, not the cause, so a second ladder step only
+/// moves it. A notice is rebuilt from the error on each failed attempt.
+pub fn with_retry(notice: Notice, seconds: u64) -> Notice {
+    let mut notice = notice;
+    notice.set_retry_in(seconds);
+    notice
+}
+
+/// A fresh attempt is running.
+pub fn trying(channel: &str) -> Notice {
+    Notice::new(format!("Trying {channel} again..."), None)
+}
+
+/// The one wake retry failed. Its line comes from `wake`, which already says
+/// what happened and why another attempt cannot be the same attempt.
+pub fn wake_failed(expired: bool, line: String) -> Notice {
+    Notice::new(
+        line,
+        Some(if expired {
+            Action::SignIn
+        } else {
+            Action::Retry
+        }),
+    )
+}
+
+/// Twitch could not be asked: no network, no DNS, a reset, or a timeout.
+pub fn offline() -> Notice {
+    Notice::new(
+        "The network could not reach Twitch. Retry when the connection is back.",
+        Some(Action::Retry),
+    )
+}
+
+/// The saved login was refused, so no retry can fix it on its own.
+pub fn login_refused() -> Notice {
+    Notice::new(
+        "Twitch refused the saved login. Sign in again, then retry.",
+        Some(Action::SignIn),
+    )
+}
+
+/// The channel exists but has no stream up.
+pub fn not_live(channel: &str) -> Notice {
+    Notice::new(
+        format!("{channel} is not live right now."),
+        Some(Action::OpenInBrowser),
+    )
+}
+
+/// Twitch blocks the stream behind the age gate, and the app cannot pass it.
+pub fn age_gate() -> Notice {
+    Notice::new(
+        "Twitch marks this stream as mature. Open it on Twitch to watch.",
+        Some(Action::OpenInBrowser),
+    )
+}
+
+/// Twitch answered with an error of its own.
+pub fn twitch_error(message: &str) -> Notice {
+    let message = message.trim().trim_end_matches(['.', '!', '?']);
+    Notice::new(
+        format!("Twitch could not open this stream: {message}."),
+        Some(Action::Retry),
+    )
+}
+
+/// Twitch answered with a status the app does not expect.
+pub fn twitch_status(status: u16) -> Notice {
+    Notice::new(
+        format!("Twitch answered with HTTP {status} for this stream."),
+        Some(Action::Retry),
+    )
+}
+
+/// Twitch sent a stream the app cannot read.
+pub fn unreadable_stream() -> Notice {
+    Notice::new(
+        "Twitch sent a stream Spectate could not read. Retry in a moment.",
+        Some(Action::Retry),
+    )
+}
+
+/// The stream was asked for again before it opened.
+pub fn cancelled() -> Notice {
+    Notice::new("The stream request was cancelled.", None)
+}
+
+/// The channel name itself is wrong, so the fix is in the field.
+pub fn invalid_channel() -> Notice {
+    Notice::new(
+        "That channel name is not valid. Check the name in the field.",
+        None,
+    )
+}
+
+/// mpv did not start, or it exited before the first frame.
+pub fn player_stopped() -> Notice {
+    Notice::new(
+        "The video player did not start. Retry the stream.",
+        Some(Action::Retry),
+    )
+}
+
+/// The player exited at once and the stream never came up.
+pub fn stream_did_not_start() -> Notice {
+    Notice::new(
+        "The stream did not start after several tries. Retry the stream.",
+        Some(Action::Retry),
+    )
+}
+
+/// The local proxy stopped while playback used it. The direct stream is the
+/// way back, so the action is offered whenever the app still has that URL.
+pub fn proxy_stopped(direct_available: bool) -> Notice {
+    let action = direct_available.then_some(Action::DirectPath);
+    Notice::new(
+        if direct_available {
+            "The ad-free path stopped. Use the direct stream to keep watching."
+        } else {
+            "The ad-free path stopped and there is no direct stream to fall back to."
+        },
+        action,
+    )
+}
+
+/// Read a failed resolve. The channel name goes into the lines that name it,
+/// so an offline channel reads as its own answer.
+pub fn from_twitch(err: &Error, channel: &str) -> Notice {
+    match err {
+        Error::Http(_) => offline(),
+        Error::Unauthorized | Error::RefreshRejected => login_refused(),
+        Error::Twitch(message) => {
+            if is_offline(message) {
+                not_live(channel)
+            } else if is_age_gate(message) {
+                age_gate()
+            } else {
+                twitch_error(message)
+            }
+        }
+        Error::Status(status, message) => {
+            if is_offline(message) {
+                not_live(channel)
+            } else if is_age_gate(message) || *status == 403 {
+                age_gate()
+            } else {
+                twitch_status(*status)
+            }
+        }
+        Error::Cancelled => cancelled(),
+        Error::InvalidChannel => invalid_channel(),
+        Error::InvalidSearch | Error::InvalidVideo | Error::Url(_) => invalid_channel(),
+        Error::Json(_) | Error::Playlist(_) | Error::NoVariants => unreadable_stream(),
+    }
+}
+
+fn is_offline(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("offline")
+}
+
+/// Twitch says a mature stream is restricted in the query error, and its
+/// playlist answers 403. Both carry one of these words, and no other failure
+/// the app reads uses them.
+fn is_age_gate(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("restricted") || message.contains("mature") || message.contains("age gate")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Action, from_twitch, not_live, offline, player_stopped, proxy_stopped, twitch_error,
+        unreadable_stream, with_retry,
+    };
+    use spectate_twitch::Error;
+
+    fn has_no_blame(notice: &super::Notice) -> bool {
+        let text = notice.text().to_ascii_lowercase();
+        !text.contains("you ") && !text.contains("your ")
+    }
+
+    #[test]
+    fn a_dead_network_offers_a_retry_and_does_not_blame_the_viewer() {
+        let notice = from_twitch(&Error::Http("dns error".to_string()), "tarik");
+
+        assert_eq!(notice.action(), Some(Action::Retry));
+        assert!(notice.display().contains("network"));
+        assert!(has_no_blame(&notice));
+        assert!(!notice.display().contains("—"));
+    }
+
+    #[test]
+    fn a_refused_login_asks_for_a_sign_in() {
+        let notice = from_twitch(&Error::Unauthorized, "tarik");
+
+        assert_eq!(notice.action(), Some(Action::SignIn));
+        assert!(notice.display().contains("login"));
+    }
+
+    #[test]
+    fn an_expired_refresh_is_the_same_refusal() {
+        let notice = from_twitch(&Error::RefreshRejected, "tarik");
+
+        assert_eq!(notice.action(), Some(Action::SignIn));
+    }
+
+    #[test]
+    fn an_offline_channel_names_the_channel_and_opens_it() {
+        let notice = from_twitch(&Error::Twitch("channel is offline".to_string()), "tarik");
+
+        assert_eq!(notice.action(), Some(Action::OpenInBrowser));
+        assert!(notice.display().contains("tarik"));
+        assert!(notice.display().contains("not live"));
+    }
+
+    #[test]
+    fn the_age_gate_says_it_is_twitch_that_blocks_it() {
+        let notice = from_twitch(
+            &Error::Twitch("this stream is restricted".to_string()),
+            "tarik",
+        );
+
+        assert_eq!(notice.action(), Some(Action::OpenInBrowser));
+        assert!(notice.display().contains("Twitch"));
+        assert!(has_no_blame(&notice));
+    }
+
+    #[test]
+    fn a_bare_403_is_read_as_the_age_gate() {
+        let notice = from_twitch(&Error::Status(403, String::new()), "tarik");
+
+        assert_eq!(notice.action(), Some(Action::OpenInBrowser));
+    }
+
+    #[test]
+    fn a_server_status_is_named_and_offers_a_retry() {
+        let notice = from_twitch(&Error::Status(503, String::new()), "tarik");
+
+        assert_eq!(notice.action(), Some(Action::Retry));
+        assert!(notice.display().contains("503"));
+    }
+
+    #[test]
+    fn a_server_error_keeps_twitchs_own_words() {
+        let notice = from_twitch(&Error::Twitch("service unavailable".to_string()), "tarik");
+
+        assert_eq!(notice.action(), Some(Action::Retry));
+        assert!(notice.display().contains("service unavailable"));
+    }
+
+    #[test]
+    fn an_unreadable_stream_says_so_instead_of_naming_the_crash() {
+        let notice = from_twitch(&Error::NoVariants, "tarik");
+
+        assert!(notice.display().contains("could not read"));
+        assert_eq!(notice.action(), Some(Action::Retry));
+    }
+
+    #[test]
+    fn a_cancelled_request_offers_nothing_to_press() {
+        let notice = from_twitch(&Error::Cancelled, "tarik");
+
+        assert_eq!(notice.action(), None);
+    }
+
+    #[test]
+    fn every_failure_ends_with_a_full_stop() {
+        for notice in [
+            offline(),
+            not_live("tarik"),
+            twitch_error("service unavailable"),
+            unreadable_stream(),
+            player_stopped(),
+        ] {
+            assert!(notice.display().ends_with('.'), "{}", notice.display());
+        }
+    }
+
+    #[test]
+    fn the_retry_wait_is_kept_apart_from_the_cause() {
+        let notice = with_retry(offline(), 5);
+        assert!(notice.display().starts_with(offline().text()));
+        assert!(notice.display().ends_with("Retrying in 5s."));
+
+        let mut notice = notice;
+        notice.set_retry_in(10);
+        assert!(!notice.display().contains("Retrying in 5s."));
+        notice.clear_retry();
+        assert_eq!(notice.display(), offline().text());
+    }
+
+    #[test]
+    fn the_proxy_failure_offers_the_direct_path_only_when_there_is_one() {
+        let with_direct = proxy_stopped(true);
+        assert_eq!(with_direct.action(), Some(Action::DirectPath));
+        assert_eq!(with_direct.action().unwrap().label(), "Use the direct path");
+
+        let without_direct = proxy_stopped(false);
+        assert_eq!(without_direct.action(), None);
+        assert!(without_direct.display().contains("no direct stream"));
+    }
+}
