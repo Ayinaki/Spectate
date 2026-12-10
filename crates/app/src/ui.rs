@@ -68,6 +68,7 @@ mod follow_menu_keys;
 mod modals;
 mod player_bar_keys;
 mod quality_drawer;
+mod shortcuts_panel;
 
 use player_bar_keys::PlayerBarControl;
 
@@ -930,6 +931,10 @@ struct SpectateApp {
     quality_cursor: usize,
     /// The login panel's stops: the card, then its close control.
     login_focus: Vec<FocusHandle>,
+    /// Whether the shortcut panel is up, and the handle that holds its keys
+    /// while it is.
+    shortcuts_open: bool,
+    shortcuts_focus: FocusHandle,
     /// The confirm dialog's stops: cancel, then accept.
     confirm_focus: Vec<FocusHandle>,
     /// The stop an open dialog gives the keyboard back to.
@@ -2158,6 +2163,8 @@ impl SpectateApp {
             quality_cursor: 0,
             login_focus: (0..2).map(|_| cx.focus_handle()).collect(),
             confirm_focus: (0..2).map(|_| cx.focus_handle()).collect(),
+            shortcuts_open: false,
+            shortcuts_focus: cx.focus_handle(),
             focus_return: FocusStop::Field,
             confirm_held: false,
             login_held: false,
@@ -3753,6 +3760,139 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// The shortcut panel takes the keyboard while it is up, so no field or
+    /// transport key runs behind it. Esc, or F1 again, puts it away.
+    fn open_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shortcuts_open {
+            return;
+        }
+        self.shortcuts_open = true;
+        self.shortcuts_focus.focus(window);
+        cx.notify();
+    }
+
+    fn close_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.shortcuts_open = false;
+        self.screen_focus.focus(window);
+        cx.notify();
+    }
+
+    /// The shortcut panel: the one table in `shortcuts_panel`, grouped by where
+    /// each key works. It reads the table directly, so a key cannot be listed
+    /// here without being in the handlers' table.
+    fn shortcuts_modal(&mut self, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
+        // The list scrolls inside the card, so the whole panel still fits a
+        // window at its smallest height.
+        let list_height = (window_height - 180.0).max(180.0);
+        let mut columns = div()
+            .id("shortcuts-body")
+            .flex()
+            .flex_wrap()
+            .gap(px(16.0))
+            .max_h(px(list_height))
+            .overflow_y_scroll();
+        for group in shortcuts_panel::Group::ALL {
+            let mut column = div().flex().flex_col().gap(px(6.0)).w(px(282.0)).child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(MUTED))
+                    .child(group.label()),
+            );
+            for shortcut in shortcuts_panel::SHORTCUTS
+                .iter()
+                .filter(|shortcut| shortcut.group == group)
+            {
+                let mut row = div().flex().items_center().gap(px(6.0)).min_h(px(20.0));
+                for cap in shortcut.caps() {
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(rgb(ACCENT_RING))
+                            .bg(rgba(ACCENT_SELECTION))
+                            .text_size(px(10.5))
+                            .text_color(rgb(TEXT))
+                            .child(SharedString::from(cap)),
+                    );
+                }
+                row = row.child(
+                    div()
+                        .flex_shrink()
+                        .min_w(px(0.0))
+                        .text_size(px(11.0))
+                        .text_color(rgb(TEXT))
+                        .child(SharedString::from(shortcut.action)),
+                );
+                column = column.child(row);
+            }
+            columns = columns.child(column);
+        }
+
+        let card = div()
+            .track_focus(&self.shortcuts_focus)
+            .focus(focus::style)
+            .w(px(640.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .p(px(24.0))
+            .rounded(px(6.0))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child(shortcuts_panel::TITLE),
+                    )
+                    .child(
+                        div()
+                            .id("close-shortcuts")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.close_shortcuts(window, cx)
+                            }))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .text_size(px(10.0))
+                            .text_color(rgb(MUTED))
+                            .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                            .child("Esc"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(MUTED))
+                    .child("Esc closes this panel."),
+            )
+            .child(columns);
+
+        div()
+            .id("shortcuts-backdrop")
+            .occlude()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(BG))
+            .child(card)
+            .into_any_element()
+    }
+
     /// Open the settings sheet from the account button. The video is a separate
     /// window above the shell, so it hides while the sheet is up and comes back
     /// when the sheet closes.
@@ -4771,6 +4911,11 @@ impl SpectateApp {
             cx.stop_propagation();
             return;
         }
+        if keystroke.key.eq_ignore_ascii_case("f1") {
+            self.open_shortcuts(window, cx);
+            cx.stop_propagation();
+            return;
+        }
 
         if keystroke.modifiers.control {
             match keystroke.key.to_ascii_lowercase().as_str() {
@@ -4945,6 +5090,18 @@ impl SpectateApp {
                     }
                 }
                 _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // The shortcut panel is a plain list, so it holds the keyboard: F1 or
+        // Esc puts it away and every other key is swallowed.
+        if self.shortcuts_open {
+            if event.keystroke.key.eq_ignore_ascii_case("f1")
+                || event.keystroke.key.eq_ignore_ascii_case("escape")
+            {
+                self.close_shortcuts(window, cx);
             }
             cx.stop_propagation();
             return;
@@ -5164,7 +5321,10 @@ impl SpectateApp {
 
         let keystroke = &event.keystroke;
         let text_field_focused = self.text_field_focused(window);
-        if keystroke.key.eq_ignore_ascii_case("f11") {
+        if keystroke.key.eq_ignore_ascii_case("f1") {
+            self.open_shortcuts(window, cx);
+            cx.stop_propagation();
+        } else if keystroke.key.eq_ignore_ascii_case("f11") {
             self.toggle_fullscreen(window, cx);
             cx.stop_propagation();
         } else if keystroke.key.eq_ignore_ascii_case("f12")
@@ -9853,6 +10013,11 @@ impl SpectateApp {
         }
         if keystroke.key.eq_ignore_ascii_case("f12") {
             self.toggle_fill_window(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if keystroke.key.eq_ignore_ascii_case("f1") {
+            self.open_shortcuts(window, cx);
             cx.stop_propagation();
             return;
         }
@@ -16443,6 +16608,11 @@ impl Render for SpectateApp {
                 .child(card)
         });
 
+        // The shortcut panel is static, so it is built only while it is up.
+        let shortcuts_modal = self
+            .shortcuts_open
+            .then(|| self.shortcuts_modal(window_height, cx));
+
         // The sheet stays in the tree while it animates out, so the closing
         // frame is drawn instead of the sheet snapping away.
         let settings_modal =
@@ -16812,6 +16982,9 @@ impl Render for SpectateApp {
             root = root.child(modal);
         }
         if let Some(modal) = confirm_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = shortcuts_modal {
             root = root.child(modal);
         }
         if let Some(modal) = resume_modal {
