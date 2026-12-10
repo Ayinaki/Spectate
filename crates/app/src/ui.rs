@@ -371,12 +371,18 @@ const fn accent_on(surface: u32) -> u32 {
     }
 }
 
-pub fn run(settings: Settings, settings_path: PathBuf) {
+pub fn run(settings: Settings, settings_path: PathBuf, launch: crate::cli::Launch) {
     Application::new()
         .with_assets(icons::IconAssets)
         .run(move |cx: &mut App| {
             let mode = placement::mode();
-            let placed = placement::initial_bounds(cx, mode, settings.window);
+            let placed =
+                placement::initial_bounds(cx, mode, settings.window).map(|(bounds, display_id)| {
+                    (
+                        placement::force_size(bounds, launch.window_size),
+                        display_id,
+                    )
+                });
             let (window_bounds, display_id) = match placed {
                 Some((bounds, display_id)) => (Some(bounds), Some(display_id)),
                 None => (None, None),
@@ -415,7 +421,7 @@ pub fn run(settings: Settings, settings_path: PathBuf) {
                     cx.quit();
                     true
                 });
-                cx.new(|cx| SpectateApp::new(settings, settings_path, mode, window, cx))
+                cx.new(|cx| SpectateApp::new(settings, settings_path, mode, window, cx, launch))
             });
 
             match opened {
@@ -1267,6 +1273,12 @@ struct SpectateApp {
     channel_search_cancel: Option<Arc<AtomicBool>>,
     /// The dropdown's own window, above the video window.
     channel_search_window: Option<WindowHandle<ChannelSearchView>>,
+    /// A channel from the command line. It opens once and is never written to
+    /// the settings, so the next normal launch opens the saved channel.
+    launch_channel: Option<String>,
+    /// A window size from the command line is for this run only, so no move,
+    /// resize, or close writes a geometry back.
+    window_size_pinned: bool,
     /// The last window title set, so the taskbar updates only on a change.
     window_title: Option<String>,
     images: ImageCache<Arc<RenderImage>>,
@@ -2455,7 +2467,13 @@ impl SpectateApp {
         placement: PlacementMode,
         window: &mut Window,
         cx: &mut Context<Self>,
+        launch: crate::cli::Launch,
     ) -> Self {
+        let crate::cli::Launch {
+            channel: launch_channel,
+            window_size,
+            stats,
+        } = launch;
         let channel_input = settings.channel.clone();
         // The channel bar names the channel, so an idle status would only
         // repeat it. Actions and errors fill this in.
@@ -2600,7 +2618,7 @@ impl SpectateApp {
             quality_open: false,
             quality_amount: 0.0,
             quality_anim: None,
-            stats_open: false,
+            stats_open: stats,
             settings_open: false,
             settings_section: SettingsSection::Account,
             settings_amount: 0.0,
@@ -2759,6 +2777,8 @@ impl SpectateApp {
             settings_save_lock: Arc::new(Mutex::new(())),
             settings_epoch: Arc::new(AtomicU64::new(0)),
             settings_closing: Arc::new(AtomicBool::new(false)),
+            launch_channel,
+            window_size_pinned: window_size.is_some(),
             update_checking: false,
             update_notice: SharedString::default(),
             update_notice_error: false,
@@ -2877,6 +2897,9 @@ impl SpectateApp {
     /// rewrite only queues when something changed: a drag or a resize marks the
     /// settings once per settled move, not once per pixel.
     fn record_window(&mut self, window: &Window) {
+        if self.window_size_pinned {
+            return;
+        }
         let Some(saved) = placement::geometry(window.window_bounds()) else {
             return;
         };
@@ -7452,6 +7475,16 @@ impl SpectateApp {
     /// open it only when it is live. The window and the channel field are up
     /// before this runs, and a channel the viewer opens first wins.
     fn open_remembered_channel(&mut self, cx: &mut Context<Self>) {
+        // A channel from the command line opens once and leaves the saved
+        // channel alone, so a later normal launch is unchanged.
+        if let Some(channel) = self.launch_channel.take() {
+            self.set_channel_input(channel.clone());
+            self.status = SharedString::from(format!("Resolving {channel}..."));
+            self.status_is_error = false;
+            self.start_resolve(channel, cx);
+            cx.notify();
+            return;
+        }
         let enabled =
             self.settings.resume_last_channel || std::env::var_os("SPECTATE_AUTOPLAY").is_some();
         let Some(channel) = resume::launch_channel(&self.settings.channel, enabled) else {
@@ -18265,7 +18298,8 @@ impl Drop for SpectateApp {
         // Replaced players are retired off the UI thread during playback.
         // A move can land inside the save delay of a close, so take the outer
         // rectangle the window closes at before the shutdown save runs.
-        if placement::mode() == PlacementMode::Saved
+        if !self.window_size_pinned
+            && placement::mode() == PlacementMode::Saved
             && let Some(next) = placement::close_geometry(self.window_outer, self.settings.window)
         {
             self.settings.window = Some(next);
