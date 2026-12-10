@@ -862,7 +862,9 @@ impl SettingsSection {
     fn blurb(self) -> &'static str {
         match self {
             Self::Account => "Your Twitch login and the settings file.",
-            Self::Playback => "Quality, decoding, startup, the local proxy, and taskbar alerts.",
+            Self::Playback => {
+                "Quality, decoding, startup, the local proxy, taskbar alerts, and what happens when a stream ends."
+            }
             Self::Chat => "Text size, column width, and send times.",
             Self::Diagnostics => "Build, updates, and log files.",
         }
@@ -934,6 +936,7 @@ fn settings_control_slots(
             slots.push(4);
             slots.push(5);
             slots.push(6);
+            slots.push(7);
             slots
         }
         SettingsSection::Chat => {
@@ -1383,6 +1386,17 @@ struct SpectateApp {
     followed_loading: bool,
     followed_error: Option<SharedString>,
     followed_generation: u64,
+    /// When the last good follow refresh landed. A stream end asks for a fresh
+    /// list before it moves on a stale one.
+    followed_at: Option<Instant>,
+    /// The channel that ended, while a fresh follow list is on its way. The
+    /// move runs when the refresh lands.
+    auto_next_pending: Option<String>,
+    /// The last playback action the viewer took. A stream end just after one
+    /// is left alone.
+    playback_touched_at: Option<Instant>,
+    /// The line the bar shows once the next channel's first frame is up.
+    move_notice: Option<String>,
     /// Logins that were live at the last good refresh. `None` until one lands,
     /// so the first refresh of a session records and flashes nothing.
     live_logins: Option<BTreeSet<String>>,
@@ -2705,7 +2719,7 @@ impl SpectateApp {
                 .iter()
                 .map(|_| cx.focus_handle())
                 .collect(),
-            settings_body_focus: (0..7).map(|_| cx.focus_handle()).collect(),
+            settings_body_focus: (0..8).map(|_| cx.focus_handle()).collect(),
             settings_close_focus: cx.focus_handle(),
             local_utc_offset: win32::local_utc_offset_seconds(),
             settings_scroll: ScrollHandle::new(),
@@ -2823,6 +2837,10 @@ impl SpectateApp {
             followed_loading: false,
             followed_error: None,
             followed_generation: 0,
+            followed_at: None,
+            auto_next_pending: None,
+            playback_touched_at: None,
+            move_notice: None,
             live_logins: None,
             follow_scroll: UniformListScrollHandle::new(),
             follow_scroll_at: None,
@@ -3782,6 +3800,12 @@ impl SpectateApp {
                 self.close_follow_card(cx);
                 self.auth = Some(auth);
                 self.followed = followed;
+                // A debug run can stand a followed list in for the real one.
+                #[cfg(debug_assertions)]
+                if let Some(list) = crate::fake_followed::list() {
+                    self.followed = list;
+                }
+                self.followed_at = Some(Instant::now());
                 self.sort_followed();
                 // The login snapshot is the baseline, so a channel that was
                 // already live at launch never flashes one refresh later.
@@ -4546,6 +4570,15 @@ impl SpectateApp {
     }
 
     fn refresh_follows(&mut self, cx: &mut Context<Self>) {
+        // A debug run can stand a followed list in for the real one, so the
+        // auto-next check reaches the move without an account.
+        #[cfg(debug_assertions)]
+        if let Some(list) = crate::fake_followed::list() {
+            self.followed_generation += 1;
+            let generation = self.followed_generation;
+            self.handle_follow_refresh(generation, Ok(list), cx);
+            return;
+        }
         if self.followed_loading {
             return;
         }
@@ -4592,6 +4625,7 @@ impl SpectateApp {
                 self.followed = followed;
                 self.sort_followed();
                 self.followed_error = None;
+                self.followed_at = Some(Instant::now());
                 self.queue_avatar_images(cx);
 
                 // Only a channel that crosses offline to live while the app
@@ -4607,6 +4641,11 @@ impl SpectateApp {
                     && win32::foreground_window() != Some(hwnd)
                 {
                     win32::flash_taskbar_button(hwnd);
+                }
+                // A stream ended while this list was on its way; now the app
+                // can pick from fresh rows.
+                if let Some(ended) = self.auto_next_pending.take() {
+                    self.move_to_next_live(&ended, cx);
                 }
             }
             Err(spectate_twitch::Error::Unauthorized) => {
@@ -4640,6 +4679,7 @@ impl SpectateApp {
                 tracing::warn!("the saved Twitch login expired");
             }
             Err(err) => {
+                self.auto_next_pending = None;
                 self.followed_error = Some(SharedString::from(
                     "Could not refresh your followed channels. Spectate retries on its own.",
                 ));
@@ -6598,6 +6638,8 @@ impl SpectateApp {
         self.persist_settings("channel");
 
         tracing::info!(channel = %channel, "watching channel");
+        self.playback_touched_at = Some(Instant::now());
+        self.move_notice = None;
         self.failure = None;
         self.status = SharedString::from(format!("Resolving {channel}..."));
         self.status_is_error = false;
@@ -7656,6 +7698,11 @@ impl SpectateApp {
         // The fixture needs no Twitch lookup or saved channel; start it now.
         #[cfg(debug_assertions)]
         if crate::fixture::playlist_url().is_some() {
+            // A debug run can stand in a followed list from the start, so the
+            // list is already there when the stream ends.
+            if crate::fake_followed::list().is_some() {
+                self.refresh_follows(cx);
+            }
             self.watch_channel(crate::fixture::CHANNEL.to_string(), cx);
             return;
         }
@@ -7823,7 +7870,7 @@ impl SpectateApp {
         // A debug-only source for the smoke job. The variable is read only in
         // a debug build, and an unset variable leaves this path untouched.
         #[cfg(debug_assertions)]
-        if let Some(url) = crate::fixture::playlist_url() {
+        if let Some((url, login)) = crate::fixture::stream(&channel) {
             if crate::fixture::went_offline(&url) {
                 // The fixture reproduced a real end of stream: the playlist
                 // answers the usher's 404. Report it the way a real resolve
@@ -7832,16 +7879,19 @@ impl SpectateApp {
                     error = "the channel is not live",
                     "could not resolve channel"
                 );
-                let notice =
-                    failure::from_twitch(&spectate_twitch::Error::Offline, crate::fixture::CHANNEL);
+                let recovering = self.recovering;
+                let notice = failure::from_twitch(&spectate_twitch::Error::Offline, &login);
                 self.stop_offline(cx);
                 self.status = SharedString::from(notice.display());
                 self.failure = Some(notice);
                 self.status_is_error = true;
+                if recovering {
+                    self.auto_next_after_end(&login, cx);
+                }
                 cx.notify();
                 return;
             }
-            match crate::fixture::resolved(url) {
+            match crate::fixture::resolved(&login, url) {
                 Some(resolved) => {
                     tracing::info!(url = %resolved.selected.url, "fixture playback");
                     // The real resolve clears this on its callback. The fixture
@@ -7959,6 +8009,11 @@ impl SpectateApp {
                         this.status = SharedString::from(notice.display());
                         this.failure = Some(notice);
                         this.status_is_error = true;
+                        // Only a stream that was playing moves on. A launch on
+                        // an offline channel never played, so it stays put.
+                        if definitive && was_recovering {
+                            this.auto_next_after_end(&channel_name, cx);
+                        }
                     }
                 }
 
@@ -8761,6 +8816,7 @@ impl SpectateApp {
     }
 
     fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+        self.playback_touched_at = Some(Instant::now());
         let paused = self
             .mpv
             .as_ref()
@@ -10013,6 +10069,68 @@ impl SpectateApp {
     /// first, then recover the channel. The retries stop after
     /// `LIVE_END_RETRIES`, so a stream that never comes back shows the error
     /// state instead of a frozen frame.
+    /// A stream ended and the app will not bring it back. With the setting on,
+    /// and no recent playback action, playback moves to the next live followed
+    /// channel once the list is fresh enough to trust.
+    fn auto_next_after_end(&mut self, ended: &str, cx: &mut Context<Self>) {
+        if !self.settings.auto_next {
+            return;
+        }
+        if playback_touch_blocks(Instant::now(), self.playback_touched_at) {
+            tracing::info!(channel = %ended, "auto next skipped: playback was just touched");
+            return;
+        }
+        // The list refreshes every minute, so the row for the channel that
+        // just ended can still say live. Ask for fresh rows and move when they
+        // land, unless the rows here are new enough already.
+        let stale = self
+            .followed_at
+            .is_none_or(|at| at.elapsed() >= FOLLOWS_MAX_AGE);
+        let can_refresh =
+            !self.followed_loading && self.auth.as_ref().is_some_and(|auth| auth.can_follow);
+        if stale && can_refresh {
+            self.auto_next_pending = Some(ended.to_string());
+            self.refresh_follows(cx);
+            return;
+        }
+        self.move_to_next_live(ended, cx);
+    }
+
+    /// Hand playback to the next live followed channel in sidebar order. The
+    /// channel that just ended is never the pick, and with no other live
+    /// channel the app stays put and says so.
+    fn move_to_next_live(&mut self, ended: &str, cx: &mut Context<Self>) {
+        let live: Vec<String> = self
+            .followed
+            .iter()
+            .filter(|channel| channel.live)
+            .map(|channel| channel.login.clone())
+            .collect();
+        let Some(next) = live_neighbour(&live, Some(ended), crate::shortcuts::ChannelStep::Next)
+            .map(str::to_string)
+        else {
+            tracing::info!(channel = %ended, "no other followed channel is live");
+            let notice = failure::no_other_live(ended);
+            self.status = SharedString::from(notice.display());
+            self.failure = Some(notice);
+            self.status_is_error = true;
+            cx.notify();
+            return;
+        };
+
+        tracing::info!(from = %ended, to = %next, "moving to the next live followed channel");
+        self.failure = None;
+        self.play_followed(next.clone(), cx);
+        // The bar carries the move until the next stream's first frame.
+        self.move_notice = Some(format!("{ended} is not live. Moved to {next}."));
+        // This switch is the app's own, not the viewer's, so a second end can
+        // still move on.
+        self.playback_touched_at = None;
+        self.status = SharedString::from(format!("{ended} is not live. Moving to {next}."));
+        self.status_is_error = false;
+        cx.notify();
+    }
+
     fn live_end(&mut self, reason: &str, cx: &mut Context<Self>) {
         if !next_live_end_attempt(&mut self.live_end_retries) {
             tracing::warn!(
@@ -10516,6 +10634,11 @@ impl SpectateApp {
                     self.failure = None;
                     self.status = playback_status(preview);
                     self.status_is_error = false;
+                    // A move finishes here, so the bar names the channel that
+                    // took over and keeps it until the next action.
+                    if let Some(moved) = self.move_notice.take() {
+                        self.status = SharedString::from(moved);
+                    }
 
                     tracing::info!(
                         channel = self.playing_channel.as_deref().unwrap_or("?"),
@@ -13729,6 +13852,7 @@ impl SpectateApp {
     }
 
     fn nudge_seek(&mut self, delta: f64, cx: &mut Context<Self>) {
+        self.playback_touched_at = Some(Instant::now());
         let position = self
             .mpv
             .as_ref()
@@ -14707,6 +14831,7 @@ impl SpectateApp {
         let remember = self.settings.remember_quality;
         let vod_resume = self.settings.vod_resume;
         let flash_live = self.settings.flash_live_follows;
+        let auto_next = self.settings.auto_next;
         let remember_focus = self.settings_body_focus[0].clone();
         let hardware_focus = self.settings_body_focus[1].clone();
         let hardware_reset_focus = self.settings_body_focus[2].clone();
@@ -14714,6 +14839,7 @@ impl SpectateApp {
         let resume_focus = self.settings_body_focus[4].clone();
         let vod_resume_focus = self.settings_body_focus[5].clone();
         let flash_focus = self.settings_body_focus[6].clone();
+        let auto_next_focus = self.settings_body_focus[7].clone();
 
         let hardware_reset = settings_reset(
             SettingReset::HardwareDecode,
@@ -14892,6 +15018,31 @@ impl SpectateApp {
                             cx.notify();
                         })),
                         &flash_focus,
+                    )
+                    .into_any_element(),
+                ],
+            ))
+            .child(settings_group(
+                "STREAM END",
+                vec![
+                    settings_focusable(
+                        setting_row(
+                            "Move to the next live channel when a stream ends",
+                            Some(
+                                "When the channel you watch goes offline, playback moves to the next live channel in the followed list. It stays put if you paused or switched channel just before, or if no other followed channel is live.",
+                            ),
+                            settings_control(None, settings_switch(auto_next)),
+                        )
+                        .id("settings-auto-next")
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(RAISED)))
+                        .active(|style| style.bg(rgb(HOVER)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.settings.auto_next = !this.settings.auto_next;
+                            this.persist_settings("move to the next live channel");
+                            cx.notify();
+                        })),
+                        &auto_next_focus,
                     )
                     .into_any_element(),
                 ],
@@ -21405,6 +21556,19 @@ fn badge_label(name: &str) -> Option<&'static str> {
 /// stream is reported as stopped.
 const LIVE_END_RETRIES: u8 = 5;
 
+/// A stream end this soon after a playback action is left alone: the viewer
+/// paused, seeked, or switched channel on purpose.
+const TOUCH_GUARD: Duration = Duration::from_secs(10);
+
+/// How old the followed list can be when a stream ends. Older than this and
+/// the app asks Twitch for fresh rows before it moves.
+const FOLLOWS_MAX_AGE: Duration = Duration::from_secs(30);
+
+/// Whether a playback action is recent enough to cancel an automatic move.
+fn playback_touch_blocks(now: Instant, touched: Option<Instant>) -> bool {
+    touched.is_some_and(|at| now.saturating_duration_since(at) < TOUCH_GUARD)
+}
+
 /// Count one live end. False means the allowance is spent and the caller
 /// shows the error state instead of reconnecting again.
 fn next_live_end_attempt(attempts: &mut u8) -> bool {
@@ -23275,6 +23439,7 @@ mod tests {
                 "settings-resume-channel",
                 "settings-vod-resume",
                 "settings-flash-live",
+                "settings-auto-next",
             ],
         );
         let playback_rows = [
@@ -23284,6 +23449,7 @@ mod tests {
             "settings-resume-channel",
             "settings-vod-resume",
             "settings-flash-live",
+            "settings-auto-next",
         ];
         assert_tab_order_matches_paint(
             SettingsSection::Playback,
@@ -23293,13 +23459,13 @@ mod tests {
         );
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &settings, signed_in),
-            [0, 1, 3, 4, 5, 6]
+            [0, 1, 3, 4, 5, 6, 7]
         );
         let mut hardware_off = settings.clone();
         hardware_off.hardware_decode = !spectate_store::DEFAULT_HARDWARE_DECODE;
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &hardware_off, signed_in),
-            [0, 1, 2, 3, 4, 5, 6]
+            [0, 1, 2, 3, 4, 5, 6, 7]
         );
         assert_tab_order_matches_paint(
             SettingsSection::Playback,
@@ -24784,6 +24950,20 @@ mod tests {
             503,
             String::new()
         )));
+    }
+
+    #[test]
+    fn a_fresh_playback_action_stops_an_automatic_move() {
+        let now = Instant::now();
+        assert!(super::playback_touch_blocks(
+            now,
+            Some(now - super::TOUCH_GUARD / 2)
+        ));
+        assert!(!super::playback_touch_blocks(now, None));
+        assert!(!super::playback_touch_blocks(
+            now,
+            Some(now - super::TOUCH_GUARD)
+        ));
     }
 
     #[test]

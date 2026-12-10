@@ -59,9 +59,29 @@ pub fn went_offline(url: &Url) -> bool {
     body.contains(OFFLINE_BODY)
 }
 
+/// The stream a channel plays in fixture mode. `SPECTATE_FIXTURE_URL` is the
+/// watched channel; `SPECTATE_FIXTURE_NEXT_URL` is a second live playlist for
+/// the login in `SPECTATE_FIXTURE_NEXT_LOGIN`, which is what an auto-next run
+/// moves onto. Any other login falls back to the first URL.
+pub fn stream(channel: &str) -> Option<(Url, String)> {
+    let main = playlist_url()?;
+    let next_login = std::env::var("SPECTATE_FIXTURE_NEXT_LOGIN")
+        .unwrap_or_else(|_| "fixturetwo".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    if channel.eq_ignore_ascii_case(&next_login)
+        && let Ok(raw) = std::env::var("SPECTATE_FIXTURE_NEXT_URL")
+        && let Ok(url) = Url::parse(raw.trim())
+        && matches!(url.scheme(), "http" | "https")
+    {
+        return Some((url, next_login));
+    }
+    Some((main, CHANNEL.to_string()))
+}
+
 /// Build the session from one rendition, so the rest of the playback path runs
 /// without a resolve. The URL is a live media playlist, not a master.
-pub fn resolved(url: Url) -> Option<Resolved> {
+pub fn resolved(login: &str, url: Url) -> Option<Resolved> {
     let master_text = format!(
         "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=320x180,CODECS=\"avc1.42c01e,mp4a.40.2\"\n{url}\n"
     );
@@ -69,9 +89,9 @@ pub fn resolved(url: Url) -> Option<Resolved> {
     let selected = master.variants.first()?.clone();
 
     Some(Resolved {
-        channel: CHANNEL.to_string(),
+        channel: login.to_string(),
         info: TokenInfo {
-            channel: CHANNEL.to_string(),
+            channel: login.to_string(),
             channel_id: None,
         },
         master,

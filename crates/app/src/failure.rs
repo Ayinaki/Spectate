@@ -130,6 +130,15 @@ pub fn not_live(channel: &str) -> Notice {
     )
 }
 
+/// The watched channel ended and moved nowhere: no other followed channel is
+/// live. The ended channel can still be opened on Twitch.
+pub fn no_other_live(channel: &str) -> Notice {
+    Notice::new(
+        format!("{channel} is not live. No other followed channel is live."),
+        Some(Action::OpenInBrowser),
+    )
+}
+
 /// No Twitch account has this login. The fix is in the channel field, so the
 /// line names the field and offers no button.
 pub fn no_such_channel(channel: &str) -> Notice {
@@ -314,6 +323,19 @@ mod tests {
         );
         assert!(!missing.display().contains("not live"));
         assert_ne!(offline.display(), missing.display());
+    }
+
+    #[test]
+    fn a_stay_put_says_no_other_followed_channel_is_live() {
+        let notice = super::no_other_live("fixture");
+
+        assert_eq!(notice.action(), Some(Action::OpenInBrowser));
+        assert!(notice.display().contains("fixture is not live"));
+        assert!(
+            notice
+                .display()
+                .contains("No other followed channel is live.")
+        );
     }
 
     #[test]
