@@ -10108,6 +10108,14 @@ impl SpectateApp {
                 .map(|auth| (auth.token.clone(), is_web_login(&auth.client_id))),
         );
         config.window = Duration::from_secs(self.settings.dvr_window.into());
+        // The fixture supplies its own clean session, so an ad-break check
+        // never reaches Twitch. An ordinary launch keeps the live upstream.
+        #[cfg(debug_assertions)]
+        let config = if crate::fixture::playlist_url().is_some() {
+            crate::fixture::with_fixture_upstream(config)
+        } else {
+            config
+        };
         // The debug self check injects one fault. An ordinary launch never
         // sets it, and a release build does not have the field.
         #[cfg(debug_assertions)]
