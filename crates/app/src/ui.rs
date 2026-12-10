@@ -26,7 +26,7 @@ use spectate_chat::{
 use spectate_player::{
     BackendStats, Event, Mpv, MpvOptions, Url, VideoBackend, compact_label, next_speed,
 };
-use spectate_proxy::{Proxy, ProxyConfig};
+use spectate_proxy::{Proxy, ProxyConfig, ProxyMetrics};
 use spectate_store::{
     DEFAULT_CHAT_SCALE, DEFAULT_CHAT_TIMESTAMPS, DEFAULT_CHAT_WIDTH, DEFAULT_HARDWARE_DECODE,
     LastIdentity, MAX_CHAT_SCALE, MAX_CHAT_WIDTH, MAX_VOLUME, MIN_CHAT_SCALE, MIN_CHAT_WIDTH,
@@ -2963,6 +2963,19 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// The Stats panel opens on the same settings sheet rules as Quality. The
+    /// proxy's longest wait resets here, so the number covers this look.
+    fn toggle_stats(&mut self, cx: &mut Context<Self>) {
+        self.stats_open = !self.stats_open;
+        if self.stats_open {
+            self.set_quality_open(false, cx);
+            if let Some(proxy) = self.proxy.as_ref() {
+                proxy.reset_longest_wait();
+            }
+        }
+        cx.notify();
+    }
+
     fn toggle_fullscreen_chat(&mut self, cx: &mut Context<Self>) {
         if !self.fullscreen {
             return;
@@ -5521,13 +5534,7 @@ impl SpectateApp {
                     }
                 }
                 PanelAction::Fill => self.toggle_fill_window(window, cx),
-                PanelAction::Stats => {
-                    self.stats_open = !self.stats_open;
-                    if self.stats_open {
-                        self.set_quality_open(false, cx);
-                    }
-                    cx.notify();
-                }
+                PanelAction::Stats => self.toggle_stats(cx),
             }
             cx.stop_propagation();
         } else if !self.follow_menu
@@ -15766,13 +15773,7 @@ impl Render for SpectateApp {
 
         let stats_button = div()
             .id("stats-toggle")
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.stats_open = !this.stats_open;
-                if this.stats_open {
-                    this.set_quality_open(false, cx);
-                }
-                cx.notify();
-            }))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_stats(cx)))
             .flex()
             .items_center()
             .justify_center()
@@ -15851,9 +15852,23 @@ impl Render for SpectateApp {
             if let Some(note) = self.adaptive_note.clone() {
                 stats_panel = stats_panel.child(stat_row("Adaptive", note.to_string()));
             }
-            stats_panel
+            let mut stats_panel = stats_panel
                 .child(stat_row("Decode", hwdec))
                 .child(stat_row("Speed", speed))
+                .child(
+                    div()
+                        .pt(px(5.0))
+                        .border_t_1()
+                        .border_color(rgb(BORDER))
+                        .text_size(px(9.0))
+                        .text_color(rgb(MUTED))
+                        .child("Proxy"),
+                );
+            for (label, value) in proxy_stats_rows(self.proxy.as_ref().map(|proxy| proxy.metrics()))
+            {
+                stats_panel = stats_panel.child(stat_row(label, value));
+            }
+            stats_panel
         };
 
         let chat_list: AnyElement = if self.chat_rows.is_empty() {
@@ -17960,6 +17975,22 @@ fn stat_row(label: &'static str, value: String) -> impl IntoElement {
                 .truncate()
                 .child(SharedString::from(value)),
         )
+}
+
+/// The proxy numbers for the Stats panel. No proxy means one quiet row, so a
+/// direct stream never shows a wall of zeros.
+fn proxy_stats_rows(metrics: Option<ProxyMetrics>) -> Vec<(&'static str, String)> {
+    let Some(metrics) = metrics else {
+        return vec![("Status", "off".to_string())];
+    };
+    vec![
+        ("Segments", metrics.segments_served.to_string()),
+        ("Playlists", metrics.playlists_served.to_string()),
+        ("Cache hits", metrics.cache_hits.to_string()),
+        ("Cache misses", metrics.cache_misses.to_string()),
+        ("Fetch failures", metrics.fetch_failures.to_string()),
+        ("Longest wait", format!("{} ms", metrics.longest_wait_ms)),
+    ]
 }
 
 /// The settings an import changes, named for the confirm step. Empty when the
@@ -21056,6 +21087,34 @@ mod tests {
         assert_eq!(
             super::decoded_resolution(&stats).as_deref(),
             Some("1920x1080")
+        );
+    }
+
+    #[test]
+    fn proxy_stats_rows_reports_off_and_counts() {
+        assert_eq!(
+            super::proxy_stats_rows(None),
+            vec![("Status", "off".to_string())]
+        );
+
+        let metrics = super::ProxyMetrics {
+            segments_served: 12,
+            playlists_served: 3,
+            cache_hits: 4,
+            cache_misses: 2,
+            fetch_failures: 1,
+            longest_wait_ms: 250,
+        };
+        assert_eq!(
+            super::proxy_stats_rows(Some(metrics)),
+            vec![
+                ("Segments", "12".to_string()),
+                ("Playlists", "3".to_string()),
+                ("Cache hits", "4".to_string()),
+                ("Cache misses", "2".to_string()),
+                ("Fetch failures", "1".to_string()),
+                ("Longest wait", "250 ms".to_string()),
+            ]
         );
     }
 
