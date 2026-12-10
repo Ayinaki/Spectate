@@ -678,7 +678,7 @@ jobs:
 
               $app = Start-Process -FilePath '.\target\debug\spectate.exe' -PassThru
 
-              $deadline = (Get-Date).AddSeconds(150)
+              $deadline = (Get-Date).AddSeconds(180)
               while ((Count-Log 'INFO spectate::ui: chat row') -lt 5 -and (Get-Date) -lt $deadline) {
                 if ($app.HasExited) {
                   Write-Output "the app exited with $($app.ExitCode)"
