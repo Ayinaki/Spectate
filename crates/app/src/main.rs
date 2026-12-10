@@ -120,6 +120,16 @@ fn main() {
     // The writer path is not needed here: the panic hook was installed with
     // the same path before this call.
     let _log_path = logging::init();
+
+    // A deliberate crash for checking the log hook end to end. Debug builds
+    // only. It sits after the single-instance check, so a launch while a
+    // viewer runs returns above and never reaches this point.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SPECTATE_PANIC_TEST").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        panic!("SPECTATE_PANIC_TEST: deliberate panic for the log hook");
+    }
+
     let removed = sweep_leftovers(&spectate_store::config_dir(), &std::env::temp_dir());
     if removed > 0 {
         tracing::debug!(files = removed, "removed temp files from an earlier run");
