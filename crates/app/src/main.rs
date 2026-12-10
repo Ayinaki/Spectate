@@ -19,6 +19,7 @@ mod resume;
 mod shortcuts;
 mod sleep_timer;
 mod time_display;
+mod toast;
 mod ui;
 mod update;
 mod wake;
