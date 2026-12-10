@@ -172,6 +172,11 @@ pub(super) const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         group: Group::Window,
+        keys: "P",
+        action: "Split the video into two panes, or close the second one",
+    },
+    Shortcut {
+        group: Group::Window,
         keys: "F11",
         action: "Borderless fullscreen",
     },
