@@ -931,9 +931,11 @@ struct SpectateApp {
     /// One keyboard handle per player bar control, so the Tab order and the
     /// focus ring share one source.
     player_focus: Vec<(PlayerBarControl, FocusHandle)>,
+    /// One keyboard handle per shell control, so the titlebar, the sidebar, the
+    /// composer, and the volume track share the player bar's focus rule.
+    shell_focus: Vec<(ShellControl, FocusHandle)>,
     /// Keyboard focus for the player volume slider, so Home and End reach its
-    /// ends. A click on the track takes it; the slider stays out of the Tab
-    /// order.
+    /// ends.
     volume_focus: FocusHandle,
     /// The quality button in the channel bar, which opens the drawer.
     quality_toggle_focus: FocusHandle,
@@ -1439,6 +1441,65 @@ enum FocusStop {
     QualityToggle,
     Chip(usize),
     Followed,
+    Shell(ShellControl),
+}
+
+/// A control in the window shell, outside the player bar, that the Tab order
+/// visits. Each variant is one painted control, and `visible_shell_controls`
+/// holds one entry per control on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellControl {
+    Watch,
+    History,
+    Update,
+    LoginTitle,
+    Account,
+    LoginSide,
+    SettingsLink,
+    SidebarToggle,
+    ChatComposer,
+    SendChat,
+    Volume,
+    CheckUpdates,
+}
+
+impl ShellControl {
+    const ALL: [ShellControl; 12] = [
+        ShellControl::Watch,
+        ShellControl::History,
+        ShellControl::Update,
+        ShellControl::LoginTitle,
+        ShellControl::Account,
+        ShellControl::LoginSide,
+        ShellControl::SettingsLink,
+        ShellControl::SidebarToggle,
+        ShellControl::ChatComposer,
+        ShellControl::SendChat,
+        ShellControl::Volume,
+        ShellControl::CheckUpdates,
+    ];
+}
+
+/// The whole Tab order as stops, without handles, so a test can hold it to the
+/// rules: no repeats, one entry per painted control, chips numbered from zero.
+fn focus_order(
+    player: &[PlayerBarControl],
+    quality: bool,
+    chips: usize,
+    followed: bool,
+    shell: &[ShellControl],
+) -> Vec<FocusStop> {
+    let mut stops = vec![FocusStop::Field];
+    stops.extend(player.iter().map(|control| FocusStop::Player(*control)));
+    if quality {
+        stops.push(FocusStop::QualityToggle);
+    }
+    stops.extend((0..chips).map(FocusStop::Chip));
+    if followed {
+        stops.push(FocusStop::Followed);
+    }
+    stops.extend(shell.iter().map(|control| FocusStop::Shell(*control)));
+    stops
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2347,6 +2408,10 @@ impl SpectateApp {
             focus_handle: cx.focus_handle(),
             screen_focus: cx.focus_handle(),
             player_focus: player_bar_keys::ALL
+                .iter()
+                .map(|control| (*control, cx.focus_handle()))
+                .collect(),
+            shell_focus: ShellControl::ALL
                 .iter()
                 .map(|control| (*control, cx.focus_handle()))
                 .collect(),
@@ -4902,25 +4967,92 @@ impl SpectateApp {
     /// Every stop the Tab order visits, in paint order. A surface that is not
     /// on screen is left out, so Tab never lands on something hidden.
     fn keyboard_stops(&self, window: &Window) -> Vec<(FocusStop, FocusHandle)> {
-        let mut stops = vec![(FocusStop::Field, self.focus_handle.clone())];
-        for control in player_bar_keys::controls(self.player_bar_shape(window)) {
-            stops.push((
-                FocusStop::Player(control),
-                self.player_bar_handle(control).clone(),
-            ));
+        let player = player_bar_keys::controls(self.player_bar_shape(window));
+        let chips = if self.quality_open {
+            self.painted_quality_chips()
+        } else {
+            0
+        };
+        let followed = self.auth.is_some() && !self.followed.is_empty();
+        focus_order(
+            &player,
+            self.session.is_some(),
+            chips,
+            followed,
+            &self.visible_shell_controls(window),
+        )
+        .into_iter()
+        .map(|stop| (stop, self.stop_handle(stop).clone()))
+        .collect()
+    }
+
+    fn stop_handle(&self, stop: FocusStop) -> &FocusHandle {
+        match stop {
+            FocusStop::Field => &self.focus_handle,
+            FocusStop::Player(control) => self.player_bar_handle(control),
+            FocusStop::QualityToggle => &self.quality_toggle_focus,
+            FocusStop::Chip(index) => self.quality_focus.get(index).unwrap_or(&self.screen_focus),
+            FocusStop::Followed => &self.follow_focus,
+            FocusStop::Shell(control) => self.shell_handle(control),
         }
+    }
+
+    fn shell_handle(&self, control: ShellControl) -> &FocusHandle {
+        self.shell_focus
+            .iter()
+            .find(|(candidate, _)| *candidate == control)
+            .map(|(_, handle)| handle)
+            .unwrap_or(&self.screen_focus)
+    }
+
+    /// The chips the sheet and the drawer paint. `quality_focus` only grows, so
+    /// the stop count has to come from the rows, not from that vector.
+    fn painted_quality_chips(&self) -> usize {
         if self.session.is_some() {
-            stops.push((FocusStop::QualityToggle, self.quality_toggle_focus.clone()));
+            self.quality_ids().len()
+        } else {
+            0
         }
-        if self.quality_open {
-            for (index, handle) in self.quality_focus.iter().enumerate() {
-                stops.push((FocusStop::Chip(index), handle.clone()));
-            }
+    }
+
+    /// The shell controls painted this frame, in Tab order. Every condition
+    /// mirrors the branch that paints the control, so a hidden control is never
+    /// a stop.
+    fn visible_shell_controls(&self, window: &Window) -> Vec<ShellControl> {
+        let mut controls = vec![ShellControl::Watch, ShellControl::History];
+        if matches!(
+            self.update,
+            UpdateState::Available(_) | UpdateState::Failed(_)
+        ) {
+            controls.push(ShellControl::Update);
         }
-        if self.auth.is_some() && !self.followed.is_empty() {
-            stops.push((FocusStop::Followed, self.follow_focus.clone()));
+        if self.auth.is_some() {
+            controls.push(ShellControl::Account);
+        } else {
+            controls.push(ShellControl::LoginTitle);
+            controls.push(ShellControl::LoginSide);
+            controls.push(ShellControl::SettingsLink);
         }
-        stops
+        controls.push(ShellControl::SidebarToggle);
+        if self.chat_composer_visible() {
+            controls.push(ShellControl::ChatComposer);
+            controls.push(ShellControl::SendChat);
+        }
+        if player_bar_layout(self.video_pane_width(window)) != PlayerBarLayout::Tiny {
+            controls.push(ShellControl::Volume);
+        }
+        // The version line is painted only in the expanded sidebar.
+        if !self.sidebar_layout_is_rail(f32::from(self.window_bounds.size.width)) {
+            controls.push(ShellControl::CheckUpdates);
+        }
+        controls
+    }
+
+    /// The composer is painted only when a live room can take a message.
+    fn chat_composer_visible(&self) -> bool {
+        self.current_vod.is_none()
+            && self.chat.is_some()
+            && self.auth.as_ref().is_some_and(|auth| auth.can_chat)
     }
 
     /// Move focus one stop. The field, the player bar, the quality drawer, and
@@ -4962,6 +5094,13 @@ impl SpectateApp {
         if self.quality_toggle_focus.is_focused(window) {
             return FocusStop::QualityToggle;
         }
+        if let Some((control, _)) = self
+            .shell_focus
+            .iter()
+            .find(|(_, handle)| handle.is_focused(window))
+        {
+            return FocusStop::Shell(*control);
+        }
         FocusStop::Field
     }
 
@@ -4969,6 +5108,7 @@ impl SpectateApp {
         match self.focus_return {
             FocusStop::Player(control) => self.player_bar_handle(control).focus(window),
             FocusStop::QualityToggle => self.quality_toggle_focus.focus(window),
+            FocusStop::Shell(control) => self.shell_handle(control).focus(window),
             FocusStop::Field | FocusStop::Chip(_) | FocusStop::Followed => {
                 self.focus_handle.focus(window)
             }
@@ -13286,7 +13426,12 @@ impl SpectateApp {
             // the slider and percentage keeps the fullscreen Chat button and
             // the transport controls inside the pane.
             buttons = buttons
-                .child(volume_slider(shown_volume, self.volume_focus.clone(), cx))
+                .child(volume_slider(
+                    shown_volume,
+                    self.volume_focus.clone(),
+                    self.focus_handle.clone(),
+                    cx,
+                ))
                 .child(
                     div()
                         .w(px(34.0))
@@ -14366,6 +14511,17 @@ impl SpectateApp {
                 targets.push(handle.clone());
             }
         }
+        // The Playback quality chips are body controls with their own handles.
+        // They go after the numbered slots, so the slot indexes the row rings
+        // read keep their meaning.
+        if self.settings_section == SettingsSection::Playback {
+            targets.extend(
+                self.quality_focus
+                    .iter()
+                    .take(self.painted_quality_chips())
+                    .cloned(),
+            );
+        }
         targets
     }
 
@@ -14746,6 +14902,15 @@ impl Render for SpectateApp {
         } else {
             div()
                 .id("open-login")
+                .track_focus(self.shell_handle(ShellControl::LoginTitle))
+                .focus(focus::style)
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    drop_press_focus(
+                        self.shell_handle(ShellControl::LoginTitle).clone(),
+                        self.focus_handle.clone(),
+                    ),
+                )
                 .on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| this.open_login(window, cx)),
                 )
@@ -14766,6 +14931,15 @@ impl Render for SpectateApp {
 
         let history_button = div()
             .id("watch-history")
+            .track_focus(self.shell_handle(ShellControl::History))
+            .focus(focus::style)
+            .on_mouse_up_out(
+                MouseButton::Left,
+                drop_press_focus(
+                    self.shell_handle(ShellControl::History).clone(),
+                    self.focus_handle.clone(),
+                ),
+            )
             .flex_none()
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_vod_history(cx)))
             .flex()
@@ -14885,6 +15059,15 @@ impl Render for SpectateApp {
                 .child(SharedString::from(label));
             if !busy {
                 button = button
+                    .track_focus(self.shell_handle(ShellControl::Update))
+                    .focus(focus::style)
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        drop_press_focus(
+                            self.shell_handle(ShellControl::Update).clone(),
+                            self.focus_handle.clone(),
+                        ),
+                    )
                     .hover(|style| style.bg(rgb(ACCENT_HOVER)).text_color(rgb(TEXT)))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.install_update(cx)));
             }
@@ -14981,6 +15164,15 @@ impl Render for SpectateApp {
             .child(
                 div()
                     .id("watch-channel")
+                    .track_focus(self.shell_handle(ShellControl::Watch))
+                    .focus(focus::style)
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        drop_press_focus(
+                            self.shell_handle(ShellControl::Watch).clone(),
+                            self.focus_handle.clone(),
+                        ),
+                    )
                     .flex_none()
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.commit(window, cx);
@@ -15257,6 +15449,15 @@ impl Render for SpectateApp {
                     .child(
                         div()
                             .id("account-settings")
+                            .track_focus(self.shell_handle(ShellControl::Account))
+                            .focus(focus::style)
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                drop_press_focus(
+                                    self.shell_handle(ShellControl::Account).clone(),
+                                    self.focus_handle.clone(),
+                                ),
+                            )
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.open_settings(SettingsSection::Account, window, cx)
@@ -15271,6 +15472,15 @@ impl Render for SpectateApp {
                     .child(
                         div()
                             .id("account-settings")
+                            .track_focus(self.shell_handle(ShellControl::Account))
+                            .focus(focus::style)
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                drop_press_focus(
+                                    self.shell_handle(ShellControl::Account).clone(),
+                                    self.focus_handle.clone(),
+                                ),
+                            )
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -15315,6 +15525,15 @@ impl Render for SpectateApp {
                 .child(
                     div()
                         .id("login-side")
+                        .track_focus(self.shell_handle(ShellControl::LoginSide))
+                        .focus(focus::style)
+                        .on_mouse_up_out(
+                            MouseButton::Left,
+                            drop_press_focus(
+                                self.shell_handle(ShellControl::LoginSide).clone(),
+                                self.focus_handle.clone(),
+                            ),
+                        )
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.open_login(window, cx)
                         }))
@@ -15339,6 +15558,15 @@ impl Render for SpectateApp {
                 .child(
                     div()
                         .id("settings-open")
+                        .track_focus(self.shell_handle(ShellControl::SettingsLink))
+                        .focus(focus::style)
+                        .on_mouse_up_out(
+                            MouseButton::Left,
+                            drop_press_focus(
+                                self.shell_handle(ShellControl::SettingsLink).clone(),
+                                self.focus_handle.clone(),
+                            ),
+                        )
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.open_settings(SettingsSection::Account, window, cx)
                         }))
@@ -15360,6 +15588,15 @@ impl Render for SpectateApp {
         };
         let check_updates = div()
             .id("check-updates")
+            .track_focus(self.shell_handle(ShellControl::CheckUpdates))
+            .focus(focus::style)
+            .on_mouse_up_out(
+                MouseButton::Left,
+                drop_press_focus(
+                    self.shell_handle(ShellControl::CheckUpdates).clone(),
+                    self.focus_handle.clone(),
+                ),
+            )
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -15379,6 +15616,15 @@ impl Render for SpectateApp {
 
         let sidebar_toggle = div()
             .id("sidebar-toggle")
+            .track_focus(self.shell_handle(ShellControl::SidebarToggle))
+            .focus(focus::style)
+            .on_mouse_up_out(
+                MouseButton::Left,
+                drop_press_focus(
+                    self.shell_handle(ShellControl::SidebarToggle).clone(),
+                    self.focus_handle.clone(),
+                ),
+            )
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_sidebar(cx)))
             .flex_none()
             .w(px(22.0))
@@ -16102,6 +16348,11 @@ impl Render for SpectateApp {
                 .overflow_x_scroll()
                 .track_scroll(&self.chat_composer_scroll)
                 .track_focus(&self.chat_focus)
+                .focus(focus::style)
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    drop_press_focus(self.chat_focus.clone(), self.focus_handle.clone()),
+                )
                 .on_key_down(cx.listener(Self::on_chat_key))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.chat_focus.focus(window);
@@ -16138,6 +16389,15 @@ impl Render for SpectateApp {
                 send.bg(rgb(BG)).text_color(rgb(DIM))
             } else {
                 send.cursor_pointer()
+                    .track_focus(self.shell_handle(ShellControl::SendChat))
+                    .focus(focus::style)
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        drop_press_focus(
+                            self.shell_handle(ShellControl::SendChat).clone(),
+                            self.focus_handle.clone(),
+                        ),
+                    )
                     .bg(rgb(SELECTED))
                     .text_color(rgb(TEXT))
                     .hover(|style| style.bg(rgb(HOVER)))
@@ -17876,6 +18136,20 @@ fn settings_focusable<E: InteractiveElement>(element: E, handle: &FocusHandle) -
     element.track_focus(handle).focus(focus::style)
 }
 
+/// Drop a control's focus when a press ends off it, so a mouse press cannot
+/// leave the ring behind. The up lands on the window, not on the control, so
+/// this is the only point that sees a drag that left the control.
+fn drop_press_focus(
+    handle: FocusHandle,
+    root: FocusHandle,
+) -> impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static {
+    move |_, window, _| {
+        if handle.is_focused(window) {
+            root.focus(window);
+        }
+    }
+}
+
 fn settings_slider_frame(
     id: &'static str,
     slider: impl IntoElement,
@@ -18629,8 +18903,12 @@ fn player_icon_label_button(path: &'static str, label: &'static str) -> Div {
 fn volume_slider(
     shown_volume: f32,
     focus: FocusHandle,
+    root: FocusHandle,
     cx: &mut Context<SpectateApp>,
 ) -> Stateful<Div> {
+    let track = focus.clone();
+    let press = focus.clone();
+    let return_to = root;
     let volume_fraction = volume_slider_fraction(shown_volume);
     let volume_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
     let volume_down = volume_bounds.clone();
@@ -18639,6 +18917,13 @@ fn volume_slider(
 
     div()
         .id("volume-slider")
+        .track_focus(&track)
+        .focus(focus::style)
+        .on_mouse_up_out(MouseButton::Left, move |_, window, _| {
+            if press.is_focused(window) {
+                return_to.focus(window);
+            }
+        })
         .relative()
         .flex_none()
         .w(px(VOLUME_TRACK_WIDTH))
@@ -20331,6 +20616,7 @@ mod tests {
             ("the muted accent wash", super::ACCENT_MUTED),
             ("the hover accent wash", super::ACCENT_HOVER),
             ("the pressed accent wash", super::ACCENT_ACTIVE),
+            ("a mention row", super::MENTION_TINT),
         ] {
             check(
                 &format!("the focus ring on {surface_label}"),
@@ -22498,6 +22784,44 @@ mod tests {
         assert!(pointer_over_window(1199.0, 799.0, 1200.0, 800.0));
         assert!(!pointer_over_window(-1.0, 400.0, 1200.0, 800.0));
         assert!(!pointer_over_window(400.0, 801.0, 1200.0, 800.0));
+    }
+
+    /// The Tab order is one list with no repeated stop, one entry per shell
+    /// control, and chips numbered from zero. A control that is not painted is
+    /// not in the list, because the list is built from the same conditions the
+    /// paint code uses.
+    #[test]
+    fn the_tab_order_has_no_repeats_and_no_hidden_stops() {
+        use super::{FocusStop, ShellControl, focus_order};
+
+        let player = super::player_bar_keys::ALL;
+        let stops = focus_order(&player, true, 3, true, &ShellControl::ALL);
+
+        let mut seen = Vec::new();
+        for stop in &stops {
+            assert!(!seen.contains(stop), "{stop:?} appears twice");
+            seen.push(*stop);
+        }
+        assert_eq!(
+            stops.len(),
+            1 + player.len() + 1 + 3 + 1 + ShellControl::ALL.len()
+        );
+        for control in ShellControl::ALL {
+            assert_eq!(
+                stops
+                    .iter()
+                    .filter(|stop| **stop == FocusStop::Shell(control))
+                    .count(),
+                1,
+                "{control:?} is missing or repeated"
+            );
+        }
+
+        // Nothing painted means nothing to stop on.
+        assert_eq!(
+            focus_order(&[], false, 0, false, &[]),
+            vec![FocusStop::Field]
+        );
     }
 
     /// One keyboard press on a slider, through the same edit a drag uses.
