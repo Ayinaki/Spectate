@@ -181,7 +181,7 @@ Hardware decode uses the graphics card for decoding; off uses the CPU.
 
 Local proxy runs live video through the local copy described above. Changing it restarts live playback.
 
-DVR window sets how far back live playback can go: Short 60 seconds, Normal 180, or Long 300. All three use the same 64 MiB segment cache, so Short does not lower memory; it only shortens the window. Changing it restarts live playback.
+DVR window sets how far back live playback can go: Short 60 seconds, Normal 180, or Long 300. Each choice has a segment cache sized for its window: 64 MiB and 36 segments for Short, 192 MiB and 108 segments for Normal, and 320 MiB and 180 segments for Long. A 1080p60 segment measured about 1.84 MiB and two seconds, so a 60, 180, or 300 second window needs about 30, 90, or 150 bodies. In five minute runs Short peaked at 62.6 MiB of cache and 203 MiB of app working set, Normal at 191 MiB and 313 MiB, and Long at 270 MiB and 396 MiB. Seeks reached 57.7, 179.6, and 299.6 seconds back. Long had no evictions and no fetch failures. Short uses the least memory; Long holds the whole window. Changing it restarts live playback.
 
 Reopen the last channel and Resume VODs control what happens at launch and when a VOD reopens.
 

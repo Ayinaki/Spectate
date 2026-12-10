@@ -6,7 +6,8 @@ What changed in each Spectate build, newest first.
 
 ### Playback and ads
 
-- Settings, Playback has a DVR window choice: Short 60 seconds, Normal 180 (the default), or Long 300. Changing it restarts live playback. In five minute live runs the shared 64 MiB cache peaked at about 62.5 MiB for all three, and a seek reached 62, 174, and 294 seconds back.
+- Settings, Playback has a DVR window choice: Short 60 seconds, Normal 180 (the default), or Long 300. Changing it restarts live playback.
+- The DVR segment cache now follows the window. Live 1080p60 serves two second segments of about 1.84 MiB, so the old shared 64 MiB cache and the first 24, 64, and 96 MiB plan could not hold their windows. Short now gets 64 MiB and 36 entries, Normal 192 MiB and 108, and Long 320 MiB and 180. In five minute runs Short peaked at 62.6 MiB of cache and 203 MiB of app working set, Normal at 191 MiB and 313 MiB, and Long at 270 MiB and 396 MiB; seeks reached 57.7, 179.6, and 299.6 seconds back, and Long had no evictions or fetch failures.
 - The player bar's Live control shows how far playback sits behind the live edge, for example `Live 12s`. When it is behind, a click seeks to the edge in place; at the edge it is a muted label.
 - A live stream that ends on its own reconnects without pressing Watch. It reloads the same proxy playlist first, then asks Twitch for a fresh playback token, and shows a failure line when its retry allowance runs out.
 - Returning from an ad break through the ad-free proxy lands on the newest normal segment when the normal stream is more than two seconds ahead, so the break is not replayed.

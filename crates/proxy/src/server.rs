@@ -44,12 +44,45 @@ const SEGMENT_GRACE: u64 = 300;
 const INIT_CACHE_ENTRIES: usize = 8;
 /// Keep init bodies well under a segment's size, even for a long VOD.
 const INIT_CACHE_BYTES: usize = 4 * 1024 * 1024;
-/// Segment bodies kept for a seek back. A few minutes of a live stream fit.
-const SEGMENT_CACHE_ENTRIES: usize = 60;
-/// The segment cache's hard byte budget.
-const SEGMENT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Segment bodies kept for a seek back. A 1080p60 segment measured 1.84 MiB
+/// and about two seconds, so a 60, 180, or 300 second window needs roughly 30,
+/// 90, or 150 bodies. These entry caps leave room for a few more.
+const SEGMENT_CACHE_ENTRIES_SHORT: usize = 36;
+const SEGMENT_CACHE_ENTRIES_NORMAL: usize = 108;
+const SEGMENT_CACHE_ENTRIES_LONG: usize = 180;
+/// The byte budgets for the same windows. They hold 34, 104, and 174 measured
+/// bodies, or 68, 208, and 348 seconds, which is headroom over each window.
+const SEGMENT_CACHE_BYTES_SHORT: usize = 64 * 1024 * 1024;
+const SEGMENT_CACHE_BYTES_NORMAL: usize = 192 * 1024 * 1024;
+const SEGMENT_CACHE_BYTES_LONG: usize = 320 * 1024 * 1024;
 /// A single body over this size is served but not kept.
 const SEGMENT_CACHE_MAX_BODY: usize = 8 * 1024 * 1024;
+
+/// Give each DVR window a cache with room for its own segments. The earlier
+/// 24, 64, and 96 MiB numbers assumed six second segments; the live stream
+/// serves two second segments, so those caps held only 26, 68, and 104 seconds
+/// and evicted bodies the window still needed.
+fn segment_cache_entries(window: Duration) -> usize {
+    let seconds = window.as_secs();
+    if seconds <= 60 {
+        SEGMENT_CACHE_ENTRIES_SHORT
+    } else if seconds <= 180 {
+        SEGMENT_CACHE_ENTRIES_NORMAL
+    } else {
+        SEGMENT_CACHE_ENTRIES_LONG
+    }
+}
+
+fn segment_cache_bytes(window: Duration) -> usize {
+    let seconds = window.as_secs();
+    if seconds <= 60 {
+        SEGMENT_CACHE_BYTES_SHORT
+    } else if seconds <= 180 {
+        SEGMENT_CACHE_BYTES_NORMAL
+    } else {
+        SEGMENT_CACHE_BYTES_LONG
+    }
+}
 /// A wait this long for the playlist lock can hold up a segment request, so
 /// it gets a log line.
 const LOCK_WAIT: Duration = Duration::from_millis(50);
@@ -231,15 +264,10 @@ impl Metrics {
 
     /// The summary for the current window, if any fetch was measured. The
     /// existing Stats counters stay cumulative; this takes their deltas.
-    fn take_summary(
-        &self,
-        channel: &str,
-        cache_entries: usize,
-        cache_bytes: usize,
-    ) -> Option<String> {
+    fn take_summary(&self, channel: &str, cache: CacheUsage) -> Option<String> {
         let now = self.snapshot();
         let mut window = self.window.lock().ok()?;
-        window.take(channel, now, cache_entries, cache_bytes)
+        window.take(channel, now, cache)
     }
 
     fn note_segment(&self) {
@@ -300,6 +328,16 @@ struct FetchStats {
     longest_ms: u64,
 }
 
+/// The segment cache numbers that go into one summary line.
+#[derive(Debug, Clone, Copy)]
+struct CacheUsage {
+    entries: usize,
+    bytes: usize,
+    evictions: u64,
+    cap_bytes: usize,
+    cap_entries: usize,
+}
+
 impl FetchWindow {
     fn push(&mut self, millis: u64) {
         let sample = u32::try_from(millis).unwrap_or(u32::MAX);
@@ -340,13 +378,7 @@ impl FetchWindow {
 
     /// Format one line and clear the window. `last` advances even when the
     /// window had no samples, so skipped intervals do not leak counts forward.
-    fn take(
-        &mut self,
-        channel: &str,
-        now: ProxyMetrics,
-        cache_entries: usize,
-        cache_bytes: usize,
-    ) -> Option<String> {
+    fn take(&mut self, channel: &str, now: ProxyMetrics, cache: CacheUsage) -> Option<String> {
         let fetched = now.cache_misses.saturating_sub(self.last.cache_misses);
         let cached = now.cache_hits.saturating_sub(self.last.cache_hits);
         let playlists = now
@@ -369,8 +401,15 @@ impl FetchWindow {
         };
 
         Some(format!(
-            "channel={channel} proxy 60s summary: segments_fetched={fetched} segments_cached={cached} cache_hit_pct={hit_pct:.1} playlist_requests={playlists} upstream_fetch_failures={failures} segment_cache_entries={cache_entries} segment_cache_bytes={cache_bytes} segment_cache_cap_bytes={SEGMENT_CACHE_BYTES} median_ms={} p95_ms={} longest_wait_ms={}",
-            stats.median_ms, stats.p95_ms, stats.longest_ms
+            "channel={channel} proxy 60s summary: segments_fetched={fetched} segments_cached={cached} cache_hit_pct={hit_pct:.1} playlist_requests={playlists} upstream_fetch_failures={failures} segment_cache_entries={} segment_cache_bytes={} segment_cache_cap_bytes={} segment_cache_cap_entries={} segment_cache_evictions={} median_ms={} p95_ms={} longest_wait_ms={}",
+            cache.entries,
+            cache.bytes,
+            cache.cap_bytes,
+            cache.cap_entries,
+            cache.evictions,
+            stats.median_ms,
+            stats.p95_ms,
+            stats.longest_ms
         ))
     }
 }
@@ -428,10 +467,14 @@ impl Shared {
 
     fn log_summary(&self) {
         let (cache_entries, cache_bytes) = self.segment_cache.occupancy();
-        if let Some(line) = self
-            .metrics
-            .take_summary(&self.channel, cache_entries, cache_bytes)
-        {
+        let cache = CacheUsage {
+            entries: cache_entries,
+            bytes: cache_bytes,
+            evictions: self.segment_cache.evictions(),
+            cap_bytes: self.segment_cache.max_bytes(),
+            cap_entries: self.segment_cache.max_entries(),
+        };
+        if let Some(line) = self.metrics.take_summary(&self.channel, cache) {
             tracing::info!("{}", line);
         }
     }
@@ -642,6 +685,7 @@ struct SegmentCache {
 struct SegmentCacheState {
     clock: u64,
     bytes: usize,
+    evictions: u64,
     entries: HashMap<String, CachedSegment>,
 }
 
@@ -690,6 +734,7 @@ impl SegmentCache {
             };
             if let Some(old) = state.entries.remove(&oldest) {
                 state.bytes = state.bytes.saturating_sub(old.bytes.len());
+                state.evictions = state.evictions.saturating_add(1);
             }
         }
 
@@ -711,6 +756,22 @@ impl SegmentCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         (state.entries.len(), state.bytes)
+    }
+
+    fn evictions(&self) -> u64 {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.evictions
+    }
+
+    fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    fn max_entries(&self) -> usize {
+        self.max_entries
     }
 
     #[cfg(test)]
@@ -996,8 +1057,8 @@ impl Proxy {
             metrics: Metrics::default(),
             init_cache: InitCache::new(INIT_CACHE_ENTRIES, INIT_CACHE_BYTES),
             segment_cache: SegmentCache::new(
-                SEGMENT_CACHE_ENTRIES,
-                SEGMENT_CACHE_BYTES,
+                segment_cache_entries(window),
+                segment_cache_bytes(window),
                 SEGMENT_CACHE_MAX_BODY,
             ),
             playlist: PlaylistStats::new(),
@@ -2921,13 +2982,15 @@ fn sleep(duration: Duration, shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::{
-        BreakState, FETCH_STALL, FetchPool, FetchWindow, Heartbeat, InitCache, InitKey, Inner,
-        MAX_CONNECTIONS, Metrics, NORMAL_RECOVERY_ATTEMPTS, NORMAL_RECOVERY_DELAYS,
+        BreakState, CacheUsage, FETCH_STALL, FetchPool, FetchWindow, Heartbeat, InitCache, InitKey,
+        Inner, MAX_CONNECTIONS, Metrics, NORMAL_RECOVERY_ATTEMPTS, NORMAL_RECOVERY_DELAYS,
         PLAYLIST_CONNECTIONS, POLL_DEAD, POLL_STAGES, POLL_STALL, PendingPlaylist, PendingResolve,
         PlaylistStats, Proxy, ProxyConfig, ProxyMetrics, ProxyStatus, ResolveKind,
-        SEGMENT_CACHE_BYTES, SEGMENT_CACHE_ENTRIES, SEGMENT_CACHE_MAX_BODY, SLOW_POLL,
-        SegmentCache, Shared, StageClock, append, fatal_reason, init, recover_session,
-        resolve_overdue, segment, set_fatal, set_status, slow, stalled, stop_with_fatal,
+        SEGMENT_CACHE_BYTES_LONG, SEGMENT_CACHE_BYTES_NORMAL, SEGMENT_CACHE_BYTES_SHORT,
+        SEGMENT_CACHE_ENTRIES_LONG, SEGMENT_CACHE_ENTRIES_NORMAL, SEGMENT_CACHE_ENTRIES_SHORT,
+        SEGMENT_CACHE_MAX_BODY, SLOW_POLL, SegmentCache, Shared, StageClock, append, fatal_reason,
+        init, recover_session, resolve_overdue, segment, segment_cache_bytes,
+        segment_cache_entries, set_fatal, set_status, slow, stalled, stop_with_fatal,
     };
     use crate::Error;
     use crate::splice::{Source, Splicer};
@@ -3610,8 +3673,8 @@ mod tests {
             metrics: Metrics::default(),
             init_cache: InitCache::new(4, 1024),
             segment_cache: SegmentCache::new(
-                SEGMENT_CACHE_ENTRIES,
-                SEGMENT_CACHE_BYTES,
+                segment_cache_entries(Duration::from_secs(180)),
+                SEGMENT_CACHE_BYTES_NORMAL,
                 SEGMENT_CACHE_MAX_BODY,
             ),
             playlist: PlaylistStats::new(),
@@ -3640,6 +3703,16 @@ mod tests {
         assert!(shared.since_playlist_ms().is_some());
     }
 
+    fn cache_usage(entries: usize, bytes: usize, evictions: u64) -> CacheUsage {
+        CacheUsage {
+            entries,
+            bytes,
+            evictions,
+            cap_bytes: SEGMENT_CACHE_BYTES_NORMAL,
+            cap_entries: SEGMENT_CACHE_ENTRIES_NORMAL,
+        }
+    }
+
     #[test]
     fn a_summary_window_with_samples_names_every_counter() {
         let metrics = Metrics::default();
@@ -3652,9 +3725,11 @@ mod tests {
         }
 
         assert_eq!(
-            metrics.take_summary("test", 2, 1024).as_deref(),
+            metrics
+                .take_summary("test", cache_usage(2, 1024, 4))
+                .as_deref(),
             Some(
-                "channel=test proxy 60s summary: segments_fetched=3 segments_cached=7 cache_hit_pct=70.0 playlist_requests=30 upstream_fetch_failures=1 segment_cache_entries=2 segment_cache_bytes=1024 segment_cache_cap_bytes=67108864 median_ms=25 p95_ms=40 longest_wait_ms=40"
+                "channel=test proxy 60s summary: segments_fetched=3 segments_cached=7 cache_hit_pct=70.0 playlist_requests=30 upstream_fetch_failures=1 segment_cache_entries=2 segment_cache_bytes=1024 segment_cache_cap_bytes=201326592 segment_cache_cap_entries=108 segment_cache_evictions=4 median_ms=25 p95_ms=40 longest_wait_ms=40"
             )
         );
     }
@@ -3663,8 +3738,8 @@ mod tests {
     fn an_empty_summary_window_prints_nothing() {
         let metrics = Metrics::default();
 
-        assert!(metrics.take_summary("test", 0, 0).is_none());
-        assert!(metrics.take_summary("test", 0, 0).is_none());
+        assert!(metrics.take_summary("test", cache_usage(0, 0, 0)).is_none());
+        assert!(metrics.take_summary("test", cache_usage(0, 0, 0)).is_none());
     }
 
     #[test]
@@ -3691,13 +3766,13 @@ mod tests {
         metrics.cache_misses.store(1, Ordering::Relaxed);
         metrics.note_wait(Duration::from_millis(12));
 
-        assert!(metrics.take_summary("test", 0, 0).is_some());
+        assert!(metrics.take_summary("test", cache_usage(0, 0, 0)).is_some());
         {
             let window = metrics.window.lock().unwrap();
             assert_eq!(window.len, 0);
             assert_eq!(window.longest_ms, 0);
         }
-        assert!(metrics.take_summary("test", 0, 0).is_none());
+        assert!(metrics.take_summary("test", cache_usage(0, 0, 0)).is_none());
     }
 
     fn stale_segment(shared: &Shared) {
@@ -3928,19 +4003,62 @@ mod tests {
     }
 
     #[test]
-    fn the_segment_cache_evicts_at_sixty_entries() {
+    fn the_segment_cache_cap_follows_the_dvr_window() {
+        assert_eq!(
+            segment_cache_entries(Duration::from_secs(60)),
+            SEGMENT_CACHE_ENTRIES_SHORT
+        );
+        assert_eq!(
+            segment_cache_entries(Duration::from_secs(180)),
+            SEGMENT_CACHE_ENTRIES_NORMAL
+        );
+        assert_eq!(
+            segment_cache_entries(Duration::from_secs(300)),
+            SEGMENT_CACHE_ENTRIES_LONG
+        );
+        assert_eq!(
+            segment_cache_bytes(Duration::from_secs(60)),
+            SEGMENT_CACHE_BYTES_SHORT
+        );
+        assert_eq!(
+            segment_cache_bytes(Duration::from_secs(180)),
+            SEGMENT_CACHE_BYTES_NORMAL
+        );
+        assert_eq!(
+            segment_cache_bytes(Duration::from_secs(300)),
+            SEGMENT_CACHE_BYTES_LONG
+        );
+    }
+
+    #[test]
+    fn the_segment_cache_counts_cap_evictions() {
+        let cache = SegmentCache::new(60, 10, 10);
+        cache.insert("a".to_string(), vec![0u8; 6]);
+        cache.insert("b".to_string(), vec![1u8; 6]);
+
+        assert_eq!(cache.evictions(), 1);
+        assert_eq!(cache.max_bytes(), 10);
+    }
+
+    #[test]
+    fn the_segment_cache_evicts_at_its_entry_cap() {
         let cache = SegmentCache::new(
-            SEGMENT_CACHE_ENTRIES,
-            SEGMENT_CACHE_BYTES,
+            SEGMENT_CACHE_ENTRIES_NORMAL,
+            SEGMENT_CACHE_BYTES_NORMAL,
             SEGMENT_CACHE_MAX_BODY,
         );
-        for i in 0..61 {
+        for i in 0..=SEGMENT_CACHE_ENTRIES_NORMAL {
             cache.insert(format!("u{i}"), vec![i as u8]);
         }
 
-        assert_eq!(cache.len(), 60);
+        assert_eq!(cache.len(), SEGMENT_CACHE_ENTRIES_NORMAL);
         assert!(cache.get("u0").is_none(), "the first entry was not evicted");
-        assert!(cache.get("u60").is_some(), "the newest entry was not kept");
+        assert!(
+            cache
+                .get(&format!("u{}", SEGMENT_CACHE_ENTRIES_NORMAL))
+                .is_some(),
+            "the newest entry was not kept"
+        );
     }
 
     #[test]
