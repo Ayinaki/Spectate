@@ -1315,6 +1315,9 @@ struct SpectateApp {
     /// Invalides an older rest timer when the pointer moves or leaves.
     scrub_intent_generation: u64,
     window_bounds: Bounds<Pixels>,
+    /// The outer rectangle at the last bounds change, kept so a close that
+    /// lands inside the save delay still writes the window's place.
+    window_outer: WindowBounds,
     settings_dirty: bool,
     settings_dirty_at: Instant,
     settings_saving: bool,
@@ -2386,6 +2389,7 @@ impl SpectateApp {
             scrub_intent_at: None,
             scrub_intent_generation: 0,
             window_bounds,
+            window_outer: window.window_bounds(),
             settings_dirty: false,
             settings_dirty_at: Instant::now(),
             settings_saving: false,
@@ -2410,6 +2414,7 @@ impl SpectateApp {
                 // The forced placement is a development aid, so its size must never
                 // become the saved release size.
                 this.window_bounds = window.bounds();
+                this.window_outer = window.window_bounds();
                 this.video_fit = None;
                 // A width change that crosses the chat breakpoint should not
                 // leave the old column painted in the new window for a frame.
@@ -17026,6 +17031,14 @@ impl Drop for SpectateApp {
         // The active player is killed synchronously on purpose: the process is
         // exiting, and a background kill could leave mpv running after return.
         // Replaced players are retired off the UI thread during playback.
+        // A move can land inside the save delay of a close, so take the outer
+        // rectangle the window closes at before the shutdown save runs.
+        if placement::mode() == PlacementMode::Saved
+            && let Some(next) = placement::close_geometry(self.window_outer, self.settings.window)
+        {
+            self.settings.window = Some(next);
+            self.settings_dirty = true;
+        }
         if !self.settings_dirty && !self.settings_saving {
             return;
         }
