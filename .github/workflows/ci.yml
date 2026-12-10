@@ -592,13 +592,13 @@ jobs:
             [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
             [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 
-            // Counts light pixels in the right column, where the chat panel is.
-            // Row text is light on a near black panel, so a blank panel has
-            // almost none.
+            // Counts light pixels where the newest rows sit: the bottom of
+            // the chat column, above the composer. The rows are bottom aligned,
+            // so a panel with no rows has nothing in this band.
             public static int BrightColumn(byte[] bytes, int stride, int w, int h) {
               int bright = 0;
-              for (int y = h * 15 / 100; y < h * 85 / 100; y++) {
-                for (int x = w * 65 / 100; x < w; x++) {
+              for (int y = h * 70 / 100; y < h * 90 / 100; y++) {
+                for (int x = w * 72 / 100; x < w; x++) {
                   int i = y * stride + x * 4;
                   int lum = (bytes[i] + bytes[i + 1] + bytes[i + 2]) / 3;
                   if (lum > 110) bright++;
@@ -775,8 +775,8 @@ jobs:
                 $bmp.UnlockBits($data)
                 $bmp.Dispose()
                 Write-Output "captured $Path ${w}x${h} $((Get-Item $path).Length) bytes (PrintWindow=$printed) bright=$bright"
-                if ($bright -lt 1500) {
-                  Write-Output 'the chat column is nearly blank'
+                if ($bright -lt 400) {
+                  Write-Output 'the chat rows are not in the column band'
                   $failed = $true
                 }
               }
