@@ -1349,7 +1349,7 @@ impl Render for TitleTooltip {
             .max_w(px(480.0))
             .px(px(8.0))
             .py(px(5.0))
-            .rounded(px(4.0))
+            .rounded(px(6.0))
             .border_1()
             .border_color(rgb(BORDER))
             .bg(rgb(RAISED))
@@ -1548,7 +1548,7 @@ fn emote_card(
             div()
                 .w(px(64.0))
                 .h(px(64.0))
-                .rounded(px(4.0))
+                .rounded(px(6.0))
                 .bg(rgb(BORDER)),
         );
     }
@@ -1673,7 +1673,7 @@ impl Render for FollowMenuView {
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .rounded(px(4.0))
+            .rounded(px(6.0))
             .bg(rgb(RAISED))
             .border_1()
             .border_color(rgb(BORDER))
@@ -1697,7 +1697,7 @@ impl Render for FollowMenuView {
                     .id("follow-menu-favorite")
                     .px(px(6.0))
                     .py(px(4.0))
-                    .rounded(px(3.0))
+                    .rounded(px(4.0))
                     .text_size(px(11.0))
                     .text_color(rgb(TEXT))
                     .bg(rgb(if self.selected == Some(0) {
@@ -1721,7 +1721,7 @@ impl Render for FollowMenuView {
                     .id("follow-menu-vods")
                     .px(px(6.0))
                     .py(px(4.0))
-                    .rounded(px(3.0))
+                    .rounded(px(4.0))
                     .text_size(px(11.0))
                     .text_color(rgb(TEXT))
                     .bg(rgb(if self.selected == Some(1) {
@@ -1743,7 +1743,7 @@ impl Render for FollowMenuView {
                     .id("follow-menu-reset")
                     .px(px(6.0))
                     .py(px(4.0))
-                    .rounded(px(3.0))
+                    .rounded(px(4.0))
                     .text_size(px(11.0))
                     .text_color(rgb(TEXT))
                     .bg(rgb(if self.selected == Some(2) {
@@ -1783,7 +1783,7 @@ impl Render for ChatMenuView {
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .rounded(px(4.0))
+            .rounded(px(6.0))
             .bg(rgb(RAISED))
             .border_1()
             .border_color(rgb(BORDER))
@@ -1807,7 +1807,7 @@ impl Render for ChatMenuView {
                     .id("chat-menu-copy-message")
                     .px(px(6.0))
                     .py(px(4.0))
-                    .rounded(px(3.0))
+                    .rounded(px(4.0))
                     .text_size(px(11.0))
                     .text_color(rgb(TEXT))
                     .hover(|style| style.bg(rgb(HOVER)))
@@ -1822,7 +1822,7 @@ impl Render for ChatMenuView {
                     .id("chat-menu-copy-username")
                     .px(px(6.0))
                     .py(px(4.0))
-                    .rounded(px(3.0))
+                    .rounded(px(4.0))
                     .text_size(px(11.0))
                     .text_color(rgb(TEXT))
                     .hover(|style| style.bg(rgb(HOVER)))
@@ -1871,7 +1871,7 @@ impl Render for ChannelSearchView {
             .flex()
             .flex_col()
             .gap(px(SEARCH_POPUP_GAP))
-            .rounded(px(8.0))
+            .rounded(px(6.0))
             .overflow_hidden()
             .bg(rgb(PANEL))
             .border_1()
@@ -1884,7 +1884,7 @@ impl Render for ChannelSearchView {
                     .items_center()
                     .h(px(SEARCH_ROW_HEIGHT))
                     .px(px(10.0))
-                    .rounded(px(5.0))
+                    .rounded(px(4.0))
                     .text_size(px(11.0))
                     .text_color(rgb(MUTED))
                     .child(if self.busy {
@@ -1930,7 +1930,7 @@ impl Render for ChannelSearchView {
                 .gap(px(8.0))
                 .h(px(SEARCH_ROW_HEIGHT))
                 .px(px(10.0))
-                .rounded(px(5.0))
+                .rounded(px(4.0))
                 .bg(if selected { rgb(RAISED) } else { rgb(PANEL) })
                 .hover(|style| style.bg(rgb(HOVER)))
                 .cursor_pointer()
@@ -2028,7 +2028,7 @@ impl Render for ScrubPreviewView {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded(px(4.0))
+            .rounded(px(6.0))
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
@@ -6482,7 +6482,7 @@ impl SpectateApp {
             .gap(px(8.0))
             .p(px(6.0))
             .mb(px(6.0))
-            .rounded(px(4.0))
+            .rounded(px(6.0))
             .bg(rgb(RAISED))
             .hover(|style| style.bg(rgb(HOVER)));
 
@@ -6507,14 +6507,14 @@ impl SpectateApp {
                 img(ImageSource::Render(image))
                     .w(px(96.0))
                     .h(px(54.0))
-                    .rounded(px(3.0))
+                    .rounded(px(6.0))
                     .object_fit(ObjectFit::Cover),
             ),
             None => row.child(
                 div()
                     .w(px(96.0))
                     .h(px(54.0))
-                    .rounded(px(3.0))
+                    .rounded(px(6.0))
                     .bg(rgb(BORDER)),
             ),
         };
@@ -6656,7 +6656,7 @@ impl SpectateApp {
                                         }))
                                         .px(px(6.0))
                                         .py(px(4.0))
-                                        .rounded(px(3.0))
+                                        .rounded(px(4.0))
                                         .text_size(px(9.0))
                                         .text_color(rgb(MUTED))
                                         .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(ERROR)))
@@ -6675,11 +6675,17 @@ impl SpectateApp {
                                     }))
                                     .flex()
                                     .items_center()
-                                    .px(px(6.0))
-                                    .py(px(4.0))
-                                    .rounded(px(3.0))
-                                    .hover(|style| style.bg(rgb(RAISED)))
-                                    .child(icon_svg(icons::CLOSE, MUTED, 12.0)),
+                                    .justify_end()
+                                    .min_w(px(28.0))
+                                    .min_h(px(28.0))
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(4.0))
+                                            .rounded(px(4.0))
+                                            .hover(|style| style.bg(rgb(RAISED)))
+                                            .child(icon_svg(icons::CLOSE, MUTED, 12.0)),
+                                    ),
                             ),
                     ),
             )
@@ -6726,7 +6732,7 @@ impl SpectateApp {
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
-                        .rounded(px(4.0))
+                        .rounded(px(6.0))
                         .bg(rgb(RAISED))
                         .border_1()
                         .border_color(rgb(BORDER))
@@ -6747,7 +6753,7 @@ impl SpectateApp {
                                 }))
                                 .px(px(6.0))
                                 .py(px(4.0))
-                                .rounded(px(3.0))
+                                .rounded(px(4.0))
                                 .text_size(px(11.0))
                                 .text_color(rgb(ERROR))
                                 .hover(|style| style.bg(rgb(HOVER)))
@@ -11605,7 +11611,7 @@ impl SpectateApp {
                 .gap(px(5.0))
                 .h(px(26.0))
                 .px(px(9.0))
-                .rounded(px(6.0))
+                .rounded(px(4.0))
                 .border_1()
                 .border_color(rgb(if is_selected { ACCENT_RING } else { BORDER }))
                 .bg(if is_selected {
@@ -12668,9 +12674,9 @@ impl SpectateApp {
             let entry = div()
                 .id(section.id())
                 .cursor_pointer()
-                .h(px(32.0))
+                .h(px(34.0))
                 .px(px(10.0))
-                .rounded(px(5.0))
+                .rounded(px(4.0))
                 .flex()
                 .items_center()
                 .border_1()
@@ -12704,7 +12710,7 @@ impl SpectateApp {
             .border_color(rgb(BORDER))
             .child(
                 div()
-                    .text_size(px(15.0))
+                    .text_size(px(16.0))
                     .font_weight(FontWeight::BOLD)
                     .child("Settings"),
             )
@@ -12723,7 +12729,7 @@ impl SpectateApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(5.0))
+                            .rounded(px(4.0))
                             .border_1()
                             .border_color(rgba(0x00000000))
                             .text_color(rgb(MUTED))
@@ -12894,7 +12900,7 @@ impl SpectateApp {
                 div()
                     .w_full()
                     .px(px(8.0))
-                    .py(px(10.0))
+                    .py(px(8.0))
                     .flex()
                     .items_center()
                     .gap(px(10.0))
@@ -12932,7 +12938,7 @@ impl SpectateApp {
                 div()
                     .w_full()
                     .px(px(8.0))
-                    .py(px(10.0))
+                    .py(px(8.0))
                     .flex()
                     .items_center()
                     .gap(px(10.0))
@@ -12996,7 +13002,7 @@ impl SpectateApp {
                 div()
                     .w_full()
                     .px(px(8.0))
-                    .py(px(10.0))
+                    .py(px(8.0))
                     .flex()
                     .flex_col()
                     .items_start()
@@ -13021,7 +13027,7 @@ impl SpectateApp {
             div()
                 .w_full()
                 .px(px(8.0))
-                .py(px(10.0))
+                .py(px(8.0))
                 .child(login_method_choice())
                 .into_any_element(),
         );
@@ -13029,7 +13035,7 @@ impl SpectateApp {
         let export_row = div()
             .w_full()
             .px(px(8.0))
-            .py(px(10.0))
+            .py(px(8.0))
             .flex()
             .flex_col()
             .gap(px(9.0))
@@ -13127,7 +13133,7 @@ impl SpectateApp {
             let mut block = div()
                 .w_full()
                 .px(px(8.0))
-                .py(px(10.0))
+                .py(px(8.0))
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
@@ -13144,7 +13150,7 @@ impl SpectateApp {
             div()
                 .w_full()
                 .px(px(8.0))
-                .py(px(10.0))
+                .py(px(8.0))
                 .child(settings_note(
                     "Start a stream to pick a rendition here. The channel bar's quality control is the quick way in.",
                 ))
@@ -13431,7 +13437,7 @@ impl SpectateApp {
         let update_row = div()
             .w_full()
             .px(px(8.0))
-            .py(px(10.0))
+            .py(px(8.0))
             .flex()
             .flex_col()
             .gap(px(9.0))
@@ -13471,7 +13477,7 @@ impl SpectateApp {
         let folder_row = div()
             .w_full()
             .px(px(8.0))
-            .py(px(10.0))
+            .py(px(8.0))
             .flex()
             .items_center()
             .gap(px(12.0))
@@ -13913,7 +13919,7 @@ impl Render for SpectateApp {
                 .items_center()
                 .h(px(34.0))
                 .px(px(12.0))
-                .rounded(px(6.0))
+                .rounded(px(4.0))
                 .border_1()
                 .border_color(rgb(BORDER))
                 .bg(rgb(PANEL))
@@ -13932,7 +13938,7 @@ impl Render for SpectateApp {
             .items_center()
             .h(px(34.0))
             .px(px(if compact { 8.0 } else { 11.0 }))
-            .rounded(px(6.0))
+            .rounded(px(4.0))
             .border_1()
             .border_color(rgb(BORDER))
             .bg(rgb(if self.vods_open && self.vods_history {
@@ -14035,7 +14041,7 @@ impl Render for SpectateApp {
                 .items_center()
                 .h(px(34.0))
                 .px(px(if compact { 8.0 } else { 12.0 }))
-                .rounded(px(6.0))
+                .rounded(px(4.0))
                 .border_1()
                 .border_color(rgb(ACCENT_RING))
                 .bg(rgb(PANEL))
@@ -14114,7 +14120,7 @@ impl Render for SpectateApp {
                     .h(px(34.0))
                     .px(px(11.0))
                     .text_size(px(13.0))
-                    .rounded(px(8.0))
+                    .rounded(px(4.0))
                     .border_1()
                     .border_color(if input_invalid {
                         rgb(ERROR)
@@ -14151,7 +14157,7 @@ impl Render for SpectateApp {
                     .px(px(if compact { 11.0 } else { 16.0 }))
                     .text_size(px(13.0))
                     .font_weight(FontWeight::BOLD)
-                    .rounded(px(6.0))
+                    .rounded(px(4.0))
                     .bg(rgb(TEXT))
                     .text_color(rgb(INK))
                     .hover(|style| style.bg(rgb(0xffffff)))
@@ -14298,7 +14304,7 @@ impl Render for SpectateApp {
                     .id("saved-channel-empty")
                     .px(px(8.0))
                     .py(px(10.0))
-                    .rounded(px(4.0))
+                    .rounded(px(6.0))
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -14435,7 +14441,7 @@ impl Render for SpectateApp {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .rounded(px(6.0))
+                            .rounded(px(4.0))
                             .px(px(4.0))
                             .py(px(4.0))
                             .hover(|style| style.bg(rgb(RAISED)))
@@ -14482,7 +14488,7 @@ impl Render for SpectateApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(6.0))
+                        .rounded(px(4.0))
                         .bg(rgb(TEXT))
                         .text_size(px(11.0))
                         .font_weight(FontWeight::BOLD)
@@ -14525,6 +14531,7 @@ impl Render for SpectateApp {
             .gap(px(6.0))
             .px(px(10.0))
             .pb(px(10.0))
+            .min_h(px(24.0))
             .text_size(px(9.0))
             .text_color(rgb(if self.update_notice_error { ERROR } else { DIM }))
             .hover(|style| style.text_color(rgb(TEXT)))
@@ -14572,7 +14579,7 @@ impl Render for SpectateApp {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(10.0))
+                            .text_size(px(9.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(MUTED))
                             .child("FOLLOWED CHANNELS"),
@@ -15094,7 +15101,7 @@ impl Render for SpectateApp {
                                 .truncate()
                                 .px(px(5.0))
                                 .py(px(2.0))
-                                .rounded(px(3.0))
+                                .rounded(px(4.0))
                                 .bg(rgb(SELECTED))
                                 .text_size(px(9.0))
                                 .text_color(rgb(TEXT))
@@ -15118,22 +15125,30 @@ impl Render for SpectateApp {
                 }
                 cx.notify();
             }))
-            .px(px(6.0))
-            .py(px(3.0))
-            .rounded(px(3.0))
-            // Only the open panel looks pressed. At rest this reads as a
-            // plain label, and hover is the only other fill.
-            .bg(if self.stats_open {
-                rgb(SELECTED)
-            } else {
-                rgb(PANEL)
-            })
-            .when(!self.stats_open, |button| {
-                button.hover(|style| style.bg(rgb(HOVER)))
-            })
-            .text_size(px(10.0))
-            .text_color(rgb(TEXT))
-            .child("Stats");
+            .flex()
+            .items_center()
+            .justify_center()
+            .min_w(px(28.0))
+            .min_h(px(28.0))
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    // Only the open panel looks pressed. At rest this reads as a
+                    // plain label, and hover is the only other fill.
+                    .bg(if self.stats_open {
+                        rgb(SELECTED)
+                    } else {
+                        rgb(PANEL)
+                    })
+                    .when(!self.stats_open, |button| {
+                        button.hover(|style| style.bg(rgb(HOVER)))
+                    })
+                    .text_size(px(10.0))
+                    .text_color(rgb(TEXT))
+                    .child("Stats"),
+            );
 
         chat_header = chat_header.child(stats_button);
 
@@ -15283,7 +15298,7 @@ impl Render for SpectateApp {
                 .flex_none()
                 .px(px(9.0))
                 .py(px(6.0))
-                .rounded(px(3.0))
+                .rounded(px(4.0))
                 .child("Send");
             let send = if wait.is_some() {
                 send.bg(rgb(BG)).text_color(rgb(DIM))
@@ -15519,7 +15534,7 @@ impl Render for SpectateApp {
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.set_login_method(LoginMethod::Pairing, cx)
                 }))
-                .h(px(28.0))
+                .h(px(30.0))
                 .px(px(12.0))
                 .rounded(px(4.0))
                 .flex()
@@ -15539,7 +15554,7 @@ impl Render for SpectateApp {
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.set_login_method(LoginMethod::Token, cx)
                 }))
-                .h(px(28.0))
+                .h(px(30.0))
                 .px(px(12.0))
                 .rounded(px(4.0))
                 .flex()
@@ -15660,7 +15675,7 @@ impl Render for SpectateApp {
                                     .flex_col()
                                     .gap(px(3.0))
                                     .p(px(10.0))
-                                    .rounded(px(5.0))
+                                    .rounded(px(6.0))
                                     .bg(rgb(RAISED))
                                     .border_1()
                                     .border_color(rgb(EDGE))
@@ -15689,7 +15704,7 @@ impl Render for SpectateApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.0))
+                                    .text_size(px(9.0))
                                     .text_color(rgb(DIM))
                                     .child("AUTH TOKEN"),
                             )
@@ -15853,7 +15868,7 @@ impl Render for SpectateApp {
                             .gap(px(5.0))
                             .child(
                                 div()
-                                    .text_size(px(10.0))
+                                    .text_size(px(9.0))
                                     .text_color(rgb(DIM))
                                     .child("CLIENT ID"),
                             )
@@ -15980,7 +15995,7 @@ impl Render for SpectateApp {
                                     }))
                                     .h(px(30.0))
                                     .px(px(12.0))
-                                    .rounded(px(6.0))
+                                    .rounded(px(4.0))
                                     .bg(rgb(TEXT))
                                     .flex()
                                     .items_center()
@@ -16145,7 +16160,7 @@ impl Render for SpectateApp {
                                     }))
                                     .px(px(4.0))
                                     .py(px(3.0))
-                                    .rounded(px(3.0))
+                                    .rounded(px(4.0))
                                     .text_size(px(10.0))
                                     .text_color(rgb(DIM))
                                     .hover(|style| style.text_color(rgb(TEXT)))
@@ -16163,7 +16178,7 @@ impl Render for SpectateApp {
                 .flex_col()
                 .gap(px(12.0))
                 .p(px(24.0))
-                .rounded(px(8.0))
+                .rounded(px(6.0))
                 .bg(rgb(PANEL))
                 .border_1()
                 .border_color(rgb(BORDER))
@@ -16174,7 +16189,7 @@ impl Render for SpectateApp {
                         .justify_between()
                         .child(
                             div()
-                                .text_size(px(20.0))
+                                .text_size(px(16.0))
                                 .font_weight(FontWeight::BOLD)
                                 .child("Log in with Twitch"),
                         )
@@ -16188,7 +16203,7 @@ impl Render for SpectateApp {
                                 }))
                                 .px(px(8.0))
                                 .py(px(3.0))
-                                .rounded(px(3.0))
+                                .rounded(px(4.0))
                                 .text_size(px(10.0))
                                 .text_color(rgb(MUTED))
                                 .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
@@ -16201,7 +16216,7 @@ impl Render for SpectateApp {
                         .items_center()
                         .gap(px(4.0))
                         .p(px(3.0))
-                        .rounded(px(5.0))
+                        .rounded(px(6.0))
                         .bg(rgb(BG))
                         .child(pairing_tab)
                         .child(token_tab),
@@ -16348,7 +16363,7 @@ impl Render for SpectateApp {
                         .flex_col()
                         .gap(px(12.0))
                         .p(px(20.0))
-                        .rounded(px(8.0))
+                        .rounded(px(6.0))
                         .bg(rgb(PANEL))
                         .border_1()
                         .border_color(rgb(BORDER))
@@ -16378,7 +16393,7 @@ impl Render for SpectateApp {
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.cancel_confirmation(cx)
                                         }))
-                                        .h(px(28.0))
+                                        .h(px(30.0))
                                         .px(px(10.0))
                                         .rounded(px(4.0))
                                         .flex()
@@ -16399,7 +16414,7 @@ impl Render for SpectateApp {
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.confirm_pending(cx)
                                         }))
-                                        .h(px(28.0))
+                                        .h(px(30.0))
                                         .px(px(10.0))
                                         .rounded(px(4.0))
                                         .flex()
@@ -16435,7 +16450,7 @@ impl Render for SpectateApp {
                         .flex_col()
                         .gap(px(12.0))
                         .p(px(20.0))
-                        .rounded(px(8.0))
+                        .rounded(px(6.0))
                         .bg(rgb(PANEL))
                         .border_1()
                         .border_color(rgb(BORDER))
@@ -16477,7 +16492,7 @@ impl Render for SpectateApp {
                                                         this.choose_vod_resume(false, cx)
                                                     },
                                                 ))
-                                                .h(px(28.0))
+                                                .h(px(30.0))
                                                 .px(px(10.0))
                                                 .rounded(px(4.0))
                                                 .border_1()
@@ -16508,7 +16523,7 @@ impl Render for SpectateApp {
                                                         this.choose_vod_resume(true, cx)
                                                     },
                                                 ))
-                                                .h(px(28.0))
+                                                .h(px(30.0))
                                                 .px(px(10.0))
                                                 .rounded(px(4.0))
                                                 .border_1()
@@ -16722,7 +16737,7 @@ fn chat_composer_note(note: &'static str) -> Div {
             .flex()
             .items_center()
             .px(px(10.0))
-            .rounded(px(4.0))
+            .rounded(px(6.0))
             .bg(rgb(BG))
             .border_1()
             .border_color(rgb(BORDER))
@@ -17713,7 +17728,7 @@ fn bar_button(label: impl Into<SharedString>, active: bool) -> Div {
         .justify_center()
         .h(px(30.0))
         .px(px(11.0))
-        .rounded(px(6.0))
+        .rounded(px(4.0))
         .border_1()
         .border_color(rgb(BORDER))
         .bg(rgb(if active { SELECTED } else { PANEL }))
@@ -18607,7 +18622,7 @@ fn follow_row(
             .flex()
             .justify_center()
             .p(px(3.0))
-            .rounded(px(8.0))
+            .rounded(px(6.0))
             .bg(if active { rgb(RAISED) } else { rgb(PANEL) })
             .hover(|style| style.bg(rgb(HOVER)))
             .child(avatar);
@@ -18852,7 +18867,7 @@ fn pill(label: &'static str, bg: u32) -> Div {
         .flex_none()
         .px(px(5.0))
         .py(px(1.0))
-        .rounded(px(3.0))
+        .rounded(px(4.0))
         .bg(rgb(bg))
         .text_size(px(8.0))
         .font_weight(FontWeight::BOLD)
@@ -18866,7 +18881,7 @@ fn outline_pill(label: &'static str) -> Div {
         .flex_none()
         .px(px(5.0))
         .py(px(1.0))
-        .rounded(px(3.0))
+        .rounded(px(4.0))
         .border_1()
         .border_color(rgb(BORDER))
         .text_size(px(8.0))
