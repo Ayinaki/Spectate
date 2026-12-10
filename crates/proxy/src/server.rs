@@ -204,6 +204,8 @@ pub struct ProxyStatus {
     pub preview: bool,
     /// Splices done so far.
     pub spliced: u64,
+    /// Distinct ad segments this proxy refused to hand the player.
+    pub ads_skipped: u64,
     /// Ad detection to the first clean segments in the playlist.
     pub break_ms: Option<u64>,
     /// Segments in the synthetic playlist.
@@ -232,6 +234,14 @@ pub struct ProxyMetrics {
     pub fetch_failures: u64,
     /// The longest segment or init upstream read since the last reset.
     pub longest_wait_ms: u64,
+    /// Distinct ad segments this proxy refused to hand the player.
+    pub ads_skipped: u64,
+    /// Segment bodies held in the cache right now.
+    pub cache_entries: usize,
+    /// Bytes those bodies occupy.
+    pub cache_bytes: usize,
+    /// Entries removed to make room since the proxy started.
+    pub evictions: u64,
 }
 
 /// The atomics behind `ProxyMetrics`. Nothing here takes a lock.
@@ -243,6 +253,7 @@ struct Metrics {
     cache_misses: AtomicU64,
     fetch_failures: AtomicU64,
     longest_wait_ms: AtomicU64,
+    ads_skipped: AtomicU64,
     window: Mutex<FetchWindow>,
 }
 
@@ -255,7 +266,16 @@ impl Metrics {
             cache_misses: self.cache_misses.load(Ordering::Relaxed),
             fetch_failures: self.fetch_failures.load(Ordering::Relaxed),
             longest_wait_ms: self.longest_wait_ms.load(Ordering::Relaxed),
+            ads_skipped: self.ads_skipped.load(Ordering::Relaxed),
+            cache_entries: 0,
+            cache_bytes: 0,
+            evictions: 0,
         }
+    }
+
+    /// Count the ad segments the splicer dropped instead of rendering.
+    fn note_ads_skipped(&self, ads: u64) {
+        self.ads_skipped.fetch_add(ads, Ordering::Relaxed);
     }
 
     fn reset_longest_wait(&self) {
@@ -774,6 +794,18 @@ impl SegmentCache {
         self.max_entries
     }
 
+    /// Fill the cache numbers for one metrics reading. One lock covers all
+    /// three, so a reading never mixes two states.
+    fn fill_metrics(&self, metrics: &mut ProxyMetrics) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        metrics.cache_entries = state.entries.len();
+        metrics.cache_bytes = state.bytes;
+        metrics.evictions = state.evictions;
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.occupancy().0
@@ -1148,7 +1180,9 @@ impl Proxy {
     /// The proxy's own counters. Every field is atomic, so this never waits for
     /// a playlist render or an upstream read.
     pub fn metrics(&self) -> ProxyMetrics {
-        self.shared.metrics.snapshot()
+        let mut metrics = self.shared.metrics.snapshot();
+        self.shared.segment_cache.fill_metrics(&mut metrics);
+        metrics
     }
 
     /// Clear the longest upstream wait. The app calls this when the Stats panel
@@ -2347,10 +2381,20 @@ impl BreakState {
         } else {
             // Keep the normal cursor moving through the ad segments while a
             // clean session plays, so the exit rejoins after them instead of
-            // replaying the break.
-            observe(shared, Source::Normal, &media);
+            // replaying the break. The count is what this proxy refused to
+            // hand the player.
+            let window_segments = media.segments.len();
+            let ads = observe(shared, Source::Normal, &media);
+            if ads > 0 {
+                shared.metrics.note_ads_skipped(ads);
+                set_status(shared, |status| {
+                    status.ads_skipped = status.ads_skipped.saturating_add(ads);
+                });
+                let total = lock_inner(shared, "ads_skipped").status.ads_skipped;
+                tracing::info!(ads, total, "ad segments dropped from the normal window");
+            }
             if !self.in_break {
-                self.begin_break(shared, now);
+                self.begin_break(shared, now, window_segments);
             }
         }
     }
@@ -2603,7 +2647,7 @@ impl BreakState {
         });
     }
 
-    fn begin_break(&mut self, shared: &Shared, now: Instant) {
+    fn begin_break(&mut self, shared: &Shared, now: Instant, window_segments: usize) {
         self.in_break = true;
         self.clean = None;
         self.clean_fetch = None;
@@ -2617,7 +2661,12 @@ impl BreakState {
         self.retry_attempt = 0;
         self.last_progress = Some(now);
         self.progress_after = Duration::from_secs(6);
-        tracing::info!("ad break detected; opening fresh sessions");
+        let ads = lock_inner(shared, "begin_break").status.ads_skipped;
+        tracing::info!(
+            ads,
+            window_segments,
+            "ad break detected; opening fresh sessions"
+        );
         set_status(shared, |status| {
             status.in_break = true;
             status.preview = false;
@@ -2864,10 +2913,12 @@ fn append(shared: &Shared, source: Source, playlist: &MediaPlaylist) -> Append {
     outcome
 }
 
-fn observe(shared: &Shared, source: Source, playlist: &MediaPlaylist) {
+/// Move a cursor over a playlist without rendering it. Returns the ad segments
+/// the splicer saw for the first time, so the caller can report them.
+fn observe(shared: &Shared, source: Source, playlist: &MediaPlaylist) -> u64 {
     lock_inner(shared, "observe")
         .splicer
-        .observe(source, playlist);
+        .observe(source, playlist)
 }
 
 fn restart_splice(shared: &Shared, source: Source) {
@@ -4084,6 +4135,11 @@ mod tests {
                 .is_some(),
             "the newest entry was not kept"
         );
+        assert_eq!(
+            cache.evictions(),
+            1,
+            "the one entry removed to make room was not counted"
+        );
     }
 
     #[test]
@@ -4309,7 +4365,7 @@ mod tests {
         let shared = shared_for_test();
         set_status(&shared, |status| status.break_ms = Some(420));
 
-        BreakState::default().begin_break(&shared, Instant::now());
+        BreakState::default().begin_break(&shared, Instant::now(), 2);
 
         let status = status_of(&shared);
         assert!(status.in_break);

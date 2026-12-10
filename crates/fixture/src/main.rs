@@ -571,6 +571,13 @@ fn ad_index(path: &str) -> Option<usize> {
     name.parse().ok()
 }
 
+/// The path a request line names, without its query string. A malformed line
+/// yields an empty path, so a request log line always has three fields.
+fn request_path(line: &str) -> &str {
+    let target = line.split_whitespace().nth(1).unwrap_or("");
+    target.split('?').next().unwrap_or("")
+}
+
 fn serve(mut stream: TcpStream, started: Instant) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -603,7 +610,7 @@ fn serve(mut stream: TcpStream, started: Instant) {
         return;
     };
     let mut parts = request_line.split_whitespace();
-    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+    let (Some(method), Some(_target)) = (parts.next(), parts.next()) else {
         respond(&mut stream, 400, "text/plain", b"bad request", false);
         return;
     };
@@ -616,7 +623,7 @@ fn serve(mut stream: TcpStream, started: Instant) {
         }
     };
 
-    let path = target.split('?').next().unwrap_or(target);
+    let path = request_path(request_line);
     if path.starts_with("/seg-") || path.starts_with("/ad-") {
         println!(
             "fixture segment {path} tick {}",
@@ -656,6 +663,10 @@ fn serve(mut stream: TcpStream, started: Instant) {
             },
         },
     };
+    // Every request gets one line, so a run can show that no ad body was ever
+    // fetched while both panes played through a break.
+    println!("fixture request {method} {path} {status}");
+    let _ = io::stdout().flush();
     respond(&mut stream, status, content_type, &body, head_only);
 }
 
@@ -683,7 +694,8 @@ mod tests {
     use super::{
         MASTER, Phase, RESUME_AT, STALL_LONG_RESUME_AT, Scenario, ad_index, adbreak_playlist,
         clean_playlist, ended_playlist, live_playlist, loop_playlist, phase, preview_playlist,
-        resume_at, resumed_playlist, segment_index, stalled_playlist, stamp, timeout_playlist,
+        request_path, resume_at, resumed_playlist, segment_index, stalled_playlist, stamp,
+        timeout_playlist,
     };
     use std::time::Duration;
 
@@ -905,6 +917,17 @@ mod tests {
         assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:37"));
         assert!(text.contains("seg-06.ts"));
         assert!(!text.contains("#EXT-X-ENDLIST"));
+    }
+
+    #[test]
+    fn request_path_drops_the_query_and_keeps_the_path() {
+        assert_eq!(request_path("GET /ad-01.ts HTTP/1.1"), "/ad-01.ts");
+        assert_eq!(
+            request_path("GET /live.m3u8?token=abc&x=1 HTTP/1.1"),
+            "/live.m3u8"
+        );
+        assert_eq!(request_path(""), "");
+        assert_eq!(request_path("garbage"), "");
     }
 
     #[test]

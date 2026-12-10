@@ -261,10 +261,12 @@ impl Splicer {
 
     /// Move a source's cursor over a playlist without adding anything. The
     /// server uses this for the normal list while the clean session plays, so
-    /// the exit starts after the ad segments instead of replaying them.
-    pub fn observe(&mut self, source: Source, playlist: &MediaPlaylist) {
-        if playlist.segments.is_empty() || self.active == Some(source) {
-            return;
+    /// the exit starts after the ad segments instead of replaying them. Returns
+    /// how many ad segments in this playlist are new since the cursor passed,
+    /// so the server can report what it refused to hand the player.
+    pub fn observe(&mut self, source: Source, playlist: &MediaPlaylist) -> u64 {
+        if playlist.segments.is_empty() {
+            return 0;
         }
 
         // The sequence range comes from the playlist, so it must not overflow
@@ -274,7 +276,24 @@ impl Splicer {
             .media_sequence
             .saturating_add(count.saturating_sub(1));
         let cursor = &mut self.cursors[source.slot()];
-        cursor.seen = Some(cursor.seen.map_or(last, |seen| seen.max(last)));
+        let previous = cursor.seen;
+        let dropped = playlist
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|(index, segment)| {
+                segment.is_ad
+                    && previous.is_none_or(|seen| {
+                        playlist
+                            .media_sequence
+                            .saturating_add(u64::try_from(*index).unwrap_or(u64::MAX))
+                            > seen
+                    })
+            })
+            .count();
+        cursor.seen = Some(previous.map_or(last, |seen| seen.max(last)));
+
+        u64::try_from(dropped).unwrap_or(u64::MAX)
     }
 
     /// A new session took the place of the active one (a fresh clean list, or

@@ -1,0 +1,11 @@
+# pane 1 alone, port 11014, fixture 9316
+16:54:01.804585Z  INFO spectate_proxy::server: local HLS proxy started channel=fixture window_seconds=180 index=0 port=11014
+16:54:01.804606Z  INFO spectate::ui: local HLS proxy started channel=fixture variant=180p port=Some(11014) pane=1
+16:54:02.805347Z  INFO spectate_proxy::server: ad segments dropped from the normal window ads=2 total=2
+16:54:02.805399Z  INFO spectate_proxy::server: ad break detected; opening fresh sessions ads=2 window_segments=2
+16:54:03.805868Z  INFO spectate_proxy::server: ad segments dropped from the normal window ads=1 total=3
+16:54:04.805917Z  INFO spectate_proxy::server: clean playback spliced ms=2000
+16:54:05.806224Z  INFO spectate_proxy::server: ad segments dropped from the normal window ads=1 total=4
+16:54:07.806686Z  INFO spectate_proxy::server: ad break over
+
+fixture requests: requests=18 ad_requests=0

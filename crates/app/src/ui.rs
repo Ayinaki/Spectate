@@ -21009,19 +21009,49 @@ impl Render for SpectateApp {
             }
             let mut stats_panel = stats_panel
                 .child(stat_row("Decode", hwdec))
-                .child(stat_row("Speed", speed))
-                .child(
-                    div()
-                        .pt(px(5.0))
-                        .border_t_1()
-                        .border_color(rgb(BORDER))
-                        .text_size(px(9.0))
-                        .text_color(rgb(MUTED))
-                        .child("Proxy"),
-                );
-            for (label, value) in proxy_stats_rows(self.proxy.as_ref().map(|proxy| proxy.metrics()))
-            {
-                stats_panel = stats_panel.child(stat_row(label, value));
+                .child(stat_row("Speed", speed));
+            // One block per pane, each starting with the pane and its port.
+            let primary_stats = self.mpv.as_ref().map(Mpv::stats).unwrap_or_default();
+            let second_stats = self
+                .split
+                .as_ref()
+                .and_then(|pane| pane.mpv.as_ref())
+                .map(Mpv::stats)
+                .unwrap_or_default();
+            let mut proxy_rows = proxy_pane_rows(
+                "Proxy 1",
+                self.proxy
+                    .as_ref()
+                    .and_then(|proxy| proxy.playlist_url().port()),
+                self.proxy.as_ref().map(Proxy::metrics),
+                live_edge::delay(primary_stats.duration, primary_stats.time_pos),
+            );
+            if let Some(pane) = self.split.as_ref() {
+                proxy_rows.extend(proxy_pane_rows(
+                    "Proxy 2",
+                    pane.proxy
+                        .as_ref()
+                        .and_then(|proxy| proxy.playlist_url().port()),
+                    pane.proxy.as_ref().map(Proxy::metrics),
+                    live_edge::delay(second_stats.duration, second_stats.time_pos),
+                ));
+            }
+            for (label, value) in proxy_rows {
+                if label.starts_with("Proxy ") {
+                    // The block header carries the pane and its port, so the
+                    // rows under it cannot be read as the other pane's.
+                    stats_panel = stats_panel.child(
+                        div()
+                            .pt(px(5.0))
+                            .border_t_1()
+                            .border_color(rgb(BORDER))
+                            .text_size(px(9.0))
+                            .text_color(rgb(MUTED))
+                            .child(SharedString::from(format!("{label}  {value}"))),
+                    );
+                } else {
+                    stats_panel = stats_panel.child(stat_row(label, value));
+                }
             }
             stats_panel
         };
@@ -23457,19 +23487,42 @@ fn stat_row(label: &'static str, value: String) -> impl IntoElement {
         )
 }
 
-/// The proxy numbers for the Stats panel. No proxy means one quiet row, so a
-/// direct stream never shows a wall of zeros.
-fn proxy_stats_rows(metrics: Option<ProxyMetrics>) -> Vec<(&'static str, String)> {
+/// One pane's proxy numbers for the Stats panel. The first row names the pane
+/// and its port, so a split never shows two sets of numbers without saying
+/// which pane each belongs to. No proxy means one quiet row, so a direct
+/// stream never shows a wall of zeros.
+fn proxy_pane_rows(
+    header: &'static str,
+    port: Option<u16>,
+    metrics: Option<ProxyMetrics>,
+    edge: Option<u32>,
+) -> Vec<(&'static str, String)> {
     let Some(metrics) = metrics else {
-        return vec![("Status", "off".to_string())];
+        return vec![(header, "off".to_string())];
     };
+    let port = port.map_or_else(|| "-".to_string(), |port| format!("port {port}"));
+    let edge = edge.map_or_else(
+        || "at edge".to_string(),
+        |seconds| format!("{seconds} s behind"),
+    );
+    let fetches = metrics.cache_hits + metrics.cache_misses;
     vec![
-        ("Segments", metrics.segments_served.to_string()),
-        ("Playlists", metrics.playlists_served.to_string()),
-        ("Cache hits", metrics.cache_hits.to_string()),
-        ("Cache misses", metrics.cache_misses.to_string()),
-        ("Fetch failures", metrics.fetch_failures.to_string()),
-        ("Longest wait", format!("{} ms", metrics.longest_wait_ms)),
+        (header, port),
+        ("Edge", edge),
+        ("Entries", metrics.cache_entries.to_string()),
+        (
+            "Cache",
+            format!("{:.1} MB", metrics.cache_bytes as f64 / (1024.0 * 1024.0)),
+        ),
+        (
+            "Fetches",
+            format!(
+                "{fetches} ({} miss, {} failed)",
+                metrics.cache_misses, metrics.fetch_failures
+            ),
+        ),
+        ("Evictions", metrics.evictions.to_string()),
+        ("Ads dropped", metrics.ads_skipped.to_string()),
     ]
 }
 
@@ -26742,10 +26795,10 @@ mod tests {
     }
 
     #[test]
-    fn proxy_stats_rows_reports_off_and_counts() {
+    fn proxy_pane_rows_name_the_pane_and_its_numbers() {
         assert_eq!(
-            super::proxy_stats_rows(None),
-            vec![("Status", "off".to_string())]
+            super::proxy_pane_rows("Proxy 2", None, None, None),
+            vec![("Proxy 2", "off".to_string())]
         );
 
         let metrics = super::ProxyMetrics {
@@ -26755,18 +26808,19 @@ mod tests {
             cache_misses: 2,
             fetch_failures: 1,
             longest_wait_ms: 250,
+            ads_skipped: 9,
+            cache_entries: 7,
+            cache_bytes: 5 * 1024 * 1024,
+            evictions: 2,
         };
-        assert_eq!(
-            super::proxy_stats_rows(Some(metrics)),
-            vec![
-                ("Segments", "12".to_string()),
-                ("Playlists", "3".to_string()),
-                ("Cache hits", "4".to_string()),
-                ("Cache misses", "2".to_string()),
-                ("Fetch failures", "1".to_string()),
-                ("Longest wait", "250 ms".to_string()),
-            ]
-        );
+        let rows = super::proxy_pane_rows("Proxy 1", Some(4242), Some(metrics), Some(6));
+        assert_eq!(rows[0], ("Proxy 1", "port 4242".to_string()));
+        assert!(rows.contains(&("Edge", "6 s behind".to_string())));
+        assert!(rows.contains(&("Entries", "7".to_string())));
+        assert!(rows.contains(&("Cache", "5.0 MB".to_string())));
+        assert!(rows.contains(&("Fetches", "6 (2 miss, 1 failed)".to_string())));
+        assert!(rows.contains(&("Evictions", "2".to_string())));
+        assert!(rows.contains(&("Ads dropped", "9".to_string())));
     }
 
     #[test]
