@@ -9,11 +9,15 @@
 use std::collections::HashSet;
 
 use spectate_store::VodHistoryEntry;
-use spectate_twitch::{FollowedChannel, Vod};
+use spectate_twitch::{ChannelHit, FollowedChannel, Vod};
 
 /// The most rows the overlay paints at once. A query that still matches more
 /// is narrowed by typing; the list does not scroll.
 pub(super) const MAX_ROWS: usize = 10;
+
+/// The most rows one Twitch search adds. The request asks for this many, and
+/// the overlay keeps the live ones first.
+pub(super) const REMOTE_ROWS: usize = 8;
 
 /// What Enter does with a row.
 #[derive(Clone, Debug, PartialEq)]
@@ -136,6 +140,54 @@ pub(super) fn rows(
     // Stable, so live rows rise without disturbing the order inside a rank.
     rows.sort_by_key(|row| !row.live);
     rows.truncate(MAX_ROWS);
+    rows
+}
+
+/// Rows for a Twitch search answer, used when nothing local matched.
+///
+/// The name is the display name, with the login standing in when Twitch sends
+/// none. A hit the viewer follows says so on its context line instead of
+/// appearing as a second row for a channel the sidebar already lists. Live
+/// hits rank above offline ones; order inside a rank is Twitch's own.
+pub(super) fn remote_rows(hits: &[ChannelHit], followed: &[FollowedChannel]) -> Vec<Row> {
+    let followed_logins: HashSet<String> = followed
+        .iter()
+        .map(|channel| channel.login.to_ascii_lowercase())
+        .collect();
+    let mut rows = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for hit in hits {
+        let login = hit.login.to_ascii_lowercase();
+        if login.is_empty() || !seen.insert(login.clone()) {
+            continue;
+        }
+        let mut context = if hit.live { "Live" } else { "Offline" }.to_string();
+        if hit.live
+            && let Some(game) = hit.game.as_deref().filter(|game| !game.trim().is_empty())
+        {
+            context.push_str(" \u{b7} ");
+            context.push_str(game);
+        }
+        if followed_logins.contains(&login) {
+            context.push_str(" \u{b7} Followed");
+        }
+        let label = if hit.display_name.trim().is_empty() {
+            hit.login.clone()
+        } else {
+            hit.display_name.clone()
+        };
+        rows.push(Row {
+            label,
+            context,
+            live: hit.live,
+            target: Target::Channel(login),
+        });
+    }
+
+    // Stable, so live rows rise without disturbing Twitch's order.
+    rows.sort_by_key(|row| !row.live);
+    rows.truncate(REMOTE_ROWS);
     rows
 }
 
@@ -270,6 +322,71 @@ mod tests {
         let rows = rows("tarkov", &channels, "", &[], "", &[]);
 
         assert_eq!(rows.len(), 1);
+    }
+
+    fn hit(login: &str, live: bool, game: Option<&str>) -> ChannelHit {
+        ChannelHit {
+            login: login.to_string(),
+            display_name: login.to_string(),
+            game: game.map(str::to_string),
+            viewers: None,
+            live,
+            avatar_url: None,
+        }
+    }
+
+    #[test]
+    fn remote_live_rows_rank_above_offline_ones() {
+        let hits = vec![
+            hit("offline_show", false, None),
+            hit("live_show", true, Some("Chess")),
+        ];
+
+        let rows = remote_rows(&hits, &[]);
+
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].live);
+        assert_eq!(rows[0].context, "Live \u{b7} Chess");
+        assert_eq!(rows[1].context, "Offline");
+    }
+
+    #[test]
+    fn a_remote_row_says_when_the_viewer_already_follows_it() {
+        let hits = vec![hit("Tarik", true, None)];
+        let followed = vec![followed("tarik", true, None)];
+
+        let rows = remote_rows(&hits, &followed);
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].context, "Live \u{b7} Followed");
+        assert!(matches!(rows[0].target, Target::Channel(ref login) if login == "tarik"));
+    }
+
+    #[test]
+    fn a_remote_row_shows_the_display_name_and_keeps_one_row_per_login() {
+        let mut duplicated = hit("shroud", false, None);
+        duplicated.display_name = "shroud".to_string();
+        let mut first = hit("shroud", false, None);
+        first.display_name = "SHROUD".to_string();
+        let hits = vec![first, duplicated];
+
+        let rows = remote_rows(&hits, &[]);
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "SHROUD");
+    }
+
+    #[test]
+    fn a_remote_answer_keeps_at_most_the_cap_live_first() {
+        let hits: Vec<ChannelHit> = (0..REMOTE_ROWS + 4)
+            .map(|index| hit(&format!("remote{index:02}"), index < 3, None))
+            .collect();
+
+        let rows = remote_rows(&hits, &[]);
+
+        assert_eq!(rows.len(), REMOTE_ROWS);
+        assert!(rows.iter().take(3).all(|row| row.live));
+        assert!(rows.iter().skip(3).all(|row| !row.live));
     }
 
     #[test]

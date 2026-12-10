@@ -218,6 +218,9 @@ const CHAT_OVERDRAW: f32 = 320.0;
 const VOD_ROW_OVERDRAW: f32 = 120.0;
 const SETTINGS_SAVE_DELAY: Duration = Duration::from_millis(500);
 const CONTROLS_IDLE: Duration = Duration::from_millis(2500);
+/// The switcher's public search waits this long after the last key, so a typed
+/// word is one request, and only asks when the local lists had no match.
+const SWITCHER_SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 const CONTROLS_ANIMATION: Duration = Duration::from_millis(240);
 const FILL_ANIMATION: Duration = Duration::from_millis(280);
 const QUALITY_ANIMATION: Duration = Duration::from_millis(180);
@@ -1068,6 +1071,14 @@ struct SpectateApp {
     switcher_rows: Vec<quick_switch::Row>,
     switcher_highlight: usize,
     switcher_focus: FocusHandle,
+    /// The Twitch search behind the switcher: the text its hits or its request
+    /// belong to, the hits, whether it is waiting or in flight, and the
+    /// generation that drops an answer for text the viewer typed past.
+    switcher_search_query: String,
+    switcher_search_hits: Vec<ChannelHit>,
+    switcher_search_busy: bool,
+    switcher_search_generation: u64,
+    switcher_search_cancel: Option<Arc<AtomicBool>>,
     /// The confirm dialog's stops: cancel, then accept.
     confirm_focus: Vec<FocusHandle>,
     /// The stop an open dialog gives the keyboard back to.
@@ -2695,6 +2706,11 @@ impl SpectateApp {
             switcher_rows: Vec::new(),
             switcher_highlight: 0,
             switcher_focus: cx.focus_handle(),
+            switcher_search_query: String::new(),
+            switcher_search_hits: Vec::new(),
+            switcher_search_busy: false,
+            switcher_search_generation: 0,
+            switcher_search_cancel: None,
             focus_return: FocusStop::Field,
             confirm_held: false,
             login_held: false,
@@ -4430,7 +4446,8 @@ impl SpectateApp {
         self.switcher_open = true;
         self.switcher_query.clear();
         self.switcher_highlight = 0;
-        self.refresh_switcher();
+        self.cancel_switcher_search();
+        self.refresh_switcher(cx);
         self.show_video(false);
         self.switcher_focus.focus(window);
         tracing::debug!(rows = self.switcher_rows.len(), "quick switcher opened");
@@ -4442,16 +4459,19 @@ impl SpectateApp {
             return;
         }
         self.switcher_open = false;
+        self.cancel_switcher_search();
         self.screen_focus.focus(window);
         self.restore_video();
         cx.notify();
     }
 
-    /// Rebuild the list from memory. The scan is a substring test over a few
-    /// hundred names at most, so it stays on this thread; a worker would add a
-    /// frame of latency and a stale-list race for no measurable saving.
-    fn refresh_switcher(&mut self) {
-        let rows = quick_switch::rows(
+    /// Rebuild the list from memory, and ask Twitch when nothing local matches.
+    /// The local scan is a substring test over a few hundred names at most, so
+    /// it stays on this thread; a worker would add a frame of latency and a
+    /// stale-list race for no measurable saving.
+    fn refresh_switcher(&mut self, cx: &mut Context<Self>) {
+        let query = self.switcher_query.trim().to_string();
+        let local = quick_switch::rows(
             &self.switcher_query,
             &self.followed,
             &self.settings.channel,
@@ -4459,10 +4479,86 @@ impl SpectateApp {
             &self.vods_channel,
             &self.settings.vod_history,
         );
-        self.switcher_rows = rows;
+        let searchable = local.is_empty() && channel_search_query(&query).is_some();
+        if !searchable {
+            self.cancel_switcher_search();
+        } else if self.switcher_search_query != query {
+            // The hits in hand belong to text the viewer has typed past.
+            self.cancel_switcher_search();
+            self.switcher_search_query = query.clone();
+            self.queue_switcher_search(query, cx);
+        }
+        self.switcher_rows = if searchable {
+            quick_switch::remote_rows(&self.switcher_search_hits, &self.followed)
+        } else {
+            local
+        };
         if self.switcher_highlight >= self.switcher_rows.len() {
             self.switcher_highlight = self.switcher_rows.len().saturating_sub(1);
         }
+    }
+
+    /// One public channel search for a query nothing local matched. The timer
+    /// is the debounce: a newer query cancels this one and bumps the
+    /// generation, so a typed word sends one request and an answer for old
+    /// text is dropped when it lands.
+    fn queue_switcher_search(&mut self, query: String, cx: &mut Context<Self>) {
+        self.switcher_search_generation += 1;
+        let generation = self.switcher_search_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.switcher_search_cancel = Some(cancel.clone());
+        self.switcher_search_busy = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(SWITCHER_SEARCH_DEBOUNCE)
+                .await;
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            tracing::debug!(query = %query, "quick switcher search sent");
+            let limit = quick_switch::REMOTE_ROWS;
+            let result = cx
+                .background_executor()
+                .spawn(async move { Client::for_metadata().search_channels(&query, limit) })
+                .await;
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                if this.switcher_search_generation != generation {
+                    return;
+                }
+                this.switcher_search_busy = false;
+                match result {
+                    Ok(hits) => {
+                        tracing::debug!(hits = hits.len(), "quick switcher search answered");
+                        this.switcher_search_hits = hits;
+                    }
+                    Err(spectate_twitch::Error::InvalidSearch) => {
+                        this.switcher_search_hits.clear();
+                    }
+                    Err(err) => {
+                        this.switcher_search_hits.clear();
+                        tracing::warn!(error = %err, "quick switcher search failed");
+                    }
+                }
+                this.refresh_switcher(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Drop the request in flight and any hits for it.
+    fn cancel_switcher_search(&mut self) {
+        if let Some(cancel) = self.switcher_search_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.switcher_search_generation += 1;
+        self.switcher_search_query.clear();
+        self.switcher_search_hits.clear();
+        self.switcher_search_busy = false;
     }
 
     fn play_switcher_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4509,7 +4605,7 @@ impl SpectateApp {
             "backspace" => {
                 if self.switcher_query.pop().is_some() {
                     self.switcher_highlight = 0;
-                    self.refresh_switcher();
+                    self.refresh_switcher(cx);
                     tracing::debug!(
                         query = %self.switcher_query,
                         rows = self.switcher_rows.len(),
@@ -4533,7 +4629,7 @@ impl SpectateApp {
                 }
                 self.switcher_query.push_str(text);
                 self.switcher_highlight = 0;
-                self.refresh_switcher();
+                self.refresh_switcher(cx);
                 tracing::debug!(
                     query = %self.switcher_query,
                     rows = self.switcher_rows.len(),
@@ -4555,13 +4651,18 @@ impl SpectateApp {
             .gap(px(1.0))
             .py(px(4.0));
         if self.switcher_rows.is_empty() {
+            let line = if self.switcher_search_busy {
+                "Searching Twitch..."
+            } else {
+                "No channel or VOD matches."
+            };
             list = list.child(
                 div()
                     .px(px(12.0))
                     .py(px(12.0))
                     .text_size(px(12.0))
                     .text_color(rgb(MUTED))
-                    .child("No channel or VOD matches."),
+                    .child(line),
             );
         }
         for (index, row) in self.switcher_rows.iter().enumerate() {
