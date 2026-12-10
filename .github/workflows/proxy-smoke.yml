@@ -1,0 +1,206 @@
+name: Proxy smoke
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One job that plays the debug app through the loopback HLS proxy. The fixture
+# serves a looping playlist on 127.0.0.1, so the app reaches no Twitch or CDN
+# address. The proxy writes a 60 second summary to the app log; this job reads
+# its counters and fails with them printed, so a red run explains itself.
+jobs:
+  proxy:
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v5
+      # Pinned to the rust-version floor in crates/app/Cargo.toml.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.89.0
+      # The smoke job builds the same two debug binaries. Sharing its key
+      # restores those artifacts, so a cold rust-cache is the only slow path.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: smoke
+      - name: Build (debug)
+        run: cargo build -p spectate-app -p spectate-fixture
+      - name: Fetch mpv
+        shell: bash
+        run: bash scripts/fetch-mpv.sh
+      - name: Play through the proxy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $log = Join-Path $env:APPDATA 'Spectate\spectate.log'
+          $fixtureOut = Join-Path $env:RUNNER_TEMP 'fixture.out'
+          $fixtureErr = Join-Path $env:RUNNER_TEMP 'fixture.err'
+          $fixture = $null
+          $app = $null
+          $failed = $false
+          $summary = $null
+
+          function Show-Log {
+            if (Test-Path $log) {
+              Write-Output '--- spectate.log tail ---'
+              Get-Content $log -Tail 120
+            } else {
+              Write-Output 'no spectate.log was written'
+            }
+            if (Test-Path $fixtureOut) {
+              Write-Output '--- fixture output ---'
+              Get-Content $fixtureOut -Tail 20
+            }
+            if (Test-Path $fixtureErr) {
+              Write-Output '--- fixture errors ---'
+              Get-Content $fixtureErr -Tail 20
+            }
+          }
+
+          function Fail([string] $reason) {
+            Write-Output "proxy smoke failed: $reason"
+            $script:failed = $true
+          }
+
+          try {
+            Remove-Item $log -ErrorAction SilentlyContinue
+            Remove-Item $fixtureOut, $fixtureErr -ErrorAction SilentlyContinue
+
+            # loop mode advances a segment every two seconds and repeats each
+            # URI twice, so the second listing must come from the segment cache.
+            $env:SPECTATE_FIXTURE_MODE = 'loop'
+            $fixture = Start-Process -FilePath '.\target\debug\spectate-fixture.exe' `
+              -RedirectStandardOutput $fixtureOut -RedirectStandardError $fixtureErr `
+              -NoNewWindow -PassThru
+
+            $url = $null
+            $deadline = (Get-Date).AddSeconds(30)
+            while (-not $url -and (Get-Date) -lt $deadline) {
+              if ($fixture.HasExited) {
+                Fail "the fixture exited with $($fixture.ExitCode)"
+                break
+              }
+              if (Test-Path $fixtureOut) {
+                $match = Select-String -Path $fixtureOut -Pattern 'fixture url (http://\S+)' |
+                  Select-Object -First 1
+                if ($match) { $url = $match.Matches[0].Groups[1].Value }
+              }
+              if (-not $url) { Start-Sleep -Milliseconds 250 }
+            }
+            if (-not $url -and -not $failed) { Fail 'the fixture never printed a url' }
+
+            if (-not $failed) {
+              Write-Output "fixture url: $url"
+              $env:SPECTATE_FIXTURE_URL = $url
+              $env:SPECTATE_HLS_PROXY = '1'
+              $env:SPECTATE_MPV = (Resolve-Path '.\tools\mpv\mpv.exe').Path
+              $env:RUST_LOG = 'spectate=debug'
+              $env:SPECTATE_WINDOW_PLACEMENT = 'saved'
+
+              $app = Start-Process -FilePath '.\target\debug\spectate.exe' -PassThru
+
+              # The proxy start line must come before the first playback line,
+              # which is the proof that mpv loaded the loopback playlist.
+              $deadline = (Get-Date).AddSeconds(90)
+              while ((Get-Date) -lt $deadline) {
+                if ($app.HasExited) {
+                  Fail "the app exited with $($app.ExitCode) before playback started"
+                  break
+                }
+                if (Test-Path $log) {
+                  $proxyLine = Select-String -Path $log -Pattern 'local HLS proxy started' |
+                    Select-Object -First 1
+                  $playLine = Select-String -Path $log -Pattern 'playback started' |
+                    Select-Object -First 1
+                  if ($proxyLine -and $playLine -and $playLine.LineNumber -gt $proxyLine.LineNumber) {
+                    Write-Output "playback started at log line $($playLine.LineNumber)"
+                    break
+                  }
+                }
+                Start-Sleep -Milliseconds 500
+              }
+              if (-not $proxyLine -or -not $playLine -or
+                  $playLine.LineNumber -le $proxyLine.LineNumber) {
+                Fail 'playback did not start after the proxy'
+              }
+            }
+
+            # The proxy writes its first summary 60 seconds after it starts.
+            if (-not $failed) {
+              $deadline = (Get-Date).AddSeconds(90)
+              while ((Get-Date) -lt $deadline) {
+                if ($app.HasExited) {
+                  Fail "the app exited with $($app.ExitCode) while the proxy ran"
+                  break
+                }
+                if (Test-Path $log) {
+                  $line = Select-String -Path $log -Pattern 'proxy 60s summary: segments_fetched=' |
+                    Select-Object -Last 1
+                  if ($line) { $summary = $line.Line; break }
+                }
+                Start-Sleep -Milliseconds 500
+              }
+              if (-not $summary) { Fail 'no proxy 60s summary reached the log' }
+            }
+
+            if ($summary) {
+              Write-Output "proxy summary: $summary"
+              $pattern = 'segments_fetched=(\d+) segments_cached=(\d+) cache_hit_pct=([0-9.]+) playlist_requests=(\d+) upstream_fetch_failures=(\d+)'
+              $summaryMatch = [regex]::Match($summary, $pattern)
+              if (-not $summaryMatch.Success) {
+                Fail 'the proxy summary did not carry the expected counters'
+              } else {
+                $fetched = [int]$summaryMatch.Groups[1].Value
+                $cached = [int]$summaryMatch.Groups[2].Value
+                $hitPct = $summaryMatch.Groups[3].Value
+                $requested = [int]$summaryMatch.Groups[4].Value
+                $failures = [int]$summaryMatch.Groups[5].Value
+                $served = $fetched + $cached
+
+                Write-Output "playlist requests (requested): $requested"
+                Write-Output "segments fetched: $fetched"
+                Write-Output "segments served from cache: $cached (cache hit $hitPct percent)"
+                Write-Output "segments served: $served"
+                Write-Output "upstream fetch failures: $failures"
+
+                if ($requested -le 0) { Fail 'the proxy served no playlist request' }
+                if ($fetched -le 0) { Fail 'the proxy fetched no segment' }
+                if ($cached -le 0) { Fail 'the proxy served no repeated segment from its cache' }
+                if ($failures -ne 0) { Fail "the proxy recorded $failures upstream fetch failures" }
+              }
+            }
+
+            if (Test-Path $log) {
+              $panic = Select-String -Path $log -Pattern 'panic:' | Select-Object -First 3
+              if ($panic) {
+                Write-Output 'a panic reached the log'
+                $panic | ForEach-Object { Write-Output $_.Line }
+                $failed = $true
+              }
+              $direct = Select-String -Path $log -Pattern 'local HLS proxy failed|streaming directly' |
+                Select-Object -First 3
+              if ($direct) {
+                Write-Output 'the app fell back to the direct stream'
+                $direct | ForEach-Object { Write-Output $_.Line }
+                $failed = $true
+              }
+            }
+          } catch {
+            Fail $_.Exception.Message
+          } finally {
+            if ($app -and -not $app.HasExited) {
+              Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
+            }
+            if ($fixture -and -not $fixture.HasExited) {
+              Stop-Process -Id $fixture.Id -Force -ErrorAction SilentlyContinue
+            }
+            Start-Sleep -Milliseconds 500
+            Show-Log
+          }
+
+          if ($failed) { exit 1 }
+          Write-Output 'proxy smoke passed'
