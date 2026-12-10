@@ -2,9 +2,10 @@
 //!
 //! `SPECTATE_FAKE_MENTION` adds one chat row from the named login that
 //! mentions the signed-in viewer, and `SPECTATE_FAKE_TOAST` pushes one live
-//! card for the named login. Each variable is read when the first live chat
-//! message arrives, so an unset variable leaves the normal path untouched. A
-//! release build does not compile this module.
+//! card for the named login. `SPECTATE_FAKE_LOGIN_TOKEN` opens the Session
+//! token panel with a fake value, then its confirmation, for the warning check.
+//! Each variable is read when its path runs, so an unset variable leaves the
+//! normal path untouched. A release build does not compile this module.
 
 /// The login for the one fake mention row, when the override is set.
 pub fn mention_login() -> Option<String> {
@@ -19,6 +20,15 @@ pub fn toast_login() -> Option<String> {
 /// The login that the debug-only Windows toast hook treats as newly live.
 pub fn live_toast_login() -> Option<String> {
     login("SPECTATE_FAKE_LIVE_TOAST")
+}
+
+/// A fake session token for the login warning check. The value is never a real
+/// token and is never logged.
+pub fn login_token() -> Option<String> {
+    std::env::var("SPECTATE_FAKE_LOGIN_TOKEN")
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
 }
 
 /// One login from the named variable. A leading `#` is dropped, as the channel

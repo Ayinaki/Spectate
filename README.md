@@ -165,9 +165,11 @@ The tokens are sealed with Windows DPAPI in `%APPDATA%\Spectate\auth.bin`, never
 
 The second tab takes a pasted Twitch website session token. It is the only way to get 2K (1440p), because Twitch does not list those renditions to anonymous or pairing sessions.
 
-That token is the whole account session, not a watching pass. Anyone who holds it can act as your account. Treat it like a password, and sign out of Twitch in the browser you copied it from to revoke it. Spectate asks once before it saves a new token.
+The token is not a Spectate login. It is the whole signed-in session for your Twitch account, and it works outside this app. Anyone who holds it can act as your account. Treat it like your password. You can end it from any device: change your Twitch password, or sign out of the browser you copied it from. Spectate seals it on this PC, sends it only to Twitch, and asks once before it saves a new token.
 
-Twitch does not promise the token carries `user:read:follows`, and often it does not, so followed channels do not work the normal way with it: the list names the missing scope and offers the pairing login instead. The pairing login is the path for the followed list, and it stops at 1080p, so 2K still needs the session token.
+The followed channel list usually stops working with it, because the token often lacks the permission that list needs. Chat may work until the token expires, and Spectate cannot refresh it, so you paste a new one. The pairing login is the path for followed channels and chat; it refreshes itself and stops at 1080p.
+
+Use the pairing code unless you need 2K. It is on the first tab, and the app offers it again in the confirmation and in the Account settings.
 
 ### Playback
 
@@ -216,7 +218,7 @@ cargo run -p spectate-app
 
 `scripts/fetch-mpv.sh` downloads one pinned mpv build into `tools/mpv` and checks its SHA-256 before unpacking it. Set `SEVEN_ZIP` if 7-Zip is not on `PATH`, or point `SPECTATE_MPV` at another `mpv.exe`. `scripts/run.sh` builds the app and opens the window on the bottom half of the second monitor.
 
-A debug build opens on that second monitor without taking focus. Set `SPECTATE_WINDOW_PLACEMENT=saved` for a normal window. `RUST_LOG=spectate=debug` sets the log filter. `SPECTATE_FIXTURE_URL` plays a local live playlist and skips the Twitch resolve; `cargo run -p spectate-fixture` serves one for the CI smoke job. `SPECTATE_FAKE_MENTION=<login>` adds one chat row from that login that mentions the signed-in viewer, and `SPECTATE_FAKE_TOAST=<login>` pushes one live card for that login. Both act on the first live chat message, only in a debug build, and only when the variable is set, so a check can reach the mention tint and the card without waiting for a real one. `SPECTATE_FAKE_LIVE_TOAST=<login>` marks a followed channel live after startup and runs the normal notice path, and `SPECTATE_FAKE_TOAST_CLICK=<login>` feeds the same click path when the machine drops toasts. `SPECTATE_TOAST_APP_ID` points a debug run at a registered shortcut's app id when it is not the release one.
+A debug build opens on that second monitor without taking focus. Set `SPECTATE_WINDOW_PLACEMENT=saved` for a normal window. `RUST_LOG=spectate=debug` sets the log filter. `SPECTATE_FIXTURE_URL` plays a local live playlist and skips the Twitch resolve; `cargo run -p spectate-fixture` serves one for the CI smoke job. `SPECTATE_FAKE_MENTION=<login>` adds one chat row from that login that mentions the signed-in viewer, and `SPECTATE_FAKE_TOAST=<login>` pushes one live card for that login. Both act on the first live chat message, only in a debug build, and only when the variable is set, so a check can reach the mention tint and the card without waiting for a real one. `SPECTATE_FAKE_LIVE_TOAST=<login>` marks a followed channel live after startup and runs the normal notice path, and `SPECTATE_FAKE_TOAST_CLICK=<login>` feeds the same click path when the machine drops toasts. `SPECTATE_TOAST_APP_ID` points a debug run at a registered shortcut's app id when it is not the release one. `SPECTATE_FAKE_LOGIN_TOKEN=<value>` opens the Session token panel with that value and then the confirmation, for checking the warning in a debug build; the value is never logged or saved.
 
 CI runs these on Windows for every push and pull request:
 
