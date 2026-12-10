@@ -41,6 +41,7 @@ use spectate_twitch::{
 use crate::adaptive;
 use crate::auth::StoredAuth;
 use crate::channel_audio::resolve_audio;
+use crate::chat_history::ChatHistory;
 use crate::chat_style::{AuthorColors, ChatDensity, is_own_author, mention_ranges};
 use crate::icons;
 use crate::image_cache::{FrameTiming, ImageCache};
@@ -1121,6 +1122,9 @@ struct SpectateApp {
     chat_budget: SendBudget,
     chat_pending: VecDeque<String>,
     chat_rows: VecDeque<ChatRow>,
+    /// The rows each channel ended with, so a return to it lists them again.
+    /// Memory only: nothing here is written to disk.
+    chat_history: ChatHistory<ChatRow>,
     /// Resolved fragments per message id. Rendering reads these instead of
     /// resolving all 200 retained messages on every paint.
     chat_fragments: HashMap<String, Vec<ChatPart>>,
@@ -2276,6 +2280,7 @@ impl SpectateApp {
             chat_budget: SendBudget::new(20, Duration::from_secs(30)),
             chat_pending: VecDeque::new(),
             chat_rows: VecDeque::new(),
+            chat_history: ChatHistory::new(),
             chat_fragments: HashMap::new(),
             chat_image_refs: HashMap::new(),
             chat_frame_timings: HashMap::new(),
@@ -9899,6 +9904,22 @@ impl SpectateApp {
         self.chat_channel = Some(channel.to_string());
         self.chat_status = SharedString::from("Connecting...");
 
+        // The rows this channel had when it was last left come back through
+        // the same append path as live ones, so they get the same fragments,
+        // images, and row look. Nothing is fetched: the gap is only what
+        // arrived while the channel was closed.
+        let restored = self.chat_history.take(channel);
+        if !restored.is_empty() {
+            for row in restored {
+                match row {
+                    ChatRow::Message(message) => self.push_chat_message(message, cx),
+                    ChatRow::Raid(raid) => self.push_chat_raid(raid, cx),
+                }
+            }
+            self.reset_chat_follow();
+            self.scroll_chat_to_bottom();
+        }
+
         let credentials =
             self.auth
                 .as_ref()
@@ -9939,7 +9960,8 @@ impl SpectateApp {
         self.chat_image_refs.clear();
         self.chat_frame_timings
             .retain(|key, _| !key.starts_with("emote:"));
-        self.chat_sequence = 0;
+        // The echo id counter keeps running: a restored local echo keeps its
+        // id across a channel switch, so a new echo must not reuse it.
         self.chat_pending.clear();
         self.chat_list.reset(0);
         self.chat_images_dirty = false;
@@ -9956,6 +9978,13 @@ impl SpectateApp {
         clear_emote_owners(&mut self.emote_owners);
         if let Some(cancel) = self.seven_tv_cancel.take() {
             cancel.store(true, Ordering::Release);
+        }
+        // The rows go to the per-channel buffer before the switch clears them,
+        // so a return to this channel lists them again. An empty list leaves no
+        // entry, which is what a cleared chat should do.
+        if let Some(channel) = self.chat_channel.as_deref() {
+            let rows: Vec<ChatRow> = self.chat_rows.iter().cloned().collect();
+            self.chat_history.store(channel, rows);
         }
         self.chat = None;
         self.chat_channel = None;
@@ -17575,6 +17604,7 @@ fn chat_send_time(
 
 /// One retained chat row. A raid carries no message text, so it keeps its own
 /// shape instead of a faked message.
+#[derive(Clone)]
 enum ChatRow {
     Message(ChatMessage),
     Raid(RaidNotice),
