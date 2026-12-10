@@ -1213,16 +1213,24 @@ fn segment(shared: &Shared, id: &str) -> Response {
         return Response::not_found();
     };
 
+    let started = Instant::now();
     match shared.upstream.bytes(&url) {
         // A zero byte body is not a segment. Serving it as a 200 would make
         // mpv fail on a file it thought it had, so it is an upstream failure.
         Ok(bytes) if bytes.is_empty() => {
-            tracing::warn!("an upstream segment body was empty");
+            tracing::warn!(
+                waited_ms = started.elapsed().as_millis(),
+                "an upstream segment body was empty"
+            );
             Response::text(502, "the upstream segment was empty")
         }
         Ok(bytes) => Response::media(bytes),
         Err(err) => {
-            tracing::warn!(error = %err, "proxy segment fetch failed");
+            tracing::warn!(
+                error = %err,
+                waited_ms = started.elapsed().as_millis(),
+                "proxy segment fetch failed"
+            );
             Response::text(502, "upstream fetch failed")
         }
     }
@@ -1249,14 +1257,22 @@ fn init(shared: &Shared, id: &str) -> Response {
     // `#EXT-X-MAP` can name a slice of one upstream file. Fetch the whole
     // section and slice it here, so an upstream that ignores a `Range` request
     // cannot hand mpv the wrong bytes.
+    let started = Instant::now();
     let bytes = match shared.upstream.bytes(&url) {
         Ok(bytes) if bytes.is_empty() => {
-            tracing::warn!("an upstream init body was empty");
+            tracing::warn!(
+                waited_ms = started.elapsed().as_millis(),
+                "an upstream init body was empty"
+            );
             return Response::text(502, "the upstream init section was empty");
         }
         Ok(bytes) => bytes,
         Err(err) => {
-            tracing::warn!(error = %err, "proxy init fetch failed");
+            tracing::warn!(
+                error = %err,
+                waited_ms = started.elapsed().as_millis(),
+                "proxy init fetch failed"
+            );
             return Response::text(502, "upstream fetch failed");
         }
     };
