@@ -3,6 +3,7 @@
 mod adaptive;
 mod auth;
 mod channel_audio;
+mod chat_history;
 mod chat_style;
 mod icons;
 mod image_cache;
