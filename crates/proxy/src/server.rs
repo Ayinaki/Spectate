@@ -105,6 +105,9 @@ const SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
 /// tracked separately, so this only has to hold enough samples for a stable
 /// p95.
 const FETCH_SAMPLES: usize = 256;
+/// A rejected segment URL can refresh the media playlist at most once in this
+/// window, so a real outage cannot turn into a request storm.
+const SEGMENT_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 pub struct ProxyConfig {
     pub channel: String,
@@ -385,6 +388,8 @@ struct Shared {
     playlist: PlaylistStats,
     /// When the last media playlist response was served, for slow-fetch logs.
     last_playlist: Mutex<Option<Instant>>,
+    /// The last time a segment 401 or 403 refreshed the media playlist.
+    last_segment_refresh: Mutex<Option<Instant>>,
     /// Stamped by the poll loop, read by the watchdog.
     heartbeat: Heartbeat,
     /// The last poll stage the loop finished, read by the watchdog.
@@ -421,6 +426,23 @@ impl Shared {
         let at = self.last_playlist.lock().ok()?;
         at.as_ref().map(|at| at.elapsed().as_millis())
     }
+
+    /// Reserve the one refresh allowed in this window. The timestamp is set
+    /// before the network call, so two failed requests cannot both refresh.
+    fn begin_segment_refresh(&self) -> bool {
+        let Ok(mut last) = self.last_segment_refresh.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if last
+            .as_ref()
+            .is_some_and(|at| now.saturating_duration_since(*at) < SEGMENT_REFRESH_INTERVAL)
+        {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
 }
 
 /// `since_playlist_ms` is read when the fetch ends. Subtract `waited_ms` for
@@ -446,6 +468,24 @@ fn note_slow_fetch(
         since_playlist_ms = ?shared.since_playlist_ms(),
         "slow upstream fetch"
     );
+}
+
+fn segment_auth_failure(err: &Error) -> bool {
+    matches!(err, Error::Status { status, .. } if matches!(status, 401 | 403))
+}
+
+/// Re-read the media playlist and find the same segment by path. The query is
+/// the signature that changed, so the path is the stable part.
+fn refresh_segment_url(shared: &Shared, stale: &Url) -> Result<Url, Error> {
+    let fresh = shared.upstream.media_playlist(&shared.normal_url)?;
+    fresh
+        .segments
+        .iter()
+        .find(|segment| !segment.is_ad && segment.url.path() == stale.path())
+        .map(|segment| segment.url.clone())
+        .ok_or_else(|| {
+            Error::Upstream("the refreshed playlist did not contain the segment".to_string())
+        })
 }
 
 struct Inner {
@@ -921,6 +961,7 @@ impl Proxy {
             ),
             playlist: PlaylistStats::new(),
             last_playlist: Mutex::new(None),
+            last_segment_refresh: Mutex::new(None),
             heartbeat: Heartbeat::new(),
             stage: StageClock::new(),
             fatal: Mutex::new(None),
@@ -1593,13 +1634,39 @@ fn segment(shared: &Shared, id: &str) -> Response {
     shared.metrics.note_cache_miss();
 
     let started = Instant::now();
-    let result = shared.upstream.bytes(&url);
+    let mut fetch_url = url;
+    let mut result = shared.upstream.bytes(&fetch_url);
+    if result.as_ref().err().is_some_and(segment_auth_failure) && shared.begin_segment_refresh() {
+        let rejected = match &result {
+            Err(Error::Status { status, .. }) => *status,
+            _ => 0,
+        };
+        match refresh_segment_url(shared, &fetch_url) {
+            Ok(fresh) => {
+                fetch_url = fresh;
+                result = shared.upstream.bytes(&fetch_url);
+                tracing::warn!(
+                    status = rejected,
+                    host = fetch_url.host_str().unwrap_or("-"),
+                    retry_ok = result.is_ok(),
+                    "segment URL rejected; refreshed the media playlist and retried once"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    status = rejected,
+                    error = %err,
+                    "segment URL rejected; media playlist refresh failed"
+                );
+            }
+        }
+    }
     let waited = started.elapsed();
     note_slow_fetch(
         shared,
         "segment",
         true,
-        url.host_str().unwrap_or("-"),
+        fetch_url.host_str().unwrap_or("-"),
         Some(id),
         waited,
     );
@@ -3047,6 +3114,70 @@ mod tests {
         }
     }
 
+    /// A fake stale segment URL. The fresh playlist changes only the signature.
+    const REFRESH_PLAYLIST: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.000,live\n0.ts?token=fresh\n";
+
+    struct RefreshUpstream {
+        playlist_calls: AtomicUsize,
+        segment_calls: AtomicUsize,
+        retry_ok: bool,
+        playlist_fails: bool,
+    }
+
+    impl RefreshUpstream {
+        fn new(retry_ok: bool, playlist_fails: bool) -> Self {
+            Self {
+                playlist_calls: AtomicUsize::new(0),
+                segment_calls: AtomicUsize::new(0),
+                retry_ok,
+                playlist_fails,
+            }
+        }
+    }
+
+    impl Upstream for RefreshUpstream {
+        fn media_playlist(&self, url: &Url) -> Result<MediaPlaylist, Error> {
+            self.playlist_calls.fetch_add(1, Ordering::Relaxed);
+            if self.playlist_fails {
+                return Err(Error::Status {
+                    status: 403,
+                    message: "stale playlist".to_string(),
+                });
+            }
+            parse_media(REFRESH_PLAYLIST, url).map_err(|err| Error::Upstream(err.to_string()))
+        }
+
+        fn bytes(&self, url: &Url) -> Result<Vec<u8>, Error> {
+            self.segment_calls.fetch_add(1, Ordering::Relaxed);
+            if self.retry_ok && url.query() == Some("token=fresh") {
+                Ok(vec![7])
+            } else {
+                Err(Error::Status {
+                    status: 403,
+                    message: "stale segment".to_string(),
+                })
+            }
+        }
+
+        fn clean_session(
+            &self,
+            _channel: &str,
+            _wanted: &Variant,
+            _cancel: &Arc<AtomicBool>,
+        ) -> Result<CleanSession, Error> {
+            Err(Error::Upstream("no clean session in this test".to_string()))
+        }
+
+        fn preview_session(
+            &self,
+            _channel: &str,
+            _wanted: &Variant,
+            _cancel: &Arc<AtomicBool>,
+        ) -> Result<CleanSession, Error> {
+            Err(Error::Upstream("no preview in this test".to_string()))
+        }
+    }
+
     /// A fake upstream that serves the recorded playlist and one small body,
     /// so a proxy can run through the real segment path. `calls` counts bodies.
     struct CacheUpstream {
@@ -3220,6 +3351,7 @@ mod tests {
             ),
             playlist: PlaylistStats::new(),
             last_playlist: Mutex::new(None),
+            last_segment_refresh: Mutex::new(None),
             heartbeat: Heartbeat::new(),
             stage: StageClock::new(),
             fatal: Mutex::new(None),
@@ -3301,6 +3433,71 @@ mod tests {
             assert_eq!(window.longest_ms, 0);
         }
         assert!(metrics.take_summary("test").is_none());
+    }
+
+    fn stale_segment(shared: &Shared) {
+        let mut inner = shared.inner.lock().unwrap();
+        inner.segments.insert(
+            0,
+            Url::parse("https://video-edge.test/live/0.ts?token=stale").unwrap(),
+        );
+    }
+
+    #[test]
+    fn a_403_refreshes_the_playlist_once_and_retries_once() {
+        let upstream = Arc::new(RefreshUpstream::new(false, false));
+        let shared = shared_with(upstream.clone());
+        stale_segment(&shared);
+
+        let response = segment(&shared, "0");
+
+        assert_eq!(response.status, 502);
+        assert_eq!(upstream.playlist_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(upstream.segment_calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_second_403_within_thirty_seconds_does_not_refresh() {
+        let upstream = Arc::new(RefreshUpstream::new(false, false));
+        let shared = shared_with(upstream.clone());
+        stale_segment(&shared);
+
+        assert_eq!(segment(&shared, "0").status, 502);
+        assert_eq!(segment(&shared, "0").status, 502);
+
+        assert_eq!(upstream.playlist_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(upstream.segment_calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_200_after_the_refresh_serves_the_segment() {
+        let upstream = Arc::new(RefreshUpstream::new(true, false));
+        let shared = shared_with(upstream.clone());
+        stale_segment(&shared);
+
+        let response = segment(&shared, "0");
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, vec![7]);
+        assert_eq!(upstream.playlist_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(upstream.segment_calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_failed_playlist_refresh_keeps_the_original_error() {
+        let upstream = Arc::new(RefreshUpstream::new(true, true));
+        let shared = shared_with(upstream.clone());
+        stale_segment(&shared);
+
+        let response = segment(&shared, "0");
+
+        assert_eq!(response.status, 502);
+        assert_eq!(
+            String::from_utf8_lossy(&response.body),
+            "upstream fetch failed"
+        );
+        assert_eq!(upstream.playlist_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(upstream.segment_calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
