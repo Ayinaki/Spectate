@@ -33,6 +33,8 @@ pub const DEFAULT_CHAT_WIDTH: f32 = 300.0;
 /// restored with confidence.
 pub const DEFAULT_HARDWARE_DECODE: bool = true;
 pub const DEFAULT_CHAT_TIMESTAMPS: bool = false;
+/// Command messages are the one filter a new install starts with.
+pub const DEFAULT_CHAT_HIDE_COMMANDS: bool = true;
 /// The live DVR choices, in seconds from the live edge.
 pub const DVR_WINDOW_SECONDS: [u32; 3] = [60, 180, 300];
 pub const DEFAULT_DVR_WINDOW: u32 = 180;
@@ -72,6 +74,10 @@ fn sane_chat_density(scale: f32) -> f32 {
 fn default_chat_width() -> f32 {
     DEFAULT_CHAT_WIDTH
 }
+
+/// The longest login list the settings file will carry. The list is text the
+/// viewer typed, so a corrupt file must not make every write grow.
+const MAX_CHAT_HIDDEN_LOGINS: usize = 512;
 
 fn default_flash_live_follows() -> bool {
     DEFAULT_FLASH_LIVE_FOLLOWS
@@ -118,6 +124,32 @@ pub struct LastIdentity {
     /// profile did not carry one.
     #[serde(default)]
     pub created_at: String,
+}
+
+/// The chat filters, kept in one block so an older settings file gets the whole
+/// set from `Default` rather than one field at a time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatFilters {
+    /// Hide messages that start with `!`.
+    pub hide_commands: bool,
+    /// Hide messages from Twitch-marked chatbots and the common bot list.
+    pub hide_bots: bool,
+    /// Hide messages from the logins in `logins`.
+    pub hide_logins: bool,
+    /// Logins the viewer hides, separated by commas or spaces.
+    pub logins: String,
+}
+
+impl Default for ChatFilters {
+    fn default() -> Self {
+        Self {
+            hide_commands: DEFAULT_CHAT_HIDE_COMMANDS,
+            hide_bots: false,
+            hide_logins: false,
+            logins: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -175,6 +207,9 @@ pub struct Settings {
     pub chat_width: f32,
     /// Show the send time in front of each live chat message.
     pub chat_timestamps: bool,
+    /// The rules that keep commands, bots, and chosen logins out of chat.
+    #[serde(default)]
+    pub chat_filters: ChatFilters,
     /// Show the VOD time as time remaining instead of elapsed.
     pub time_remaining: bool,
     /// Reopen the channel from the last session when the app starts.
@@ -266,6 +301,7 @@ impl Default for Settings {
             chat_density: DEFAULT_CHAT_SCALE,
             chat_width: DEFAULT_CHAT_WIDTH,
             chat_timestamps: DEFAULT_CHAT_TIMESTAMPS,
+            chat_filters: ChatFilters::default(),
             time_remaining: false,
             resume_last_channel: true,
             flash_live_follows: DEFAULT_FLASH_LIVE_FOLLOWS,
@@ -302,6 +338,12 @@ impl Settings {
         }
         self.chat_density = sane_chat_density(self.chat_density);
         self.chat_width = sane_chat_width(self.chat_width);
+        self.chat_filters.logins = self
+            .chat_filters
+            .logins
+            .chars()
+            .take(MAX_CHAT_HIDDEN_LOGINS)
+            .collect();
         if !DVR_WINDOW_SECONDS.contains(&self.dvr_window) {
             self.dvr_window = DEFAULT_DVR_WINDOW;
         }
@@ -636,6 +678,7 @@ mod tests {
             auto_next: true,
             favorite_channels: BTreeSet::from(["Tarik".to_string()]),
             keys: BTreeMap::from([("pause".to_string(), vec!["J".to_string()])]),
+            chat_filters: Default::default(),
         };
 
         save(&path, &settings).unwrap();
@@ -705,6 +748,10 @@ mod tests {
         assert_eq!(settings.chat_density, 12.0);
         assert_eq!(settings.chat_width, 300.0);
         assert!(!settings.chat_timestamps);
+        assert!(settings.chat_filters.hide_commands);
+        assert!(!settings.chat_filters.hide_bots);
+        assert!(!settings.chat_filters.hide_logins);
+        assert!(settings.chat_filters.logins.is_empty());
         assert!(!settings.time_remaining);
         assert!(settings.resume_last_channel);
         assert!(settings.channel_prefs.is_empty());
@@ -1486,6 +1533,7 @@ mod tests {
             auto_next: true,
             favorite_channels: BTreeSet::from(["tarik".to_string()]),
             keys: BTreeMap::from([("pause".to_string(), vec!["J".to_string()])]),
+            chat_filters: Default::default(),
         }
     }
 
