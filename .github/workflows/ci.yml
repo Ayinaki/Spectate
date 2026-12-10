@@ -116,45 +116,13 @@ jobs:
           # Saves the app window and its bottom strip as PNGs, then the mpv
           # video surface. A capture problem is a warning, never a job failure:
           # the smoke check comes first.
-          # Captures the mpv child and reports whether the middle is a flat
-          # colour, which is the cheap black frame check.
+          # The helper waits for a visible, painted video surface. The app
+          # hides the video window for a moment when a recovery starts.
           function Save-VideoCapture {
             param([int]$AppId, [string]$Path)
-            $bitmap = $null
-            try {
-              $window = Get-Process -Id $AppId -ErrorAction Stop
-              $hwnd = $window.MainWindowHandle
-              if ($hwnd -eq [IntPtr]::Zero) { Write-Output 'warning: the app has no main window handle'; return }
-              $hostWindow = [SmokeCapture]::VideoHost($hwnd)
-              if ($hostWindow -eq [IntPtr]::Zero) { Write-Output 'warning: no video host window was found'; return }
-              $video = [SmokeCapture]::VideoChild($hostWindow)
-              if ($video -eq [IntPtr]::Zero) { $video = $hostWindow }
-              $rect = New-Object SmokeCapture+RECT
-              if (-not [SmokeCapture]::GetWindowRect($video, [ref]$rect)) { Write-Output 'warning: GetWindowRect failed on the video window'; return }
-              $width = $rect.Right - $rect.Left
-              $height = $rect.Bottom - $rect.Top
-              if ($width -le 0 -or $height -le 0) { Write-Output 'warning: the video window has no size'; return }
-              $bitmap = New-Object System.Drawing.Bitmap($width, $height)
-              $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-              $hdc = $graphics.GetHdc()
-              $printed = [SmokeCapture]::PrintWindow($video, $hdc, 2)
-              if (-not $printed) { $printed = [SmokeCapture]::PrintWindow($video, $hdc, 0) }
-              $graphics.ReleaseHdc($hdc)
-              $graphics.Dispose()
-              $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
-              $centre = $bitmap.GetPixel([int]($width / 2), [int]($height / 2))
-              $colors = @{}
-              for ($x = [int]($width / 2) - 4; $x -le [int]($width / 2) + 4; $x += 2) {
-                for ($y = [int]($height / 2) - 4; $y -le [int]($height / 2) + 4; $y += 2) {
-                  $colors[$bitmap.GetPixel($x, $y).ToArgb()] = 1
-                }
-              }
-              $flat = ($colors.Count -eq 1)
-              Write-Output "captured $Path ${width}x${height} $((Get-Item $Path).Length) bytes (PrintWindow=$printed) centre=$($centre.R),$($centre.G),$($centre.B) flatCentre=$flat"
-            } catch {
-              Write-Output "warning: video capture failed: $($_.Exception.Message)"
-            } finally {
-              if ($null -ne $bitmap) { $bitmap.Dispose() }
+            & (Join-Path (Get-Location) 'scripts\smoke-frame.ps1') -AppId $AppId -Path $Path
+            if ($LASTEXITCODE -ne 0) {
+              Write-Output "warning: $Path could not be captured"
             }
           }
 
@@ -889,36 +857,13 @@ jobs:
           }
           '@
 
+          # The helper waits for a visible, painted video surface. The app
+          # hides the video window for a moment when a recovery starts.
           function Save-VideoCapture {
             param([int]$AppId, [string]$Path)
-            $bitmap = $null
-            try {
-              $window = Get-Process -Id $AppId -ErrorAction Stop
-              $hwnd = $window.MainWindowHandle
-              if ($hwnd -eq [IntPtr]::Zero) { Write-Output 'warning: the app has no main window handle'; return }
-              [StallCapture]::SetProcessDPIAware() | Out-Null
-              $hostWindow = [StallCapture]::VideoHost($hwnd)
-              if ($hostWindow -eq [IntPtr]::Zero) { Write-Output 'warning: no video host window was found'; return }
-              $video = [StallCapture]::VideoChild($hostWindow)
-              if ($video -eq [IntPtr]::Zero) { $video = $hostWindow }
-              $rect = New-Object StallCapture+RECT
-              if (-not [StallCapture]::GetWindowRect($video, [ref]$rect)) { Write-Output 'warning: GetWindowRect failed on the video window'; return }
-              $width = $rect.Right - $rect.Left
-              $height = $rect.Bottom - $rect.Top
-              if ($width -le 0 -or $height -le 0) { Write-Output 'warning: the video window has no size'; return }
-              $bitmap = New-Object System.Drawing.Bitmap($width, $height)
-              $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-              $hdc = $graphics.GetHdc()
-              $printed = [StallCapture]::PrintWindow($video, $hdc, 2)
-              if (-not $printed) { $printed = [StallCapture]::PrintWindow($video, $hdc, 0) }
-              $graphics.ReleaseHdc($hdc)
-              $graphics.Dispose()
-              $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
-              Write-Output "captured $Path ${width}x${height} $((Get-Item $Path).Length) bytes (PrintWindow=$printed)"
-            } catch {
-              Write-Output "warning: video capture failed: $($_.Exception.Message)"
-            } finally {
-              if ($null -ne $bitmap) { $bitmap.Dispose() }
+            & (Join-Path (Get-Location) 'scripts\smoke-frame.ps1') -AppId $AppId -Path $Path
+            if ($LASTEXITCODE -ne 0) {
+              Write-Output "warning: $Path could not be captured"
             }
           }
 

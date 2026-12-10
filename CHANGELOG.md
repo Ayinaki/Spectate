@@ -22,6 +22,7 @@ What changed in each Spectate build, newest first.
 - A raid shows in chat as a highlighted row with the raider's name, the viewer count when Twitch sends one, and an `Open channel` control.
 - `http` and `https` links in chat open in the browser.
 - The last 200 messages of the 10 most recent channels come back when a channel is reopened. The history is in memory only and goes away at quit.
+- Clicking a name in a chat row opens a person card with the avatar, display name, the row's badges, and whether the viewer is the broadcaster or a moderator. Open channel, Copy name, Reply, and Hide @login sit in the card; Hide uses the chat login filter, and Escape or a click outside closes the card.
 
 ### Window and controls
 

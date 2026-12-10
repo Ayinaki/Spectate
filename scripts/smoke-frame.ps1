@@ -1,6 +1,10 @@
 # Captures the mpv video surface of a running Spectate, or compares two
 # captures. A capture problem exits 2, the same as two identical frames, so a
 # caller can treat either as a failed assertion.
+#
+# The app hides the video host for a moment while it reloads after a stall, so
+# a single look can land on a hidden window. The capture polls the window and
+# the painted pixels for up to 15 seconds before it gives up.
 param(
   [int]$AppId = 0,
   [string]$Path = '',
@@ -104,34 +108,106 @@ if ($First -and $Second) {
 
 if (-not $Path) { Write-Output 'warning: no path and nothing to compare'; exit 2 }
 
-$bitmap = $null
-try {
-  $window = Get-Process -Id $AppId -ErrorAction Stop
-  $hwnd = $window.MainWindowHandle
-  if ($hwnd -eq [IntPtr]::Zero) { Write-Output 'warning: the app has no main window handle'; exit 2 }
-  [SmokeFrame]::SetProcessDPIAware() | Out-Null
+# Counts the lit pixels in the centre half. A blank surface has almost none.
+function Test-FrameContent {
+  param([string]$FramePath)
+  $frame = Read-FramePixels $FramePath
+  $lit = 0
+  for ($y = [int]($frame.Height / 4); $y -lt [int]($frame.Height * 3 / 4); $y++) {
+    for ($x = [int]($frame.Width / 4); $x -lt [int]($frame.Width * 3 / 4); $x++) {
+      $i = $y * $frame.Stride + $x * 4
+      if (($frame.Bytes[$i] + $frame.Bytes[$i + 1] + $frame.Bytes[$i + 2]) -gt 60) { $lit++ }
+    }
+  }
+  return $lit
+}
+
+[SmokeFrame]::SetProcessDPIAware() | Out-Null
+
+$waitSeconds = 15
+$deadline = (Get-Date).AddSeconds($waitSeconds)
+$lastProblem = 'no attempt was made'
+$captured = $false
+
+while (-not $captured -and (Get-Date) -lt $deadline) {
+  try {
+    $window = Get-Process -Id $AppId -ErrorAction Stop
+    $hwnd = $window.MainWindowHandle
+  } catch {
+    $lastProblem = 'the app process is gone'
+    Start-Sleep -Milliseconds 100
+    continue
+  }
+  if ($hwnd -eq [IntPtr]::Zero) {
+    $lastProblem = 'the app has no main window handle'
+    Start-Sleep -Milliseconds 100
+    continue
+  }
   $hostWindow = [SmokeFrame]::VideoHost($hwnd)
-  if ($hostWindow -eq [IntPtr]::Zero) { Write-Output 'warning: no video host window was found'; exit 2 }
+  if ($hostWindow -eq [IntPtr]::Zero) {
+    $lastProblem = 'no visible video host window'
+    Start-Sleep -Milliseconds 100
+    continue
+  }
   $video = [SmokeFrame]::VideoChild($hostWindow)
   if ($video -eq [IntPtr]::Zero) { $video = $hostWindow }
   $rect = New-Object SmokeFrame+RECT
-  if (-not [SmokeFrame]::GetWindowRect($video, [ref]$rect)) { Write-Output 'warning: GetWindowRect failed'; exit 2 }
+  if (-not [SmokeFrame]::GetWindowRect($video, [ref]$rect)) {
+    $lastProblem = 'GetWindowRect failed on the video window'
+    Start-Sleep -Milliseconds 100
+    continue
+  }
   $width = $rect.Right - $rect.Left
   $height = $rect.Bottom - $rect.Top
-  if ($width -le 0 -or $height -le 0) { Write-Output 'warning: the video window has no size'; exit 2 }
+  if ($width -le 0 -or $height -le 0) {
+    $lastProblem = 'the video window has no size'
+    Start-Sleep -Milliseconds 100
+    continue
+  }
+  $printed = $false
   $bitmap = New-Object System.Drawing.Bitmap($width, $height)
-  $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-  $hdc = $graphics.GetHdc()
-  $printed = [SmokeFrame]::PrintWindow($video, $hdc, 2)
-  if (-not $printed) { $printed = [SmokeFrame]::PrintWindow($video, $hdc, 0) }
-  $graphics.ReleaseHdc($hdc)
-  $graphics.Dispose()
-  $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
-  Write-Output "captured $Path ${width}x${height} $((Get-Item $Path).Length) bytes (PrintWindow=$printed)"
-} catch {
-  Write-Output "warning: video capture failed: $($_.Exception.Message)"
+  try {
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    try {
+      $hdc = $graphics.GetHdc()
+      try {
+        $printed = [SmokeFrame]::PrintWindow($video, $hdc, 2)
+        if (-not $printed) { $printed = [SmokeFrame]::PrintWindow($video, $hdc, 0) }
+      } finally {
+        $graphics.ReleaseHdc($hdc)
+      }
+    } finally {
+      $graphics.Dispose()
+    }
+    if ($printed) {
+      Remove-Item $Path -ErrorAction SilentlyContinue
+      $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+    }
+  } catch {
+    $lastProblem = "the capture failed: $($_.Exception.Message)"
+    Start-Sleep -Milliseconds 100
+    continue
+  } finally {
+    $bitmap.Dispose()
+  }
+  if (-not $printed) {
+    $lastProblem = 'PrintWindow returned false'
+    Start-Sleep -Milliseconds 100
+    continue
+  }
+  $lit = Test-FrameContent $Path
+  if ($lit -lt 100) {
+    $lastProblem = "the captured frame was blank ($lit lit pixels)"
+    Remove-Item $Path -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 100
+    continue
+  }
+  Write-Output "captured $Path ${width}x${height} $((Get-Item $Path).Length) bytes (PrintWindow=$printed, lit=$lit)"
+  $captured = $true
+}
+
+if (-not $captured) {
+  Write-Output "warning: no video frame in ${waitSeconds} seconds: $lastProblem"
   exit 2
-} finally {
-  if ($null -ne $bitmap) { $bitmap.Dispose() }
 }
 exit 0
