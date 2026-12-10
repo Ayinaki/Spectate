@@ -6,9 +6,8 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools/perf/measure.ps1 `
 #       -Channel xqc -Seconds 60 -Output perf-xqc-1080p60.csv
 #
-# The app has no command line channel option, so the script writes the channel
-# (and a 1280x720 window) into the app's settings.json for the run, then puts
-# the original file back, byte for byte, after it stops the app.
+# The app takes --channel and --window-size, so the run never touches
+# settings.json: the channel and the size last for this launch only.
 
 [CmdletBinding()]
 param(
@@ -128,14 +127,13 @@ if (-not $mpvExe -or -not (Test-Path $mpvExe)) {
     throw 'mpv.exe not found. Put it in tools\mpv, set SPECTATE_MPV, or pass -MpvPath.'
 }
 
-# --- Config location and settings backup -----------------------------------
+# --- Config location ------------------------------------------------------
 
 if (Test-Path (Join-Path $exeDir 'portable.txt')) {
     $configDir = Join-Path $exeDir 'config'
 } else {
     $configDir = Join-Path $env:APPDATA 'Spectate'
 }
-$settingsPath = Join-Path $configDir 'settings.json'
 $logPath = Join-Path $configDir 'spectate.log'
 
 $running = @(Get-Process -Name spectate -ErrorAction SilentlyContinue)
@@ -143,63 +141,28 @@ if ($running.Count -gt 0) {
     throw "Spectate is already running (pid $($running[0].Id)). Close it, then run the measurement."
 }
 
-$hadSettings = Test-Path $settingsPath
-$settingsBytes = $null
-if ($hadSettings) {
-    $settingsBytes = [System.IO.File]::ReadAllBytes($settingsPath)
-}
-
 $channelLogin = $Channel.Trim().TrimStart('#').Trim().ToLowerInvariant()
 if (-not $channelLogin) { throw 'The channel name is empty.' }
 
-$previousAutoplay = $env:SPECTATE_AUTOPLAY
 $previousPlacement = $env:SPECTATE_WINDOW_PLACEMENT
 $previousMpv = $env:SPECTATE_MPV
 $appProcess = $null
 $samplePids = @()
 $rows = New-Object System.Collections.Generic.List[object]
 
-function Restore-Settings {
-    if ($hadSettings) {
-        [System.IO.File]::WriteAllBytes($settingsPath, $settingsBytes)
-    } elseif (Test-Path $settingsPath) {
-        Remove-Item -LiteralPath $settingsPath -Force
-    }
-}
-
 try {
     if (-not (Test-Path $configDir)) {
         New-Item -ItemType Directory -Path $configDir -Force | Out-Null
     }
-    $settings = if ($hadSettings) {
-        Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
-    } else {
-        [pscustomobject]@{}
-    }
-    if (-not $settings.PSObject.Properties['channel']) {
-        $settings | Add-Member -NotePropertyName channel -NotePropertyValue $channelLogin
-    } else {
-        $settings.channel = $channelLogin
-    }
-    $windowSetting = [pscustomobject]@{ width = [double]$WindowWidth; height = [double]$WindowHeight }
-    if (-not $settings.PSObject.Properties['window']) {
-        $settings | Add-Member -NotePropertyName window -NotePropertyValue $windowSetting
-    } else {
-        $settings.window = $windowSetting
-    }
-    $json = $settings | ConvertTo-Json -Depth 32
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($settingsPath, $json, $utf8NoBom)
 
     # --- Launch ------------------------------------------------------------
 
-    $env:SPECTATE_AUTOPLAY = '1'
     $env:SPECTATE_WINDOW_PLACEMENT = 'saved'
     $env:SPECTATE_MPV = $mpvExe
 
-    $commandLine = '$env:SPECTATE_AUTOPLAY=1; $env:SPECTATE_WINDOW_PLACEMENT=saved; '
-    $commandLine += '$env:SPECTATE_MPV="' + $mpvExe + '"; '
-    $commandLine += '& "' + $AppPath + '"'
+    $appArgs = @('--channel', $channelLogin, '--window-size', $WindowSize)
+    $commandLine = '$env:SPECTATE_WINDOW_PLACEMENT=saved; $env:SPECTATE_MPV="' + $mpvExe + '"; '
+    $commandLine += '& "' + $AppPath + '" ' + ($appArgs -join ' ')
 
     Write-Step ''
     Write-Step ('App:       ' + $AppPath)
@@ -210,13 +173,12 @@ try {
     Write-Step ('Output:    ' + [System.IO.Path]::GetFullPath($Output))
     Write-Step ('Command:   ' + $commandLine)
     Write-Step ('mpv:       ' + $mpvExe)
-    Write-Step ('Settings:  ' + $settingsPath + ' (restored after the run)')
     Write-Step ''
 
     $logOffset = 0
     if (Test-Path $logPath) { $logOffset = (Get-Item -LiteralPath $logPath).Length }
 
-    $appProcess = Start-Process -FilePath $AppPath -WorkingDirectory $repo -PassThru
+    $appProcess = Start-Process -FilePath $AppPath -ArgumentList $appArgs -WorkingDirectory $repo -PassThru
     Write-Step ('Launched pid ' + $appProcess.Id + '. Waiting for playback...')
 
     # --- Wait for playback -------------------------------------------------
@@ -471,8 +433,6 @@ public static class PerfWindow {
         }
     }
     Start-Sleep -Milliseconds 500
-    Restore-Settings
-    if ($null -eq $previousAutoplay) { Remove-Item Env:SPECTATE_AUTOPLAY -ErrorAction SilentlyContinue } else { $env:SPECTATE_AUTOPLAY = $previousAutoplay }
     if ($null -eq $previousPlacement) { Remove-Item Env:SPECTATE_WINDOW_PLACEMENT -ErrorAction SilentlyContinue } else { $env:SPECTATE_WINDOW_PLACEMENT = $previousPlacement }
     if ($null -eq $previousMpv) { Remove-Item Env:SPECTATE_MPV -ErrorAction SilentlyContinue } else { $env:SPECTATE_MPV = $previousMpv }
 }
