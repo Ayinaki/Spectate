@@ -50,7 +50,7 @@ const REPLY_LIMIT_MS: u64 = 2_000;
 /// The health clock's value when a pump has not reported that moment.
 const NEVER: u64 = u64::MAX;
 
-const OBSERVED: [(u64, &str); 15] = [
+const OBSERVED: [(u64, &str); 16] = [
     (1, "pause"),
     (2, "volume"),
     (3, "width"),
@@ -66,6 +66,9 @@ const OBSERVED: [(u64, &str); 15] = [
     (13, "time-pos"),
     (14, "duration"),
     (15, "speed"),
+    // With --keep-open mpv holds the file and sends no end-file. This
+    // property is how the app learns the live stream ended.
+    (16, "eof-reached"),
 ];
 
 static NEXT_PIPE: AtomicU64 = AtomicU64::new(0);
@@ -1037,6 +1040,15 @@ mod tests {
         assert_eq!(
             super::OBSERVED.iter().find(|(id, _)| *id == 15),
             Some(&(15, "speed"))
+        );
+    }
+
+    #[test]
+    fn the_end_of_a_kept_open_file_is_observed() {
+        assert_eq!(
+            super::OBSERVED.iter().find(|(id, _)| *id == 16),
+            Some(&(16, "eof-reached")),
+            "keep-open sends no end-file, so this property is the only eof signal"
         );
     }
 
