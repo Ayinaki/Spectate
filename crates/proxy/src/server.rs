@@ -231,10 +231,15 @@ impl Metrics {
 
     /// The summary for the current window, if any fetch was measured. The
     /// existing Stats counters stay cumulative; this takes their deltas.
-    fn take_summary(&self, channel: &str) -> Option<String> {
+    fn take_summary(
+        &self,
+        channel: &str,
+        cache_entries: usize,
+        cache_bytes: usize,
+    ) -> Option<String> {
         let now = self.snapshot();
         let mut window = self.window.lock().ok()?;
-        window.take(channel, now)
+        window.take(channel, now, cache_entries, cache_bytes)
     }
 
     fn note_segment(&self) {
@@ -335,7 +340,13 @@ impl FetchWindow {
 
     /// Format one line and clear the window. `last` advances even when the
     /// window had no samples, so skipped intervals do not leak counts forward.
-    fn take(&mut self, channel: &str, now: ProxyMetrics) -> Option<String> {
+    fn take(
+        &mut self,
+        channel: &str,
+        now: ProxyMetrics,
+        cache_entries: usize,
+        cache_bytes: usize,
+    ) -> Option<String> {
         let fetched = now.cache_misses.saturating_sub(self.last.cache_misses);
         let cached = now.cache_hits.saturating_sub(self.last.cache_hits);
         let playlists = now
@@ -358,7 +369,7 @@ impl FetchWindow {
         };
 
         Some(format!(
-            "channel={channel} proxy 60s summary: segments_fetched={fetched} segments_cached={cached} cache_hit_pct={hit_pct:.1} playlist_requests={playlists} upstream_fetch_failures={failures} median_ms={} p95_ms={} longest_wait_ms={}",
+            "channel={channel} proxy 60s summary: segments_fetched={fetched} segments_cached={cached} cache_hit_pct={hit_pct:.1} playlist_requests={playlists} upstream_fetch_failures={failures} segment_cache_entries={cache_entries} segment_cache_bytes={cache_bytes} segment_cache_cap_bytes={SEGMENT_CACHE_BYTES} median_ms={} p95_ms={} longest_wait_ms={}",
             stats.median_ms, stats.p95_ms, stats.longest_ms
         ))
     }
@@ -416,7 +427,11 @@ impl Shared {
     }
 
     fn log_summary(&self) {
-        if let Some(line) = self.metrics.take_summary(&self.channel) {
+        let (cache_entries, cache_bytes) = self.segment_cache.occupancy();
+        if let Some(line) = self
+            .metrics
+            .take_summary(&self.channel, cache_entries, cache_bytes)
+        {
             tracing::info!("{}", line);
         }
     }
@@ -690,17 +705,22 @@ impl SegmentCache {
         }
     }
 
+    fn occupancy(&self) -> (usize, usize) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.entries.len(), state.bytes)
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.state
-            .lock()
-            .map(|state| state.entries.len())
-            .unwrap_or(0)
+        self.occupancy().0
     }
 
     #[cfg(test)]
     fn bytes(&self) -> usize {
-        self.state.lock().map(|state| state.bytes).unwrap_or(0)
+        self.occupancy().1
     }
 }
 
@@ -3630,9 +3650,9 @@ mod tests {
         }
 
         assert_eq!(
-            metrics.take_summary("test").as_deref(),
+            metrics.take_summary("test", 2, 1024).as_deref(),
             Some(
-                "channel=test proxy 60s summary: segments_fetched=3 segments_cached=7 cache_hit_pct=70.0 playlist_requests=30 upstream_fetch_failures=1 median_ms=25 p95_ms=40 longest_wait_ms=40"
+                "channel=test proxy 60s summary: segments_fetched=3 segments_cached=7 cache_hit_pct=70.0 playlist_requests=30 upstream_fetch_failures=1 segment_cache_entries=2 segment_cache_bytes=1024 segment_cache_cap_bytes=67108864 median_ms=25 p95_ms=40 longest_wait_ms=40"
             )
         );
     }
@@ -3641,8 +3661,8 @@ mod tests {
     fn an_empty_summary_window_prints_nothing() {
         let metrics = Metrics::default();
 
-        assert!(metrics.take_summary("test").is_none());
-        assert!(metrics.take_summary("test").is_none());
+        assert!(metrics.take_summary("test", 0, 0).is_none());
+        assert!(metrics.take_summary("test", 0, 0).is_none());
     }
 
     #[test]
@@ -3669,13 +3689,13 @@ mod tests {
         metrics.cache_misses.store(1, Ordering::Relaxed);
         metrics.note_wait(Duration::from_millis(12));
 
-        assert!(metrics.take_summary("test").is_some());
+        assert!(metrics.take_summary("test", 0, 0).is_some());
         {
             let window = metrics.window.lock().unwrap();
             assert_eq!(window.len, 0);
             assert_eq!(window.longest_ms, 0);
         }
-        assert!(metrics.take_summary("test").is_none());
+        assert!(metrics.take_summary("test", 0, 0).is_none());
     }
 
     fn stale_segment(shared: &Shared) {
