@@ -1,6 +1,6 @@
 # Spectate: plan
 
-Last updated: 2026-12-09.
+Last updated: 2026-12-10.
 Status: v1 implemented. Chat sending, its local echo, and the 20-per-30-second budget are implemented but have not been checked live. The remaining four follow-ups are also in: a chat text-scale slider, a clickable elapsed/remaining VOD time label, per-channel audio precedence, and VOD playback speed. They have not been checked live. Speed is hidden only at the Tiny player-bar tier. M0 to M4 are in the tree: anonymous playback, top-bar stream metadata, quality switching, fullscreen, chat with native and 7TV emotes, chat sending, full-quality ad-session switching with a labelled 360p preview fallback, stats, settings, and reconnect. The identity slice pulled forward from v2 is also in: a Twitch pairing-code login (the device code grant), a pasted session token as fallback, rotating refresh tokens, DPAPI-sealed storage, an account row, and a followed-channel sidebar. A live run verified metadata, resolution, playback, quality switching, F11/Esc, chat transport, 7TV set loading, ad-session switching, the window rectangles, invalid-token handling, and the public GQL profile query. The pairing login has not completed against a real Twitch account. Long-duration runs, DPI movement between monitors, a busy animated-emote pass, and refresh recovery still need checking. The chrome is borderless with its own top bar, and settings remember the window's size and place, the sidebar state, each channel's quality and volume, and VOD positions. The quality drawer's first row is Best available, which is the app's automatic pick: a channel with no saved rendition starts there, picking a specific rendition saves it for that channel and the next watch starts on it, and picking Best available clears the channel's saved rendition. The Playback section can turn that memory off, and the per-channel map keeps the 200 most recently used channels. M4 is the local HLS proxy, on by default in release builds and off in a debug build unless `SPECTATE_HLS_PROXY=1` or the setting turns it on; the direct path remains the fallback. Two live passes caught a real ad break each: a 60 second seek back works through the proxy, and a later pass measured the playback stall inside a break at one 100 ms sample, under the 500 ms exit criterion, with detection to clean at 504 ms, so M4 is met on that sample (see M4). The player bar also has a sleep timer, which pauses playback after 15, 30, 60, or 90 minutes and leaves the stream connected. It dies only when it fires, when the viewer cancels it, or when a channel switch starts a new session; a manual pause does not clear it, and it is not saved. M5 remains later work.
 
 ## What v1 is
@@ -425,12 +425,46 @@ Probably not:
 - Keep the ad logic pure: playlist text in, decisions out. It is the part most worth testing.
 - Keep the emote resolver pure too: message text and cached sets in, fragments out. It is the second thing worth testing.
 
-## CI paint check
+## CI coverage
 
-The `check` job builds, lints, and tests the workspace, but no test paints the app. A `debug_assert` on the paint path can abort every debug run while CI stays green; a hover style set twice on one element did exactly that.
+`check` builds, lints, and tests the workspace, but no test paints the app. A `debug_assert` on the paint path can abort every debug run while CI stays green; a hover style set twice on one element did exactly that. The fixture job below plays real media through the app to cover that.
 
-A paint smoke job needs a source of playback that is not Twitch. The recorded playlists under `crates/proxy/tests/fixtures` are text with no media, and the ignored `local_playback` tests generate segments with ffmpeg and play them with mpv inside the test process. The app plays only what `start_resolve` returns from GQL and usher, and no setting or environment variable replaces that URL. The window side works: a debug build opens a window on the `windows-latest` runner, fitted to the work area, and stays alive for 25 seconds.
+`crates/fixture` serves a live playlist and twelve short MPEG-TS segments on a free loopback port; the segments are committed, so the job needs no ffmpeg. A debug-only `SPECTATE_FIXTURE_URL` skips GQL and usher, builds the session from that URL, and exists only in a debug build.
 
-The source and the job are now in the tree. `crates/fixture` serves a live playlist and twelve short MPEG-TS segments on a free loopback port; the segments are committed, so the job needs no ffmpeg. A debug-only `SPECTATE_FIXTURE_URL` skips GQL and usher, builds the session from that URL, and exists only in a debug build. The `smoke` job builds debug, starts the fixture, and fails on a panic, an early exit, or no `playback started` within 60 seconds. It runs beside `check`, so a slow runner cannot hold the required job.
+In the CI workflow every job starts at once and none waits on another. A warm run of all six takes about 3 minutes 15 seconds; the last five green runs, two of which ran five jobs, ranged from 3:03 to 3:38. The installer and release workflows are separate: they run on a dispatch or a tag, not on every push.
 
-The smoke job cannot cover the real Twitch resolve, chat and emotes, the loopback HLS proxy, or release builds. A job against a real channel is possible, but it depends on Twitch and a live channel, so it does not replace this.
+One known flake: `smoke-end` failed once when a recovery load landed 0.2 seconds before the job saw the resume line, and the next load came at +30 seconds (run 48533278789). Playback had not returned within 30 seconds, so the job was right to fail. It passed on a rerun. A repeat means the app's resume boundary needs a look, not the assertion.
+
+| Job | What it proves |
+| --- | --- |
+| `check` | The workspace formats, passes clippy with `-D warnings`, and passes its tests. |
+| `clippy-release` | The same lints pass with release cfgs, which compile code the debug build drops. |
+| `smoke` | The app builds, opens, plays the fixture, stays up for 15 seconds, and captures the window, the player bar, and two video frames five seconds apart that are not identical. |
+| `smoke-end` | The fixture ends a real stream; the app logs the end, stays open, and starts playback again within 30 seconds of the fixture's resume. |
+| `smoke-stall` | The playlist freezes for ten seconds with no ENDLIST; the app recovers or reports it, and the frame after the resume differs from the frozen frame. |
+| `smoke-stall-long` | The freeze lasts 25 seconds; the stall watchdog logs `the player stopped reporting; recovering`, a reload follows the resume, and the picture differs. |
+| `Installer / windows-x86_64` | The Windows installer packages from a stamped version and uploads the `.exe` and its SHA-256. |
+| `Installer / smoke` | The previous release installs, the new build installs over it, and the exe, the bundled mpv, and the uninstall registry entry are read back. |
+| `Release / windows-x86_64` | A tag builds, packages the installer and the portable zip, and publishes them. |
+
+The fixture has four modes, picked by `SPECTATE_FIXTURE_MODE`:
+
+- `live` (default): a one-segment live window that advances every two seconds. `smoke` uses it.
+- `end`: fifteen seconds of live, then the last segment with `#EXT-X-ENDLIST` for ten seconds, then a growing window with a discontinuity. ENDLIST makes mpv report a real end of stream; a playlist that only stops growing looks like a stall.
+- `stall`: fifteen seconds of live, then the same window for ten seconds with no ENDLIST, then a growing window with a discontinuity.
+- `stall-long`: the same as `stall`, but the freeze lasts 25 seconds, past the player's 10 second stall limit.
+
+The clock for `end`, `stall`, and `stall-long` starts at the fixture's first playlist request, so the app's own start times the run.
+
+The frame comparison takes two captures of the mpv surface, counts pixels in the middle half whose summed colour difference is over 30, and reports the count. A count of zero means a frozen picture: `smoke` fails on it, and the stall jobs use it as proof that the picture moved.
+
+What CI still cannot catch:
+
+- The real Twitch resolve: GQL, usher, tokens, and the rendition list. The fixture URL skips all of it.
+- Chat, emotes, badges, and 7TV, which need a live socket and a real channel.
+- The loopback HLS proxy. The smoke jobs run debug builds with it off, so splicing, the DVR window, and proxy stall handling are not tested. The debug self check (`SPECTATE_HLS_PROXY_CHECK=1`) exists but no job runs it.
+- Release-only behaviour: the proxy default, release logging, and code behind `cfg(not(debug_assertions))`.
+- A real GPU and a human eye: hardware decode, painting on a real adapter, high DPI across monitors, and how a frame looks. The runner uses a software adapter and can miss hardware layers.
+- A long session. Every job runs under a minute of playback, so drift, memory growth, and reconnect over hours are uncovered.
+
+A job against a real channel is possible, but it depends on Twitch and a live channel, so it does not replace the fixture.

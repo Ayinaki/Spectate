@@ -7865,6 +7865,9 @@ impl SpectateApp {
             .as_ref()
             .is_some_and(|auth| is_web_login(&auth.client_id));
         self.start_metadata(channel.clone(), cx);
+        // The failure line names the channel this resolve asked for. The saved
+        // channel can still be the one before it when a launch fails at once.
+        let notice_channel = channel.clone();
 
         cx.spawn(async move |this, cx| {
             // Blocking HTTP runs on GPUI's background pool, never the UI thread.
@@ -7904,7 +7907,7 @@ impl SpectateApp {
                             this.load_url(&url, "Returning to live...", false, cx);
                             return;
                         }
-                        let channel_name = this.settings.channel.clone();
+                        let channel_name = notice_channel;
                         let notice = if woke {
                             // One quiet attempt per wake. A second automatic
                             // one would repeat the same failure, so name the
@@ -10477,6 +10480,8 @@ impl SpectateApp {
                         fps = ?stats.fps,
                         codec = ?stats.video_codec,
                         bitrate = ?stats.video_bitrate_kbps,
+                        chat_rows = self.chat_rows.len(),
+                        chat_channels = self.chat_history.channels(),
                         "playback started"
                     );
                     if std::mem::take(&mut self.recovery_resume_pending) {

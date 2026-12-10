@@ -160,18 +160,21 @@ fn parse_token_response_for(text: &str, vod: bool) -> Result<PlaybackToken, Erro
         });
     }
 
-    let fallback = if vod {
-        "no VOD playback token in the response"
-    } else {
-        "no playback token in the response"
-    };
     let message = errors
         .and_then(|errors| errors.into_iter().next())
         .map(|error| error.message)
-        .filter(|message| !message.is_empty())
-        .unwrap_or_else(|| fallback.to_string());
+        .filter(|message| !message.is_empty());
 
-    Err(Error::Twitch(message))
+    match (vod, message) {
+        // Twitch answers a live token request for an offline channel with a
+        // token, so a null token and no error means the login is not an
+        // account. An offline channel therefore never reaches this arm.
+        (false, None) => Err(Error::NotFound),
+        (true, None) => Err(Error::Twitch(
+            "no VOD playback token in the response".to_string(),
+        )),
+        (_, Some(message)) => Err(Error::Twitch(message)),
+    }
 }
 
 #[derive(Deserialize)]
@@ -196,9 +199,25 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        PlayerType, parse_token_response, parse_token_value, parse_vod_token_response,
+        Error, PlayerType, parse_token_response, parse_token_value, parse_vod_token_response,
         token_request, vod_token_request,
     };
+
+    #[test]
+    fn a_null_live_token_means_no_such_channel() {
+        let err =
+            parse_token_response(r#"{"data":{"streamPlaybackAccessToken":null}}"#).unwrap_err();
+
+        assert!(matches!(err, Error::NotFound));
+    }
+
+    #[test]
+    fn a_null_vod_token_keeps_its_own_message() {
+        let err =
+            parse_vod_token_response(r#"{"data":{"videoPlaybackAccessToken":null}}"#).unwrap_err();
+
+        assert!(err.to_string().contains("no VOD playback token"));
+    }
 
     #[test]
     fn request_carries_channel_and_player_type() {
