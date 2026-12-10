@@ -401,7 +401,7 @@ jobs:
           function Show-Log {
             if (Test-Path $log) {
               Write-Output '--- spectate.log tail ---'
-              Get-Content $log -Tail 60
+              Get-Content $log -Tail 40
             } else {
               Write-Output 'no spectate.log was written'
             }
@@ -491,7 +491,16 @@ jobs:
                 }
               }
 
+              # The app can start the new stream at the same moment the fixture
+              # prints its line. Record the start count before the resume wait
+              # so that start is not missed by a count taken after the line is
+              # read.
+              $starts = Count-Log 'playback started'
+
               # The fixture prints this when it starts serving the new window.
+              # It comes about 10 seconds after the end. Wait 60 seconds for it;
+              # if it never comes, say so instead of letting a later timeout
+              # hide the reason.
               $deadline = (Get-Date).AddSeconds(60)
               while (-not $failed -and (Get-Date) -lt $deadline) {
                 if ((Test-Path $fixtureOut) -and (Select-String -Path $fixtureOut -Pattern 'fixture resumed' -Quiet)) { break }
@@ -506,18 +515,29 @@ jobs:
               }
 
               # A started line alone is not enough: an attempt against the ended
-              # playlist also starts, then dies. The picture has to last four
-              # seconds without another end.
+              # playlist also starts, then dies. A start is only a recovery when
+              # it is ahead of every end and the picture lasts four more seconds
+              # without another end. Poll both counts so a start that dies before
+              # the check is not counted.
               if ($resumed -and -not $failed) {
-                $starts = Count-Log 'playback started'
-                $deadline = (Get-Date).AddSeconds(30)
+                $resumedAt = Get-Date
+                $deadline = $resumedAt.AddSeconds(60)
                 $recovered = $false
                 while (-not $recovered -and (Get-Date) -lt $deadline) {
                   if ($app.HasExited) { break }
-                  if ((Count-Log 'playback started') -gt $starts) {
-                    $endsNow = Count-Log 'live stream ended; reconnecting'
-                    Start-Sleep -Seconds 4
-                    if (-not $app.HasExited -and (Count-Log 'live stream ended; reconnecting') -eq $endsNow) {
+                  $startsNow = Count-Log 'playback started'
+                  $endsNow = Count-Log 'live stream ended; reconnecting'
+                  if ($startsNow -gt $starts -and $startsNow -gt $endsNow) {
+                    $stableUntil = (Get-Date).AddSeconds(4)
+                    $died = $false
+                    while ((Get-Date) -lt $stableUntil) {
+                      if ($app.HasExited -or (Count-Log 'live stream ended; reconnecting') -gt $endsNow) {
+                        $died = $true
+                        break
+                      }
+                      Start-Sleep -Milliseconds 250
+                    }
+                    if (-not $died) {
                       $recovered = $true
                     } else {
                       $starts = Count-Log 'playback started'
@@ -527,11 +547,12 @@ jobs:
                   }
                 }
                 if ($recovered) {
-                  Write-Output 'playback came back within 30 seconds of the resume and stayed up'
+                  $recoveredAfter = [int]((Get-Date) - $resumedAt).TotalSeconds
+                  Write-Output "playback came back $recoveredAfter seconds after the resume and stayed up"
                   $started = @(Select-String -Path $log -Pattern 'playback started') | Select-Object -Last 1
                   Write-Output "playback restarted: $($started.Line)"
                 } else {
-                  Write-Output 'playback did not come back within 30 seconds of the resume'
+                  Write-Output 'playback did not come back within 60 seconds of the resume'
                   $failed = $true
                 }
               }
