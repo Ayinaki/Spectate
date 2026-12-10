@@ -793,6 +793,24 @@ pub fn create_video_window(_: isize) -> Option<isize> {
     None
 }
 
+/// Tear down a video host window. The second pane owns one, so closing the
+/// split has to destroy it rather than leave an empty black rectangle above
+/// the shell.
+#[cfg(windows)]
+pub fn destroy_video_window(video: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+    if video == 0 {
+        return;
+    }
+    // SAFETY: the handle belongs to a window this process created.
+    let _ = unsafe { DestroyWindow(HWND(video)) };
+}
+
+#[cfg(not(windows))]
+pub fn destroy_video_window(_: isize) {}
+
 #[cfg(windows)]
 pub fn make_preview_window(hwnd: isize) {
     use windows::Win32::Foundation::HWND;
