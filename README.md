@@ -88,13 +88,19 @@ F11 is borderless fullscreen, F12 is a windowed fill, and Esc leaves either. In 
 
 ### Keys
 
-Space or K pauses and resumes. Left and Right seek 10 seconds, and Shift with either seeks 60. Up and Down change the volume by 5, and M mutes.
+F1 opens this list in the app, and Esc closes it. The same list is drawn from one table in the code, and this section is checked against it.
 
-C toggles the chat column, F or F12 fills the window, and S opens Stats. F11 is fullscreen, and Esc leaves fullscreen or fill and closes an open panel or the settings sheet.
+Playback: Space or K pauses and resumes. Up and Down change the volume by 5. M mutes. Home and End, with the volume control focused, drop the volume to 0 or raise it to 100.
 
-Tab hands the keyboard to the followed list: Up and Down move, Enter watches the row or opens its VODs, Shift+F10 toggles its favourite, and Esc returns to the app.
+Seek, on a VOD: Left and Right seek 10 seconds, and Shift+Left and Shift+Right seek 60.
 
-`[` and `]` move to the previous and next followed channel that is live, in the sidebar's order, and wrap at the ends.
+Chat: C shows or hides the chat column. In the chat field, Enter sends, Esc clears the line and leaves the field, and Ctrl+V pastes.
+
+Channel: in the channel field, Enter watches the typed channel, Ctrl+A selects the whole field, Ctrl+C copies the selection or the clicked chat message, Ctrl+X cuts, Ctrl+V pastes, and Esc clears the search highlight and then closes the results. Up and Down move through the search results, or through the followed list while it has the keyboard.
+
+Followed list: Tab hands the keyboard to it, Up and Down move, Enter watches the row or opens its VODs, Shift+F10 opens the row's menu, and Esc returns to the app. `[` and `]` move to the previous and next followed channel that is live, in the sidebar's order, and wrap at the ends.
+
+Window: F11 is borderless fullscreen, F12 or F fills the window, S opens Stats, and Esc leaves fullscreen or fill or closes an open panel. Tab and Shift+Tab move the keyboard between controls, and Enter or Space presses the control in focus.
 
 ### Skip the ad break
 
