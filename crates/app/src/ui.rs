@@ -10965,7 +10965,7 @@ impl SpectateApp {
                     .id(SharedString::from(format!("chat-raid-open:{sequence}")))
                     .flex_none()
                     .cursor_pointer()
-                    .text_color(rgb(ACCENT))
+                    .text_color(rgb(ACCENT_ON_DARK))
                     .hover(|style| style.text_color(rgb(TEXT)))
                     .child(SharedString::from("Open channel"))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -14705,7 +14705,7 @@ impl Render for SpectateApp {
                 "v{}",
                 env!("CARGO_PKG_VERSION")
             )))
-            .child(div().text_color(rgb(BORDER)).child("·"))
+            .child(div().text_color(rgb(DIM)).child("·"))
             .child(update_hint)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_for_updates(cx)));
 
@@ -17896,7 +17896,9 @@ fn bar_button(label: impl Into<SharedString>, active: bool) -> Div {
         .px(px(11.0))
         .rounded(px(4.0))
         .border_1()
-        .border_color(rgb(BORDER))
+        // A secondary button is a control boundary, not a divider: EDGE clears
+        // 3:1 on the panel and raised rows, where BORDER reads at 1.3:1.
+        .border_color(rgb(EDGE))
         .bg(rgb(if active { SELECTED } else { PANEL }))
         .text_size(px(11.0))
         .font_weight(FontWeight::BOLD)
@@ -19561,6 +19563,7 @@ mod tests {
             ("a hovered row", super::HOVER),
             ("a selected row", super::SELECTED),
             ("an alternate chat row", super::CHAT_ALT),
+            ("a mention row", super::MENTION_TINT),
         ];
 
         // Body text, secondary text, the hint and disabled ramp, and errors,
@@ -19656,6 +19659,13 @@ mod tests {
             MARK,
         );
         check("the off knob on its track", super::DIM, super::TRACK, MARK);
+        // The mention row's left bar is a mark on its own tint, 3.29:1.
+        check(
+            "the mention row's accent bar",
+            super::ACCENT,
+            super::MENTION_TINT,
+            MARK,
+        );
         check(
             "the on knob on its wash",
             super::ACCENT_ON_DARK,
@@ -19664,6 +19674,23 @@ mod tests {
         );
         // The brand accent itself does not move to pass a contrast check.
         assert_eq!(super::ACCENT, 0x9146ff, "the brand accent moved");
+    }
+
+    /// The Reset and the other secondary bar buttons outline with EDGE, not
+    /// the divider BORDER: 3.82:1 on the sheet, where BORDER is 1.26:1. BORDER
+    /// stays for dividers, which mark no boundary a pointer has to find.
+    #[test]
+    fn the_secondary_button_outline_is_the_readable_edge() {
+        let source = include_str!("ui.rs");
+        let start = source.find("fn bar_button(").expect("bar_button is gone");
+        let end = source[start..]
+            .find("\n}\n")
+            .map(|at| start + at)
+            .unwrap_or(source.len());
+        assert!(
+            source[start..end].contains(".border_color(rgb(EDGE))"),
+            "bar_button lost its EDGE outline; a secondary button edge needs 3:1"
+        );
     }
 
     /// The retired vermilion is gone and stays gone: a literal copy in any
