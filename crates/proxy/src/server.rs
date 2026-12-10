@@ -96,6 +96,12 @@ const MAX_HEAD: usize = 8192;
 /// Consecutive rate-limit answers that mean the normal session is gone. Each
 /// one is a delay, so this many is minutes of waiting, not a burst.
 const RATE_LIMIT_ATTEMPTS: u32 = 8;
+/// How often a running proxy writes its summary line.
+const SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
+/// Fetch times kept for the percentile in one summary. The longest wait is
+/// tracked separately, so this only has to hold enough samples for a stable
+/// p95.
+const FETCH_SAMPLES: usize = 256;
 
 pub struct ProxyConfig {
     pub channel: String,
@@ -193,6 +199,7 @@ struct Metrics {
     cache_misses: AtomicU64,
     fetch_failures: AtomicU64,
     longest_wait_ms: AtomicU64,
+    window: Mutex<FetchWindow>,
 }
 
 impl Metrics {
@@ -209,6 +216,14 @@ impl Metrics {
 
     fn reset_longest_wait(&self) {
         self.longest_wait_ms.store(0, Ordering::Relaxed);
+    }
+
+    /// The summary for the current window, if any fetch was measured. The
+    /// existing Stats counters stay cumulative; this takes their deltas.
+    fn take_summary(&self, channel: &str) -> Option<String> {
+        let now = self.snapshot();
+        let mut window = self.window.lock().ok()?;
+        window.take(channel, now)
     }
 
     fn note_segment(&self) {
@@ -234,6 +249,107 @@ impl Metrics {
     fn note_wait(&self, waited: Duration) {
         let millis = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
         self.longest_wait_ms.fetch_max(millis, Ordering::Relaxed);
+        if let Ok(mut window) = self.window.lock() {
+            window.push(millis);
+        }
+    }
+}
+
+/// The fetch times for one summary window. The ring is fixed size and never
+/// allocates; the summary drains it once a minute.
+struct FetchWindow {
+    samples: [u32; FETCH_SAMPLES],
+    len: usize,
+    next: usize,
+    longest_ms: u32,
+    last: ProxyMetrics,
+}
+
+impl Default for FetchWindow {
+    fn default() -> Self {
+        Self {
+            samples: [0; FETCH_SAMPLES],
+            len: 0,
+            next: 0,
+            longest_ms: 0,
+            last: ProxyMetrics::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FetchStats {
+    median_ms: u64,
+    p95_ms: u64,
+    longest_ms: u64,
+}
+
+impl FetchWindow {
+    fn push(&mut self, millis: u64) {
+        let sample = u32::try_from(millis).unwrap_or(u32::MAX);
+        self.samples[self.next] = sample;
+        self.next = (self.next + 1) % FETCH_SAMPLES;
+        self.len = (self.len + 1).min(FETCH_SAMPLES);
+        self.longest_ms = self.longest_ms.max(sample);
+    }
+
+    fn stats(&self) -> Option<FetchStats> {
+        if self.len == 0 {
+            return None;
+        }
+
+        // A stack copy, not a heap list. Sorting 256 numbers once a minute is
+        // cheap, and the hot path only writes one slot.
+        let mut sorted = [0u32; FETCH_SAMPLES];
+        sorted[..self.len].copy_from_slice(&self.samples[..self.len]);
+        sorted[..self.len].sort_unstable();
+
+        let middle = self.len / 2;
+        let median_ms = if self.len.is_multiple_of(2) {
+            (u64::from(sorted[middle - 1]) + u64::from(sorted[middle])) / 2
+        } else {
+            u64::from(sorted[middle])
+        };
+        // Nearest-rank p95: the smallest value at or above 95 percent of the
+        // samples. The index is clamped for a one-sample window.
+        let rank = (95 * self.len).div_ceil(100);
+        let p95 = sorted[rank.saturating_sub(1).min(self.len - 1)];
+
+        Some(FetchStats {
+            median_ms,
+            p95_ms: u64::from(p95),
+            longest_ms: u64::from(self.longest_ms),
+        })
+    }
+
+    /// Format one line and clear the window. `last` advances even when the
+    /// window had no samples, so skipped intervals do not leak counts forward.
+    fn take(&mut self, channel: &str, now: ProxyMetrics) -> Option<String> {
+        let fetched = now.cache_misses.saturating_sub(self.last.cache_misses);
+        let cached = now.cache_hits.saturating_sub(self.last.cache_hits);
+        let playlists = now
+            .playlists_served
+            .saturating_sub(self.last.playlists_served);
+        let failures = now.fetch_failures.saturating_sub(self.last.fetch_failures);
+        self.last = now;
+
+        let stats = self.stats();
+        self.len = 0;
+        self.next = 0;
+        self.longest_ms = 0;
+        let stats = stats?;
+
+        let total = fetched.saturating_add(cached);
+        let hit_pct = if total == 0 {
+            0.0
+        } else {
+            cached as f64 * 100.0 / total as f64
+        };
+
+        Some(format!(
+            "channel={channel} proxy 60s summary: segments_fetched={fetched} segments_cached={cached} cache_hit_pct={hit_pct:.1} playlist_requests={playlists} upstream_fetch_failures={failures} median_ms={} p95_ms={} longest_wait_ms={}",
+            stats.median_ms, stats.p95_ms, stats.longest_ms
+        ))
     }
 }
 
@@ -282,6 +398,12 @@ struct Shared {
 impl Shared {
     fn has_segments(&self) -> bool {
         !lock_inner(self, "has_segments").splicer.is_empty()
+    }
+
+    fn log_summary(&self) {
+        if let Some(line) = self.metrics.take_summary(&self.channel) {
+            tracing::info!("{}", line);
+        }
     }
 }
 
@@ -1711,6 +1833,7 @@ fn progress_window(target_duration: f32) -> Duration {
 
 fn poll_loop(shared: Arc<Shared>) {
     let mut state = BreakState::default();
+    let mut summary_at = Instant::now() + SUMMARY_INTERVAL;
     #[cfg(debug_assertions)]
     let entered = Instant::now();
 
@@ -1747,6 +1870,12 @@ fn poll_loop(shared: Arc<Shared>) {
             tracing::warn!("debug fault injection stopped the local HLS proxy");
             stop_with_fatal(&shared, "debug fault injection");
             break;
+        }
+
+        let now = Instant::now();
+        if now >= summary_at {
+            shared.log_summary();
+            summary_at = now + SUMMARY_INTERVAL;
         }
 
         sleep(shared.poll.saturating_sub(started.elapsed()), &shared);
@@ -2451,12 +2580,12 @@ fn sleep(duration: Duration, shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::{
-        BreakState, FETCH_STALL, FetchPool, Heartbeat, InitCache, InitKey, Inner, MAX_CONNECTIONS,
-        Metrics, PLAYLIST_CONNECTIONS, POLL_DEAD, POLL_STAGES, POLL_STALL, PendingPlaylist,
-        PendingResolve, PlaylistStats, Proxy, ProxyConfig, ProxyMetrics, ProxyStatus, ResolveKind,
-        SEGMENT_CACHE_BYTES, SEGMENT_CACHE_ENTRIES, SEGMENT_CACHE_MAX_BODY, SLOW_POLL,
-        SegmentCache, Shared, StageClock, append, fatal_reason, init, resolve_overdue, segment,
-        set_fatal, set_status, slow, stalled, stop_with_fatal,
+        BreakState, FETCH_STALL, FetchPool, FetchWindow, Heartbeat, InitCache, InitKey, Inner,
+        MAX_CONNECTIONS, Metrics, PLAYLIST_CONNECTIONS, POLL_DEAD, POLL_STAGES, POLL_STALL,
+        PendingPlaylist, PendingResolve, PlaylistStats, Proxy, ProxyConfig, ProxyMetrics,
+        ProxyStatus, ResolveKind, SEGMENT_CACHE_BYTES, SEGMENT_CACHE_ENTRIES,
+        SEGMENT_CACHE_MAX_BODY, SLOW_POLL, SegmentCache, Shared, StageClock, append, fatal_reason,
+        init, resolve_overdue, segment, set_fatal, set_status, slow, stalled, stop_with_fatal,
     };
     use crate::Error;
     use crate::splice::{Source, Splicer};
@@ -3030,6 +3159,66 @@ mod tests {
                 status: ProxyStatus::default(),
             }),
         }
+    }
+
+    #[test]
+    fn a_summary_window_with_samples_names_every_counter() {
+        let metrics = Metrics::default();
+        metrics.cache_misses.store(3, Ordering::Relaxed);
+        metrics.cache_hits.store(7, Ordering::Relaxed);
+        metrics.playlists_served.store(30, Ordering::Relaxed);
+        metrics.fetch_failures.store(1, Ordering::Relaxed);
+        for ms in [10, 20, 30, 40] {
+            metrics.note_wait(Duration::from_millis(ms));
+        }
+
+        assert_eq!(
+            metrics.take_summary("test").as_deref(),
+            Some(
+                "channel=test proxy 60s summary: segments_fetched=3 segments_cached=7 cache_hit_pct=70.0 playlist_requests=30 upstream_fetch_failures=1 median_ms=25 p95_ms=40 longest_wait_ms=40"
+            )
+        );
+    }
+
+    #[test]
+    fn an_empty_summary_window_prints_nothing() {
+        let metrics = Metrics::default();
+
+        assert!(metrics.take_summary("test").is_none());
+        assert!(metrics.take_summary("test").is_none());
+    }
+
+    #[test]
+    fn the_fetch_window_keeps_the_last_256_and_its_percentiles() {
+        let mut window = FetchWindow::default();
+        for ms in 1..=300 {
+            window.push(ms);
+        }
+
+        assert_eq!(window.len, 256);
+        assert!(!window.samples.contains(&44));
+        assert!(window.samples.contains(&45));
+        assert!(window.samples.contains(&300));
+
+        let stats = window.stats().expect("a full window");
+        assert_eq!(stats.median_ms, 172);
+        assert_eq!(stats.p95_ms, 288);
+        assert_eq!(stats.longest_ms, 300);
+    }
+
+    #[test]
+    fn a_summary_resets_the_fetch_window() {
+        let metrics = Metrics::default();
+        metrics.cache_misses.store(1, Ordering::Relaxed);
+        metrics.note_wait(Duration::from_millis(12));
+
+        assert!(metrics.take_summary("test").is_some());
+        {
+            let window = metrics.window.lock().unwrap();
+            assert_eq!(window.len, 0);
+            assert_eq!(window.longest_ms, 0);
+        }
+        assert!(metrics.take_summary("test").is_none());
     }
 
     #[test]
