@@ -68,6 +68,7 @@ mod tests {
             quality: None,
             volume,
             muted,
+            ..ChannelPrefs::default()
         }
     }
 

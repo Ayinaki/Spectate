@@ -5,6 +5,12 @@
 //! moves with the arrow keys. Keeping them separate means a viewer can read
 //! what is on without losing where the keyboard is.
 
+/// The drawer's first row: the app picks the rendition itself. No Twitch
+/// rendition id can collide with it.
+pub(super) const BEST_AVAILABLE: &str = "best-available";
+/// What that row reads as.
+pub(super) const BEST_AVAILABLE_LABEL: &str = "Best available";
+
 /// What one press means to the open drawer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum DrawerKey {
