@@ -8,6 +8,8 @@ mod chat_style;
 mod cli;
 mod failure;
 #[cfg(debug_assertions)]
+mod fake_followed;
+#[cfg(debug_assertions)]
 mod fake_input;
 #[cfg(debug_assertions)]
 mod fixture;

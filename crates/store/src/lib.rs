@@ -199,6 +199,9 @@ pub struct Settings {
     /// Start each channel on the quality last picked there. Off starts every
     /// channel on Auto.
     pub remember_quality: bool,
+    /// Move to the next live followed channel when the watched stream goes
+    /// offline. Off by default, so playback stays where the viewer put it.
+    pub auto_next: bool,
     /// Channels the viewer pinned, as normalized logins. They lead the followed
     /// list: live favourites first, then offline favourites.
     #[serde(default)]
@@ -267,6 +270,7 @@ impl Default for Settings {
             resume_last_channel: true,
             flash_live_follows: DEFAULT_FLASH_LIVE_FOLLOWS,
             notify_live_toasts: DEFAULT_NOTIFY_LIVE_TOASTS,
+            auto_next: false,
             channel_prefs: BTreeMap::new(),
             channel_clock: 0,
             remember_quality: DEFAULT_REMEMBER_QUALITY,
@@ -629,6 +633,7 @@ mod tests {
             )]),
             channel_clock: 1,
             remember_quality: false,
+            auto_next: true,
             favorite_channels: BTreeSet::from(["Tarik".to_string()]),
             keys: BTreeMap::from([("pause".to_string(), vec!["J".to_string()])]),
         };
@@ -1478,6 +1483,7 @@ mod tests {
             )]),
             channel_clock: 1,
             remember_quality: false,
+            auto_next: true,
             favorite_channels: BTreeSet::from(["tarik".to_string()]),
             keys: BTreeMap::from([("pause".to_string(), vec!["J".to_string()])]),
         }

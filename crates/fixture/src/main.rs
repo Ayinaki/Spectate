@@ -68,6 +68,7 @@ fn main() {
         Err(err) => fail(&format!("could not read the bound address: {err}")),
     };
     println!("fixture url http://{address}/live.m3u8");
+    println!("fixture next http://{address}/next/live.m3u8");
     if io::stdout().flush().is_err() {
         fail("could not print the fixture url");
     }
@@ -103,6 +104,20 @@ fn live_playlist(elapsed: Duration) -> String {
         ));
     }
     text
+}
+
+/// The second stream: a live window that keeps advancing for as long as the
+/// fixture runs, so an auto-next run can move onto it at any moment. The live
+/// window above clamps on the last segment; this one cycles. Segment URIs are
+/// root absolute because this playlist sits one directory down.
+fn next_playlist(elapsed: Duration) -> String {
+    let step = elapsed.as_secs() / 2;
+    let sequence = 1000 + step;
+    let index = step % SEGMENTS.len() as u64;
+    format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{sequence}\n#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:2.000,\n/seg-{index:02}.ts\n",
+        stamp_at(12 * 3_600, step)
+    )
 }
 
 /// A window that never stops. The sequence advances every two seconds, and the
@@ -586,6 +601,12 @@ fn serve(mut stream: TcpStream, started: Instant) {
     }
     let (status, content_type, body) = match path {
         "/master.m3u8" => (200, PLAYLIST_TYPE, MASTER.as_bytes().to_vec()),
+        // The second stream never ends, so an auto-next run can play it.
+        "/next/live.m3u8" => (
+            200,
+            PLAYLIST_TYPE,
+            next_playlist(started.elapsed()).into_bytes(),
+        ),
         "/live.m3u8" => {
             if offline_now(started) {
                 if !OFFLINE_ONCE.swap(true, Ordering::Relaxed) {
