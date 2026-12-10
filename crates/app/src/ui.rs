@@ -505,6 +505,9 @@ enum AuthFailure {
     /// The saved token expired and there is no refresh token to renew it.
     /// The file is kept so the identity survives until a new token is pasted.
     ExpiredNoRefresh,
+    /// A token the viewer just pasted was refused. No saved session is
+    /// involved, so the wording must not say the session expired.
+    TokenRefused,
     /// A transport, server, or profile failure. Keep the current login and let
     /// the follow poll retry.
     Other(spectate_twitch::Error),
@@ -517,6 +520,7 @@ impl std::fmt::Display for AuthFailure {
             Self::ExpiredNoRefresh => {
                 write!(f, "Twitch session expired. Paste a new session token.")
             }
+            Self::TokenRefused => write!(f, "Twitch refused this token. Paste a new one."),
             Self::Other(err) => write!(f, "{err}"),
         }
     }
@@ -535,6 +539,33 @@ impl LoginMethod {
         match self {
             Self::Pairing => "Pairing code",
             Self::Token => "Session token",
+        }
+    }
+}
+
+/// Why the login card is opening. A refused, expired, or missing saved token
+/// starts on the token field; a first run or an account switch keeps the
+/// pairing tab.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LoginReason {
+    FirstRun,
+    SwitchAccount,
+    RefusedToken,
+    ExpiredToken,
+    MissingToken,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LoginStart {
+    Pairing,
+    TokenField,
+}
+
+fn login_start(reason: LoginReason) -> LoginStart {
+    match reason {
+        LoginReason::FirstRun | LoginReason::SwitchAccount => LoginStart::Pairing,
+        LoginReason::RefusedToken | LoginReason::ExpiredToken | LoginReason::MissingToken => {
+            LoginStart::TokenField
         }
     }
 }
@@ -976,6 +1007,9 @@ struct SpectateApp {
     /// One handle per login card control, so the Tab order, the ring, and the
     /// Enter and arrow keys share one source.
     login_focus: Vec<(LoginControl, FocusHandle)>,
+    /// The token field's handle, used when the card opens on a refused or
+    /// missing token so typing can start at once.
+    token_focus: FocusHandle,
     /// Whether the shortcut panel is up, and the handle that holds its keys
     /// while it is.
     shortcuts_open: bool,
@@ -1328,6 +1362,8 @@ struct SpectateApp {
     auth_generation: u64,
     /// Serializes auth file writes with sign-out and rejects a stale save.
     auth_file: Arc<AuthFile>,
+    /// The last saved-login failure, so the signed-out card can match it.
+    login_reason: Option<LoginReason>,
     login_open: bool,
     login_method: LoginMethod,
     device_login: Option<DeviceLogin>,
@@ -2568,6 +2604,7 @@ impl SpectateApp {
                 .iter()
                 .map(|control| (*control, cx.focus_handle()))
                 .collect(),
+            token_focus: cx.focus_handle(),
             confirm_focus: (0..2).map(|_| cx.focus_handle()).collect(),
             shortcuts_open: false,
             shortcuts_focus: cx.focus_handle(),
@@ -2763,6 +2800,7 @@ impl SpectateApp {
             auth: None,
             auth_generation: 0,
             auth_file: Arc::new(AuthFile::new()),
+            login_reason: None,
             login_open: false,
             login_method: LoginMethod::Pairing,
             device_login: None,
@@ -3367,6 +3405,9 @@ impl SpectateApp {
             this.update(cx, |this, cx| {
                 let Some(stored) = stored else {
                     this.load_remembered_avatar(cx);
+                    if this.settings.last_identity.is_some() {
+                        this.login_reason = Some(LoginReason::MissingToken);
+                    }
                     this.finish_boot(cx);
                     return;
                 };
@@ -3480,6 +3521,7 @@ impl SpectateApp {
             let removed = self.images.remove(&avatar_key(&identity.avatar_url));
             self.release_images(removed);
         }
+        self.login_reason = None;
         crate::last_avatar::clear();
         self.persist_settings("last account");
         cx.notify();
@@ -3515,7 +3557,11 @@ impl SpectateApp {
                         Ok(validation) => validation,
                         Err(spectate_twitch::Error::Unauthorized) => {
                             let Some(saved) = refresh.take() else {
-                                return Err(AuthFailure::ExpiredNoRefresh);
+                                return Err(if from_modal {
+                                    AuthFailure::TokenRefused
+                                } else {
+                                    AuthFailure::ExpiredNoRefresh
+                                });
                             };
                             tracing::info!("refreshing the saved Twitch login");
                             let renewed = match client
@@ -3732,6 +3778,7 @@ impl SpectateApp {
                 // already live at launch never flashes one refresh later.
                 self.live_logins = Some(live_logins(&self.followed));
                 self.followed_error = follow_error;
+                self.login_reason = None;
                 self.login_error = false;
                 self.login_status = SharedString::from("Logged in.");
                 self.queue_avatar_images(cx);
@@ -3758,7 +3805,10 @@ impl SpectateApp {
                     if revoked && login_failure_forgets_identity(self.auth.is_some(), from_modal) {
                         self.forget_identity(cx);
                     }
-                    if matches!(&failure, AuthFailure::ExpiredNoRefresh) {
+                    if matches!(
+                        &failure,
+                        AuthFailure::ExpiredNoRefresh | AuthFailure::TokenRefused
+                    ) {
                         self.login_method = LoginMethod::Token;
                     }
                     self.login_error = true;
@@ -3780,18 +3830,20 @@ impl SpectateApp {
                                 .and_then(|auth| auth.refresh_token.clone());
                             self.auth = None;
                             self.followed.clear();
+                            self.login_reason = Some(LoginReason::RefusedToken);
                             self.auth_file.clear_rejected(tried.as_ref());
                             self.followed_error =
                                 Some(SharedString::from("Twitch session expired. Log in again."));
                             self.chat_budget.reset();
                             self.reconnect_chat(cx);
                         }
-                        AuthFailure::ExpiredNoRefresh => {
+                        AuthFailure::ExpiredNoRefresh | AuthFailure::TokenRefused => {
                             // Keep the file and the remembered identity. The
                             // account row offers the token tab instead of a
                             // fresh pairing.
                             self.auth = None;
                             self.followed.clear();
+                            self.login_reason = Some(LoginReason::ExpiredToken);
                             self.login_method = LoginMethod::Token;
                             self.followed_error = Some(SharedString::from(
                                 "Twitch session expired. Paste a new session token.",
@@ -4178,10 +4230,31 @@ impl SpectateApp {
         cx.notify();
     }
 
-    fn open_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The login card follows the reason it is opening. A signed-in viewer is
+    /// switching accounts. A signed-out first run keeps the pairing tab; a
+    /// refused, expired, or missing saved token starts on the token field.
+    fn signed_out_login_reason(&self) -> LoginReason {
+        if self.auth.is_some() {
+            return LoginReason::SwitchAccount;
+        }
+        self.login_reason.unwrap_or_else(|| {
+            if self.settings.last_identity.is_some() {
+                LoginReason::MissingToken
+            } else {
+                LoginReason::FirstRun
+            }
+        })
+    }
+
+    fn open_login(&mut self, window: &mut Window, cx: &mut Context<Self>, reason: LoginReason) {
         self.close_channel_search(cx);
         self.login_open = true;
-        self.login_method = LoginMethod::Pairing;
+        let start = login_start(reason);
+        self.login_method = if start == LoginStart::TokenField {
+            LoginMethod::Token
+        } else {
+            LoginMethod::Pairing
+        };
         self.focus_return = self.current_focus_stop(window);
         self.token_input.clear();
         self.client_id_input.clear();
@@ -4189,15 +4262,24 @@ impl SpectateApp {
         self.login_busy = false;
         self.login_error = false;
         self.show_video(false);
-        // The card's first control takes focus as the dialog opens, so a
-        // keyboard open and a click open reach the same stop.
-        self.login_handle(LoginControl::Method).focus(window);
-        if self.settings.twitch_client_id.trim().is_empty() {
-            self.login_status =
-                SharedString::from("Add the client id of your Twitch app to start.");
-            cx.notify();
-        } else {
-            self.start_device_login(cx);
+        match start {
+            LoginStart::TokenField => {
+                self.login_status = SharedString::from("Paste a new Twitch session token.");
+                self.token_focus.focus(window);
+                cx.notify();
+            }
+            LoginStart::Pairing => {
+                // The card's first control takes focus as the dialog opens, so
+                // a keyboard open and a click open reach the same stop.
+                self.login_handle(LoginControl::Method).focus(window);
+                if self.settings.twitch_client_id.trim().is_empty() {
+                    self.login_status =
+                        SharedString::from("Add the client id of your Twitch app to start.");
+                    cx.notify();
+                } else {
+                    self.start_device_login(cx);
+                }
+            }
         }
     }
 
@@ -4401,6 +4483,7 @@ impl SpectateApp {
         self.auth_generation += 1;
         self.followed_generation += 1;
         self.login_generation += 1;
+        self.login_reason = None;
         self.device_login = None;
         self.auth = None;
         self.followed.clear();
@@ -14260,7 +14343,7 @@ impl SpectateApp {
                         .id("settings-switch")
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.close_settings(window, cx);
-                            this.open_login(window, cx);
+                            this.open_login(window, cx, LoginReason::SwitchAccount);
                         })),
                     &switch_focus,
                 ))
@@ -14356,8 +14439,9 @@ impl SpectateApp {
                                 bar_button(login_label, false)
                                     .id("settings-login-as")
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        let reason = this.signed_out_login_reason();
                                         this.close_settings(window, cx);
-                                        this.open_login(window, cx);
+                                        this.open_login(window, cx, reason);
                                     })),
                                 &primary_focus,
                             ))
@@ -14367,7 +14451,7 @@ impl SpectateApp {
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.forget_identity(cx);
                                         this.close_settings(window, cx);
-                                        this.open_login(window, cx);
+                                        this.open_login(window, cx, LoginReason::FirstRun);
                                     })),
                                 &switch_focus,
                             )),
@@ -14392,7 +14476,7 @@ impl SpectateApp {
                             .id("settings-login")
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.close_settings(window, cx);
-                                this.open_login(window, cx);
+                                this.open_login(window, cx, LoginReason::FirstRun);
                             })),
                         &primary_focus,
                     ))
@@ -15461,9 +15545,10 @@ impl Render for SpectateApp {
                         self.focus_handle.clone(),
                     ),
                 )
-                .on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| this.open_login(window, cx)),
-                )
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    let reason = this.signed_out_login_reason();
+                    this.open_login(window, cx, reason);
+                }))
                 .flex()
                 .items_center()
                 .h(px(34.0))
@@ -15789,7 +15874,7 @@ impl Render for SpectateApp {
                                 div()
                                     .id("follow-gate-login")
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.open_login(window, cx)
+                                        this.open_login(window, cx, LoginReason::FirstRun)
                                     }))
                                     .h(px(26.0))
                                     .px(px(10.0))
@@ -16085,7 +16170,8 @@ impl Render for SpectateApp {
                             ),
                         )
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.open_login(window, cx)
+                            let reason = this.signed_out_login_reason();
+                            this.open_login(window, cx, reason)
                         }))
                         .h(px(30.0))
                         .flex()
@@ -17450,6 +17536,9 @@ impl Render for SpectateApp {
                             )
                             .child(
                                 div()
+                                    .id("login-token-field")
+                                    .track_focus(&self.token_focus)
+                                    .focus(focus::style)
                                     .h(px(38.0))
                                     .flex()
                                     .items_center()
@@ -24868,5 +24957,48 @@ mod diagnostics_tests {
             "the oldest kept line is line 6"
         );
         assert!(tail.ends_with("line 25"));
+    }
+}
+
+#[cfg(test)]
+mod login_open_tests {
+    use super::{AuthFailure, LoginReason, LoginStart, login_start};
+
+    #[test]
+    fn a_refused_expired_or_missing_token_opens_the_token_field() {
+        for reason in [
+            LoginReason::RefusedToken,
+            LoginReason::ExpiredToken,
+            LoginReason::MissingToken,
+        ] {
+            assert_eq!(
+                login_start(reason),
+                LoginStart::TokenField,
+                "wrong tab for {reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_normal_open_keeps_the_pairing_tab() {
+        for reason in [LoginReason::FirstRun, LoginReason::SwitchAccount] {
+            assert_eq!(
+                login_start(reason),
+                LoginStart::Pairing,
+                "wrong tab for {reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pasted_refusal_is_not_worded_as_an_expired_session() {
+        assert_eq!(
+            AuthFailure::TokenRefused.to_string(),
+            "Twitch refused this token. Paste a new one."
+        );
+        assert_eq!(
+            AuthFailure::ExpiredNoRefresh.to_string(),
+            "Twitch session expired. Paste a new session token."
+        );
     }
 }
