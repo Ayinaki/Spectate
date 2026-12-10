@@ -25,8 +25,12 @@ const SCRIPT: [&str; 5] = [
 
 pub fn serve(stream: TcpStream) {
     let Ok(mut socket) = tungstenite::accept(stream) else {
+        println!("chat handshake failed");
+        let _ = std::io::stdout().flush();
         return;
     };
+    println!("chat open");
+    let _ = std::io::stdout().flush();
     let _ = socket
         .get_ref()
         .set_read_timeout(Some(Duration::from_secs(2)));
@@ -50,6 +54,8 @@ pub fn serve(stream: TcpStream) {
             _ => continue,
         };
         for line in text.lines() {
+            println!("chat recv {line}");
+            let _ = std::io::stdout().flush();
             handle(line, &mut socket);
         }
     }

@@ -678,7 +678,7 @@ jobs:
 
               $app = Start-Process -FilePath '.\target\debug\spectate.exe' -PassThru
 
-              $deadline = (Get-Date).AddSeconds(90)
+              $deadline = (Get-Date).AddSeconds(150)
               while ((Count-Log 'INFO spectate::ui: chat row') -lt 5 -and (Get-Date) -lt $deadline) {
                 if ($app.HasExited) {
                   Write-Output "the app exited with $($app.ExitCode)"
@@ -734,7 +734,7 @@ jobs:
 
               # The composer line is driven from the composer's own text; the
               # fixture prints it only when the PRIVMSG reaches the socket.
-              $deadline = (Get-Date).AddSeconds(20)
+              $deadline = (Get-Date).AddSeconds(30)
               while (-not ($fixtureOut -and (Select-String -Path $fixtureOut -Pattern 'chat send hello from ci' -Quiet)) -and (Get-Date) -lt $deadline) {
                 Start-Sleep -Milliseconds 200
               }

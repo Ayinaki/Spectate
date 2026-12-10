@@ -12224,6 +12224,7 @@ impl SpectateApp {
         for event in chat_events {
             match event {
                 ChatEvent::Connected => {
+                    tracing::info!(channel = ?self.chat_channel, "chat connected");
                     self.chat_status = SharedString::from("Connected");
                     self.chat_retry_at = None;
                     self.chat_dropped = 0;
@@ -12699,6 +12700,7 @@ impl SpectateApp {
 
         let result = match fixture_url.as_deref() {
             Some(url) => {
+                tracing::info!(url = %url, channel = %channel, "fixture chat connecting");
                 #[cfg(debug_assertions)]
                 let credentials = crate::fixture::chat_credentials();
                 #[cfg(not(debug_assertions))]
