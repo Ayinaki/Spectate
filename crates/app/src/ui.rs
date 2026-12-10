@@ -840,7 +840,7 @@ impl SettingsSection {
 /// `SpectateApp::settings_body_focus`, in the order the section paints them. A
 /// reset is folded in beside the control it restores, so it is the stop right
 /// after its own row.
-const DIAGNOSTICS_CONTROLS: [usize; 2] = [0, 1];
+const DIAGNOSTICS_CONTROLS: [usize; 3] = [0, 1, 2];
 
 /// The account row the sheet paints: signed in, signed out with a remembered
 /// name, or signed out with none. The three rows put their actions in different
@@ -1381,6 +1381,9 @@ struct SpectateApp {
     /// until the viewer asks for a check.
     update_notice: SharedString,
     update_notice_error: bool,
+    /// The line under the diagnostics copy button, set once the text is on the
+    /// clipboard. Empty until then.
+    diagnostics_notice: SharedString,
     update: UpdateState,
 }
 
@@ -2782,6 +2785,7 @@ impl SpectateApp {
             update_checking: false,
             update_notice: SharedString::default(),
             update_notice_error: false,
+            diagnostics_notice: SharedString::default(),
             update: UpdateState::Hidden,
         };
 
@@ -14676,6 +14680,8 @@ impl SpectateApp {
         let checking = self.update_checking;
         let update_focus = self.settings_body_focus[0].clone();
         let folder_focus = self.settings_body_focus[1].clone();
+        let copy_focus = self.settings_body_focus[2].clone();
+        let copied = self.diagnostics_notice.clone();
 
         let update_row = div()
             .w_full()
@@ -14741,6 +14747,41 @@ impl SpectateApp {
             ))
             .into_any_element();
 
+        let mut copy_row = div()
+            .w_full()
+            .px(px(8.0))
+            .py(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(setting_label(
+                        "Copy diagnostics",
+                        Some("Build, system, playback and the last 20 log lines, with secrets redacted."),
+                    ))
+                    .child(settings_focusable(
+                        bar_button("Copy diagnostics", false)
+                            .id("settings-copy-diagnostics")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.copy_diagnostics(cx)
+                            })),
+                        &copy_focus,
+                    )),
+            );
+        if !copied.is_empty() {
+            copy_row = copy_row.child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(rgb(MUTED))
+                    .child(copied),
+            );
+        }
+        let copy_row = copy_row.into_any_element();
+
         div()
             .flex()
             .flex_col()
@@ -14757,6 +14798,7 @@ impl SpectateApp {
                 vec![
                     setting_info_row("Log file", log_path.display().to_string()).into_any_element(),
                     folder_row,
+                    copy_row,
                     setting_info_row(
                         "Log rotation",
                         "4 MiB, with the previous run kept as spectate.log.1".to_string(),
@@ -14779,6 +14821,102 @@ impl SpectateApp {
         } else {
             AccountRow::SignedOut
         }
+    }
+
+    fn copy_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let report = self.diagnostics_report();
+        cx.write_to_clipboard(ClipboardItem::new_string(report));
+        self.diagnostics_notice = SharedString::from(
+            "Copied build, system, playback and the last 20 log lines, with secrets redacted. It is safe to paste.",
+        );
+        cx.notify();
+    }
+
+    /// The plain text the diagnostics button copies: the build, the machine,
+    /// mpv, the live playback facts, and the redacted log tail. Nothing else.
+    fn diagnostics_report(&self) -> String {
+        let mut lines = vec![
+            "Spectate diagnostics".to_string(),
+            format!(
+                "Version: {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                if cfg!(debug_assertions) {
+                    "debug"
+                } else {
+                    "release"
+                }
+            ),
+            format!("Windows: {}", win32::windows_version()),
+            format!("CPU: {}", win32::cpu_name()),
+            format!("GPU: {}", win32::gpu_name()),
+            format!("Memory: {}", win32::memory_summary()),
+        ];
+
+        let path = &self.mpv_path;
+        let version = mpv_version_line(path);
+        lines.push(match (path.exists(), version) {
+            (true, Some(version)) => format!("mpv: {version} ({})", path.display()),
+            (true, None) => format!("mpv: version unavailable ({})", path.display()),
+            (false, Some(version)) => format!("mpv: {version} (from PATH, {})", path.display()),
+            (false, None) => format!("mpv: missing ({})", path.display()),
+        });
+
+        lines.push(format!(
+            "Proxy: {}",
+            if self.proxy.is_some() { "on" } else { "off" }
+        ));
+        lines.push(format!(
+            "Channel: {}",
+            self.session
+                .as_ref()
+                .map(|session| session.channel.as_str())
+                .filter(|channel| !channel.is_empty())
+                .unwrap_or("none")
+        ));
+        let quality = self
+            .session
+            .as_ref()
+            .map(|session| {
+                let chips = session.quality_chips();
+                chips
+                    .iter()
+                    .find(|(id, _)| id == &session.selected)
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or_else(|| session.selected.clone())
+            })
+            .unwrap_or_else(|| "none".to_string());
+        lines.push(format!("Quality: {quality}"));
+        lines.push(format!(
+            "Window: {:.0} x {:.0}",
+            f32::from(self.window_bounds.size.width),
+            f32::from(self.window_bounds.size.height)
+        ));
+
+        let secrets = self.diagnostic_secrets();
+        let log = std::fs::read_to_string(crate::logging::log_path()).unwrap_or_default();
+        let tail = diagnostic_log_tail(&log, &secrets);
+        if tail.is_empty() {
+            lines.push("Log tail: unavailable".to_string());
+        } else {
+            lines.push(format!("Log tail (last {} lines):", tail.lines().count()));
+            lines.extend(tail.lines().map(str::to_string));
+        }
+        lines.join("\n")
+    }
+
+    /// The values the log must never carry: both tokens and the client id.
+    fn diagnostic_secrets(&self) -> Vec<String> {
+        let mut secrets = Vec::new();
+        if let Some(auth) = self.auth.as_ref() {
+            secrets.push(auth.token.as_str().to_string());
+            if let Some(refresh) = auth.refresh_token.as_ref() {
+                secrets.push(refresh.as_str().to_string());
+            }
+        }
+        if !self.settings.twitch_client_id.is_empty() {
+            secrets.push(self.settings.twitch_client_id.clone());
+        }
+        secrets
     }
 
     /// The sheet's tab stops, in order: the section list, the close button,
@@ -18508,6 +18646,69 @@ fn setting_info_row(label: &'static str, value: String) -> Div {
                 .text_color(rgb(MUTED))
                 .child(SharedString::from(value)),
         )
+}
+
+/// The most log lines a diagnostics copy carries.
+const DIAGNOSTIC_LOG_LINES: usize = 20;
+
+/// Replace every held secret with `[redacted]`, then every `oauth:` token,
+/// which the app may not hold, by cutting to the next whitespace.
+fn redact_diagnostics(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        if !secret.is_empty() {
+            out = out.replace(secret.as_str(), "[redacted]");
+        }
+    }
+
+    let mut redacted = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(at) = rest.find("oauth:") {
+        redacted.push_str(&rest[..at]);
+        redacted.push_str("oauth:[redacted]");
+        let value = &rest[at + "oauth:".len()..];
+        let end = value.find(char::is_whitespace).unwrap_or(value.len());
+        rest = &value[end..];
+    }
+    redacted.push_str(rest);
+    redacted
+}
+
+/// The last 20 log lines, each redacted. Fewer lines come back when the log
+/// is shorter.
+fn diagnostic_log_tail(text: &str, secrets: &[String]) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(DIAGNOSTIC_LOG_LINES);
+    lines[start..]
+        .iter()
+        .map(|line| redact_diagnostics(line, secrets))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The first line of `mpv --version`, or None when the binary cannot run. The
+/// child gets no console window, so the copy button does not flash one.
+fn mpv_version_line(path: &std::path::Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let output = std::process::Command::new(path)
+            .arg("--version")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        text.lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(str::to_string)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// A titled group of rows, with a hairline between rows and a closing divider.
@@ -22751,20 +22952,29 @@ mod tests {
         );
         assert_tab_order_matches_paint(SettingsSection::Chat, &chat_changed, signed_in, &chat_rows);
 
-        // Diagnostics paints the update button above the log folder button.
+        // Diagnostics paints the update button, the log folder button, then
+        // the copy diagnostics button.
         assert_painted_in_order(
             SettingsSection::Diagnostics,
-            &["settings-check-updates", "settings-open-log"],
+            &[
+                "settings-check-updates",
+                "settings-open-log",
+                "settings-copy-diagnostics",
+            ],
         );
         assert_eq!(
             settings_control_slots(SettingsSection::Diagnostics, &settings, signed_in),
-            [0, 1]
+            [0, 1, 2]
         );
         assert_tab_order_matches_paint(
             SettingsSection::Diagnostics,
             &settings,
             signed_in,
-            &["settings-check-updates", "settings-open-log"],
+            &[
+                "settings-check-updates",
+                "settings-open-log",
+                "settings-copy-diagnostics",
+            ],
         );
 
         for section in SettingsSection::ALL {
@@ -24469,5 +24679,63 @@ mod tests {
             super::chat_send_time(true, Some(sent_at), 0),
             Some(super::chat_clock(sent_at, 0))
         );
+    }
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::{diagnostic_log_tail, redact_diagnostics};
+
+    fn held_secrets() -> Vec<String> {
+        vec!["tok_secret_123".to_string(), "client_id_456".to_string()]
+    }
+
+    #[test]
+    fn a_token_in_the_middle_of_a_line_is_redacted() {
+        assert_eq!(
+            redact_diagnostics("GET /playlist?token=tok_secret_123&x=1 ok", &held_secrets()),
+            "GET /playlist?token=[redacted]&x=1 ok"
+        );
+    }
+
+    #[test]
+    fn a_client_id_is_redacted() {
+        assert_eq!(
+            redact_diagnostics("client=client_id_456 sent", &held_secrets()),
+            "client=[redacted] sent"
+        );
+    }
+
+    #[test]
+    fn an_oauth_string_is_redacted_without_the_app_holding_it() {
+        assert_eq!(
+            redact_diagnostics("Authorization OAuth oauth:abcDEF123 rest", &[]),
+            "Authorization OAuth oauth:[redacted] rest"
+        );
+    }
+
+    #[test]
+    fn a_line_without_a_secret_is_unchanged() {
+        assert_eq!(
+            redact_diagnostics("channel resolved name=some_channel", &held_secrets()),
+            "channel resolved name=some_channel"
+        );
+    }
+
+    #[test]
+    fn the_log_tail_keeps_the_last_twenty_lines() {
+        let log = (1..=25)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let tail = diagnostic_log_tail(&log, &held_secrets());
+
+        assert_eq!(tail.lines().count(), 20);
+        assert!(
+            tail.starts_with("line 6\n"),
+            "the oldest kept line is line 6"
+        );
+        assert!(tail.ends_with("line 25"));
     }
 }
