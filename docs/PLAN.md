@@ -412,7 +412,7 @@ Probably not:
 
 - A plugin system.
 - Themes beyond dark and system.
-- Notifications for followed channels (that is a tray app, not a player).
+- A tray app, a notification centre, or notifications while Spectate is focused. A followed channel that goes live while the app is out of sight raises a Windows toast with its game and viewers; clicking it brings Spectate forward and plays the channel, and one setting turns it off.
 
 ## Conventions
 

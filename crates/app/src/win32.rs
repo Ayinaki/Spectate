@@ -90,10 +90,11 @@ impl Drop for SingleInstance {
 pub fn single_instance() -> Option<SingleInstance> {
     use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;
-    use windows::core::w;
 
-    // SAFETY: no security attributes, no initial ownership, and a static name.
-    let handle = match unsafe { CreateMutexW(None, false, w!("Local\\Spectate")) } {
+    let name = instance_name();
+    // SAFETY: no security attributes, no initial ownership, and the name lives
+    // through the call.
+    let handle = match unsafe { CreateMutexW(None, false, windows::core::PCWSTR(name.as_ptr())) } {
         Ok(handle) => handle,
         Err(err) => {
             tracing::warn!(error = %err, "could not create the single-instance mutex");
@@ -115,6 +116,25 @@ pub fn single_instance() -> Option<SingleInstance> {
     Some(SingleInstance {
         handle: Some(handle),
     })
+}
+
+/// The single-instance mutex name. A debug build can add a suffix so two check
+/// runs use separate config folders at the same time; a release build always
+/// shares one instance.
+#[cfg(windows)]
+fn instance_name() -> windows::core::HSTRING {
+    #[cfg(debug_assertions)]
+    if let Ok(suffix) = std::env::var("SPECTATE_INSTANCE_SUFFIX") {
+        let suffix: String = suffix
+            .trim()
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric() || *character == '-')
+            .collect();
+        if !suffix.is_empty() {
+            return windows::core::HSTRING::from(format!("Local\\Spectate-{suffix}"));
+        }
+    }
+    windows::core::HSTRING::from("Local\\Spectate")
 }
 
 #[cfg(not(windows))]
@@ -793,6 +813,24 @@ pub fn create_video_window(_: isize) -> Option<isize> {
     None
 }
 
+/// Tear down a video host window. The second pane owns one, so closing the
+/// split has to destroy it rather than leave an empty black rectangle above
+/// the shell.
+#[cfg(windows)]
+pub fn destroy_video_window(video: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+    if video == 0 {
+        return;
+    }
+    // SAFETY: the handle belongs to a window this process created.
+    let _ = unsafe { DestroyWindow(HWND(video)) };
+}
+
+#[cfg(not(windows))]
+pub fn destroy_video_window(_: isize) {}
+
 #[cfg(windows)]
 pub fn make_preview_window(hwnd: isize) {
     use windows::Win32::Foundation::HWND;
@@ -912,6 +950,42 @@ pub fn restore_foreground_window(hwnd: isize) {
 
 #[cfg(not(windows))]
 pub fn restore_foreground_window(_: isize) {}
+
+/// Bring the shell back from the taskbar and give it the foreground. A toast
+/// click is a user action, so Windows honours the request it may refuse from a
+/// background process.
+#[cfg(windows)]
+pub fn raise_window(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+
+    unsafe {
+        if IsIconic(HWND(hwnd)).as_bool() {
+            let _ = ShowWindow(HWND(hwnd), SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(HWND(hwnd));
+    }
+}
+
+#[cfg(not(windows))]
+pub fn raise_window(_: isize) {}
+
+/// Initialise WinRT on this thread for the toast API. A thread that already
+/// joined COM in either mode answers with an error, which is fine: the toast
+/// calls still work from that apartment.
+#[cfg(windows)]
+pub fn init_winrt() {
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+
+    unsafe {
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn init_winrt() {}
 
 /// Flash the taskbar button three times and stop. `FLASHW_TIMERNOFG` is absent
 /// on purpose: it would blink until the viewer returned, and the caller already

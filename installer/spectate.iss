@@ -46,8 +46,8 @@ Source: "{#StageDir}\spectate.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\tools\mpv\*"; DestDir: "{app}\tools\mpv"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\Spectate"; Filename: "{app}\spectate.exe"; WorkingDir: "{app}"
-Name: "{autodesktop}\Spectate"; Filename: "{app}\spectate.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\Spectate"; Filename: "{app}\spectate.exe"; WorkingDir: "{app}"; AppUserModelID: "Ayinaki.Spectate"
+Name: "{autodesktop}\Spectate"; Filename: "{app}\spectate.exe"; WorkingDir: "{app}"; AppUserModelID: "Ayinaki.Spectate"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\spectate.exe"; Description: "Launch Spectate"; WorkingDir: "{app}"; Flags: nowait
