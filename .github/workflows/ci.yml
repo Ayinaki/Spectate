@@ -95,6 +95,21 @@ jobs:
               }, IntPtr.Zero);
               return found;
             }
+
+            // Counts pixels in the middle half that differ by more than a
+            // small colour distance. Encoding noise stays under the threshold.
+            public static int CentreDiff(byte[] a, int strideA, byte[] b, int strideB, int w, int h) {
+              int diff = 0;
+              for (int y = h / 4; y < h * 3 / 4; y++) {
+                for (int x = w / 4; x < w * 3 / 4; x++) {
+                  int i = y * strideA + x * 4;
+                  int j = y * strideB + x * 4;
+                  int d = Math.Abs(a[i] - b[j]) + Math.Abs(a[i + 1] - b[j + 1]) + Math.Abs(a[i + 2] - b[j + 2]);
+                  if (d > 30) diff++;
+                }
+              }
+              return diff;
+            }
           }
           '@
 
@@ -140,6 +155,50 @@ jobs:
               Write-Output "warning: video capture failed: $($_.Exception.Message)"
             } finally {
               if ($null -ne $bitmap) { $bitmap.Dispose() }
+            }
+          }
+
+          # Copies a frame's pixels into a byte array so the comparison never
+          # touches drawing types, which changed assembly between shells.
+          function Read-FramePixels {
+            param([string]$Path)
+            $image = [System.Drawing.Bitmap]::FromFile($Path)
+            try {
+              $rect = [System.Drawing.Rectangle]::new(0, 0, $image.Width, $image.Height)
+              $data = $image.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+              try {
+                $bytes = New-Object byte[] ($data.Stride * $image.Height)
+                [System.Runtime.InteropServices.Marshal]::Copy($data.Scan0, $bytes, 0, $bytes.Length)
+              } finally {
+                $image.UnlockBits($data)
+              }
+              return @{ Bytes = $bytes; Stride = $data.Stride; Width = $image.Width; Height = $image.Height }
+            } finally {
+              $image.Dispose()
+            }
+          }
+
+          # Fails only when the two frames are identical: a frozen picture. The
+          # fixture is a moving test pattern, so any frame change clears it.
+          function Compare-VideoFrames {
+            param([string]$First, [string]$Second)
+            try {
+              if (-not (Test-Path $First) -or -not (Test-Path $Second)) {
+                Write-Output 'warning: a video frame is missing, the motion check was skipped'
+                return
+              }
+              $a = Read-FramePixels $First
+              $b = Read-FramePixels $Second
+              $w = [Math]::Min($a.Width, $b.Width)
+              $h = [Math]::Min($a.Height, $b.Height)
+              $diff = [SmokeCapture]::CentreDiff($a.Bytes, $a.Stride, $b.Bytes, $b.Stride, $w, $h)
+              Write-Output "video frames differ in $diff pixels of the centre half"
+              if ($diff -eq 0) {
+                Write-Output 'the video frames are identical: the picture is frozen'
+                $script:failed = $true
+              }
+            } catch {
+              Write-Output "warning: the frame comparison failed: $($_.Exception.Message)"
             }
           }
 
@@ -265,6 +324,9 @@ jobs:
                   $root = (Resolve-Path '.').Path
                   Save-WindowCapture -AppId $app.Id -Path (Join-Path $root 'smoke-window.png') -BarPath (Join-Path $root 'smoke-player-bar.png')
                   Save-VideoCapture -AppId $app.Id -Path (Join-Path $root 'smoke-video.png')
+                  Start-Sleep -Seconds 5
+                  Save-VideoCapture -AppId $app.Id -Path (Join-Path $root 'smoke-video-2.png')
+                  Compare-VideoFrames -First (Join-Path $root 'smoke-video.png') -Second (Join-Path $root 'smoke-video-2.png')
                 }
               }
               if (Test-Path $log) {
@@ -276,7 +338,7 @@ jobs:
                 }
               }
               if ($started -and -not $failed) {
-                Write-Output 'playback started and stayed up for 10 seconds'
+                Write-Output 'playback started and stayed up for 15 seconds'
               }
             }
           } finally {
@@ -297,6 +359,7 @@ jobs:
             smoke-window.png
             smoke-player-bar.png
             smoke-video.png
+            smoke-video-2.png
           if-no-files-found: ignore
 
   # A debug build compiles code a release build drops, so the workspace is
