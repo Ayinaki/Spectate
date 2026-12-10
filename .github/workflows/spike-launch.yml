@@ -1,0 +1,36 @@
+name: spike-launch
+
+# Temporary: checks whether a debug build can open and paint a window on the
+# GitHub Windows runner. Deleted before the branch is merged.
+on:
+  push:
+    branches: [ci/smoke]
+
+jobs:
+  launch:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build -p spectate-app
+      - name: Launch
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:APPDATA 'Spectate\spectate.log'
+          Remove-Item $log -ErrorAction SilentlyContinue
+          $env:RUST_LOG = 'spectate=debug'
+          $env:SPECTATE_WINDOW_PLACEMENT = 'saved'
+          $p = Start-Process -FilePath '.\target\debug\spectate.exe' -PassThru
+          Start-Sleep -Seconds 25
+          $alive = -not $p.HasExited
+          Write-Output "alive after 25s: $alive"
+          if ($alive) { Stop-Process -Id $p.Id -Force }
+          if (Test-Path $log) {
+            Write-Output '--- log tail ---'
+            Get-Content $log -Tail 40
+          } else {
+            Write-Output 'no log file was written'
+          }
