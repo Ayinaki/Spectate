@@ -6,6 +6,8 @@ mod channel_audio;
 mod chat_history;
 mod chat_style;
 #[cfg(debug_assertions)]
+mod failure;
+#[cfg(debug_assertions)]
 mod fixture;
 mod icons;
 mod image_cache;
@@ -102,6 +104,11 @@ fn sweep_leftovers(config_dir: &Path, temp_dir: &Path) -> usize {
 }
 
 fn main() {
+    // First, before argument parsing or any window work. The hook only builds
+    // the log path, so a panic inside the single-instance check, the settings
+    // load, or the window setup all leave a line in the log.
+    logging::install_panic_hook(Some(&logging::log_path()));
+
     match std::env::args_os()
         .nth(1)
         .as_deref()
@@ -130,8 +137,9 @@ fn main() {
         return;
     };
 
-    let log_path = logging::init();
-    logging::install_panic_hook(log_path.as_deref());
+    // The writer path is not needed here: the panic hook was installed with
+    // the same path before this call.
+    let _log_path = logging::init();
     let removed = sweep_leftovers(&spectate_store::config_dir(), &std::env::temp_dir());
     if removed > 0 {
         tracing::debug!(files = removed, "removed temp files from an earlier run");

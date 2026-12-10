@@ -43,6 +43,7 @@ use crate::auth::StoredAuth;
 use crate::channel_audio::resolve_audio;
 use crate::chat_history::ChatHistory;
 use crate::chat_style::{AuthorColors, ChatDensity, is_own_author, mention_ranges};
+use crate::failure;
 use crate::icons;
 use crate::image_cache::{FrameTiming, ImageCache};
 use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shell_layout};
@@ -123,7 +124,7 @@ fn channel_search_top(fill: f32) -> f32 {
 }
 
 /// Left edge of the top-bar channel field, which is also the dropdown's left
-/// edge. Keep this in step with `render_top_bar`'s brand spacing.
+/// edge. Keep this in step with the brand spacing in the top bar.
 fn channel_search_left(compact: bool) -> f32 {
     const BRAND_GAP: f32 = 9.0;
     let padding = if compact { 10.0 } else { 16.0 };
@@ -925,6 +926,9 @@ struct SpectateApp {
     channel_error: Option<SharedString>,
     status: SharedString,
     status_is_error: bool,
+    /// The last failure line and the one action that helps. Kept until the
+    /// next attempt, so a retry or a channel switch replaces it.
+    failure: Option<failure::Notice>,
     resolve_generation: u64,
     focus_handle: FocusHandle,
     screen_focus: FocusHandle,
@@ -2497,6 +2501,7 @@ impl SpectateApp {
             channel_input,
             status,
             status_is_error: false,
+            failure: None,
             resolve_generation: 0,
             focus_handle: cx.focus_handle(),
             screen_focus: cx.focus_handle(),
@@ -6404,6 +6409,7 @@ impl SpectateApp {
         self.persist_settings("channel");
 
         tracing::info!(channel = %channel, "watching channel");
+        self.failure = None;
         self.status = SharedString::from(format!("Resolving {channel}..."));
         self.status_is_error = false;
         self.stop_playback(cx);
@@ -7694,27 +7700,30 @@ impl SpectateApp {
                             this.load_url(&url, "Returning to live...", false, cx);
                             return;
                         }
-                        if woke {
+                        let channel_name = this.settings.channel.clone();
+                        let notice = if woke {
                             // One quiet attempt per wake. A second automatic
-                            // one would repeat the same failure, so say what
-                            // happened and leave Watch as the way back.
+                            // one would repeat the same failure, so name the
+                            // cause and leave Retry as the way back.
                             this.recover_at = None;
                             this.recovery_backoff.reset();
-                            let failure = wake::wake_failure(&err);
-                            this.status = SharedString::from(failure.status(&err));
-                            this.status_is_error = true;
-                        } else if was_recovering {
+                            let kind = wake::wake_failure(&err);
+                            failure::wake_failed(
+                                matches!(kind, wake::WakeFailure::Expired),
+                                kind.status(&err),
+                            )
+                        } else {
+                            failure::from_twitch(&err, &channel_name)
+                        };
+                        let notice = if was_recovering && !woke {
                             let delay = this.recovery_backoff.next_delay();
                             this.recover_at = Some(Instant::now() + delay);
-                            this.status = SharedString::from(format!(
-                                "Could not start the stream. Retrying in {}s.",
-                                delay.as_secs()
-                            ));
+                            failure::with_retry(notice, delay.as_secs())
                         } else {
-                            this.status = SharedString::from(
-                                "Could not start the stream. Press Watch to try again.",
-                            );
-                        }
+                            notice
+                        };
+                        this.status = SharedString::from(notice.display());
+                        this.failure = Some(notice);
                         this.status_is_error = true;
                     }
                 }
@@ -9320,9 +9329,12 @@ impl SpectateApp {
             };
             self.start_playback(&url, &channel, cx);
             self.watch_ads(cx);
-            self.status =
-                SharedString::from("The ad-free stream stopped. Playing the live stream instead.");
+            // The switch runs here so a playing stream is not left on a dead
+            // proxy. The action stays up for a picture that did not follow it.
+            let notice = failure::proxy_stopped(true);
+            self.status = SharedString::from(notice.display());
             self.status_is_error = false;
+            self.failure = Some(notice);
             return true;
         }
 
@@ -9351,6 +9363,7 @@ impl SpectateApp {
 
     fn start_playback(&mut self, url: &Url, channel: &str, cx: &mut Context<Self>) {
         self.playing_channel = Some(channel.to_string());
+        self.failure = None;
         self.status = if self.current_vod.is_some() {
             SharedString::from("Tuning VOD...")
         } else {
@@ -9476,18 +9489,15 @@ impl SpectateApp {
                 self.loading_since = None;
                 self.show_video(false);
                 self.status_is_error = true;
-                if self.session.as_ref().is_some_and(|session| !session.vod) {
+                let notice = if self.session.as_ref().is_some_and(|session| !session.vod) {
                     let delay = self.recovery_backoff.next_delay();
                     self.recover_at = Some(Instant::now() + delay);
-                    self.status = SharedString::from(format!(
-                        "The video player did not start. Retrying in {}s.",
-                        delay.as_secs()
-                    ));
+                    failure::with_retry(failure::player_stopped(), delay.as_secs())
                 } else {
-                    self.status = SharedString::from(
-                        "The video player did not start. Open the VOD again to retry.",
-                    );
-                }
+                    failure::player_stopped()
+                };
+                self.status = SharedString::from(notice.display());
+                self.failure = Some(notice);
             }
         }
 
@@ -9753,8 +9763,10 @@ impl SpectateApp {
             self.video_started = false;
             self.show_video(false);
             self.recover_at = None;
-            self.status = SharedString::from("The stream did not start.");
+            let notice = failure::stream_did_not_start();
+            self.status = SharedString::from(notice.display());
             self.status_is_error = true;
+            self.failure = Some(notice);
             return;
         }
 
@@ -10223,6 +10235,7 @@ impl SpectateApp {
                         .session
                         .as_ref()
                         .is_some_and(|session| session.low_quality);
+                    self.failure = None;
                     self.status = playback_status(preview);
                     self.status_is_error = false;
 
@@ -10444,14 +10457,18 @@ impl SpectateApp {
             self.loading = false;
             self.loading_since = None;
             if load_timeout_recovers(self.session.as_ref().is_some_and(|session| session.vod)) {
-                self.status = SharedString::from("The stream did not start.");
+                let notice = failure::stream_did_not_start();
+                self.status = SharedString::from(notice.display());
                 self.status_is_error = true;
+                self.failure = Some(notice);
                 // Every other failure waits on the ladder. A load that never
                 // arrives is another failed attempt, not an immediate retry.
                 self.schedule_recovery(cx);
             } else {
-                self.status = SharedString::from("The VOD did not start. Open it again to retry.");
+                let notice = failure::player_stopped();
+                self.status = SharedString::from(notice.display());
                 self.status_is_error = true;
+                self.failure = Some(notice);
             }
             notify = true;
         }
@@ -10563,8 +10580,14 @@ impl SpectateApp {
 
         let delay = self.recovery_backoff.next_delay();
         self.recover_at = Some(Instant::now() + delay);
-        self.status =
-            SharedString::from(format!("{} Retrying in {}s.", self.status, delay.as_secs()));
+        if let Some(notice) = self.failure.as_ref() {
+            let notice = failure::with_retry(notice.clone(), delay.as_secs());
+            self.status = SharedString::from(notice.display());
+            self.failure = Some(notice);
+        } else {
+            self.status =
+                SharedString::from(format!("{} Retrying in {}s.", self.status, delay.as_secs()));
+        }
         cx.notify();
     }
 
@@ -10578,9 +10601,91 @@ impl SpectateApp {
 
         self.recovering = true;
         self.recover_at = None;
+        if let Some(notice) = self.failure.as_mut() {
+            notice.clear_retry();
+        }
         self.status = SharedString::from("Reconnecting...");
         self.status_is_error = false;
         self.start_resolve(channel, cx);
+    }
+
+    /// The channel the viewer is on, even when a failed resolve left no
+    /// session. A retry starts from this and never from an empty field.
+    fn current_channel(&self) -> Option<String> {
+        self.session
+            .as_ref()
+            .map(|session| session.channel.clone())
+            .or_else(|| self.playing_channel.clone())
+            .or_else(|| spectate_twitch::normalize_channel(&self.settings.channel).ok())
+    }
+
+    /// Run the action a failure offers. One press is one attempt: the retry is
+    /// refused while a resolve runs, and none of these paths touches chat.
+    fn run_failure_action(
+        &mut self,
+        action: failure::Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            failure::Action::Retry => self.retry_failure(cx),
+            failure::Action::OpenInBrowser => {
+                if let Some(channel) = self.current_channel() {
+                    win32::open_url(&format!("https://www.twitch.tv/{channel}"));
+                }
+            }
+            failure::Action::DirectPath => self.use_direct_path(cx),
+            failure::Action::SignIn => self.open_settings(SettingsSection::Account, window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Try the same channel once. A VOD reopens itself, because a live resolve
+    /// cannot bring a VOD back. The line says it is trying while the attempt
+    /// runs, and a second press during it does nothing.
+    fn retry_failure(&mut self, cx: &mut Context<Self>) {
+        if self.recovering {
+            return;
+        }
+        if let Some(vod) = self.current_vod.clone() {
+            self.failure = None;
+            self.start_vod(vod, cx);
+            return;
+        }
+        let Some(channel) = self.current_channel() else {
+            return;
+        };
+        let notice = failure::trying(&channel);
+        self.status = SharedString::from(notice.display());
+        self.status_is_error = false;
+        self.failure = Some(notice);
+        self.recovering = true;
+        self.recover_at = None;
+        self.start_resolve(channel, cx);
+        cx.notify();
+    }
+
+    /// Leave the failed proxy behind and play the direct stream. The URL comes
+    /// from the session, so the channel and the chat stay where they are.
+    fn use_direct_path(&mut self, cx: &mut Context<Self>) {
+        let Some((url, channel)) = self
+            .session
+            .as_ref()
+            .map(|session| (session.normal_url.clone(), session.channel.clone()))
+        else {
+            let notice = failure::proxy_stopped(false);
+            self.status = SharedString::from(notice.display());
+            self.status_is_error = true;
+            self.failure = Some(notice);
+            cx.notify();
+            return;
+        };
+        self.failure = None;
+        self.status = SharedString::from("Trying the direct stream...");
+        self.status_is_error = false;
+        self.start_playback(&url, &channel, cx);
+        self.watch_ads(cx);
+        cx.notify();
     }
 
     /// Try a stopped live stream once more after a system resume or a network
@@ -16200,14 +16305,41 @@ impl Render for SpectateApp {
             }
             identity = identity.child(meta);
         }
-        if !self.status.is_empty() {
-            identity = identity.child(
+        let failure = self.failure.as_ref();
+        let status_line = match failure {
+            Some(notice) => SharedString::from(notice.display()),
+            None => self.status.clone(),
+        };
+        if !status_line.is_empty() {
+            let mut status_row = div().flex().items_center().gap(px(8.0)).child(
                 div()
+                    .min_w(px(0.0))
+                    .flex_1()
+                    .truncate()
                     .text_size(px(11.0))
                     .text_color(status_color)
-                    .truncate()
-                    .child(self.status.clone()),
+                    .child(status_line),
             );
+            if let Some(action) = failure.and_then(failure::Notice::action) {
+                let retrying = self.recovering;
+                let mut button = bar_button(
+                    if retrying {
+                        SharedString::from("Trying...")
+                    } else {
+                        SharedString::from(action.label())
+                    },
+                    false,
+                )
+                .id("failure-action");
+                if !retrying {
+                    button =
+                        button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.run_failure_action(action, window, cx)
+                        }));
+                }
+                status_row = status_row.child(button);
+            }
+            identity = identity.child(status_row);
         }
 
         let quality_drawer = if drawer_open {
@@ -17766,8 +17898,8 @@ impl Render for SpectateApp {
             self.restore_focus(window);
         }
 
-        // The login panel takes focus into the card for the same reason: Tab
-        // cycles its own stops instead of the shell behind it.
+        // The login panel moves focus onto its first control for the same
+        // reason: Tab cycles its own stops instead of the shell behind it.
         if self.login_open && !self.login_held {
             self.login_held = true;
             // Opening from a key and opening from a click land here alike, so
