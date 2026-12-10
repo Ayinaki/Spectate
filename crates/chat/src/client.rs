@@ -91,10 +91,11 @@ pub struct ChatConnection {
 
 impl ChatConnection {
     pub fn connect(channel: &str, credentials: Option<ChatCredentials>) -> Result<Self, Error> {
-        Self::connect_url(IRC_URL, channel, credentials)
+        Self::connect_at(IRC_URL, channel, credentials)
     }
 
-    fn connect_url(
+    /// Connect to another IRC websocket, for the local fixture chat.
+    pub fn connect_at(
         url: &str,
         channel: &str,
         credentials: Option<ChatCredentials>,
@@ -689,7 +690,7 @@ mod tests {
         });
 
         let url = format!("ws://127.0.0.1:{port}");
-        let chat = ChatConnection::connect_url(&url, "somebody", None).unwrap();
+        let chat = ChatConnection::connect_at(&url, "somebody", None).unwrap();
         accepted_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("the test server accepted the socket");
@@ -732,7 +733,7 @@ mod tests {
         });
 
         let url = format!("ws://127.0.0.1:{port}");
-        let chat = ChatConnection::connect_url(&url, "somebody", Some(credentials())).unwrap();
+        let chat = ChatConnection::connect_at(&url, "somebody", Some(credentials())).unwrap();
         registered_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("the test server saw the registration");
@@ -786,7 +787,7 @@ mod tests {
         });
 
         let url = format!("ws://127.0.0.1:{port}");
-        let chat = ChatConnection::connect_url(&url, "somebody", None).unwrap();
+        let chat = ChatConnection::connect_at(&url, "somebody", None).unwrap();
         let closed_at = closed_rx
             .recv_timeout(Duration::from_secs(60))
             .expect("the silent connection never closed");

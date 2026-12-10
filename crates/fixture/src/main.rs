@@ -24,6 +24,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod chat;
+
 const SEGMENTS: [&[u8]; 12] = [
     include_bytes!("../segments/seg-00.ts"),
     include_bytes!("../segments/seg-01.ts"),
@@ -72,6 +74,29 @@ fn main() {
     if io::stdout().flush().is_err() {
         fail("could not print the fixture url");
     }
+
+    // The chat socket is a second listener on its own loopback port, so the
+    // HTTP parser above stays the only thing that reads a playlist request.
+    let chat_listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(err) => fail(&format!("could not bind the chat socket: {err}")),
+    };
+    let chat_address = match chat_listener.local_addr() {
+        Ok(address) => address,
+        Err(err) => fail(&format!("could not read the chat address: {err}")),
+    };
+    println!("fixture chat ws://{chat_address}/");
+    if io::stdout().flush().is_err() {
+        fail("could not print the chat url");
+    }
+    thread::spawn(move || {
+        for stream in chat_listener.incoming() {
+            let Ok(stream) = stream else {
+                continue;
+            };
+            thread::spawn(move || chat::serve(stream));
+        }
+    });
 
     let started = Instant::now();
     for stream in listener.incoming() {
