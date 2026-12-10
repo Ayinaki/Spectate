@@ -19407,6 +19407,7 @@ mod tests {
             ("a hovered row", super::HOVER),
             ("a selected row", super::SELECTED),
             ("an alternate chat row", super::CHAT_ALT),
+            ("a mention row", super::MENTION_TINT),
         ];
 
         // Body text, secondary text, the hint and disabled ramp, and errors,
@@ -19502,6 +19503,13 @@ mod tests {
             MARK,
         );
         check("the off knob on its track", super::DIM, super::TRACK, MARK);
+        // The mention row's left bar is a mark on its own tint, 3.29:1.
+        check(
+            "the mention row's accent bar",
+            super::ACCENT,
+            super::MENTION_TINT,
+            MARK,
+        );
         check(
             "the on knob on its wash",
             super::ACCENT_ON_DARK,
