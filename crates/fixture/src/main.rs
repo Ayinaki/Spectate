@@ -84,17 +84,17 @@ fn fail(message: &str) -> ! {
     std::process::exit(2);
 }
 
-/// The live media playlist at this moment. The window holds three 2 second
-/// segments and the sequence number advances with the clock, so a player sees
-/// a stream that keeps moving. The window stops on the last segment: the media
-/// is 24 seconds long and timestamps must not jump backwards.
+/// The live media playlist at this moment. The window holds the newest 2
+/// second segment and the sequence number advances with the clock, so a player
+/// sits at the live edge and the app paints its edge state. The window stops
+/// on the last segment: the media is 24 seconds long and timestamps must not
+/// jump backwards.
 fn live_playlist(elapsed: Duration) -> String {
     let last = SEGMENTS.len() as u64 - 1;
     let sequence = (2 + elapsed.as_secs() / 2).min(last);
-    let start = sequence - 2;
     let mut text = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n");
-    text.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{start}\n"));
-    for entry in start..=sequence {
+    text.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{sequence}\n"));
+    for entry in sequence..=sequence {
         text.push_str(&format!(
             "#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:2.000,\nseg-{entry:02}.ts\n",
             stamp(entry)
@@ -206,23 +206,21 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn the_first_window_lists_the_first_three_segments() {
+    fn the_window_holds_the_newest_segment() {
         let text = live_playlist(Duration::ZERO);
 
-        assert_eq!(text.matches("#EXTINF").count(), 3);
-        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:0"));
+        assert_eq!(text.matches("#EXTINF").count(), 1);
+        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:2"));
         assert!(!text.contains("#EXT-X-ENDLIST"));
-        assert_eq!(text.matches("#EXT-X-PROGRAM-DATE-TIME").count(), 3);
-        assert!(text.contains("seg-00.ts\n"));
-        assert!(text.contains("seg-01.ts\n"));
+        assert_eq!(text.matches("#EXT-X-PROGRAM-DATE-TIME").count(), 1);
         assert!(text.contains("seg-02.ts\n"));
     }
 
     #[test]
     fn the_sequence_follows_the_clock() {
-        assert!(live_playlist(Duration::ZERO).contains("#EXT-X-MEDIA-SEQUENCE:0"));
-        assert!(live_playlist(Duration::from_secs(10)).contains("#EXT-X-MEDIA-SEQUENCE:5"));
-        assert!(live_playlist(Duration::from_secs(18)).contains("#EXT-X-MEDIA-SEQUENCE:9"));
+        assert!(live_playlist(Duration::ZERO).contains("#EXT-X-MEDIA-SEQUENCE:2"));
+        assert!(live_playlist(Duration::from_secs(10)).contains("#EXT-X-MEDIA-SEQUENCE:7"));
+        assert!(live_playlist(Duration::from_secs(18)).contains("#EXT-X-MEDIA-SEQUENCE:11"));
     }
 
     #[test]
@@ -230,8 +228,8 @@ mod tests {
         let text = live_playlist(Duration::from_secs(600));
         let entries: Vec<&str> = text.lines().filter(|line| line.contains("seg-")).collect();
 
-        assert_eq!(entries, vec!["seg-09.ts", "seg-10.ts", "seg-11.ts"]);
-        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:9"));
+        assert_eq!(entries, vec!["seg-11.ts"]);
+        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:11"));
         assert!(!text.contains("#EXT-X-DISCONTINUITY"));
     }
 
