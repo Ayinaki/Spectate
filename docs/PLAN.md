@@ -444,11 +444,14 @@ One known flake: `smoke-end` failed once when a recovery load landed 0.2 seconds
 | `smoke-stall` | The playlist freezes for ten seconds with no ENDLIST; the app recovers or reports it, and the frame after the resume differs from the frozen frame. |
 | `smoke-stall-long` | The freeze lasts 25 seconds; the stall watchdog logs `the player stopped reporting; recovering`, a reload follows the resume, and the picture differs. |
 | `Proxy smoke / proxy` | The debug app plays a looping fixture through the loopback HLS proxy, then a normal fixture with an ad break and a clean session. The job checks the proxy counters, the break lines, one playback start, no ad segment fetch, and a pre-ad and post-ad segment. |
+| `Proxy smoke / preview` | Every full-quality clean session is in a break, so the proxy plays the 360p preview and retries the upgrade. The job checks the preview label, the retry, the upgrade, one playback start, and no ad segment fetch. |
+| `Proxy smoke / timeout` | The break never ends and no clean or preview session appears. The proxy gives up at its break deadline, the app logs the fallback and streams the direct ads, and it falls back once. |
+| `Proxy smoke / seek` | The proxy holds a DVR window through the ad break and the job seeks back 10 seconds with mpv's IPC. The picture keeps fetching the playlist and the break still completes, with no restart. |
 | `Installer / windows-x86_64` | The Windows installer packages from a stamped version and uploads the `.exe` and its SHA-256. |
 | `Installer / smoke` | The previous release installs, the new build installs over it, and the exe, the bundled mpv, and the uninstall registry entry are read back. |
 | `Release / windows-x86_64` | A tag builds, packages the installer and the portable zip, and publishes them. |
 
-The fixture has seven modes, picked by `SPECTATE_FIXTURE_MODE`:
+The fixture has nine modes, picked by `SPECTATE_FIXTURE_MODE`:
 
 - `live` (default): a one-segment live window that advances every two seconds. `smoke` uses it.
 - `end`: fifteen seconds of live, then the last segment with `#EXT-X-ENDLIST` for ten seconds, then a growing window with a discontinuity. ENDLIST makes mpv report a real end of stream; a playlist that only stops growing looks like a stall.
@@ -456,11 +459,13 @@ The fixture has seven modes, picked by `SPECTATE_FIXTURE_MODE`:
 - `stall-long`: the same as `stall`, but the freeze lasts 25 seconds, past the player's 10 second stall limit.
 - `loop`: a window that never stops and lists each segment twice, so the proxy's segment cache serves the repeat.
 - `adbreak`: a two-entry live window. Ten seconds of content, ten seconds of ad segments marked with `#EXT-X-CUE-OUT`, a hex title, and a discontinuity, then content from a media sequence further ahead. The last content segment and the first ad share the first ad playlist. A separate `/clean.m3u8` window carries the content the break replaced. The proxy smoke job uses it to check the splice.
+- `preview`: a longer break. Content, twenty seconds of ads, then content. The full-quality clean session stays in a break for the first 18 seconds while `/preview.m3u8` is clean, so the proxy plays the 360p preview and upgrades when the full-quality session opens.
+- `timeout`: content, then ads that never end. No clean or preview session exists, so the proxy's break deadline is the only exit.
 - `offline`: fifteen seconds of live, then every playlist request answers 404 with the live usher's `[{"error":"Can not find channel"}]`. A channel that goes offline leaves the CDN answering 404 rather than ending the file, so this is the shape the app meets when a stream dies mid-watch. The app asks the fixture playlist what a real resolve would ask Twitch, and a 404 with that body ends the recovery ladder instead of retrying.
 
 The fixture also serves a second, never ending stream at `/next/live.m3u8`, printed as `fixture next`, and `SPECTATE_FIXTURE_NEXT_LOGIN` names the login that plays it. With `SPECTATE_FAKE_FOLLOWED` a debug build stands a followed list in for the real one, so an auto-next run can move from the offline fixture stream onto that live one without an account. A real followed list cannot be made to end a stream on demand, which is why the fixture carries the move check.
 
-The clock for `end`, `stall`, `stall-long`, and `offline` starts at the fixture's first playlist request, so the app's own start times the run.
+The clock for `end`, `stall`, `stall-long`, `offline`, `adbreak`, `preview`, and `timeout` starts at the fixture's first playlist request, so the app's own start times the run.
 
 The frame comparison takes two captures of the mpv surface, counts pixels in the middle half whose summed colour difference is over 30, and reports the count. A count of zero means a frozen picture: `smoke` fails on it, and the stall jobs use it as proof that the picture moved.
 
@@ -468,7 +473,7 @@ What CI still cannot catch:
 
 - The real Twitch resolve: GQL, usher, tokens, and the rendition list. The fixture URL skips all of it.
 - Chat, emotes, badges, and 7TV, which need a live socket and a real channel.
-- The real Twitch clean-session resolve: GQL, usher, player types, and the rendition check. The ad-break fixture returns its own clean URL, so that network path does not run. The preview and upgrade path, the break timeout and fatal fallback, and a seek through the DVR window are also untested. The debug self check (`SPECTATE_HLS_PROXY_CHECK=1`) exists but no job runs it.
+- The real Twitch clean-session resolve: GQL, usher, player types, and the rendition check. The fixture returns its own clean and preview URLs, so that network path does not run. A timestamp seek through a Twitch DVR window is also untested; the job uses a relative mpv seek. The debug self check (`SPECTATE_HLS_PROXY_CHECK=1`) exists but no job runs it.
 - Release-only behaviour: the proxy default, release logging, and code behind `cfg(not(debug_assertions))`.
 - A real GPU and a human eye: hardware decode, painting on a real adapter, high DPI across monitors, and how a frame looks. The runner uses a software adapter and can miss hardware layers.
 - A long session. Every job runs under a minute of playback, so drift, memory growth, and reconnect over hours are uncovered.

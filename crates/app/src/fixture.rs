@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use spectate_player::Url;
 use spectate_proxy::{CleanSession, Error, ProxyConfig, Upstream};
@@ -89,21 +89,45 @@ pub fn stream(channel: &str) -> Option<(Url, String)> {
 /// `SPECTATE_FIXTURE_URL` selects this; an ordinary launch keeps the live
 /// upstream.
 pub fn with_fixture_upstream(mut config: ProxyConfig) -> ProxyConfig {
+    let normal = config.normal_url.clone();
     config.upstream = Arc::new(FixtureUpstream {
-        clean: clean_url(&config.normal_url),
+        clean: clean_url(&normal, "/clean.m3u8"),
+        preview: clean_url(&normal, "/preview.m3u8"),
+        mode: fixture_mode(),
+        started: Instant::now(),
     });
     config
 }
 
-fn clean_url(normal: &Url) -> Url {
+/// What the break tests need from the fixture server. The server picks the
+/// playlists from the same environment variable.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FixtureMode {
+    AdBreak,
+    Preview,
+    Timeout,
+}
+
+fn fixture_mode() -> FixtureMode {
+    match std::env::var("SPECTATE_FIXTURE_MODE") {
+        Ok(mode) if mode.trim() == "preview" => FixtureMode::Preview,
+        Ok(mode) if mode.trim() == "timeout" => FixtureMode::Timeout,
+        _ => FixtureMode::AdBreak,
+    }
+}
+
+fn clean_url(normal: &Url, path: &str) -> Url {
     let mut clean = normal.clone();
-    clean.set_path("/clean.m3u8");
+    clean.set_path(path);
     clean.set_query(None);
     clean
 }
 
 struct FixtureUpstream {
     clean: Url,
+    preview: Url,
+    mode: FixtureMode,
+    started: Instant,
 }
 
 impl Upstream for FixtureUpstream {
@@ -126,6 +150,19 @@ impl Upstream for FixtureUpstream {
         wanted: &Variant,
         _cancel: &Arc<AtomicBool>,
     ) -> Result<CleanSession, Error> {
+        // Every full-quality session carries an ad at its tail until the
+        // fixture says the break has a clean one. The timeout mode never has
+        // one, so the proxy's break deadline is the only way out.
+        if self.mode == FixtureMode::Timeout {
+            return Err(Error::Upstream(
+                "the full-quality clean session is in a break".to_string(),
+            ));
+        }
+        if self.mode == FixtureMode::Preview && self.started.elapsed() < Duration::from_secs(18) {
+            return Err(Error::Upstream(
+                "the full-quality clean session is in a break".to_string(),
+            ));
+        }
         Ok(CleanSession {
             variant: wanted.clone(),
             url: self.clean.clone(),
@@ -135,12 +172,21 @@ impl Upstream for FixtureUpstream {
     fn preview_session(
         &self,
         _channel: &str,
-        _wanted: &Variant,
+        wanted: &Variant,
         _cancel: &Arc<AtomicBool>,
     ) -> Result<CleanSession, Error> {
-        Err(Error::Upstream(
-            "no preview session in the fixture".to_string(),
-        ))
+        if self.mode != FixtureMode::Preview {
+            return Err(Error::Upstream(
+                "no preview session in the fixture".to_string(),
+            ));
+        }
+        let mut preview = wanted.clone();
+        preview.id = "360p".to_string();
+        preview.resolution = Some((640, 360));
+        Ok(CleanSession {
+            variant: preview,
+            url: self.preview.clone(),
+        })
     }
 }
 
