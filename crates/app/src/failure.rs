@@ -130,6 +130,15 @@ pub fn not_live(channel: &str) -> Notice {
     )
 }
 
+/// No Twitch account has this login. The fix is in the channel field, so the
+/// line names the field and offers no button.
+pub fn no_such_channel(channel: &str) -> Notice {
+    Notice::new(
+        format!("There is no Twitch channel called {channel}. Check the name in the field."),
+        None,
+    )
+}
+
 /// Twitch blocks the stream behind the age gate, and the app cannot pass it.
 pub fn age_gate() -> Notice {
     Notice::new(
@@ -230,6 +239,8 @@ pub fn from_twitch(err: &Error, channel: &str) -> Notice {
                 twitch_status(*status)
             }
         }
+        Error::Offline => not_live(channel),
+        Error::NotFound => no_such_channel(channel),
         Error::Cancelled => cancelled(),
         Error::InvalidChannel => invalid_channel(),
         Error::InvalidSearch | Error::InvalidVideo | Error::Url(_) => invalid_channel(),
@@ -285,6 +296,24 @@ mod tests {
         let notice = from_twitch(&Error::RefreshRejected, "tarik");
 
         assert_eq!(notice.action(), Some(Action::SignIn));
+    }
+
+    #[test]
+    fn a_missing_channel_is_not_the_same_answer_as_an_offline_one() {
+        let offline = from_twitch(&Error::Offline, "xqc");
+        let missing = from_twitch(&Error::NotFound, "nosuchlogin4zz");
+
+        assert_eq!(offline.action(), Some(Action::OpenInBrowser));
+        assert!(offline.display().contains("xqc is not live"));
+
+        assert_eq!(missing.action(), None);
+        assert!(
+            missing
+                .display()
+                .contains("no Twitch channel called nosuchlogin4zz")
+        );
+        assert!(!missing.display().contains("not live"));
+        assert_ne!(offline.display(), missing.display());
     }
 
     #[test]

@@ -448,15 +448,16 @@ One known flake: `smoke-end` failed once when a recovery load landed 0.2 seconds
 | `Installer / smoke` | The previous release installs, the new build installs over it, and the exe, the bundled mpv, and the uninstall registry entry are read back. |
 | `Release / windows-x86_64` | A tag builds, packages the installer and the portable zip, and publishes them. |
 
-The fixture has five modes, picked by `SPECTATE_FIXTURE_MODE`:
+The fixture has six modes, picked by `SPECTATE_FIXTURE_MODE`:
 
 - `live` (default): a one-segment live window that advances every two seconds. `smoke` uses it.
 - `end`: fifteen seconds of live, then the last segment with `#EXT-X-ENDLIST` for ten seconds, then a growing window with a discontinuity. ENDLIST makes mpv report a real end of stream; a playlist that only stops growing looks like a stall.
 - `stall`: fifteen seconds of live, then the same window for ten seconds with no ENDLIST, then a growing window with a discontinuity.
 - `stall-long`: the same as `stall`, but the freeze lasts 25 seconds, past the player's 10 second stall limit.
 - `loop`: a window that never stops and lists each segment twice, so the proxy's segment cache serves the repeat. The proxy smoke job uses it.
+- `offline`: fifteen seconds of live, then every playlist request answers 404 with the live usher's `[{"error":"Can not find channel"}]`. A channel that goes offline leaves the CDN answering 404 rather than ending the file, so this is the shape the app meets when a stream dies mid-watch. The app asks the fixture playlist what a real resolve would ask Twitch, and a 404 with that body ends the recovery ladder instead of retrying.
 
-The clock for `end`, `stall`, and `stall-long` starts at the fixture's first playlist request, so the app's own start times the run.
+The clock for `end`, `stall`, `stall-long`, and `offline` starts at the fixture's first playlist request, so the app's own start times the run.
 
 The frame comparison takes two captures of the mpv surface, counts pixels in the middle half whose summed colour difference is over 30, and reports the count. A count of zero means a frozen picture: `smoke` fails on it, and the stall jobs use it as proof that the picture moved.
 

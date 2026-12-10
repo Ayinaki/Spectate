@@ -52,6 +52,15 @@ pub enum Error {
     InvalidVideo,
     #[error("twitch rejected the request: {0}")]
     Twitch(String),
+    /// No Twitch account has this login. The channel name is wrong, so a retry
+    /// cannot help.
+    #[error("no Twitch channel has this login")]
+    NotFound,
+    /// The account exists and has no live stream. The usher answers 404 for
+    /// that case, which is not a transport failure and must stay apart from
+    /// `NotFound`.
+    #[error("the channel is not live")]
+    Offline,
     #[error("http request failed: {0}")]
     Http(String),
     #[error("twitch returned HTTP {0}: {1}")]

@@ -424,6 +424,14 @@ impl Client {
         parse_media(&text, url)
     }
 
+    /// Fetch the live master playlist. The usher answers a 404 with
+    /// `Can not find channel` when the account exists but has no live stream,
+    /// so that status is the offline answer rather than a transport failure. A
+    /// VOD keeps its own 404 meaning and does not use this.
+    fn live_master_playlist(&self, url: &Url) -> Result<(String, MasterPlaylist), Error> {
+        self.master_playlist_text(url).map_err(offline_when_404)
+    }
+
     /// Resolve a channel through GQL, usher, and the master playlist.
     pub fn resolve(&self, channel: &str) -> Result<Resolved, Error> {
         self.resolve_quality(channel, None)
@@ -440,7 +448,7 @@ impl Client {
         let (token, web_session) = self.playback_token(&channel, PlayerType::Site)?;
         let info = parse_token_value(&token.value)?;
         let master_url = usher_url(&channel, &token, false)?;
-        let (master_text, master) = self.master_playlist_text(&master_url)?;
+        let (master_text, master) = self.live_master_playlist(&master_url)?;
         let selected = pick_variant(&master, saved_quality)
             .cloned()
             .ok_or(Error::NoVariants)?;
@@ -498,7 +506,7 @@ impl Client {
         let (token, web_session) = self.playback_token(&channel, player_type)?;
         let info = parse_token_value(&token.value)?;
         let master_url = usher_url(&channel, &token, false)?;
-        let (master_text, master) = self.master_playlist_text(&master_url)?;
+        let (master_text, master) = self.live_master_playlist(&master_url)?;
         let selected = pick_matching_variant(&master, wanted)
             .cloned()
             .ok_or(Error::NoVariants)?;
@@ -520,7 +528,7 @@ impl Client {
         let (token, web_session) = self.playback_token(&channel, PlayerType::PictureInPicture)?;
         let info = parse_token_value(&token.value)?;
         let master_url = usher_url(&channel, &token, true)?;
-        let (master_text, master) = self.master_playlist_text(&master_url)?;
+        let (master_text, master) = self.live_master_playlist(&master_url)?;
         let selected = pick_matching_variant(&master, wanted)
             .cloned()
             .ok_or(Error::NoVariants)?;
@@ -694,6 +702,14 @@ impl Default for Client {
     }
 }
 
+/// The usher's answer when a channel has no live stream.
+fn offline_when_404(err: Error) -> Error {
+    match err {
+        Error::Status(404, _) => Error::Offline,
+        other => other,
+    }
+}
+
 fn read_body(mut response: ureq::http::Response<ureq::Body>) -> Result<String, Error> {
     let status = response.status().as_u16();
     let text = response.body_mut().read_to_string()?;
@@ -772,6 +788,25 @@ fn retryable(err: &Error) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn the_usher_404_is_the_offline_answer() {
+        // The exact body the live usher sends for an account with no stream.
+        let body = r#"[{"error":"Can not find channel"}]"#.to_string();
+
+        assert!(matches!(
+            offline_when_404(Error::Status(404, body)),
+            Error::Offline
+        ));
+        assert!(matches!(
+            offline_when_404(Error::Status(503, String::new())),
+            Error::Status(503, _)
+        ));
+        assert!(matches!(
+            offline_when_404(Error::Http("reset".to_string())),
+            Error::Http(_)
+        ));
+    }
 
     #[test]
     fn a_cancelled_client_does_not_start_an_attempt() {

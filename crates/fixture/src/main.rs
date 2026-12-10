@@ -150,7 +150,8 @@ const RESUME_SEQUENCE: u64 = 100;
 
 /// The scenario the job asked for. `live` is the plain window the smoke job
 /// uses, `end` ends the playlist with ENDLIST, `stall` freezes the playlist
-/// without ENDLIST, and `stall-long` holds that freeze past the stall limit.
+/// without ENDLIST, `stall-long` holds that freeze past the stall limit, and
+/// `offline` answers the playlist with the live usher's 404 from then on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scenario {
     Live,
@@ -160,6 +161,9 @@ enum Scenario {
     /// A window that never stops and lists each segment twice, so the proxy
     /// serves the repeat from its segment cache.
     Loop,
+    /// The stream goes offline after `END_AT` and every playlist request
+    /// answers the usher's 404.
+    Offline,
 }
 
 static SCENARIO: OnceLock<Scenario> = OnceLock::new();
@@ -167,6 +171,23 @@ static FIRST_PLAYLIST: OnceLock<Instant> = OnceLock::new();
 static ENDED_ONCE: AtomicBool = AtomicBool::new(false);
 static STALLED_ONCE: AtomicBool = AtomicBool::new(false);
 static RESUMED_ONCE: AtomicBool = AtomicBool::new(false);
+static OFFLINE_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// The exact body the live usher sends for a channel with no stream up. The
+/// app reads this string to tell an offline channel from a dead network.
+const USHER_NOT_FOUND: &str = r#"[{"error":"Can not find channel"}]"#;
+
+/// The offline mode: the window plays for `END_AT`, then every playlist
+/// request answers the usher's 404. A channel that goes offline leaves the
+/// CDN answering 404 rather than ending the file, so this is the shape the
+/// player and the app meet when a stream dies mid-watch.
+fn offline_now(started: Instant) -> bool {
+    scenario() == Scenario::Offline && {
+        let first = *FIRST_PLAYLIST.get_or_init(Instant::now);
+        let _ = started;
+        first.elapsed() >= END_AT
+    }
+}
 
 fn scenario() -> Scenario {
     *SCENARIO.get_or_init(|| match std::env::var("SPECTATE_FIXTURE_MODE") {
@@ -174,6 +195,7 @@ fn scenario() -> Scenario {
         Ok(mode) if mode.trim() == "stall" => Scenario::Stall,
         Ok(mode) if mode.trim() == "stall-long" => Scenario::StallLong,
         Ok(mode) if mode.trim() == "loop" => Scenario::Loop,
+        Ok(mode) if mode.trim() == "offline" => Scenario::Offline,
         _ => Scenario::Live,
     })
 }
@@ -229,7 +251,7 @@ fn media_playlist(started: Instant) -> String {
                 }
                 stalled_playlist()
             }
-            Scenario::Live | Scenario::Loop => live_playlist(elapsed),
+            Scenario::Live | Scenario::Loop | Scenario::Offline => live_playlist(elapsed),
         },
         Phase::Resumed => {
             if !RESUMED_ONCE.swap(true, Ordering::Relaxed) {
@@ -347,7 +369,17 @@ fn serve(mut stream: TcpStream, started: Instant) {
     let path = target.split('?').next().unwrap_or(target);
     let (status, content_type, body) = match path {
         "/master.m3u8" => (200, PLAYLIST_TYPE, MASTER.as_bytes().to_vec()),
-        "/live.m3u8" => (200, PLAYLIST_TYPE, media_playlist(started).into_bytes()),
+        "/live.m3u8" => {
+            if offline_now(started) {
+                if !OFFLINE_ONCE.swap(true, Ordering::Relaxed) {
+                    println!("fixture offline");
+                    let _ = io::stdout().flush();
+                }
+                (404, "application/json", USHER_NOT_FOUND.as_bytes().to_vec())
+            } else {
+                (200, PLAYLIST_TYPE, media_playlist(started).into_bytes())
+            }
+        }
         _ => match segment_index(path) {
             Some(index) if index < SEGMENTS.len() => (200, "video/mp2t", SEGMENTS[index].to_vec()),
             _ => (404, "text/plain", b"not found".to_vec()),
