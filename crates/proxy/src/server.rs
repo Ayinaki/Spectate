@@ -56,6 +56,9 @@ const LOCK_WAIT: Duration = Duration::from_millis(50);
 /// A poll stage or iteration this long is worth a line: mpv reloads the media
 /// playlist every couple of seconds, so a slow poll is half of a stall.
 const SLOW_POLL: Duration = Duration::from_millis(100);
+/// A single upstream fetch this long is part of the tail. One debug line names
+/// the kind, host and cache state, so a slow summary can be traced to a cause.
+const SLOW_FETCH: Duration = Duration::from_millis(100);
 /// A poll loop that has not finished an iteration for this long is stuck.
 const POLL_STALL: Duration = Duration::from_secs(2);
 /// A poll loop stuck this long is dead. The watchdog records a fatal and stops
@@ -380,6 +383,8 @@ struct Shared {
     segment_cache: SegmentCache,
     /// Media playlist request counts, reported once a second.
     playlist: PlaylistStats,
+    /// When the last media playlist response was served, for slow-fetch logs.
+    last_playlist: Mutex<Option<Instant>>,
     /// Stamped by the poll loop, read by the watchdog.
     heartbeat: Heartbeat,
     /// The last poll stage the loop finished, read by the watchdog.
@@ -405,6 +410,42 @@ impl Shared {
             tracing::info!("{}", line);
         }
     }
+
+    fn note_playlist_served(&self) {
+        if let Ok(mut at) = self.last_playlist.lock() {
+            *at = Some(Instant::now());
+        }
+    }
+
+    fn since_playlist_ms(&self) -> Option<u128> {
+        let at = self.last_playlist.lock().ok()?;
+        at.as_ref().map(|at| at.elapsed().as_millis())
+    }
+}
+
+/// `since_playlist_ms` is read when the fetch ends. Subtract `waited_ms` for
+/// the gap when it started.
+fn note_slow_fetch(
+    shared: &Shared,
+    kind: &'static str,
+    cache_miss: bool,
+    host: &str,
+    id: Option<u64>,
+    waited: Duration,
+) {
+    if waited < SLOW_FETCH {
+        return;
+    }
+
+    tracing::debug!(
+        kind,
+        cache_miss,
+        host,
+        id = ?id,
+        waited_ms = waited.as_millis(),
+        since_playlist_ms = ?shared.since_playlist_ms(),
+        "slow upstream fetch"
+    );
 }
 
 struct Inner {
@@ -879,6 +920,7 @@ impl Proxy {
                 SEGMENT_CACHE_MAX_BODY,
             ),
             playlist: PlaylistStats::new(),
+            last_playlist: Mutex::new(None),
             heartbeat: Heartbeat::new(),
             stage: StageClock::new(),
             fatal: Mutex::new(None),
@@ -1199,6 +1241,9 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
     };
     let started = Instant::now();
     let response = route(shared, &request);
+    if response.status == 200 && kind == "media" {
+        shared.note_playlist_served();
+    }
     if response.status == 200 && matches!(kind, "media" | "master") {
         shared.metrics.note_playlist();
     }
@@ -1550,6 +1595,14 @@ fn segment(shared: &Shared, id: &str) -> Response {
     let started = Instant::now();
     let result = shared.upstream.bytes(&url);
     let waited = started.elapsed();
+    note_slow_fetch(
+        shared,
+        "segment",
+        true,
+        url.host_str().unwrap_or("-"),
+        Some(id),
+        waited,
+    );
     shared.metrics.note_wait(waited);
     match result {
         // A zero byte body is not a segment. Serving it as a 200 would make
@@ -1605,6 +1658,14 @@ fn init(shared: &Shared, id: &str) -> Response {
     let started = Instant::now();
     let result = shared.upstream.bytes(&url);
     let waited = started.elapsed();
+    note_slow_fetch(
+        shared,
+        "init",
+        true,
+        url.host_str().unwrap_or("-"),
+        Some(id),
+        waited,
+    );
     shared.metrics.note_wait(waited);
     let bytes = match result {
         Ok(bytes) if bytes.is_empty() => {
@@ -1806,7 +1867,18 @@ fn spawn_playlist(
     let (tx, rx) = mpsc::channel();
     let upstream = Arc::clone(&shared.upstream);
     let submitted = shared.fetchers.submit(move || {
+        let started = Instant::now();
         let result = upstream.media_playlist(&url);
+        let waited = started.elapsed();
+        if waited >= SLOW_FETCH {
+            tracing::debug!(
+                kind = "playlist",
+                cache_miss = false,
+                host = url.host_str().unwrap_or("-"),
+                waited_ms = waited.as_millis(),
+                "slow upstream fetch"
+            );
+        }
         let _ = tx.send(result);
     });
 
@@ -3147,6 +3219,7 @@ mod tests {
                 SEGMENT_CACHE_MAX_BODY,
             ),
             playlist: PlaylistStats::new(),
+            last_playlist: Mutex::new(None),
             heartbeat: Heartbeat::new(),
             stage: StageClock::new(),
             fatal: Mutex::new(None),
@@ -3159,6 +3232,15 @@ mod tests {
                 status: ProxyStatus::default(),
             }),
         }
+    }
+
+    #[test]
+    fn the_since_playlist_clock_starts_empty_and_records_a_time() {
+        let shared = shared_for_test();
+        assert!(shared.since_playlist_ms().is_none());
+
+        shared.note_playlist_served();
+        assert!(shared.since_playlist_ms().is_some());
     }
 
     #[test]
