@@ -50,6 +50,7 @@ use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shel
 use crate::live_edge;
 use crate::live_notice::newly_live;
 use crate::login_warning::{self, TokenConsent};
+use crate::notify::LiveNotifications;
 use crate::placement::{self, PlacementMode};
 use crate::resume::{self, LaunchCheck};
 use crate::shortcuts::{
@@ -866,7 +867,9 @@ impl SettingsSection {
     fn blurb(self) -> &'static str {
         match self {
             Self::Account => "Your Twitch login and the settings file.",
-            Self::Playback => "Quality, decoding, startup, the local proxy, and taskbar alerts.",
+            Self::Playback => {
+                "Quality, decoding, startup, the local proxy, taskbar alerts, and live notifications."
+            }
             Self::Chat => "Text size, column width, and send times.",
             Self::Diagnostics => "Build, updates, and log files.",
         }
@@ -938,6 +941,7 @@ fn settings_control_slots(
             slots.push(4);
             slots.push(5);
             slots.push(6);
+            slots.push(7);
             slots
         }
         SettingsSection::Chat => {
@@ -1426,10 +1430,18 @@ struct SpectateApp {
     follow_card: Option<WindowHandle<FollowCardView>>,
     /// Cards for followed channels that went live while the app runs.
     toasts: Toasts,
+    /// Windows toasts for the same edge, when the window is out of sight.
+    live_notifications: LiveNotifications,
     /// True once the debug-only mention row and live card went in, so a busy
     /// chat adds them once. A release build has no such input.
     #[cfg(debug_assertions)]
     fake_input_done: bool,
+    /// True once the debug-only live toast hook fired, so it fires once.
+    #[cfg(debug_assertions)]
+    fake_live_toast_done: bool,
+    /// True once the debug-only toast click hook fired, so it fires once.
+    #[cfg(debug_assertions)]
+    fake_toast_click_done: bool,
     /// The card stack's own window. The video window covers the client area,
     /// so nothing painted in the shell would show above the video.
     toast_window: Option<WindowHandle<LiveToastView>>,
@@ -2734,7 +2746,7 @@ impl SpectateApp {
                 .iter()
                 .map(|_| cx.focus_handle())
                 .collect(),
-            settings_body_focus: (0..7).map(|_| cx.focus_handle()).collect(),
+            settings_body_focus: (0..8).map(|_| cx.focus_handle()).collect(),
             settings_close_focus: cx.focus_handle(),
             local_utc_offset: win32::local_utc_offset_seconds(),
             settings_scroll: ScrollHandle::new(),
@@ -2865,8 +2877,13 @@ impl SpectateApp {
             follow_hover: None,
             follow_card: None,
             toasts: Toasts::default(),
+            live_notifications: LiveNotifications::new(),
             #[cfg(debug_assertions)]
             fake_input_done: false,
+            #[cfg(debug_assertions)]
+            fake_live_toast_done: false,
+            #[cfg(debug_assertions)]
+            fake_toast_click_done: false,
             toast_window: None,
             toast_window_count: 0,
             toast_suppressed: false,
@@ -4970,16 +4987,7 @@ impl SpectateApp {
                 // runs gets a notice. The first good refresh after launch
                 // records the baseline, and an error never reaches this arm.
                 let came_up = newly_live(&mut self.live_logins, live_logins(&self.followed));
-                if !came_up.is_empty() {
-                    self.announce_live(&came_up, cx);
-                }
-                if !came_up.is_empty()
-                    && self.settings.flash_live_follows
-                    && let Some(hwnd) = self.hwnd
-                    && win32::foreground_window() != Some(hwnd)
-                {
-                    win32::flash_taskbar_button(hwnd);
-                }
+                self.handle_live_edge(came_up, cx);
             }
             Err(spectate_twitch::Error::Unauthorized) => {
                 if let Some(auth) = self.auth.clone()
@@ -8746,6 +8754,125 @@ impl SpectateApp {
         self.sync_live_toasts(cx);
     }
 
+    /// The one place a live edge reaches the UI. The card, the optional Windows
+    /// toast, and the taskbar flash all read the same list, and the channel the
+    /// viewer is already on is left alone.
+    fn handle_live_edge(&mut self, came_up: Vec<String>, cx: &mut Context<Self>) {
+        if came_up.is_empty() {
+            return;
+        }
+        self.announce_live(&came_up, cx);
+
+        if self.settings.notify_live_toasts && self.window_out_of_sight() {
+            let watching = self
+                .session
+                .as_ref()
+                .filter(|session| !session.vod)
+                .map(|session| session.channel.as_str());
+            let ready: Vec<(String, String, Option<String>, u64)> = came_up
+                .iter()
+                .filter(|login| watching != Some(login.as_str()))
+                .filter_map(|login| {
+                    self.followed
+                        .iter()
+                        .find(|channel| channel.login.eq_ignore_ascii_case(login))
+                        .map(|channel| {
+                            (
+                                channel.login.clone(),
+                                channel.name.clone(),
+                                channel.game.clone(),
+                                channel.viewers,
+                            )
+                        })
+                })
+                .collect();
+            for (login, name, game, viewers) in ready {
+                self.live_notifications
+                    .show(&login, &name, game.as_deref(), viewers);
+            }
+        }
+
+        if self.settings.flash_live_follows
+            && let Some(hwnd) = self.hwnd
+            && win32::foreground_window() != Some(hwnd)
+        {
+            win32::flash_taskbar_button(hwnd);
+        }
+    }
+
+    fn window_out_of_sight(&self) -> bool {
+        let Some(hwnd) = self.hwnd else {
+            return false;
+        };
+        win32::is_window_minimized(hwnd) || win32::foreground_window() != Some(hwnd)
+    }
+
+    /// A click on a Windows toast brings the shell back and plays the channel
+    /// the toast named. An unknown login is still a valid channel to try.
+    fn apply_live_toast_activation(&mut self, cx: &mut Context<Self>) {
+        for login in self.live_notifications.take_activated() {
+            tracing::info!(login = %login, "live toast clicked");
+            if let Some(hwnd) = self.hwnd {
+                win32::raise_window(hwnd);
+            }
+            let channel = self
+                .followed
+                .iter()
+                .find(|channel| channel.login.eq_ignore_ascii_case(&login))
+                .map(|channel| channel.login.clone())
+                .unwrap_or(login);
+            self.play_followed(channel, cx);
+        }
+    }
+
+    /// Debug-only: make one followed channel newly live so the real edge path,
+    /// the toast, and the click can be checked without waiting for Twitch.
+    #[cfg(debug_assertions)]
+    fn fake_live_toast(&mut self, login: &str, cx: &mut Context<Self>) {
+        // A check can name a channel the account does not follow. Add it to
+        // the list for this run so the notice path still runs; the next follow
+        // refresh drops the synthetic row.
+        let index = match self
+            .followed
+            .iter()
+            .position(|channel| channel.login.eq_ignore_ascii_case(login))
+        {
+            Some(index) => index,
+            None => {
+                self.followed.push(FollowedChannel {
+                    id: String::new(),
+                    login: login.to_string(),
+                    name: login.to_string(),
+                    avatar_url: String::new(),
+                    live: true,
+                    title: Some("Fixture stream".to_string()),
+                    game: Some("Just Chatting".to_string()),
+                    viewers: 1234,
+                    thumbnail_url: None,
+                });
+                self.followed.len() - 1
+            }
+        };
+        {
+            let channel = &mut self.followed[index];
+            channel.live = true;
+            channel.title = Some("Fixture stream".to_string());
+            channel.game = Some("Just Chatting".to_string());
+            channel.viewers = 1234;
+        }
+        let login = self.followed[index].login.clone();
+        let mut known = self
+            .live_logins
+            .take()
+            .unwrap_or_else(|| live_logins(&self.followed));
+        known.remove(&login);
+        self.live_logins = Some(known);
+        self.sort_followed();
+        let came_up = newly_live(&mut self.live_logins, live_logins(&self.followed));
+        tracing::info!(login = %login, "fake live toast fired");
+        self.handle_live_edge(came_up, cx);
+    }
+
     /// Watch the channel on a card and drop the card. Both the card and its
     /// watch control reach this, and the second call in one press finds the
     /// card gone.
@@ -10551,6 +10678,27 @@ impl SpectateApp {
             tracing::info!(ms, "debug quit hook fired");
             cx.quit();
             return;
+        }
+
+        self.apply_live_toast_activation(cx);
+
+        #[cfg(debug_assertions)]
+        if !self.fake_live_toast_done
+            && self.boot_at.elapsed() >= Duration::from_secs(3)
+            && let Some(login) = crate::fake_input::live_toast_login()
+            && !self.followed.is_empty()
+        {
+            self.fake_live_toast_done = true;
+            self.fake_live_toast(&login, cx);
+        }
+
+        #[cfg(debug_assertions)]
+        if !self.fake_toast_click_done
+            && self.boot_at.elapsed() >= Duration::from_secs(12)
+            && let Ok(login) = std::env::var("SPECTATE_FAKE_TOAST_CLICK")
+        {
+            self.fake_toast_click_done = true;
+            self.live_notifications.simulate_click(login.trim());
         }
 
         // A daylight saving change while Spectate runs must not shift chat
@@ -15098,6 +15246,7 @@ impl SpectateApp {
         let remember = self.settings.remember_quality;
         let vod_resume = self.settings.vod_resume;
         let flash_live = self.settings.flash_live_follows;
+        let notify_live = self.settings.notify_live_toasts;
         let remember_focus = self.settings_body_focus[0].clone();
         let hardware_focus = self.settings_body_focus[1].clone();
         let hardware_reset_focus = self.settings_body_focus[2].clone();
@@ -15105,6 +15254,7 @@ impl SpectateApp {
         let resume_focus = self.settings_body_focus[4].clone();
         let vod_resume_focus = self.settings_body_focus[5].clone();
         let flash_focus = self.settings_body_focus[6].clone();
+        let notify_focus = self.settings_body_focus[7].clone();
 
         let hardware_reset = settings_reset(
             SettingReset::HardwareDecode,
@@ -15283,6 +15433,26 @@ impl SpectateApp {
                             cx.notify();
                         })),
                         &flash_focus,
+                    )
+                    .into_any_element(),
+                    settings_focusable(
+                        setting_row(
+                            "Show a Windows notification when a followed channel goes live",
+                            Some(
+                                "Shows the channel, game, and viewers when Spectate is not focused or is minimised. Clicking it brings Spectate forward and plays the channel.",
+                            ),
+                            settings_control(None, settings_switch(notify_live)),
+                        )
+                        .id("settings-notify-live")
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(RAISED)))
+                        .active(|style| style.bg(rgb(HOVER)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.settings.notify_live_toasts = !this.settings.notify_live_toasts;
+                            this.persist_settings("live notification");
+                            cx.notify();
+                        })),
+                        &notify_focus,
                     )
                     .into_any_element(),
                 ],
@@ -23660,7 +23830,7 @@ mod tests {
         );
 
         // The quality memory row sits above decode and delivery, and the
-        // startup, VOD, and taskbar switches come last.
+        // startup, VOD, taskbar, and live notification switches come last.
         assert_painted_in_order(
             SettingsSection::Playback,
             &[
@@ -23670,6 +23840,7 @@ mod tests {
                 "settings-resume-channel",
                 "settings-vod-resume",
                 "settings-flash-live",
+                "settings-notify-live",
             ],
         );
         let playback_rows = [
@@ -23679,6 +23850,7 @@ mod tests {
             "settings-resume-channel",
             "settings-vod-resume",
             "settings-flash-live",
+            "settings-notify-live",
         ];
         assert_tab_order_matches_paint(
             SettingsSection::Playback,
@@ -23688,13 +23860,13 @@ mod tests {
         );
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &settings, signed_in),
-            [0, 1, 3, 4, 5, 6]
+            [0, 1, 3, 4, 5, 6, 7]
         );
         let mut hardware_off = settings.clone();
         hardware_off.hardware_decode = !spectate_store::DEFAULT_HARDWARE_DECODE;
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &hardware_off, signed_in),
-            [0, 1, 2, 3, 4, 5, 6]
+            [0, 1, 2, 3, 4, 5, 6, 7]
         );
         assert_tab_order_matches_paint(
             SettingsSection::Playback,
