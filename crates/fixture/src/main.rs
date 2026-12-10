@@ -116,17 +116,20 @@ enum Phase {
 
 const END_AT: Duration = Duration::from_secs(15);
 const RESUME_AT: Duration = Duration::from_secs(25);
+/// Well past the player's ten second stall limit, so the watchdog has to fire.
+const STALL_LONG_RESUME_AT: Duration = Duration::from_secs(40);
 const END_SEQUENCE: u64 = 9;
 const RESUME_SEQUENCE: u64 = 100;
 
 /// The scenario the job asked for. `live` is the plain window the smoke job
-/// uses, `end` ends the playlist with ENDLIST, and `stall` freezes the playlist
-/// without ENDLIST, which is what a dropped upstream looks like.
+/// uses, `end` ends the playlist with ENDLIST, `stall` freezes the playlist
+/// without ENDLIST, and `stall-long` holds that freeze past the stall limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scenario {
     Live,
     End,
     Stall,
+    StallLong,
 }
 
 static SCENARIO: OnceLock<Scenario> = OnceLock::new();
@@ -139,14 +142,23 @@ fn scenario() -> Scenario {
     *SCENARIO.get_or_init(|| match std::env::var("SPECTATE_FIXTURE_MODE") {
         Ok(mode) if mode.trim() == "end" => Scenario::End,
         Ok(mode) if mode.trim() == "stall" => Scenario::Stall,
+        Ok(mode) if mode.trim() == "stall-long" => Scenario::StallLong,
         _ => Scenario::Live,
     })
 }
 
-fn phase(elapsed: Duration) -> Phase {
+fn resume_at(scenario: Scenario) -> Duration {
+    if scenario == Scenario::StallLong {
+        STALL_LONG_RESUME_AT
+    } else {
+        RESUME_AT
+    }
+}
+
+fn phase(elapsed: Duration, resume_at: Duration) -> Phase {
     if elapsed < END_AT {
         Phase::Live
-    } else if elapsed < RESUME_AT {
+    } else if elapsed < resume_at {
         Phase::Ended
     } else {
         Phase::Resumed
@@ -165,7 +177,8 @@ fn media_playlist(started: Instant) -> String {
     }
     let first = *FIRST_PLAYLIST.get_or_init(Instant::now);
     let elapsed = first.elapsed();
-    match phase(elapsed) {
+    let resume = resume_at(scenario);
+    match phase(elapsed, resume) {
         Phase::Live => live_playlist(elapsed),
         Phase::Ended => match scenario {
             Scenario::End => {
@@ -175,7 +188,7 @@ fn media_playlist(started: Instant) -> String {
                 }
                 ended_playlist()
             }
-            Scenario::Stall => {
+            Scenario::Stall | Scenario::StallLong => {
                 if !STALLED_ONCE.swap(true, Ordering::Relaxed) {
                     println!("fixture stalled");
                     let _ = io::stdout().flush();
@@ -189,7 +202,7 @@ fn media_playlist(started: Instant) -> String {
                 println!("fixture resumed");
                 let _ = io::stdout().flush();
             }
-            resumed_playlist(elapsed)
+            resumed_playlist(elapsed, resume)
         }
     }
 }
@@ -221,9 +234,9 @@ fn stalled_playlist() -> String {
 /// A fresh live window after the end: new sequence numbers, a discontinuity,
 /// and a timestamp an hour later, so nothing jumps backwards. It grows one
 /// segment every two seconds, the way the first window does.
-fn resumed_playlist(elapsed: Duration) -> String {
+fn resumed_playlist(elapsed: Duration, resume_at: Duration) -> String {
     let last = SEGMENTS.len() as u64 - 1;
-    let index = ((elapsed.saturating_sub(RESUME_AT)).as_secs() / 2).min(last);
+    let index = ((elapsed.saturating_sub(resume_at)).as_secs() / 2).min(last);
     let sequence = RESUME_SEQUENCE + index;
     format!(
         "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{sequence}\n#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:2.000,\nseg-{index:02}.ts\n",
@@ -331,8 +344,8 @@ fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8],
 #[cfg(test)]
 mod tests {
     use super::{
-        MASTER, Phase, ended_playlist, live_playlist, phase, resumed_playlist, segment_index,
-        stalled_playlist, stamp,
+        MASTER, Phase, RESUME_AT, STALL_LONG_RESUME_AT, Scenario, ended_playlist, live_playlist,
+        phase, resume_at, resumed_playlist, segment_index, stalled_playlist, stamp,
     };
     use std::time::Duration;
 
@@ -402,7 +415,7 @@ mod tests {
 
     #[test]
     fn the_resume_playlist_starts_a_new_window() {
-        let text = resumed_playlist(Duration::from_secs(25));
+        let text = resumed_playlist(RESUME_AT, RESUME_AT);
 
         assert_eq!(text.matches("#EXTINF").count(), 1);
         assert!(!text.contains("#EXT-X-ENDLIST"));
@@ -414,24 +427,43 @@ mod tests {
 
     #[test]
     fn the_resume_window_grows_like_live() {
-        let text = resumed_playlist(Duration::from_secs(29));
+        let text = resumed_playlist(Duration::from_secs(29), RESUME_AT);
 
         assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:102"));
         assert!(text.contains("seg-02.ts"));
         assert!(text.contains("2026-12-10T11:00:04.000Z"));
         assert!(!text.contains("#EXT-X-ENDLIST"));
 
-        let last = resumed_playlist(Duration::from_secs(600));
+        let last = resumed_playlist(Duration::from_secs(600), RESUME_AT);
         assert!(last.contains("#EXT-X-MEDIA-SEQUENCE:111"));
         assert!(last.contains("seg-11.ts"));
     }
 
     #[test]
     fn the_end_mode_switches_after_ten_seconds() {
-        assert_eq!(phase(Duration::from_secs(14)), Phase::Live);
-        assert_eq!(phase(Duration::from_secs(15)), Phase::Ended);
-        assert_eq!(phase(Duration::from_secs(24)), Phase::Ended);
-        assert_eq!(phase(Duration::from_secs(25)), Phase::Resumed);
+        assert_eq!(phase(Duration::from_secs(14), RESUME_AT), Phase::Live);
+        assert_eq!(phase(Duration::from_secs(15), RESUME_AT), Phase::Ended);
+        assert_eq!(phase(Duration::from_secs(24), RESUME_AT), Phase::Ended);
+        assert_eq!(phase(Duration::from_secs(25), RESUME_AT), Phase::Resumed);
+    }
+
+    #[test]
+    fn the_long_stall_holds_the_window_past_the_stall_limit() {
+        assert_eq!(resume_at(Scenario::StallLong), STALL_LONG_RESUME_AT);
+        assert_eq!(resume_at(Scenario::Stall), RESUME_AT);
+        assert_eq!(
+            phase(Duration::from_secs(35), STALL_LONG_RESUME_AT),
+            Phase::Ended
+        );
+        assert_eq!(
+            phase(Duration::from_secs(40), STALL_LONG_RESUME_AT),
+            Phase::Resumed
+        );
+
+        let text = resumed_playlist(Duration::from_secs(40), STALL_LONG_RESUME_AT);
+        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:100"));
+        assert!(text.contains("#EXT-X-DISCONTINUITY"));
+        assert!(text.contains("seg-00.ts"));
     }
 
     #[test]
