@@ -12772,8 +12772,8 @@ impl SpectateApp {
                     .into_any_element(),
             );
         } else if let Some(identity) = self.settings.last_identity.clone() {
-            // The remembered account stays visible but dimmed, clearly not the
-            // current user, with one click to bring it back.
+            // The remembered account stays visible with a quieter name than a
+            // signed-in row, and the log-in button is the action it offers.
             let image = self.images.get(&avatar_key(&identity.avatar_url)).cloned();
             let login_label = format!("Log in as {}", identity.display_name);
             rows.push(
@@ -12784,7 +12784,7 @@ impl SpectateApp {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(div().flex_none().opacity(0.55).child(round_avatar(
+                    .child(div().flex_none().child(round_avatar(
                         image,
                         initial(&identity.display_name),
                         36.0,
@@ -12796,11 +12796,11 @@ impl SpectateApp {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .opacity(0.55)
                             .child(
                                 div()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(MUTED))
                                     .truncate()
                                     .child(SharedString::from(identity.display_name.clone())),
                             )
@@ -14732,42 +14732,35 @@ impl Render for SpectateApp {
                     div()
                 }),
         );
-        // Keep the full title on one line and let the identity column clip its
-        // tail. A truncate container here was collapsing to just its ellipsis.
-        // The ellipsis makes the cut read as deliberate, and the tooltip is
-        // where the rest of the title is read.
-        let title_line = match channel_title {
-            Some(title) => div()
-                .id("channel-title")
-                .w_full()
-                .flex_none()
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_ellipsis()
-                .text_size(px(12.0))
-                .text_color(rgb(TEXT))
-                .tooltip({
-                    let title = title.clone();
-                    move |_, cx| {
-                        cx.new(|_| TitleTooltip {
-                            text: SharedString::from(title.clone()),
-                        })
-                        .into()
-                    }
-                })
-                .child(SharedString::from(title))
-                .into_any_element(),
-            None => div()
-                .w_full()
-                .flex_none()
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_size(px(12.0))
-                .text_color(rgb(MUTED))
-                .child("Not streaming right now.")
-                .into_any_element(),
-        };
-        identity = identity.child(title_line);
+        // The title slot holds the stream title only. Keep it on one line and
+        // let the identity column clip its tail: a truncate container here was
+        // collapsing to just its ellipsis. The ellipsis makes the cut read as
+        // deliberate, and the tooltip is where the rest of the title is read.
+        // With no title the slot stays empty, because the channel name is the
+        // heading above it and playback state has its own line below.
+        if let Some(title) = channel_title {
+            identity = identity.child(
+                div()
+                    .id("channel-title")
+                    .w_full()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .text_size(px(12.0))
+                    .text_color(rgb(TEXT))
+                    .tooltip({
+                        let title = title.clone();
+                        move |_, cx| {
+                            cx.new(|_| TitleTooltip {
+                                text: SharedString::from(title.clone()),
+                            })
+                            .into()
+                        }
+                    })
+                    .child(SharedString::from(title)),
+            );
+        }
         if channel_game.is_some() || joined.is_some() {
             let mut meta = div().flex().items_center().gap(px(6.0));
             if let Some(game) = channel_game.as_ref() {
@@ -14976,10 +14969,15 @@ impl Render for SpectateApp {
             .px(px(6.0))
             .py(px(3.0))
             .rounded(px(3.0))
+            // Only the open panel looks pressed. At rest this reads as a
+            // plain label, and hover is the only other fill.
             .bg(if self.stats_open {
                 rgb(SELECTED)
             } else {
-                rgb(RAISED)
+                rgb(PANEL)
+            })
+            .when(!self.stats_open, |button| {
+                button.hover(|style| style.bg(rgb(HOVER)))
             })
             .text_size(px(10.0))
             .text_color(rgb(TEXT))
