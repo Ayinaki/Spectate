@@ -5,6 +5,8 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use spectate_twitch::{AccessToken, Error};
@@ -60,6 +62,78 @@ pub fn auth_path() -> PathBuf {
     spectate_store::config_dir().join("auth.bin")
 }
 
+/// Serializes writes to the auth file with sign-out. A save carries the epoch
+/// it was queued under; `clear` bumps the epoch and removes the file under the
+/// same lock, so a save already in flight cannot restore a signed-out login.
+pub struct AuthFile {
+    path: PathBuf,
+    epoch: AtomicU64,
+    lock: Mutex<()>,
+}
+
+impl AuthFile {
+    pub fn new() -> Self {
+        Self {
+            path: auth_path(),
+            epoch: AtomicU64::new(0),
+            lock: Mutex::new(()),
+        }
+    }
+
+    #[cfg(test)]
+    fn at(path: PathBuf) -> Self {
+        Self {
+            path,
+            epoch: AtomicU64::new(0),
+            lock: Mutex::new(()),
+        }
+    }
+
+    /// The epoch a refresh save is valid for. It changes when a login lands or
+    /// a sign-out clears the file, and not on a failed attempt.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Start a new write generation. A login that lands calls this so an older
+    /// save cannot write over it.
+    pub fn next_epoch(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Save only while `epoch` is current. A sign-out between the queue and the
+    /// write drops the save instead of putting the token back on disk.
+    pub fn save(&self, stored: &StoredAuth, epoch: u64) -> io::Result<()> {
+        let _guard = self.lock.lock().unwrap_or_else(|err| err.into_inner());
+        if self.epoch.load(Ordering::Acquire) != epoch {
+            return Ok(());
+        }
+        stored.save_to(&self.path)
+    }
+
+    /// Remove the sealed login and invalidate every queued save.
+    pub fn clear(&self) {
+        let _guard = self.lock.lock().unwrap_or_else(|err| err.into_inner());
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        let _ = fs::remove_file(&self.path);
+    }
+
+    /// Remove the file after a rejected login, unless a newer rotated pair is
+    /// already on disk. Either way, a queued save from the rejected attempt is
+    /// no longer allowed to write.
+    pub fn clear_rejected(&self, tried: Option<&AccessToken>) {
+        let _guard = self.lock.lock().unwrap_or_else(|err| err.into_inner());
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        let _ = StoredAuth::clear_rejected_at(&self.path, tried);
+    }
+}
+
+impl Default for AuthFile {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl StoredAuth {
     pub fn load() -> Option<Self> {
         Self::load_from(&auth_path())
@@ -70,10 +144,6 @@ impl StoredAuth {
         let plain = crate::win32::unprotect(&sealed)?;
         let stored: Self = serde_json::from_slice(&plain).ok()?;
         (!stored.token.is_empty()).then_some(stored)
-    }
-
-    pub fn save(&self) -> io::Result<()> {
-        self.save_to(&auth_path())
     }
 
     /// Write the sealed login beside the target and rename it over the old
@@ -97,18 +167,6 @@ impl StoredAuth {
         fs::rename(&tmp, path)
     }
 
-    pub fn clear() {
-        let _ = fs::remove_file(auth_path());
-    }
-
-    /// Remove the saved login after Twitch rejects a refresh, unless the file
-    /// already holds a rotated pair. Twitch invalidates the refresh token it
-    /// replaces, so a rejection for the older token says nothing about the
-    /// newer one.
-    pub fn clear_rejected(tried: Option<&AccessToken>) {
-        Self::clear_rejected_at(&auth_path(), tried);
-    }
-
     fn clear_rejected_at(path: &Path, tried: Option<&AccessToken>) -> bool {
         let rotated = match (tried, Self::load_from(path)) {
             (Some(tried), Some(stored)) => stored
@@ -126,7 +184,7 @@ impl StoredAuth {
 
 #[cfg(test)]
 mod tests {
-    use super::{RefreshFailure, StoredAuth, classify_refresh_failure};
+    use super::{AuthFile, RefreshFailure, StoredAuth, classify_refresh_failure};
     use spectate_twitch::{AccessToken, Error};
     use std::fs;
     use std::path::PathBuf;
@@ -149,6 +207,29 @@ mod tests {
             scopes: vec!["user:read:follows".to_string()],
             refresh_token: refresh.map(AccessToken::new),
         }
+    }
+
+    #[test]
+    fn a_sign_out_drops_a_save_that_was_queued_before_it() {
+        let path = temp_path("sign-out-race");
+        let auth = AuthFile::at(path.clone());
+        let queued = auth.epoch();
+
+        auth.clear();
+        auth.save(&stored("late-token", None), queued).unwrap();
+        assert!(
+            !path.exists(),
+            "a save from before the sign-out must stay off disk"
+        );
+
+        let next = auth.next_epoch();
+        auth.save(&stored("next-token", None), next).unwrap();
+        assert_eq!(
+            StoredAuth::load_from(&path).unwrap().token.as_str(),
+            "next-token"
+        );
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

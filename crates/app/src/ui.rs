@@ -39,7 +39,7 @@ use spectate_twitch::{
 };
 
 use crate::adaptive;
-use crate::auth::StoredAuth;
+use crate::auth::{AuthFile, StoredAuth};
 use crate::channel_audio::resolve_audio;
 use crate::chat_history::ChatHistory;
 use crate::chat_style::{AuthorColors, ChatDensity, is_own_author, mention_ranges};
@@ -1317,6 +1317,8 @@ struct SpectateApp {
     dropped_images: Vec<Arc<RenderImage>>,
     auth: Option<AuthState>,
     auth_generation: u64,
+    /// Serializes auth file writes with sign-out and rejects a stale save.
+    auth_file: Arc<AuthFile>,
     login_open: bool,
     login_method: LoginMethod,
     device_login: Option<DeviceLogin>,
@@ -2748,6 +2750,7 @@ impl SpectateApp {
             dropped_images: Vec::new(),
             auth: None,
             auth_generation: 0,
+            auth_file: Arc::new(AuthFile::new()),
             login_open: false,
             login_method: LoginMethod::Pairing,
             device_login: None,
@@ -3479,6 +3482,8 @@ impl SpectateApp {
     ) {
         self.auth_generation += 1;
         let generation = self.auth_generation;
+        let auth_file = Arc::clone(&self.auth_file);
+        let auth_epoch = auth_file.epoch();
         self.login_busy = true;
         self.login_error = false;
         self.login_status = SharedString::from("Checking the token with Twitch...");
@@ -3537,7 +3542,7 @@ impl SpectateApp {
                             if !from_modal && let Some(mut stored) = identity.clone() {
                                 stored.token = token.clone();
                                 stored.refresh_token = next_refresh;
-                                if let Err(err) = stored.save() {
+                                if let Err(err) = auth_file.save(&stored, auth_epoch) {
                                     tracing::warn!(
                                         error = %err,
                                         "could not save the renewed Twitch login"
@@ -3657,10 +3662,12 @@ impl SpectateApp {
                 // Sealing the pair with DPAPI and writing the file are disk
                 // work, and the login is already in memory.
                 let stored = auth.stored();
+                let auth_file = Arc::clone(&self.auth_file);
+                let epoch = auth_file.next_epoch();
                 cx.spawn(async move |_, cx| {
                     let result = cx
                         .background_executor()
-                        .spawn(async move { stored.save() })
+                        .spawn(async move { auth_file.save(&stored, epoch) })
                         .await;
                     if let Err(err) = result {
                         tracing::warn!(error = %err, "could not save the Twitch login");
@@ -3761,7 +3768,7 @@ impl SpectateApp {
                                 .and_then(|auth| auth.refresh_token.clone());
                             self.auth = None;
                             self.followed.clear();
-                            StoredAuth::clear_rejected(tried.as_ref());
+                            self.auth_file.clear_rejected(tried.as_ref());
                             self.followed_error =
                                 Some(SharedString::from("Twitch session expired. Log in again."));
                             self.chat_budget.reset();
@@ -4378,7 +4385,7 @@ impl SpectateApp {
         // The remembered identity stays in settings so the signed-out row can
         // offer the same account again. Only "use another account" or a failed
         // sign-in drops it.
-        StoredAuth::clear();
+        self.auth_file.clear();
         self.auth_generation += 1;
         self.followed_generation += 1;
         self.login_generation += 1;
