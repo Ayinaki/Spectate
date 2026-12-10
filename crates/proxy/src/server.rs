@@ -3004,6 +3004,12 @@ mod tests {
     use std::time::{Duration, Instant};
     use url::Url;
 
+    /// The live 1080p60 stream on kaicenat served two second segments at
+    /// 1.84 MiB. Round up so a cap cannot pass on a lucky sample.
+    const MEASURED_SEGMENT_BYTES: usize = 1_930_000;
+    /// The segment duration measured with that body size.
+    const MEASURED_SEGMENT_SECONDS: usize = 2;
+
     fn key(name: &str) -> InitKey {
         (name.to_string(), None)
     }
@@ -4028,6 +4034,25 @@ mod tests {
             segment_cache_bytes(Duration::from_secs(300)),
             SEGMENT_CACHE_BYTES_LONG
         );
+    }
+
+    #[test]
+    fn the_dvr_cache_cap_holds_every_window() {
+        for seconds in [60_u64, 180, 300] {
+            let window = Duration::from_secs(seconds);
+            let held_by_bytes =
+                segment_cache_bytes(window) * MEASURED_SEGMENT_SECONDS / MEASURED_SEGMENT_BYTES;
+            let held_by_entries = segment_cache_entries(window) * MEASURED_SEGMENT_SECONDS;
+
+            assert!(
+                held_by_bytes >= seconds as usize,
+                "the {seconds} second window holds {held_by_bytes} seconds by bytes"
+            );
+            assert!(
+                held_by_entries >= seconds as usize,
+                "the {seconds} second window holds {held_by_entries} seconds by entries"
+            );
+        }
     }
 
     #[test]
