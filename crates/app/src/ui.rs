@@ -12130,12 +12130,33 @@ impl SpectateApp {
         }
     }
 
+    /// Apply a pointer report to the held slider. True when the report ended a
+    /// press, so the caller can take the keyboard focus back with it.
+    fn track_settings_slider(&mut self, pointer: SliderPointer, cx: &mut Context<Self>) -> bool {
+        let next = next_slider_drag(self.settings_slider_drag, pointer);
+        let ended = self.settings_slider_drag.is_some() && next.is_none();
+        if next != self.settings_slider_drag {
+            self.settings_slider_drag = next;
+            cx.notify();
+        }
+        ended
+    }
+
     /// End any held slider drag. The press's own slider, a release anywhere in
     /// the window, and a pointer move with the button up all end here, so a
     /// drag cannot outlive its button.
     fn end_settings_slider_drag(&mut self, cx: &mut Context<Self>) {
-        if self.settings_slider_drag.take().is_some() {
-            cx.notify();
+        self.track_settings_slider(SliderPointer::Release, cx);
+    }
+
+    /// End a press that came up off its track. gpui gives the frame keyboard
+    /// focus on a mouse down, and that focus draws the ring, so the focus goes
+    /// back to the window root: a release beside the slider must not leave a
+    /// control that still looks held. The value is untouched here; it only
+    /// moved while the pointer was over the track.
+    fn end_settings_slider_drag_off_track(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.track_settings_slider(SliderPointer::Release, cx) {
+            self.focus_handle.focus(window);
         }
     }
 
@@ -13717,6 +13738,24 @@ impl Render for SpectateApp {
         // along with the helper windows.
         for image in std::mem::take(&mut self.dropped_images) {
             cx.drop_image(image, Some(&mut *window));
+        }
+        // A slider press can end where its widget sees nothing: the pointer
+        // leaves the window, or the window stops being active, and the release
+        // never arrives. End it on the first frame that sees either, and give
+        // the focus back, so the held look and its ring cannot outlive the
+        // button.
+        if self.settings_slider_drag.is_some() {
+            let pointer = window.mouse_position();
+            let size = window.viewport_size();
+            let over_window = pointer_over_window(
+                f32::from(pointer.x),
+                f32::from(pointer.y),
+                f32::from(size.width),
+                f32::from(size.height),
+            );
+            if !window.is_window_active() || !over_window {
+                self.end_settings_slider_drag_off_track(window, cx);
+            }
         }
         // Every panel transition advances on the painted frame clock. This is
         // the same clock GPUI's own animation elements use, so the sidebar,
@@ -17962,7 +18001,7 @@ fn volume_slider(
         )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SettingsSlider {
     ChatText,
     ChatWidth,
@@ -18157,6 +18196,36 @@ fn slider_accepts_drag(drag: Option<SettingsSlider>, kind: SettingsSlider) -> bo
     drag == Some(kind)
 }
 
+/// What a pointer report says about a held slider press. A press names its
+/// slider, a move keeps it, and a release ends it. The press decides which
+/// slider a move may write, so every way a press can end lives in this table.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SliderPointer {
+    Press(SettingsSlider),
+    Move,
+    Release,
+}
+
+/// The held slider after one pointer report. A move never changes the slider,
+/// so a drag that started on one track cannot move the other.
+fn next_slider_drag(
+    held: Option<SettingsSlider>,
+    pointer: SliderPointer,
+) -> Option<SettingsSlider> {
+    match pointer {
+        SliderPointer::Press(kind) => Some(kind),
+        SliderPointer::Move => held,
+        SliderPointer::Release => None,
+    }
+}
+
+/// Whether the pointer is over the window's client area. `window.bounds()` is
+/// in screen space, so the size is the only part that compares with the
+/// pointer, which is already relative to the window.
+fn pointer_over_window(x: f32, y: f32, width: f32, height: f32) -> bool {
+    x >= 0.0 && y >= 0.0 && x <= width && y <= height
+}
+
 /// The one setting a slider writes, already converted from its position. The
 /// click and drag paths on every slider go through this, so a control can only
 /// move the field it names.
@@ -18224,7 +18293,7 @@ fn settings_slider(
             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 // This press owns the slider until the button comes back up,
                 // so a press that started anywhere else can never write here.
-                this.settings_slider_drag = Some(kind);
+                this.track_settings_slider(SliderPointer::Press(kind), cx);
                 if let Some(bounds) = down.get() {
                     apply_settings_slider(
                         this,
@@ -18241,11 +18310,13 @@ fn settings_slider(
         )
         .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
             if !event.dragging() {
-                // A release outside the window reaches no element, so a
-                // pointer move with the button up ends the drag here.
+                // The button is already up, so the press is over even if its
+                // release arrived somewhere this widget could not see.
                 this.end_settings_slider_drag(cx);
                 return;
             }
+            // A move with the button down keeps the press on its slider.
+            this.track_settings_slider(SliderPointer::Move, cx);
             if !slider_accepts_drag(this.settings_slider_drag, kind) {
                 return;
             }
@@ -18270,8 +18341,8 @@ fn settings_slider(
         )
         .on_mouse_up_out(
             MouseButton::Left,
-            cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                this.end_settings_slider_drag(cx);
+            cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                this.end_settings_slider_drag_off_track(window, cx);
             }),
         )
         .child(
@@ -21673,6 +21744,44 @@ mod tests {
             Some(SettingsSlider::ChatWidth),
             SettingsSlider::ChatText
         ));
+    }
+
+    /// The held press ends on a release, on a window that goes inactive, and on
+    /// a pointer that leaves the window, because none of those can deliver the
+    /// rest of the drag. A move keeps the press, so the pointer can leave the
+    /// track and come back without the value jumping to the pointer.
+    #[test]
+    fn a_slider_press_ends_on_every_kind_of_release() {
+        use super::{
+            SettingsSlider, SliderPointer, next_slider_drag, pointer_over_window,
+            slider_accepts_drag,
+        };
+
+        let text = super::next_slider_drag(None, SliderPointer::Press(SettingsSlider::ChatText));
+        assert_eq!(text, Some(SettingsSlider::ChatText));
+
+        let held = next_slider_drag(text, SliderPointer::Move);
+        assert_eq!(held, Some(SettingsSlider::ChatText));
+        assert!(slider_accepts_drag(held, SettingsSlider::ChatText));
+
+        let width = next_slider_drag(held, SliderPointer::Press(SettingsSlider::ChatWidth));
+        assert_eq!(width, Some(SettingsSlider::ChatWidth));
+        assert!(!slider_accepts_drag(width, SettingsSlider::ChatText));
+
+        let released = next_slider_drag(held, SliderPointer::Release);
+        assert_eq!(released, None);
+        assert!(!slider_accepts_drag(released, SettingsSlider::ChatText));
+        assert!(!slider_accepts_drag(
+            next_slider_drag(None, SliderPointer::Move),
+            SettingsSlider::ChatWidth
+        ));
+
+        // The pointer over the window keeps the press; outside it, or on a
+        // window that is not active, the press cannot be held any longer.
+        assert!(pointer_over_window(0.0, 0.0, 1200.0, 800.0));
+        assert!(pointer_over_window(1199.0, 799.0, 1200.0, 800.0));
+        assert!(!pointer_over_window(-1.0, 400.0, 1200.0, 800.0));
+        assert!(!pointer_over_window(400.0, 801.0, 1200.0, 800.0));
     }
 
     /// One keyboard press on a slider, through the same edit a drag uses.
