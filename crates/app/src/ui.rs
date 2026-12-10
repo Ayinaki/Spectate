@@ -123,7 +123,7 @@ fn channel_search_top(fill: f32) -> f32 {
 }
 
 /// Left edge of the top-bar channel field, which is also the dropdown's left
-/// edge. Keep this in step with `render_top_bar`'s brand spacing.
+/// edge. Keep this in step with the brand spacing in the top bar.
 fn channel_search_left(compact: bool) -> f32 {
     const BRAND_GAP: f32 = 9.0;
     let padding = if compact { 10.0 } else { 16.0 };
@@ -17736,8 +17736,8 @@ impl Render for SpectateApp {
             self.restore_focus(window);
         }
 
-        // The login panel takes focus into the card for the same reason: Tab
-        // cycles its own stops instead of the shell behind it.
+        // The login panel moves focus onto its first control for the same
+        // reason: Tab cycles its own stops instead of the shell behind it.
         if self.login_open && !self.login_held {
             self.login_held = true;
             // Opening from a key and opening from a click land here alike, so
