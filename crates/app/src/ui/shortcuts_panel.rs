@@ -159,6 +159,11 @@ pub(super) const SHORTCUTS: &[Shortcut] = &[
         keys: "[ / ]",
         action: "Previous or next live followed channel",
     },
+    Shortcut {
+        group: Group::Channel,
+        keys: "Ctrl+K / Ctrl+F",
+        action: "Open the quick switcher",
+    },
     // Window
     Shortcut {
         group: Group::Window,
