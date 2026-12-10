@@ -99,6 +99,11 @@ const MAX_HEAD: usize = 8192;
 /// Consecutive rate-limit answers that mean the normal session is gone. Each
 /// one is a delay, so this many is minutes of waiting, not a burst.
 const RATE_LIMIT_ATTEMPTS: u32 = 8;
+/// A dead normal session gets this many full resolves before the proxy gives up.
+const NORMAL_RECOVERY_ATTEMPTS: u8 = 3;
+/// Waits before the second and third recovery attempts, so the whole sequence
+/// stays near fifteen seconds before the old fatal path runs.
+const NORMAL_RECOVERY_DELAYS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(10)];
 /// How often a running proxy writes its summary line.
 const SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
 /// Fetch times kept for the percentile in one summary. The longest wait is
@@ -365,7 +370,7 @@ struct Shared {
     master: String,
     channel: String,
     variant: Variant,
-    normal_url: Url,
+    normal_url: Mutex<Url>,
     upstream: Arc<dyn Upstream>,
     /// Playlist fetches, so a poll does not create a thread every second.
     fetchers: FetchPool,
@@ -427,6 +432,20 @@ impl Shared {
         at.as_ref().map(|at| at.elapsed().as_millis())
     }
 
+    fn current_normal_url(&self) -> Url {
+        self.normal_url
+            .lock()
+            .map(|url| url.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    fn set_normal_url(&self, url: Url) {
+        *self
+            .normal_url
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = url;
+    }
+
     /// Reserve the one refresh allowed in this window. The timestamp is set
     /// before the network call, so two failed requests cannot both refresh.
     fn begin_segment_refresh(&self) -> bool {
@@ -477,7 +496,8 @@ fn segment_auth_failure(err: &Error) -> bool {
 /// Re-read the media playlist and find the same segment by path. The query is
 /// the signature that changed, so the path is the stable part.
 fn refresh_segment_url(shared: &Shared, stale: &Url) -> Result<Url, Error> {
-    let fresh = shared.upstream.media_playlist(&shared.normal_url)?;
+    let normal_url = shared.current_normal_url();
+    let fresh = shared.upstream.media_playlist(&normal_url)?;
     fresh
         .segments
         .iter()
@@ -851,9 +871,10 @@ fn freeze_hook() {
 }
 
 /// The stages of one poll, in the order `BreakState::poll` runs them.
-const POLL_STAGES: [&str; 7] = [
+const POLL_STAGES: [&str; 8] = [
     "apply_pending",
     "abandon_overdue",
+    "apply_normal_recovery",
     "apply_normal_playlist",
     "apply_clean_playlist",
     "check_progress",
@@ -942,7 +963,7 @@ impl Proxy {
             master,
             channel: config.channel,
             variant: config.variant,
-            normal_url: config.normal_url,
+            normal_url: Mutex::new(config.normal_url),
             upstream: config.upstream,
             fetchers,
             poll: config.poll.max(Duration::from_millis(20)),
@@ -1799,6 +1820,14 @@ struct PendingPlaylist {
     started: Instant,
 }
 
+struct NormalRecovery {
+    rx: Receiver<Result<(Url, MediaPlaylist), Error>>,
+    cancel: Arc<AtomicBool>,
+    /// The playlist error that started the recovery. This is the fatal reason
+    /// if every attempt fails, so the app sees the same error as before.
+    original: String,
+}
+
 struct BreakState {
     in_break: bool,
     clean: Option<CleanSession>,
@@ -1816,6 +1845,8 @@ struct BreakState {
     pending: Option<PendingResolve>,
     normal_fetch: Option<PendingPlaylist>,
     clean_fetch: Option<PendingPlaylist>,
+    normal_recovery: Option<NormalRecovery>,
+    recovery_delays: [Duration; 2],
     playlist_generation: u64,
     resolve_generation: u64,
     retry_attempt: u32,
@@ -1841,6 +1872,8 @@ impl Default for BreakState {
             pending: None,
             normal_fetch: None,
             clean_fetch: None,
+            normal_recovery: None,
+            recovery_delays: NORMAL_RECOVERY_DELAYS,
             playlist_generation: 0,
             resolve_generation: 0,
             retry_attempt: 0,
@@ -2104,6 +2137,8 @@ impl BreakState {
         stage(shared, "apply_pending", &mut mark);
         self.abandon_overdue(now);
         stage(shared, "abandon_overdue", &mut mark);
+        self.apply_normal_recovery(shared, now);
+        stage(shared, "apply_normal_recovery", &mut mark);
         self.apply_normal_playlist(shared, now);
         stage(shared, "apply_normal_playlist", &mut mark);
         self.apply_clean_playlist(shared, now);
@@ -2141,7 +2176,7 @@ impl BreakState {
     }
 
     fn poll_normal(&mut self, shared: &Shared, now: Instant) {
-        if self.normal_fetch.is_some() {
+        if self.normal_fetch.is_some() || self.normal_recovery.is_some() {
             return;
         }
         if self.normal_retry_at.is_some_and(|at| now < at) {
@@ -2149,11 +2184,46 @@ impl BreakState {
         }
         self.normal_retry_at = None;
 
-        match spawn_playlist(shared, shared.normal_url.clone(), 0, now) {
+        match spawn_playlist(shared, shared.current_normal_url(), 0, now) {
             Some(fetch) => self.normal_fetch = Some(fetch),
             None => {
                 self.normal_retry_at = Some(now + retry_delay(self.retry_attempt));
                 self.retry_attempt = self.retry_attempt.saturating_add(1);
+            }
+        }
+    }
+
+    fn apply_normal_recovery(&mut self, shared: &Shared, now: Instant) {
+        let Some(recovery) = self.normal_recovery.as_ref() else {
+            return;
+        };
+        let result = match recovery.rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(Error::Upstream(
+                "the normal session recovery stopped".to_string(),
+            )),
+        };
+        let Some(recovery) = self.normal_recovery.take() else {
+            return;
+        };
+
+        match result {
+            Ok((url, media)) => {
+                shared.set_normal_url(url);
+                // A recovered channel can restart its media sequence from zero.
+                // The old cursor would skip the new window, so join it as a new
+                // normal session.
+                restart_splice(shared, Source::Normal);
+                self.apply_normal_media(shared, media, now);
+            }
+            Err(_) => {
+                tracing::warn!(
+                    channel = %shared.channel,
+                    attempts = NORMAL_RECOVERY_ATTEMPTS,
+                    "normal session recovery gave up"
+                );
+                stop_with_fatal(shared, &recovery.original);
             }
         }
     }
@@ -2174,29 +2244,31 @@ impl BreakState {
         };
 
         match result {
-            Ok(media) => {
-                self.failures = 0;
-                self.normal_retry_at = None;
-
-                if media.has_clean_tail() {
-                    if self.in_break {
-                        self.end_break(shared);
-                    }
-                    let outcome = append(shared, Source::Normal, &media);
-                    if outcome.added > 0 {
-                        self.note_progress(now, &media);
-                    }
-                } else {
-                    // Keep the normal cursor moving through the ad segments
-                    // while a clean session plays, so the exit rejoins after
-                    // them instead of replaying the break.
-                    observe(shared, Source::Normal, &media);
-                    if !self.in_break {
-                        self.begin_break(shared, now);
-                    }
-                }
-            }
+            Ok(media) => self.apply_normal_media(shared, media, now),
             Err(err) => self.on_error(shared, err, now),
+        }
+    }
+
+    fn apply_normal_media(&mut self, shared: &Shared, media: MediaPlaylist, now: Instant) {
+        self.failures = 0;
+        self.normal_retry_at = None;
+
+        if media.has_clean_tail() {
+            if self.in_break {
+                self.end_break(shared);
+            }
+            let outcome = append(shared, Source::Normal, &media);
+            if outcome.added > 0 {
+                self.note_progress(now, &media);
+            }
+        } else {
+            // Keep the normal cursor moving through the ad segments while a
+            // clean session plays, so the exit rejoins after them instead of
+            // replaying the break.
+            observe(shared, Source::Normal, &media);
+            if !self.in_break {
+                self.begin_break(shared, now);
+            }
         }
     }
 
@@ -2293,6 +2365,7 @@ impl BreakState {
 
         if self.normal_fetch.is_some()
             || self.clean_fetch.is_some()
+            || self.normal_recovery.is_some()
             || self.normal_retry_at.is_some()
             || self.retry_at.is_some()
         {
@@ -2380,6 +2453,9 @@ impl BreakState {
     fn cancel_pending(&mut self) {
         if let Some(pending) = self.pending.take() {
             pending.cancel.store(true, Ordering::Release);
+        }
+        if let Some(recovery) = self.normal_recovery.take() {
+            recovery.cancel.store(true, Ordering::Release);
         }
         self.normal_fetch = None;
         self.clean_fetch = None;
@@ -2610,11 +2686,55 @@ impl BreakState {
             self.failures,
         ) == NormalFailure::Recover
         {
+            if fatal_playlist_error(&err) {
+                self.start_normal_recovery(shared, &message);
+                return;
+            }
             tracing::warn!("giving up on the normal session");
             // Stop the server so the app's fallback sees a dead proxy. The
             // app then restarts playback on the direct stream.
             stop_with_fatal(shared, &message);
         }
+    }
+
+    /// A dead normal session gets three fresh resolves before the old fatal
+    /// path runs. The network work is on its own thread so the poll loop keeps
+    /// serving the current window while the channel comes back.
+    fn start_normal_recovery(&mut self, shared: &Shared, original: &str) {
+        if self.normal_recovery.is_some() {
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let upstream = Arc::clone(&shared.upstream);
+        let channel = shared.channel.clone();
+        let variant = shared.variant.clone();
+        let delays = self.recovery_delays;
+        let thread_cancel = Arc::clone(&cancel);
+        let spawned = thread::Builder::new()
+            .name("spectate-proxy-recover".to_string())
+            .spawn(move || {
+                let result =
+                    recover_session(&*upstream, &channel, &variant, delays, &thread_cancel);
+                let _ = tx.send(result);
+            });
+
+        if let Err(err) = spawned {
+            tracing::warn!(
+                channel = %shared.channel,
+                error = %err,
+                "could not start normal session recovery"
+            );
+            stop_with_fatal(shared, original);
+            return;
+        }
+
+        self.normal_recovery = Some(NormalRecovery {
+            rx,
+            cancel,
+            original: original.to_string(),
+        });
     }
 }
 
@@ -2622,8 +2742,8 @@ fn is_rate_limited(err: &Error) -> bool {
     matches!(err, Error::Status { status: 429, .. })
 }
 
-/// The playlist errors that mean the session itself is gone. Other failures
-/// are retried; three in a row is the fallback.
+/// The playlist errors that mean the session itself is gone. The proxy gives
+/// these a bounded fresh resolve before the old fatal fallback.
 fn fatal_playlist_error(err: &Error) -> bool {
     // The status list is the rule shared with the app; this side has no login
     // state, so it does not treat anything else as fatal.
@@ -2704,6 +2824,66 @@ fn stop_with_fatal(shared: &Shared, reason: &str) {
     shared.stop.store(true, Ordering::Relaxed);
 }
 
+/// One bounded recovery: fresh resolve, then media playlist, three attempts.
+/// The last error is returned for the attempt log, but the caller keeps the
+/// original playlist error as the fatal reason.
+fn recover_session(
+    upstream: &dyn Upstream,
+    channel: &str,
+    variant: &Variant,
+    delays: [Duration; 2],
+    cancel: &AtomicBool,
+) -> Result<(Url, MediaPlaylist), Error> {
+    let mut last = Error::Upstream("normal session recovery failed".to_string());
+
+    for attempt in 1..=NORMAL_RECOVERY_ATTEMPTS {
+        if cancel.load(Ordering::Acquire) {
+            return Err(last);
+        }
+        if attempt > 1 {
+            let delay = delays[usize::from(attempt - 2)];
+            if !sleep_cancelled(delay, cancel) {
+                return Err(last);
+            }
+        }
+
+        let result = upstream
+            .resolve_url(channel, variant)
+            .and_then(|url| upstream.media_playlist(&url).map(|media| (url, media)));
+        match result {
+            Ok(pair) => {
+                tracing::warn!(channel, attempt, "normal session recovered");
+                return Ok(pair);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    channel,
+                    attempt,
+                    error = %err,
+                    "normal session recovery attempt failed"
+                );
+                last = err;
+            }
+        }
+    }
+
+    Err(last)
+}
+
+fn sleep_cancelled(duration: Duration, cancel: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+
+    while !cancel.load(Ordering::Acquire) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        thread::sleep(left.min(Duration::from_millis(50)));
+    }
+
+    false
+}
+
 fn sleep(duration: Duration, shared: &Shared) {
     let deadline = Instant::now() + duration;
 
@@ -2720,11 +2900,12 @@ fn sleep(duration: Duration, shared: &Shared) {
 mod tests {
     use super::{
         BreakState, FETCH_STALL, FetchPool, FetchWindow, Heartbeat, InitCache, InitKey, Inner,
-        MAX_CONNECTIONS, Metrics, PLAYLIST_CONNECTIONS, POLL_DEAD, POLL_STAGES, POLL_STALL,
-        PendingPlaylist, PendingResolve, PlaylistStats, Proxy, ProxyConfig, ProxyMetrics,
-        ProxyStatus, ResolveKind, SEGMENT_CACHE_BYTES, SEGMENT_CACHE_ENTRIES,
-        SEGMENT_CACHE_MAX_BODY, SLOW_POLL, SegmentCache, Shared, StageClock, append, fatal_reason,
-        init, resolve_overdue, segment, set_fatal, set_status, slow, stalled, stop_with_fatal,
+        MAX_CONNECTIONS, Metrics, NORMAL_RECOVERY_ATTEMPTS, NORMAL_RECOVERY_DELAYS,
+        PLAYLIST_CONNECTIONS, POLL_DEAD, POLL_STAGES, POLL_STALL, PendingPlaylist, PendingResolve,
+        PlaylistStats, Proxy, ProxyConfig, ProxyMetrics, ProxyStatus, ResolveKind,
+        SEGMENT_CACHE_BYTES, SEGMENT_CACHE_ENTRIES, SEGMENT_CACHE_MAX_BODY, SLOW_POLL,
+        SegmentCache, Shared, StageClock, append, fatal_reason, init, recover_session,
+        resolve_overdue, segment, set_fatal, set_status, slow, stalled, stop_with_fatal,
     };
     use crate::Error;
     use crate::splice::{Source, Splicer};
@@ -3008,8 +3189,8 @@ mod tests {
 
     #[test]
     fn the_stage_table_names_the_stages_the_loop_records() {
-        assert_eq!(POLL_STAGES.len(), 7);
-        assert_eq!(POLL_STAGES[6], "poll_break");
+        assert_eq!(POLL_STAGES.len(), 8);
+        assert_eq!(POLL_STAGES[7], "poll_break");
 
         let clock = StageClock::new();
         assert_eq!(clock.last().0, "apply_pending");
@@ -3155,6 +3336,68 @@ mod tests {
                 Err(Error::Status {
                     status: 403,
                     message: "stale segment".to_string(),
+                })
+            }
+        }
+
+        fn clean_session(
+            &self,
+            _channel: &str,
+            _wanted: &Variant,
+            _cancel: &Arc<AtomicBool>,
+        ) -> Result<CleanSession, Error> {
+            Err(Error::Upstream("no clean session in this test".to_string()))
+        }
+
+        fn preview_session(
+            &self,
+            _channel: &str,
+            _wanted: &Variant,
+            _cancel: &Arc<AtomicBool>,
+        ) -> Result<CleanSession, Error> {
+            Err(Error::Upstream("no preview in this test".to_string()))
+        }
+    }
+
+    /// A fake upstream that fails the normal playlist, then serves a fresh
+    /// resolve on a chosen attempt. `succeed_on` is one-based; zero never wins.
+    struct RecoverUpstream {
+        resolve_calls: AtomicUsize,
+        succeed_on: usize,
+    }
+
+    impl RecoverUpstream {
+        fn new(succeed_on: usize) -> Self {
+            Self {
+                resolve_calls: AtomicUsize::new(0),
+                succeed_on,
+            }
+        }
+    }
+
+    impl Upstream for RecoverUpstream {
+        fn media_playlist(&self, url: &Url) -> Result<MediaPlaylist, Error> {
+            if url.path() != "/live/fresh.m3u8" {
+                return Err(Error::Status {
+                    status: 403,
+                    message: "stale normal playlist".to_string(),
+                });
+            }
+            parse_media(REFRESH_PLAYLIST, url).map_err(|err| Error::Upstream(err.to_string()))
+        }
+
+        fn bytes(&self, _url: &Url) -> Result<Vec<u8>, Error> {
+            Ok(vec![1])
+        }
+
+        fn resolve_url(&self, _channel: &str, _wanted: &Variant) -> Result<Url, Error> {
+            let attempt = self.resolve_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if self.succeed_on == attempt {
+                Ok(Url::parse("https://video-edge.test/live/fresh.m3u8").unwrap())
+            } else {
+                Err(Error::Status {
+                    status: 403,
+                    message: "session still dead".to_string(),
                 })
             }
         }
@@ -3332,7 +3575,7 @@ mod tests {
             master: MASTER.to_string(),
             channel: "test".to_string(),
             variant: variant(),
-            normal_url: Url::parse("https://video-edge.test/live/index.m3u8").unwrap(),
+            normal_url: Mutex::new(Url::parse("https://video-edge.test/live/index.m3u8").unwrap()),
             upstream,
             fetchers: FetchPool::start(1, 8).expect("a fetch worker"),
             poll: Duration::from_millis(50),
@@ -3498,6 +3741,97 @@ mod tests {
         );
         assert_eq!(upstream.playlist_calls.load(Ordering::Relaxed), 1);
         assert_eq!(upstream.segment_calls.load(Ordering::Relaxed), 1);
+    }
+
+    fn pump_recovery(state: &mut BreakState, shared: &Shared, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !done() {
+            assert!(Instant::now() < deadline, "the recovery never finished");
+            state.poll(shared);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn normal_recovery_is_three_attempts_with_five_and_ten_second_waits() {
+        assert_eq!(NORMAL_RECOVERY_ATTEMPTS, 3);
+        assert_eq!(
+            NORMAL_RECOVERY_DELAYS,
+            [Duration::from_secs(5), Duration::from_secs(10)]
+        );
+
+        let upstream = RecoverUpstream::new(0);
+        let started = Instant::now();
+        let result = recover_session(
+            &upstream,
+            "test",
+            &variant(),
+            [Duration::from_millis(20); 2],
+            &AtomicBool::new(false),
+        );
+
+        assert!(result.is_err());
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        assert_eq!(upstream.resolve_calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_dead_session_gives_up_after_three_attempts_with_the_original_error() {
+        let upstream = Arc::new(RecoverUpstream::new(0));
+        let shared = shared_with(upstream.clone());
+        let mut state = BreakState {
+            recovery_delays: [Duration::ZERO; 2],
+            ..Default::default()
+        };
+
+        state.on_error(
+            &shared,
+            Error::Status {
+                status: 403,
+                message: "gone".to_string(),
+            },
+            Instant::now(),
+        );
+        pump_recovery(&mut state, &shared, || shared.stop.load(Ordering::Relaxed));
+
+        assert!(shared.stop.load(Ordering::Relaxed));
+        assert!(
+            fatal_reason(&shared)
+                .is_some_and(|reason| reason.contains("403") && reason.contains("gone")),
+            "the final error was not the original playlist error"
+        );
+        assert_eq!(upstream.resolve_calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_second_recovery_attempt_keeps_the_session_alive() {
+        let upstream = Arc::new(RecoverUpstream::new(2));
+        let shared = shared_with(upstream.clone());
+        let mut state = BreakState {
+            recovery_delays: [Duration::ZERO; 2],
+            ..Default::default()
+        };
+
+        state.on_error(
+            &shared,
+            Error::Status {
+                status: 403,
+                message: "gone".to_string(),
+            },
+            Instant::now(),
+        );
+        pump_recovery(&mut state, &shared, || {
+            shared.has_segments() || shared.stop.load(Ordering::Relaxed)
+        });
+
+        assert!(!shared.stop.load(Ordering::Relaxed));
+        assert!(fatal_reason(&shared).is_none());
+        assert!(
+            shared.has_segments(),
+            "the recovered playlist was not applied"
+        );
+        assert_eq!(upstream.resolve_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(shared.current_normal_url().path(), "/live/fresh.m3u8");
     }
 
     #[test]
@@ -4253,10 +4587,9 @@ mod tests {
         );
     }
 
-    /// A 403 means the session itself is gone. Waiting for two more failures
-    /// only leaves the viewer on a frozen picture.
+    /// A 403 starts the bounded recovery instead of handing back at once.
     #[test]
-    fn a_fatal_normal_status_hands_back_immediately() {
+    fn a_fatal_normal_status_starts_the_bounded_recovery() {
         let shared = shared_for_test();
         let mut state = BreakState::default();
 
@@ -4269,8 +4602,10 @@ mod tests {
             Instant::now(),
         );
 
-        assert!(fatal_reason(&shared).is_some_and(|reason| reason.contains("403")));
-        assert!(shared.stop.load(Ordering::Relaxed));
+        assert!(state.normal_recovery.is_some());
+        assert!(fatal_reason(&shared).is_none());
+        assert!(!shared.stop.load(Ordering::Relaxed));
+        state.cancel_pending();
     }
 
     /// An upstream that returns the same window forever is not healthy: mpv
