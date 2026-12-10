@@ -53,12 +53,60 @@ pub fn shell_layout(width: f32, height: f32, signed_in: bool) -> ShellLayout {
     }
 }
 
+/// Insets for the two panes of a split video area, as (left, right) measured
+/// from the window's client edges. The halves are equal and one `gap` wide
+/// divider sits between them, so no pane takes the larger share of the surface.
+pub fn split_insets(left: f32, right: f32, client_width: f32, gap: f32) -> [(f32, f32); 2] {
+    let area = (client_width - left - right).max(0.0);
+    let half = ((area - gap) / 2.0).max(0.0);
+    [
+        (left, client_width - left - half),
+        (left + half + gap, right),
+    ]
+}
+
+/// Whether a point lands in the second pane. An area with no split is always
+/// the primary pane.
+pub fn pane_at_point(x: f32, area_left: f32, area_width: f32, split: bool) -> bool {
+    split && x - area_left >= area_width / 2.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         CHANNEL_BAR_COMPACT_HEIGHT, CHANNEL_BAR_HEIGHT, CHAT_COMPACT_WIDTH, CHAT_WIDTH,
-        SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, shell_layout,
+        SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, pane_at_point, shell_layout, split_insets,
     };
+
+    #[test]
+    fn the_split_gives_both_panes_the_same_width() {
+        let [(first_left, first_right), (second_left, second_right)] =
+            split_insets(220.0, 300.0, 1600.0, 2.0);
+
+        assert_eq!(1600.0 - first_left - first_right, 539.0);
+        assert_eq!(1600.0 - second_left - second_right, 539.0);
+        assert_eq!(first_left, 220.0);
+        assert_eq!(first_right, 841.0);
+        assert_eq!(second_left, 761.0);
+        assert_eq!(second_right, 300.0);
+    }
+
+    #[test]
+    fn a_window_too_narrow_for_two_panes_gives_both_zero_width() {
+        let [(first_left, first_right), (second_left, second_right)] =
+            split_insets(220.0, 300.0, 400.0, 2.0);
+
+        assert!(first_left + first_right >= 400.0);
+        assert!(second_left + second_right >= 400.0);
+    }
+
+    #[test]
+    fn a_click_lands_in_the_half_it_is_over() {
+        assert!(!pane_at_point(300.0, 220.0, 800.0, false));
+        assert!(!pane_at_point(300.0, 220.0, 800.0, true));
+        assert!(!pane_at_point(619.0, 220.0, 800.0, true));
+        assert!(pane_at_point(620.0, 220.0, 800.0, true));
+    }
 
     #[test]
     fn compact_window_uses_a_rail_and_hides_chat_and_tags() {
