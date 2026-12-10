@@ -94,6 +94,8 @@ C toggles the chat column, F or F12 fills the window, and S opens Stats. F11 is 
 
 Tab hands the keyboard to the followed list: Up and Down move, Enter watches the row or opens its VODs, Shift+F10 toggles its favourite, and Esc returns to the app.
 
+`[` and `]` move to the previous and next followed channel that is live, in the sidebar's order, and wrap at the ends.
+
 ### Skip the ad break
 
 Release builds play live video through a local proxy by default. The proxy splices clean segments through an ad break and keeps a short DVR window, so the break costs no reload; once the window is seekable the player bar adds a `-10s` button.
