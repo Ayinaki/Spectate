@@ -7494,6 +7494,13 @@ impl SpectateApp {
             cx.notify();
             return;
         }
+
+        // The fixture needs no Twitch lookup or saved channel; start it now.
+        #[cfg(debug_assertions)]
+        if crate::fixture::playlist_url().is_some() {
+            self.watch_channel(crate::fixture::CHANNEL.to_string(), cx);
+            return;
+        }
         let enabled =
             self.settings.resume_last_channel || std::env::var_os("SPECTATE_AUTOPLAY").is_some();
         let Some(channel) = resume::launch_channel(&self.settings.channel, enabled) else {
@@ -7655,6 +7662,24 @@ impl SpectateApp {
         fallback: Option<Url>,
         cx: &mut Context<Self>,
     ) {
+        // A debug-only source for the smoke job. The variable is read only in
+        // a debug build, and an unset variable leaves this path untouched.
+        #[cfg(debug_assertions)]
+        if let Some(url) = crate::fixture::playlist_url() {
+            match crate::fixture::resolved(url) {
+                Some(resolved) => {
+                    tracing::info!(url = %resolved.selected.url, "fixture playback");
+                    self.begin_session(resolved, None, cx);
+                }
+                None => {
+                    self.status = SharedString::from("The fixture playlist has no rendition.");
+                    self.status_is_error = true;
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
         self.resolve_generation += 1;
         let generation = self.resolve_generation;
         // A manual resolve supersedes any scheduled recovery, and a resolve
@@ -9240,8 +9265,13 @@ impl SpectateApp {
                 self.start_seven_tv(channel_id, cx);
             }
             // The proxy splices the break itself; the direct path keeps the
-            // poll-and-reload fallback.
-            if self.proxy.is_none() {
+            // poll-and-reload fallback. A fixture has no break to poll for, so
+            // the smoke run keeps its work on loopback.
+            #[cfg(debug_assertions)]
+            let poll_ads = self.proxy.is_none() && crate::fixture::playlist_url().is_none();
+            #[cfg(not(debug_assertions))]
+            let poll_ads = self.proxy.is_none();
+            if poll_ads {
                 self.watch_ads(cx);
             }
         }

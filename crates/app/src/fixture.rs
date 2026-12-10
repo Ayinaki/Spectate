@@ -1,0 +1,52 @@
+//! A debug-only playback source for the CI smoke job.
+//!
+//! `SPECTATE_FIXTURE_URL` points at a live media playlist. The channel is
+//! never resolved through Twitch, and the session is built from one synthetic
+//! rendition so `begin_session`, the player bar, and the player itself run
+//! unchanged. A release build does not compile this module.
+
+use spectate_player::Url;
+use spectate_twitch::{MasterPlaylist, Resolved, TokenInfo, parse_master};
+
+/// The channel name the fixture session reports. It is not a Twitch login.
+pub const CHANNEL: &str = "fixture";
+
+/// The live playlist the smoke job points at, when the override is set.
+pub fn playlist_url() -> Option<Url> {
+    let raw = std::env::var("SPECTATE_FIXTURE_URL").ok()?;
+    let raw = raw.trim();
+
+    if raw.is_empty() {
+        return None;
+    }
+
+    match Url::parse(raw) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => Some(url),
+        _ => {
+            tracing::warn!(value = %raw, "SPECTATE_FIXTURE_URL is not an http url");
+            None
+        }
+    }
+}
+
+/// Build the session from one rendition, so the rest of the playback path runs
+/// without a resolve. The URL is a live media playlist, not a master.
+pub fn resolved(url: Url) -> Option<Resolved> {
+    let master_text = format!(
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=320x180,CODECS=\"avc1.42c01e,mp4a.40.2\"\n{url}\n"
+    );
+    let master: MasterPlaylist = parse_master(&master_text, &url).ok()?;
+    let selected = master.variants.first()?.clone();
+
+    Some(Resolved {
+        channel: CHANNEL.to_string(),
+        info: TokenInfo {
+            channel: CHANNEL.to_string(),
+            channel_id: None,
+        },
+        master,
+        master_text,
+        selected,
+        web_session: false,
+    })
+}
