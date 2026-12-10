@@ -48,13 +48,12 @@ column stays empty and the summary says so. The script reads a
 
 The summary goes to the console and to `<output>.summary.txt`.
 
-## What it changes, and puts back
+## What it changes
 
-The app has no channel command line option. It autoplays `settings.json`'s
-`channel` when `SPECTATE_AUTOPLAY` is set. The script writes the requested
-channel and a 1280x720 window into `settings.json`, then restores the original
-file byte for byte after it stops the app. If the app is already running the
-script refuses to start, because a second instance would exit on its own.
+Nothing on disk. The script passes `--channel` and `--window-size` to the app,
+and both last for that launch only: the saved channel and the saved window stay
+as they were. If the app is already running the script refuses to start,
+because a second instance would exit on its own.
 
 The window is placed at 1280x720 at the bottom of the secondary display, so a
 run does not cover the primary monitor. The summary records the placed size.

@@ -5,6 +5,7 @@ mod auth;
 mod channel_audio;
 mod chat_history;
 mod chat_style;
+mod cli;
 mod failure;
 mod icons;
 mod image_cache;
@@ -29,19 +30,6 @@ mod win32;
 use std::path::Path;
 
 use spectate_store::{LoadError, Settings};
-
-const HELP: &str = "\
-Usage: spectate [options]
-
-Spectate is a Twitch viewer for Windows.
-
-Options:
-  -h, --help      Show this text and exit
-  -V, --version   Show the build version and exit
-
-Without options Spectate opens its window. Playback, quality, chat, and update
-choices live in the app itself.
-";
 
 /// Prints the version and build target, then exits. Kept before logging so a
 /// version query never touches the config directory or the log.
@@ -106,26 +94,21 @@ fn main() {
     // load, or the window setup all leave a line in the log.
     logging::install_panic_hook(Some(&logging::log_path()));
 
-    match std::env::args_os()
-        .nth(1)
-        .as_deref()
-        .and_then(|arg| arg.to_str())
-    {
-        Some("--version" | "-V") => {
+    let launch = match cli::parse(std::env::args_os().skip(1)) {
+        cli::Parsed::Version => {
             print_version();
             return;
         }
-        Some("--help" | "-h") => {
-            print!("{HELP}");
+        cli::Parsed::Help => {
+            print!("{}", cli::HELP);
             return;
         }
-        Some(other) => {
-            eprintln!("spectate: unknown argument {other:?}");
-            eprintln!("Try 'spectate --help'.");
+        cli::Parsed::Error(line) => {
+            eprintln!("{line}");
             std::process::exit(2);
         }
-        None => {}
-    }
+        cli::Parsed::Run(launch) => launch,
+    };
 
     // One copy owns settings and the rotating refresh token. A second launch
     // would race both, so it exits before it touches either file.
@@ -186,7 +169,7 @@ fn main() {
     };
 
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "spectate starting");
-    ui::run(settings, settings_path);
+    ui::run(settings, settings_path, launch);
 }
 
 #[cfg(test)]
