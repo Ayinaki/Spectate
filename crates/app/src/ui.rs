@@ -4985,6 +4985,7 @@ impl SpectateApp {
         self.settings_anim = Some((Instant::now(), self.settings_amount));
         self.focus_return = self.current_focus_stop(window);
         self.settings_focus = section.nav_index();
+        tracing::debug!(section = section.id(), "settings opened");
         self.show_video(false);
         self.focus_settings_target(window);
         cx.notify();
@@ -4998,6 +4999,7 @@ impl SpectateApp {
         if !self.settings_open {
             return;
         }
+        tracing::debug!("settings closed");
         self.settings_open = false;
         self.settings_anim = Some((Instant::now(), self.settings_amount));
         self.settings_slider_drag = None;
@@ -5005,6 +5007,29 @@ impl SpectateApp {
         self.keys_capture = None;
         self.keys_error = None;
         self.focus_handle.focus(window);
+        // The close advances on painted frames. If the window drops the last
+        // one, the sheet and its full-window backdrop would stay in the tree
+        // with nothing left to clear them, so the close clock lands here too.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(SETTINGS_CLOSE_ANIMATION)
+                .await;
+            this.update(cx, |this, cx| this.settle_settings_close(cx))
+                .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Finish a close that the paint clock did not finish. Reopening during the
+    /// fade wins: the sheet is open again, so there is nothing to settle.
+    fn settle_settings_close(&mut self, cx: &mut Context<Self>) {
+        if self.settings_open || self.settings_anim.is_none() {
+            return;
+        }
+        self.settings_amount = 0.0;
+        self.settings_anim = None;
+        self.restore_video();
         cx.notify();
     }
 
@@ -16109,82 +16134,86 @@ impl SpectateApp {
             f32::from(scroll.offset().y),
         );
 
-        div()
+        let mut backdrop = div()
             .id("settings-backdrop")
-            .occlude()
             .absolute()
             .top(px(0.0))
             .left(px(0.0))
             .size_full()
-            .bg(settings_backdrop(amount))
+            .bg(settings_backdrop(amount));
+        // Only an open sheet takes clicks. The closing frames paint without a
+        // scrim, so a click during the fade reaches the shell instead of
+        // landing on a backdrop that has nothing left to dismiss.
+        if self.settings_open {
             // GPUI runs this listener for clicks on the card as well, so the
             // press position against the card's bounds decides the close. The
             // card is painted at those same animated bounds, so a click on it
             // never dismisses and a click outside never falls through. The
             // press is the anchor: a slider dragged past the card releases
-            // outside. A press during the close animation does nothing.
-            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                if !this.settings_open {
-                    return;
-                }
-                let ClickEvent::Mouse(mouse) = event else {
-                    return;
-                };
-                let bounds = window.bounds();
-                if settings_click_hits_card(
-                    mouse.down.position,
-                    f32::from(bounds.size.width),
-                    f32::from(bounds.size.height),
-                    this.settings_amount,
-                ) {
-                    return;
-                }
-                this.close_settings(window, cx);
-            }))
-            .child(
-                div()
-                    .id("settings-sheet")
-                    .absolute()
-                    .left(px(f32::from(card.origin.x)))
-                    .top(px(f32::from(card.origin.y)))
-                    .w(px(f32::from(card.size.width)))
-                    .h(px(f32::from(card.size.height)))
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .rounded(px(10.0))
-                    .bg(rgb(PANEL))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .opacity(settings_card_opacity(amount))
-                    .child(header)
-                    .child(
-                        div().flex_1().min_h(px(0.0)).flex().child(nav).child(
-                            div().relative().flex_1().min_w(px(0.0)).child(
-                                div()
-                                    .id("settings-body")
-                                    .size_full()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&scroll)
-                                    .p(px(20.0))
-                                    .pr(px(12.0))
-                                    .child(body),
-                            ),
-                        ),
-                    )
-                    .when(thumb_height > 0.0, |card| {
-                        card.child(
+            // outside.
+            backdrop =
+                backdrop
+                    .occlude()
+                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                        let ClickEvent::Mouse(mouse) = event else {
+                            return;
+                        };
+                        let bounds = window.bounds();
+                        if settings_click_hits_card(
+                            mouse.down.position,
+                            f32::from(bounds.size.width),
+                            f32::from(bounds.size.height),
+                            this.settings_amount,
+                        ) {
+                            return;
+                        }
+                        this.close_settings(window, cx);
+                    }));
+        }
+        backdrop.child(
+            div()
+                .id("settings-sheet")
+                .absolute()
+                .left(px(f32::from(card.origin.x)))
+                .top(px(f32::from(card.origin.y)))
+                .w(px(f32::from(card.size.width)))
+                .h(px(f32::from(card.size.height)))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .rounded(px(10.0))
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .opacity(settings_card_opacity(amount))
+                .child(header)
+                .child(
+                    div().flex_1().min_h(px(0.0)).flex().child(nav).child(
+                        div().relative().flex_1().min_w(px(0.0)).child(
                             div()
-                                .absolute()
-                                .right(px(4.0))
-                                .top(px(SETTINGS_HEADER_HEIGHT + thumb_top))
-                                .w(px(3.0))
-                                .h(px(thumb_height))
-                                .rounded(px(1.5))
-                                .bg(rgb(TRACK)),
-                        )
-                    }),
-            )
+                                .id("settings-body")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&scroll)
+                                .p(px(20.0))
+                                .pr(px(12.0))
+                                .child(body),
+                        ),
+                    ),
+                )
+                .when(thumb_height > 0.0, |card| {
+                    card.child(
+                        div()
+                            .absolute()
+                            .right(px(4.0))
+                            .top(px(SETTINGS_HEADER_HEIGHT + thumb_top))
+                            .w(px(3.0))
+                            .h(px(thumb_height))
+                            .rounded(px(1.5))
+                            .bg(rgb(TRACK)),
+                    )
+                }),
+        )
     }
 
     fn settings_body(&mut self, cx: &mut Context<Self>) -> Div {
@@ -20484,10 +20513,11 @@ impl Render for SpectateApp {
         let switcher_modal = self.switcher_open.then(|| self.switcher_modal(cx));
 
         // The sheet stays in the tree while it animates out, so the closing
-        // frame is drawn instead of the sheet snapping away.
-        let settings_modal =
-            (self.settings_open || self.settings_anim.is_some() || self.settings_amount > 0.0)
-                .then(|| self.settings_modal(window, cx));
+        // frame is drawn instead of the sheet snapping away. Presence follows
+        // the close clock, not a leftover amount: a last frame that never
+        // painted must not leave the backdrop over the shell for good.
+        let settings_modal = settings_sheet_shown(self.settings_open, self.settings_anim)
+            .then(|| self.settings_modal(window, cx));
 
         // The confirm dialog takes the keyboard when it opens and gives it back
         // when it closes, so Escape and Tab always have a place to start.
@@ -23364,6 +23394,13 @@ fn ease_out_cubic(t: f32) -> f32 {
 }
 
 /// One animation clock for panels, chrome, and the video margins.
+/// Whether the settings sheet still has a frame to draw: open, or closing
+/// inside the close animation. A close that lost its last frame must not keep
+/// the backdrop, which covers the whole window, in the tree.
+fn settings_sheet_shown(open: bool, closing: Option<(Instant, f32)>) -> bool {
+    open || closing.is_some_and(|(started, _)| started.elapsed() < SETTINGS_CLOSE_ANIMATION)
+}
+
 fn slide_amount(started: Instant, from: f32, to: f32, duration: Duration) -> (f32, bool) {
     let t = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0);
     if t >= 1.0 {
@@ -23740,6 +23777,27 @@ mod tests {
 
     /// A load that dies inside the healthy window must not reset the retry
     /// ladder, or a resolve-then-drop stream retries every second forever.
+    /// A close that lost its last frame leaves the amount above zero. The
+    /// sheet and its full-window backdrop must still leave the tree once the
+    /// close clock runs out, or the backdrop eats every click until restart.
+    #[test]
+    fn a_closed_sheet_leaves_the_tree_when_the_close_clock_runs_out() {
+        assert!(super::settings_sheet_shown(true, None));
+        assert!(super::settings_sheet_shown(
+            true,
+            Some((Instant::now(), 1.0))
+        ));
+        assert!(super::settings_sheet_shown(
+            false,
+            Some((Instant::now(), 1.0))
+        ));
+        assert!(!super::settings_sheet_shown(false, None));
+        assert!(!super::settings_sheet_shown(
+            false,
+            Some((Instant::now() - super::SETTINGS_CLOSE_ANIMATION, 0.00001))
+        ));
+    }
+
     #[test]
     fn a_load_that_dies_immediately_is_not_a_healthy_recovery() {
         assert!(!super::playback_is_healthy(Duration::from_millis(400)));
