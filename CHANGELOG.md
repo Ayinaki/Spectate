@@ -8,11 +8,11 @@ What changed in each Spectate build, newest first.
 
 - The player bar's Live control shows how far playback sits behind the live edge, for example `Live 12s`. When it is behind, a click seeks to the edge in place; at the edge it is a muted label.
 - A live stream that ends on its own reconnects without pressing Watch. It reloads the same proxy playlist first, then asks Twitch for a fresh playback token, and shows a failure line when its retry allowance runs out.
-- Returning from an ad break through the ad-free proxy lands on the newest normal segment, so the break is not replayed.
+- Returning from an ad break through the ad-free proxy lands on the newest normal segment when the normal stream is more than two seconds ahead, so the break is not replayed.
 
 ### Chat
 
-- A raid shows in chat as a highlighted row with the raider's name, the viewer count, and an `Open channel` control.
+- A raid shows in chat as a highlighted row with the raider's name, the viewer count when Twitch sends one, and an `Open channel` control.
 - `http` and `https` links in chat open in the browser.
 - The last 200 messages of the 10 most recent channels come back when a channel is reopened. The history is in memory only and goes away at quit.
 
@@ -37,6 +37,7 @@ What changed in each Spectate build, newest first.
 ### Reliability
 
 - A dead ad-free proxy switches to the direct stream once. A retry that was already queued is cleared, so a second attempt does not replace that playback.
+- A segment URL that Twitch rejects with 401 or 403 makes the proxy re-read the media playlist once and retry the segment by path, at most once every 30 seconds.
 - The window size saved at close comes from the outer frame, so the next launch matches the size the window had.
 - The video window steps aside while the shortcuts panel is open, and a load that finishes behind it stays hidden.
 
