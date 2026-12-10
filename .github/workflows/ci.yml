@@ -49,10 +49,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Add-Type -AssemblyName System.Drawing
-          Add-Type -AssemblyName System.Drawing
-          Add-Type -ReferencedAssemblies ([System.Drawing.Bitmap].Assembly.Location) -TypeDefinition @'
+          Add-Type -TypeDefinition @'
           using System;
-          using System.Drawing;
           using System.Text;
           using System.Runtime.InteropServices;
           public class SmokeCapture {
@@ -100,21 +98,17 @@ jobs:
 
             // Counts pixels in the middle half that differ by more than a
             // small colour distance. Encoding noise stays under the threshold.
-            public static int CentreDiff(string first, string second) {
-              using (var a = new Bitmap(first))
-              using (var b = new Bitmap(second)) {
-                int w = Math.Min(a.Width, b.Width);
-                int h = Math.Min(a.Height, b.Height);
-                int diff = 0;
-                for (int y = h / 4; y < h * 3 / 4; y++) {
-                  for (int x = w / 4; x < w * 3 / 4; x++) {
-                    Color p = a.GetPixel(x, y);
-                    Color q = b.GetPixel(x, y);
-                    if (Math.Abs(p.R - q.R) + Math.Abs(p.G - q.G) + Math.Abs(p.B - q.B) > 30) diff++;
-                  }
+            public static int CentreDiff(byte[] a, int strideA, byte[] b, int strideB, int w, int h) {
+              int diff = 0;
+              for (int y = h / 4; y < h * 3 / 4; y++) {
+                for (int x = w / 4; x < w * 3 / 4; x++) {
+                  int i = y * strideA + x * 4;
+                  int j = y * strideB + x * 4;
+                  int d = Math.Abs(a[i] - b[j]) + Math.Abs(a[i + 1] - b[j + 1]) + Math.Abs(a[i + 2] - b[j + 2]);
+                  if (d > 30) diff++;
                 }
-                return diff;
               }
+              return diff;
             }
           }
           '@
@@ -164,6 +158,26 @@ jobs:
             }
           }
 
+          # Copies a frame's pixels into a byte array so the comparison never
+          # touches drawing types, which changed assembly between shells.
+          function Read-FramePixels {
+            param([string]$Path)
+            $image = [System.Drawing.Bitmap]::FromFile($Path)
+            try {
+              $rect = [System.Drawing.Rectangle]::new(0, 0, $image.Width, $image.Height)
+              $data = $image.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+              try {
+                $bytes = New-Object byte[] ($data.Stride * $image.Height)
+                [System.Runtime.InteropServices.Marshal]::Copy($data.Scan0, $bytes, 0, $bytes.Length)
+              } finally {
+                $image.UnlockBits($data)
+              }
+              return @{ Bytes = $bytes; Stride = $data.Stride; Width = $image.Width; Height = $image.Height }
+            } finally {
+              $image.Dispose()
+            }
+          }
+
           # Fails only when the two frames are identical: a frozen picture. The
           # fixture is a moving test pattern, so any frame change clears it.
           function Compare-VideoFrames {
@@ -173,7 +187,11 @@ jobs:
                 Write-Output 'warning: a video frame is missing, the motion check was skipped'
                 return
               }
-              $diff = [SmokeCapture]::CentreDiff($First, $Second)
+              $a = Read-FramePixels $First
+              $b = Read-FramePixels $Second
+              $w = [Math]::Min($a.Width, $b.Width)
+              $h = [Math]::Min($a.Height, $b.Height)
+              $diff = [SmokeCapture]::CentreDiff($a.Bytes, $a.Stride, $b.Bytes, $b.Stride, $w, $h)
               Write-Output "video frames differ in $diff pixels of the centre half"
               if ($diff -eq 0) {
                 Write-Output 'the video frames are identical: the picture is frozen'
