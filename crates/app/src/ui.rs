@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Application, Bounds, ClickEvent, ClipboardItem, Context, Corners, Div,
-    ElementId, Entity, FocusHandle, FontWeight, ImageSource, KeyDownEvent, ListAlignment,
-    ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    Pixels, Point, Render, RenderImage, Rgba, ScrollHandle, ScrollStrategy, SharedString, Stateful,
-    StatefulInteractiveElement, Subscription, Svg, TitlebarOptions, UniformListScrollHandle,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations,
-    WindowHandle, WindowKind, WindowOptions, canvas, div, img, list, point, px, rgb, rgba, size,
-    svg, uniform_list,
+    ElementId, Entity, FocusHandle, FontWeight, ImageSource, KeyDownEvent, Keystroke,
+    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage, Rgba, ScrollHandle,
+    ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement, Subscription, Svg,
+    TitlebarOptions, UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowDecorations, WindowHandle, WindowKind, WindowOptions, canvas, div,
+    img, list, point, px, rgb, rgba, size, svg, uniform_list,
 };
 use spectate_chat::{
     Bttv, ChatConnection, ChatCredentials, ChatEvent, ChatMessage, ChatReplay, Composer, Emote,
@@ -53,10 +53,7 @@ use crate::login_warning::{self, TokenConsent};
 use crate::notify::LiveNotifications;
 use crate::placement::{self, PlacementMode};
 use crate::resume::{self, LaunchCheck};
-use crate::shortcuts::{
-    PanelAction, TransportAction, channel_step, live_neighbour, panel_action, toggled_pause,
-    transport_action_for,
-};
+use crate::shortcuts::{PanelAction, TransportAction, live_neighbour, toggled_pause};
 use crate::sleep_timer;
 use crate::time_display::{TimeDisplay, format_time_label};
 use crate::toast::Toasts;
@@ -69,6 +66,7 @@ mod channel_search_keys;
 mod focus;
 mod follow_card_keys;
 mod follow_menu_keys;
+mod keymap;
 mod modals;
 mod player_bar_keys;
 mod quality_drawer;
@@ -184,9 +182,6 @@ const SETTINGS_RESET_SLOT: f32 = 44.0;
 const QUALITY_DRAWER_HEIGHT: f32 = 74.0;
 /// The note shown when the viewer session cannot unlock 2K.
 const QUALITY_HINT_HEIGHT: f32 = 20.0;
-/// The furthest back the live bar steps. Staying inside the proxy's window
-/// keeps a rewind from walking off its oldest segment.
-const MAX_REWIND_SECONDS: f64 = 60.0;
 const SCRUB_PREVIEW_WIDTH: f32 = 220.0;
 const SCRUB_PREVIEW_IMAGE_HEIGHT: f32 = 124.0;
 const SCRUB_PREVIEW_LABEL_HEIGHT: f32 = 32.0;
@@ -218,6 +213,9 @@ const CHAT_OVERDRAW: f32 = 320.0;
 const VOD_ROW_OVERDRAW: f32 = 120.0;
 const SETTINGS_SAVE_DELAY: Duration = Duration::from_millis(500);
 const CONTROLS_IDLE: Duration = Duration::from_millis(2500);
+/// The switcher's public search waits this long after the last key, so a typed
+/// word is one request, and only asks when the local lists had no match.
+const SWITCHER_SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 const CONTROLS_ANIMATION: Duration = Duration::from_millis(240);
 const FILL_ANIMATION: Duration = Duration::from_millis(280);
 const QUALITY_ANIMATION: Duration = Duration::from_millis(180);
@@ -381,6 +379,12 @@ const fn accent_on(surface: u32) -> u32 {
     }
 }
 
+/// Repair the stored key bindings after a load, before the app reads them.
+/// True when the file changed and should be written back.
+pub fn sanitize_bindings(keys: &mut std::collections::BTreeMap<String, Vec<String>>) -> bool {
+    keymap::sanitize(keys)
+}
+
 pub fn run(settings: Settings, settings_path: PathBuf, launch: crate::cli::Launch) {
     Application::new()
         .with_assets(icons::IconAssets)
@@ -542,15 +546,6 @@ type AuthOutcome = Result<AuthSuccess, AuthFailure>;
 enum LoginMethod {
     Pairing,
     Token,
-}
-
-impl LoginMethod {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Pairing => "Pairing code",
-            Self::Token => "Session token",
-        }
-    }
 }
 
 /// Why the login card is opening. A refused, expired, or missing saved token
@@ -898,17 +893,25 @@ enum SettingsSection {
     Account,
     Playback,
     Chat,
+    Keys,
     Diagnostics,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 4] = [Self::Account, Self::Playback, Self::Chat, Self::Diagnostics];
+    const ALL: [Self; 5] = [
+        Self::Account,
+        Self::Playback,
+        Self::Chat,
+        Self::Keys,
+        Self::Diagnostics,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::Account => "Account",
             Self::Playback => "Playback",
             Self::Chat => "Chat",
+            Self::Keys => "Keys",
             Self::Diagnostics => "Diagnostics",
         }
     }
@@ -920,6 +923,7 @@ impl SettingsSection {
                 "Quality, decoding, startup, the local proxy, taskbar alerts, and live notifications."
             }
             Self::Chat => "Text size, column width, and send times.",
+            Self::Keys => "The chords the player and the shell answer to.",
             Self::Diagnostics => "Build, updates, and log files.",
         }
     }
@@ -929,6 +933,7 @@ impl SettingsSection {
             Self::Account => "settings-nav-account",
             Self::Playback => "settings-nav-playback",
             Self::Chat => "settings-nav-chat",
+            Self::Keys => "settings-nav-keys",
             Self::Diagnostics => "settings-nav-diagnostics",
         }
     }
@@ -979,9 +984,10 @@ fn settings_control_slots(
         },
         SettingsSection::Playback => {
             // Painted top to bottom: the quality memory row, then hardware
-            // decode with its reset, then the proxy, then the startup switch,
-            // then the VOD resume switch. A reset that would change nothing is
-            // inert and so not a tab stop.
+            // decode with its reset, then the proxy, the DVR window, the
+            // startup switch, the VOD resume switch, the taskbar switch, and
+            // the live notification switch. A reset that would change nothing
+            // is inert and so not a tab stop.
             let mut slots = vec![0, 1];
             if SettingReset::HardwareDecode.changes(settings) {
                 slots.push(2);
@@ -991,6 +997,7 @@ fn settings_control_slots(
             slots.push(5);
             slots.push(6);
             slots.push(7);
+            slots.push(8);
             slots
         }
         SettingsSection::Chat => {
@@ -1008,16 +1015,18 @@ fn settings_control_slots(
             }
             slots
         }
+        // One chord per action, then Reset keys.
+        SettingsSection::Keys => (0..=keymap::Action::ALL.len()).collect(),
         SettingsSection::Diagnostics => DIAGNOSTICS_CONTROLS.to_vec(),
     }
 }
 
-/// The tab stops the sheet puts before a section's body controls: the four
+/// The tab stops the sheet puts before a section's body controls: the five
 /// section entries, then the close button. `SpectateApp::settings_focus`
 /// counts them first, so this is the offset from a body position to its focus
 /// index. `the_keyboard_cursor_is_the_only_thing_that_rings_a_row_control`
 /// keeps it equal to the list it describes.
-const SETTINGS_LEADING_TARGETS: usize = 5;
+const SETTINGS_LEADING_TARGETS: usize = 6;
 
 /// Whether the sheet's keyboard cursor is on the body control in `slot`. Only
 /// Tab, Shift+Tab, opening the sheet, and picking a section move the cursor, so
@@ -1078,6 +1087,14 @@ struct SpectateApp {
     switcher_rows: Vec<quick_switch::Row>,
     switcher_highlight: usize,
     switcher_focus: FocusHandle,
+    /// The Twitch search behind the switcher: the text its hits or its request
+    /// belong to, the hits, whether it is waiting or in flight, and the
+    /// generation that drops an answer for text the viewer typed past.
+    switcher_search_query: String,
+    switcher_search_hits: Vec<ChannelHit>,
+    switcher_search_busy: bool,
+    switcher_search_generation: u64,
+    switcher_search_cancel: Option<Arc<AtomicBool>>,
     /// The confirm dialog's stops: cancel, then accept.
     confirm_focus: Vec<FocusHandle>,
     /// The stop an open dialog gives the keyboard back to.
@@ -1241,6 +1258,9 @@ struct SpectateApp {
     settings_focus: usize,
     settings_nav_focus: Vec<FocusHandle>,
     settings_body_focus: Vec<FocusHandle>,
+    /// The Keys section: the action waiting for a press, and the last refusal.
+    keys_capture: Option<keymap::Action>,
+    keys_error: Option<SharedString>,
     settings_close_focus: FocusHandle,
     /// Local time minus UTC, sampled once for chat send times.
     local_utc_offset: i64,
@@ -1493,6 +1513,12 @@ struct SpectateApp {
     /// True once the debug-only toast click hook fired, so it fires once.
     #[cfg(debug_assertions)]
     fake_toast_click_done: bool,
+    /// True once the debug-only login warning panel opened, so it opens once.
+    #[cfg(debug_assertions)]
+    fake_login_done: bool,
+    /// True once the debug-only login confirmation opened, so it opens once.
+    #[cfg(debug_assertions)]
+    fake_login_confirm_done: bool,
     /// The card stack's own window. The video window covers the client area,
     /// so nothing painted in the shell would show above the video.
     toast_window: Option<WindowHandle<LiveToastView>>,
@@ -2705,6 +2731,11 @@ impl SpectateApp {
             switcher_rows: Vec::new(),
             switcher_highlight: 0,
             switcher_focus: cx.focus_handle(),
+            switcher_search_query: String::new(),
+            switcher_search_hits: Vec::new(),
+            switcher_search_busy: false,
+            switcher_search_generation: 0,
+            switcher_search_cancel: None,
             focus_return: FocusStop::Field,
             confirm_held: false,
             login_held: false,
@@ -2801,7 +2832,11 @@ impl SpectateApp {
                 .iter()
                 .map(|_| cx.focus_handle())
                 .collect(),
-            settings_body_focus: (0..8).map(|_| cx.focus_handle()).collect(),
+            settings_body_focus: (0..keymap::Action::ALL.len() + 1)
+                .map(|_| cx.focus_handle())
+                .collect(),
+            keys_capture: None,
+            keys_error: None,
             settings_close_focus: cx.focus_handle(),
             local_utc_offset: win32::local_utc_offset_seconds(),
             settings_scroll: ScrollHandle::new(),
@@ -2939,6 +2974,10 @@ impl SpectateApp {
             fake_live_toast_done: false,
             #[cfg(debug_assertions)]
             fake_toast_click_done: false,
+            #[cfg(debug_assertions)]
+            fake_login_done: false,
+            #[cfg(debug_assertions)]
+            fake_login_confirm_done: false,
             toast_window: None,
             toast_window_count: 0,
             toast_suppressed: false,
@@ -4307,6 +4346,16 @@ impl SpectateApp {
             return;
         };
 
+        let client_id_mode = self.login_method == LoginMethod::Pairing;
+        if client_id_mode && login_warning::looks_like_auth_token(&text) {
+            self.login_error = true;
+            self.login_status = SharedString::from(
+                "That looks like a session token. Switch to the Session token tab and paste it there.",
+            );
+            cx.notify();
+            return;
+        }
+
         let limit = self.login_field_max();
         let value: String = AccessToken::new(&text)
             .as_str()
@@ -4325,7 +4374,6 @@ impl SpectateApp {
         }
 
         let length = value.chars().count();
-        let client_id_mode = self.login_method == LoginMethod::Pairing;
         if client_id_mode {
             self.client_id_input = value;
         } else {
@@ -4440,7 +4488,8 @@ impl SpectateApp {
         self.switcher_open = true;
         self.switcher_query.clear();
         self.switcher_highlight = 0;
-        self.refresh_switcher();
+        self.cancel_switcher_search();
+        self.refresh_switcher(cx);
         self.show_video(false);
         self.switcher_focus.focus(window);
         tracing::debug!(rows = self.switcher_rows.len(), "quick switcher opened");
@@ -4452,16 +4501,19 @@ impl SpectateApp {
             return;
         }
         self.switcher_open = false;
+        self.cancel_switcher_search();
         self.screen_focus.focus(window);
         self.restore_video();
         cx.notify();
     }
 
-    /// Rebuild the list from memory. The scan is a substring test over a few
-    /// hundred names at most, so it stays on this thread; a worker would add a
-    /// frame of latency and a stale-list race for no measurable saving.
-    fn refresh_switcher(&mut self) {
-        let rows = quick_switch::rows(
+    /// Rebuild the list from memory, and ask Twitch when nothing local matches.
+    /// The local scan is a substring test over a few hundred names at most, so
+    /// it stays on this thread; a worker would add a frame of latency and a
+    /// stale-list race for no measurable saving.
+    fn refresh_switcher(&mut self, cx: &mut Context<Self>) {
+        let query = self.switcher_query.trim().to_string();
+        let local = quick_switch::rows(
             &self.switcher_query,
             &self.followed,
             &self.settings.channel,
@@ -4469,10 +4521,86 @@ impl SpectateApp {
             &self.vods_channel,
             &self.settings.vod_history,
         );
-        self.switcher_rows = rows;
+        let searchable = local.is_empty() && channel_search_query(&query).is_some();
+        if !searchable {
+            self.cancel_switcher_search();
+        } else if self.switcher_search_query != query {
+            // The hits in hand belong to text the viewer has typed past.
+            self.cancel_switcher_search();
+            self.switcher_search_query = query.clone();
+            self.queue_switcher_search(query, cx);
+        }
+        self.switcher_rows = if searchable {
+            quick_switch::remote_rows(&self.switcher_search_hits, &self.followed)
+        } else {
+            local
+        };
         if self.switcher_highlight >= self.switcher_rows.len() {
             self.switcher_highlight = self.switcher_rows.len().saturating_sub(1);
         }
+    }
+
+    /// One public channel search for a query nothing local matched. The timer
+    /// is the debounce: a newer query cancels this one and bumps the
+    /// generation, so a typed word sends one request and an answer for old
+    /// text is dropped when it lands.
+    fn queue_switcher_search(&mut self, query: String, cx: &mut Context<Self>) {
+        self.switcher_search_generation += 1;
+        let generation = self.switcher_search_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.switcher_search_cancel = Some(cancel.clone());
+        self.switcher_search_busy = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(SWITCHER_SEARCH_DEBOUNCE)
+                .await;
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            tracing::debug!(query = %query, "quick switcher search sent");
+            let limit = quick_switch::REMOTE_ROWS;
+            let result = cx
+                .background_executor()
+                .spawn(async move { Client::for_metadata().search_channels(&query, limit) })
+                .await;
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                if this.switcher_search_generation != generation {
+                    return;
+                }
+                this.switcher_search_busy = false;
+                match result {
+                    Ok(hits) => {
+                        tracing::debug!(hits = hits.len(), "quick switcher search answered");
+                        this.switcher_search_hits = hits;
+                    }
+                    Err(spectate_twitch::Error::InvalidSearch) => {
+                        this.switcher_search_hits.clear();
+                    }
+                    Err(err) => {
+                        this.switcher_search_hits.clear();
+                        tracing::warn!(error = %err, "quick switcher search failed");
+                    }
+                }
+                this.refresh_switcher(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Drop the request in flight and any hits for it.
+    fn cancel_switcher_search(&mut self) {
+        if let Some(cancel) = self.switcher_search_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.switcher_search_generation += 1;
+        self.switcher_search_query.clear();
+        self.switcher_search_hits.clear();
+        self.switcher_search_busy = false;
     }
 
     fn play_switcher_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4519,7 +4647,7 @@ impl SpectateApp {
             "backspace" => {
                 if self.switcher_query.pop().is_some() {
                     self.switcher_highlight = 0;
-                    self.refresh_switcher();
+                    self.refresh_switcher(cx);
                     tracing::debug!(
                         query = %self.switcher_query,
                         rows = self.switcher_rows.len(),
@@ -4543,7 +4671,7 @@ impl SpectateApp {
                 }
                 self.switcher_query.push_str(text);
                 self.switcher_highlight = 0;
-                self.refresh_switcher();
+                self.refresh_switcher(cx);
                 tracing::debug!(
                     query = %self.switcher_query,
                     rows = self.switcher_rows.len(),
@@ -4565,13 +4693,18 @@ impl SpectateApp {
             .gap(px(1.0))
             .py(px(4.0));
         if self.switcher_rows.is_empty() {
+            let line = if self.switcher_search_busy {
+                "Searching Twitch..."
+            } else {
+                "No channel or VOD matches."
+            };
             list = list.child(
                 div()
                     .px(px(12.0))
                     .py(px(12.0))
                     .text_size(px(12.0))
                     .text_color(rgb(MUTED))
-                    .child("No channel or VOD matches."),
+                    .child(line),
             );
         }
         for (index, row) in self.switcher_rows.iter().enumerate() {
@@ -4694,6 +4827,7 @@ impl SpectateApp {
             .gap(px(16.0))
             .max_h(px(list_height))
             .overflow_y_scroll();
+        let bindings = keymap::Bindings::new(&self.settings);
         for group in shortcuts_panel::Group::ALL {
             let mut column = div().flex().flex_col().gap(px(6.0)).w(px(282.0)).child(
                 div()
@@ -4707,7 +4841,11 @@ impl SpectateApp {
                 .filter(|shortcut| shortcut.group == group)
             {
                 let mut row = div().flex().items_center().gap(px(6.0)).min_h(px(20.0));
-                for cap in shortcut.caps() {
+                let caps: Vec<String> = match shortcut.bind {
+                    Some(action) => bindings.caps(action),
+                    None => shortcut.caps().map(str::to_string).collect(),
+                };
+                for cap in caps {
                     row = row.child(
                         div()
                             .flex_none()
@@ -4813,6 +4951,8 @@ impl SpectateApp {
         self.settings_open = true;
         self.settings_slider_drag = None;
         self.settings_reset_press = ResetPress::default();
+        self.keys_capture = None;
+        self.keys_error = None;
         // Reopening during the close animation carries on from where the card
         // is instead of snapping back to the start.
         self.settings_anim = Some((Instant::now(), self.settings_amount));
@@ -4835,6 +4975,8 @@ impl SpectateApp {
         self.settings_anim = Some((Instant::now(), self.settings_amount));
         self.settings_slider_drag = None;
         self.settings_reset_press = ResetPress::default();
+        self.keys_capture = None;
+        self.keys_error = None;
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -6117,6 +6259,19 @@ impl SpectateApp {
         // a transport or panel key, and Esc is the way out.
         if self.settings_open {
             let keystroke = &event.keystroke;
+            // A chord row waiting for its press takes the next key, including
+            // Esc, so the sheet never closes on the key being recorded.
+            if self.keys_capture.is_some() {
+                if keystroke.key.eq_ignore_ascii_case("escape") {
+                    self.keys_capture = None;
+                    self.keys_error = None;
+                    cx.notify();
+                } else {
+                    self.bind_key(keystroke, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
             match keystroke.key.as_str() {
                 "escape" => self.close_settings(window, cx),
                 "tab" => self.advance_settings_focus(keystroke.modifiers.shift, window, cx),
@@ -6370,12 +6525,17 @@ impl SpectateApp {
 
         let keystroke = &event.keystroke;
         let text_field_focused = self.text_field_focused(window);
+        let keys = keymap::Bindings::new(&self.settings);
         // The switcher is one chord away from anywhere in the shell, including
-        // a focused player control. Nothing else binds Ctrl+F.
-        if keystroke.modifiers.control
-            && !keystroke.modifiers.alt
-            && !keystroke.modifiers.platform
-            && (keystroke.key.eq_ignore_ascii_case("k") || keystroke.key.eq_ignore_ascii_case("f"))
+        // a focused player control. Nothing else binds it.
+        if !keystroke.modifiers.platform
+            && keys.matches(
+                keymap::Action::Switcher,
+                &keystroke.key,
+                keystroke.modifiers.control,
+                keystroke.modifiers.shift,
+                keystroke.modifiers.alt,
+            )
         {
             self.open_switcher(window, cx);
             cx.stop_propagation();
@@ -6384,11 +6544,22 @@ impl SpectateApp {
         if keystroke.key.eq_ignore_ascii_case("f1") {
             self.open_shortcuts(window, cx);
             cx.stop_propagation();
-        } else if keystroke.key.eq_ignore_ascii_case("f11") {
+        } else if keys.matches(
+            keymap::Action::Fullscreen,
+            &keystroke.key,
+            keystroke.modifiers.control,
+            keystroke.modifiers.shift,
+            keystroke.modifiers.alt,
+        ) {
             self.toggle_fullscreen(window, cx);
             cx.stop_propagation();
-        } else if keystroke.key.eq_ignore_ascii_case("f12")
-            || (keystroke.key == "escape" && self.fill_window)
+        } else if keys.matches(
+            keymap::Action::Fill,
+            &keystroke.key,
+            keystroke.modifiers.control,
+            keystroke.modifiers.shift,
+            keystroke.modifiers.alt,
+        ) || (keystroke.key == "escape" && self.fill_window)
         {
             self.toggle_fill_window(window, cx);
             cx.stop_propagation();
@@ -6418,7 +6589,12 @@ impl SpectateApp {
             && !self.focus_handle.is_focused(window)
             && !self.channel_search_open
             && !self.chat_focus.is_focused(window)
-            && let Some(action) = panel_action(&keystroke.key)
+            && let Some(action) = keys.panel(
+                &keystroke.key,
+                keystroke.modifiers.control,
+                keystroke.modifiers.shift,
+                keystroke.modifiers.alt,
+            )
         {
             match action {
                 PanelAction::Chat => {
@@ -6443,7 +6619,12 @@ impl SpectateApp {
             && !keystroke.modifiers.alt
             && !keystroke.modifiers.platform
             && !text_field_focused
-            && let Some(step) = channel_step(&keystroke.key)
+            && let Some(step) = keys.channel_step(
+                &keystroke.key,
+                keystroke.modifiers.control,
+                keystroke.modifiers.shift,
+                keystroke.modifiers.alt,
+            )
         {
             // `[` and `]` move to the previous and next followed channel that
             // is live, in the order the sidebar shows them.
@@ -6476,9 +6657,11 @@ impl SpectateApp {
             && !keystroke.modifiers.alt
             && !keystroke.modifiers.platform
             && !text_field_focused
-            && let Some(action) = transport_action_for(
+            && let Some(action) = keys.transport(
                 &keystroke.key,
+                keystroke.modifiers.control,
                 keystroke.modifiers.shift,
+                keystroke.modifiers.alt,
                 text_field_focused,
             )
         {
@@ -7619,6 +7802,7 @@ impl SpectateApp {
         };
         let was_audio_only = self.settings.audio_only;
         let proxy_was = self.settings.hls_proxy;
+        let dvr_was = self.settings.dvr_window;
         self.settings = next;
         self.adopt_imported_settings();
         if self.playing_channel.is_none() {
@@ -7632,7 +7816,7 @@ impl SpectateApp {
         }
         // The proxy restarts live playback the way its switch does, so the new
         // choice is in force now rather than at the next tune.
-        if self.settings.hls_proxy != proxy_was
+        if (self.settings.hls_proxy != proxy_was || self.settings.dvr_window != dvr_was)
             && self.session.is_some()
             && self.current_vod.is_none()
         {
@@ -7645,7 +7829,11 @@ impl SpectateApp {
     }
 
     fn cancel_confirmation(&mut self, cx: &mut Context<Self>) {
+        let was_token = matches!(self.confirm, Some(Confirmation::SessionToken(_)));
         if self.confirm.take().is_some() {
+            if was_token {
+                self.set_login_method(LoginMethod::Pairing, cx);
+            }
             cx.notify();
         }
     }
@@ -9278,10 +9466,13 @@ impl SpectateApp {
 
     fn toggle_pause(&mut self, cx: &mut Context<Self>) {
         let paused = self.focused_stats().paused.unwrap_or(false);
-        if let Some(mpv) = self.focused_mpv_mut()
-            && let Err(err) = mpv.set_paused(toggled_pause(paused))
-        {
-            tracing::warn!(error = %err, "could not toggle pause");
+        if let Some(mpv) = self.focused_mpv_mut() {
+            let next = toggled_pause(paused);
+            if let Err(err) = mpv.set_paused(next) {
+                tracing::warn!(error = %err, "could not toggle pause");
+            } else {
+                tracing::debug!(paused = next, "pause toggled");
+            }
         }
         cx.notify();
     }
@@ -10019,7 +10210,7 @@ impl SpectateApp {
             .iter()
             .position(|variant| variant.id == selected.id)
             .unwrap_or(0);
-        let config = ProxyConfig::live(
+        let mut config = ProxyConfig::live(
             channel.to_string(),
             index,
             selected.clone(),
@@ -10029,6 +10220,15 @@ impl SpectateApp {
                 .as_ref()
                 .map(|auth| (auth.token.clone(), is_web_login(&auth.client_id))),
         );
+        config.window = Duration::from_secs(self.settings.dvr_window.into());
+        // The fixture supplies its own clean session, so an ad-break check
+        // never reaches Twitch. An ordinary launch keeps the live upstream.
+        #[cfg(debug_assertions)]
+        let config = if crate::fixture::playlist_url().is_some() {
+            crate::fixture::with_fixture_upstream(config)
+        } else {
+            config
+        };
         // The debug self check injects one fault. An ordinary launch never
         // sets it, and a release build does not have the field.
         #[cfg(debug_assertions)]
@@ -11369,6 +11569,34 @@ impl SpectateApp {
         {
             self.fake_toast_click_done = true;
             self.live_notifications.simulate_click(login.trim());
+        }
+
+        #[cfg(debug_assertions)]
+        if !self.fake_login_done
+            && self.boot_at.elapsed() >= Duration::from_secs(2)
+            && let Some(token) = crate::fake_input::login_token()
+        {
+            self.fake_login_done = true;
+            self.login_open = true;
+            self.login_method = LoginMethod::Token;
+            self.token_input = token;
+            self.login_status = SharedString::from("Paste a new Twitch session token.");
+            cx.notify();
+        }
+
+        #[cfg(debug_assertions)]
+        if !self.fake_login_confirm_done
+            && self.boot_at.elapsed() >= Duration::from_secs(5)
+            && self.login_open
+            && self.login_method == LoginMethod::Token
+            && let Some(token) = crate::fake_input::login_token()
+        {
+            self.fake_login_confirm_done = true;
+            let token = AccessToken::new(&token);
+            if self.token_consent.needs_confirmation(&token) {
+                self.confirm = Some(Confirmation::SessionToken(token));
+            }
+            cx.notify();
         }
 
         // A daylight saving change while Spectate runs must not shift chat
@@ -14814,6 +15042,21 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// The proxy fixes its DVR window when it starts, so a live session that
+    /// uses it is restarted. A direct stream and a VOD take the next setting
+    /// naturally.
+    fn set_dvr_window(&mut self, seconds: u32, cx: &mut Context<Self>) {
+        if self.settings.dvr_window == seconds {
+            return;
+        }
+        self.settings.dvr_window = seconds;
+        self.persist_settings("DVR window");
+        if self.proxy.is_some() && self.session.is_some() && self.current_vod.is_none() {
+            self.go_live(cx);
+        }
+        cx.notify();
+    }
+
     /// Restore one setting to its documented default through the same setter
     /// its row uses, so the live state, the stored file, and playback stay in
     /// step. The default itself comes from the store, not from this call site.
@@ -15711,6 +15954,7 @@ impl SpectateApp {
             SettingsSection::Account => self.settings_account(cx),
             SettingsSection::Playback => self.settings_playback(cx),
             SettingsSection::Chat => self.settings_chat(cx),
+            SettingsSection::Keys => self.settings_keys(cx),
             SettingsSection::Diagnostics => self.settings_diagnostics(cx),
         };
         div()
@@ -15805,6 +16049,31 @@ impl SpectateApp {
                     .child(actions)
                     .into_any_element(),
             );
+            if auth.mode() == LoginMethod::Token {
+                rows.push(
+                    div()
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(8.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(TEXT))
+                                .child(login_warning::ACCOUNT_HEADLINE),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(rgb(MUTED))
+                                .child(login_warning::ACCOUNT_LINE),
+                        )
+                        .into_any_element(),
+                );
+            }
         } else if let Some(identity) = self.settings.last_identity.clone() {
             // The remembered account stays visible with a quieter name than a
             // signed-in row, and the log-in button is the action it offers.
@@ -15981,15 +16250,17 @@ impl SpectateApp {
         let remember = self.settings.remember_quality;
         let vod_resume = self.settings.vod_resume;
         let flash_live = self.settings.flash_live_follows;
+        let dvr = self.settings.dvr_window;
         let notify_live = self.settings.notify_live_toasts;
         let remember_focus = self.settings_body_focus[0].clone();
         let hardware_focus = self.settings_body_focus[1].clone();
         let hardware_reset_focus = self.settings_body_focus[2].clone();
         let proxy_focus = self.settings_body_focus[3].clone();
-        let resume_focus = self.settings_body_focus[4].clone();
-        let vod_resume_focus = self.settings_body_focus[5].clone();
-        let flash_focus = self.settings_body_focus[6].clone();
-        let notify_focus = self.settings_body_focus[7].clone();
+        let dvr_focus = self.settings_body_focus[4].clone();
+        let resume_focus = self.settings_body_focus[5].clone();
+        let vod_resume_focus = self.settings_body_focus[6].clone();
+        let flash_focus = self.settings_body_focus[7].clone();
+        let notify_focus = self.settings_body_focus[8].clone();
 
         let hardware_reset = settings_reset(
             SettingReset::HardwareDecode,
@@ -16022,7 +16293,9 @@ impl SpectateApp {
                 .as_ref()
                 .is_some_and(|session| session.web_session)
             {
-                block = block.child(settings_note("2K (1440p) needs the Session token login."));
+                block = block.child(settings_note(
+                    "2K (1440p) needs the session token, which is the whole account session. The pairing login stops at 1080p.",
+                ));
             }
             block.into_any_element()
         } else {
@@ -16035,6 +16308,48 @@ impl SpectateApp {
                 ))
                 .into_any_element()
         };
+
+        let dvr_row = div()
+            .w_full()
+            .px(px(8.0))
+            .py(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .border_1()
+            .border_color(rgba(0x00000000))
+            .child(setting_label(
+                "DVR window",
+                Some(
+                    "How far back live playback can go. All three choices share the same 64 MiB cache. Changing this restarts live playback.",
+                ),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.0))
+                    .child(settings_dvr_choice(
+                        60,
+                        "Short",
+                        "60 s back. 62.5 MiB cache. Seek reached 62 s.",
+                        dvr == 60,
+                        cx,
+                    ))
+                    .child(settings_dvr_choice(
+                        180,
+                        "Normal",
+                        "180 s back. 62.5 MiB cache. Seek reached 174 s.",
+                        dvr == 180,
+                        cx,
+                    ))
+                    .child(settings_dvr_choice(
+                        300,
+                        "Long",
+                        "300 s back. 62.6 MiB cache. Seek reached 294 s.",
+                        dvr == 300,
+                        cx,
+                    )),
+            );
 
         let remember_row = settings_focusable(
             setting_row(
@@ -16099,6 +16414,8 @@ impl SpectateApp {
                         &proxy_focus,
                     )
                     .into_any_element(),
+                    settings_focusable(dvr_row.id("settings-dvr-window"), &dvr_focus)
+                        .into_any_element(),
                 ],
             ))
             .child(settings_group(
@@ -16314,6 +16631,133 @@ impl SpectateApp {
                     .into_any_element(),
                 ],
             ))
+    }
+
+    /// The Keys section: one row per rebindable action, the chord in a chip
+    /// that takes the next press, and one button that puts every chord back.
+    fn settings_keys(&mut self, cx: &mut Context<Self>) -> Div {
+        let bindings = keymap::Bindings::new(&self.settings);
+        let capture = self.keys_capture;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (slot, action) in keymap::Action::ALL.iter().copied().enumerate() {
+            let handle = self.settings_body_focus[slot].clone();
+            let active = capture == Some(action);
+            let chord = if active {
+                "Press a key...".to_string()
+            } else {
+                bindings.caps(action).join(" / ")
+            };
+            let chip = div()
+                .w(px(SETTINGS_CONTROL_WIDTH))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_end()
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(rgb(if active { ACCENT_RING } else { EDGE }))
+                        .text_size(px(10.5))
+                        .text_color(rgb(if active { MUTED } else { TEXT }))
+                        .child(SharedString::from(chord)),
+                );
+            let row = setting_row(action.label(), None, chip)
+                .id(SharedString::from(format!("settings-key-{}", action.id())))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(RAISED)))
+                .active(|style| style.bg(rgb(HOVER)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.keys_capture = Some(action);
+                    this.keys_error = None;
+                    cx.notify();
+                }));
+            rows.push(settings_focusable(row, &handle).into_any_element());
+        }
+
+        let reset_handle = self.settings_body_focus[keymap::Action::ALL.len()].clone();
+        let reset = settings_focusable(
+            bar_button("Reset keys", false)
+                .id("settings-reset-keys")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if this.settings.keys.is_empty() {
+                        return;
+                    }
+                    this.settings.keys.clear();
+                    this.keys_capture = None;
+                    this.keys_error = None;
+                    this.persist_settings("key bindings");
+                    tracing::info!("key bindings reset");
+                    cx.notify();
+                })),
+            &reset_handle,
+        );
+
+        let mut column = div().flex().flex_col();
+        if let Some(error) = self.keys_error.clone() {
+            column = column.child(
+                div()
+                    .px(px(8.0))
+                    .pb(px(10.0))
+                    .text_size(px(10.0))
+                    .text_color(rgb(ERROR))
+                    .child(error),
+            );
+        }
+        column
+            .child(settings_group("SHORTCUTS", rows))
+            .child(settings_group(
+                "NOTE",
+                vec![div()
+                    .px(px(8.0))
+                    .py(px(8.0))
+                    .child(settings_note(
+                        "Click a chord, then press the new one. The channel and chat field keys stay fixed.",
+                    ))
+                    .into_any_element()],
+            ))
+            .child(settings_group("RESET", vec![reset.into_any_element()]))
+    }
+
+    /// Record the press the Keys section is waiting for. A refusal names the
+    /// action that already holds the chord and stays on screen for the next try.
+    fn bind_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+        let Some(action) = self.keys_capture else {
+            return;
+        };
+        // A modifier on its own is not a chord.
+        if matches!(
+            keystroke.key.to_ascii_lowercase().as_str(),
+            "shift" | "control" | "alt" | "platform" | "super" | "fn" | "capslock"
+        ) {
+            return;
+        }
+        let mut text = String::new();
+        if keystroke.modifiers.control {
+            text.push_str("Ctrl+");
+        }
+        if keystroke.modifiers.shift {
+            text.push_str("Shift+");
+        }
+        if keystroke.modifiers.alt {
+            text.push_str("Alt+");
+        }
+        text.push_str(&keystroke.key);
+        match keymap::store_chord(&mut self.settings, action, &text) {
+            Ok(()) => {
+                tracing::info!(action = action.id(), keys = %text, "key binding changed");
+                self.keys_capture = None;
+                self.keys_error = None;
+                self.persist_settings("key bindings");
+            }
+            Err(error) => {
+                tracing::info!(action = action.id(), keys = %text, error = %error, "key binding refused");
+                self.keys_error = Some(SharedString::from(error));
+            }
+        }
+        cx.notify();
     }
 
     fn settings_diagnostics(&mut self, cx: &mut Context<Self>) -> Div {
@@ -19014,7 +19458,7 @@ impl Render for SpectateApp {
                                     .text_size(px(11.0))
                                     .text_color(rgb(MUTED))
                                     .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-                                    .child("Paste from clipboard"),
+                                    .child("Paste session token"),
                             ),
                     )
                     .child(
@@ -19305,6 +19749,12 @@ impl Render for SpectateApp {
                                                 "{client_id_count} / {CLIENT_ID_MAX_LEN}"
                                             ))),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .text_color(rgb(DIM))
+                                    .child("The public client id of your Twitch app. This is not the auth-token value."),
                             ),
                     )
                     .child(
@@ -19820,12 +20270,9 @@ impl Render for SpectateApp {
                 ),
                 Confirmation::SessionToken(_) => (
                     login_warning::CONFIRM_TITLE,
-                    format!(
-                        "{} Paste it only if you trust this app on this computer.",
-                        login_warning::CONFIRM_BODY
-                    ),
-                    "Cancel",
-                    "Use the token",
+                    login_warning::CONFIRM_BODY.to_string(),
+                    "Use the pairing code instead",
+                    "Use the token anyway",
                 ),
                 Confirmation::ResetSettings => (
                     "Reset settings",
@@ -19835,6 +20282,7 @@ impl Render for SpectateApp {
                     "Reset",
                 ),
             };
+            let token_confirm = matches!(confirmation, Confirmation::SessionToken(_));
 
             div()
                 .id("confirm-backdrop")
@@ -19889,11 +20337,15 @@ impl Render for SpectateApp {
                                         .rounded(px(4.0))
                                         .flex()
                                         .items_center()
-                                        .bg(rgb(RAISED))
+                                        .bg(rgb(if token_confirm { TEXT } else { RAISED }))
                                         .text_size(px(11.0))
-                                        .text_color(rgb(MUTED))
-                                        .hover(|style| {
-                                            style.bg(rgb(HOVER)).text_color(rgb(TEXT))
+                                        .text_color(rgb(if token_confirm { INK } else { MUTED }))
+                                        .hover(move |style| {
+                                            if token_confirm {
+                                                style.bg(rgb(0xffffff)).text_color(rgb(INK))
+                                            } else {
+                                                style.bg(rgb(HOVER)).text_color(rgb(TEXT))
+                                            }
                                         })
                                         .child(cancel_label),
                                 )
@@ -19910,9 +20362,9 @@ impl Render for SpectateApp {
                                         .rounded(px(4.0))
                                         .flex()
                                         .items_center()
-                                        .bg(rgb(SELECTED))
+                                        .bg(rgb(if token_confirm { RAISED } else { SELECTED }))
                                         .text_size(px(11.0))
-                                        .text_color(rgb(TEXT))
+                                        .text_color(rgb(if token_confirm { MUTED } else { TEXT }))
                                         .hover(|style| style.bg(rgb(HOVER)))
                                         .child(accept_label),
                                 ),
@@ -20553,23 +21005,22 @@ fn login_method_choice() -> Div {
             div()
                 .text_size(px(9.5))
                 .text_color(rgb(DIM))
-                .child("What each login gives"),
+                .child("Choose a login"),
         )
         .child(login_method_line(
-            LoginMethod::Pairing,
-            "Followed channels and chat, with a login Spectate can refresh. Safer: no password \
-             and no browser session cookie, and Twitch can revoke it on its own. Playback stops \
-             at 1080p; 2K needs the session token.",
+            "Pairing code (recommended)",
+            "Followed channels and chat. It refreshes itself, Twitch can revoke it, and playback \
+             stops at 1080p.",
         ))
         .child(login_method_line(
-            LoginMethod::Token,
-            "2K (1440p) playback. This token is effectively your whole Twitch session, so treat \
-             it like a password. If it is invalidated, your other signed-in places can be logged \
-             out too. It often cannot read your followed channels, so that list may stay empty.",
+            "Session token (2K only)",
+            "The whole signed-in session for your Twitch account, not a login for Spectate. \
+             Anyone who holds it can act as you, it can be ended from any device, and the \
+             followed list usually stops working.",
         ))
 }
 
-fn login_method_line(mode: LoginMethod, detail: &'static str) -> Div {
+fn login_method_line(label: &'static str, detail: &'static str) -> Div {
     div()
         .flex()
         .flex_col()
@@ -20579,7 +21030,7 @@ fn login_method_line(mode: LoginMethod, detail: &'static str) -> Div {
                 .text_size(px(10.5))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(TEXT))
-                .child(mode.label()),
+                .child(label),
         )
         .child(
             div()
@@ -20745,6 +21196,46 @@ fn settings_reset(
 
 /// The on/off control the sheet's toggles use, sized like the player bar's
 /// buttons rather than a form switch.
+fn settings_dvr_choice(
+    seconds: u32,
+    label: &'static str,
+    detail: &'static str,
+    selected: bool,
+    cx: &mut Context<SpectateApp>,
+) -> Stateful<Div> {
+    div()
+        .id(ElementId::Name(format!("settings-dvr-{seconds}").into()))
+        .flex_1()
+        .min_w(px(0.0))
+        .px(px(8.0))
+        .py(px(6.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(if selected {
+            rgb(ACCENT_MUTED)
+        } else {
+            rgb(EDGE)
+        })
+        .bg(rgb(if selected { SELECTED } else { PANEL }))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(RAISED)))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(if selected { TEXT } else { MUTED }))
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(px(9.5))
+                .text_color(rgb(MUTED))
+                .child(format!("{seconds} s")),
+        )
+        .child(div().text_size(px(8.5)).text_color(rgb(DIM)).child(detail))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_dvr_window(seconds, cx)))
+}
+
 fn settings_switch(on: bool) -> Div {
     div()
         .flex_none()
@@ -21089,20 +21580,16 @@ fn seek_target(position: f64, delta: f64, duration: f64) -> Option<f64> {
 }
 
 /// The DVR offset after one step back, or None when the proxy window cannot
-/// step back yet or the rewind cap is reached.
+/// step back yet or its oldest segment is reached.
 fn live_seek_target(seekable: bool, behind: Option<f64>, window_seconds: f64) -> Option<f64> {
-    if !seekable {
+    if !seekable || window_seconds <= 0.0 {
         return None;
     }
     let behind = behind.unwrap_or(0.0);
-    if behind >= MAX_REWIND_SECONDS {
+    if behind >= window_seconds {
         return None;
     }
-    Some(
-        (behind + 10.0)
-            .min(MAX_REWIND_SECONDS)
-            .min(window_seconds.max(0.0)),
-    )
+    Some((behind + 10.0).min(window_seconds))
 }
 
 /// A jump of more than a few seconds is a seek, so the replay restarts from
@@ -23801,9 +24288,19 @@ mod tests {
     fn live_seek_back_stops_at_the_dvr_edge() {
         // A window that is still filling, and the start of a full one.
         assert_eq!(super::live_seek_target(false, None, 0.0), None);
-        assert_eq!(super::live_seek_target(true, Some(60.0), 120.0), None);
         assert_eq!(super::live_seek_target(true, None, 120.0), Some(10.0));
-        assert_eq!(super::live_seek_target(true, Some(55.0), 120.0), Some(60.0));
+        assert_eq!(super::live_seek_target(true, Some(55.0), 120.0), Some(65.0));
+        // Each setting can use its whole window, not a fixed 60 seconds.
+        assert_eq!(super::live_seek_target(true, Some(60.0), 120.0), Some(70.0));
+        assert_eq!(
+            super::live_seek_target(true, Some(170.0), 180.0),
+            Some(180.0)
+        );
+        assert_eq!(
+            super::live_seek_target(true, Some(290.0), 300.0),
+            Some(300.0)
+        );
+        assert_eq!(super::live_seek_target(true, Some(120.0), 120.0), None);
         // A proxy window shorter than the step caps the offset too.
         assert_eq!(super::live_seek_target(true, Some(0.0), 6.0), Some(6.0));
     }
@@ -24440,7 +24937,10 @@ mod tests {
             .iter()
             .map(|section| section.label())
             .collect();
-        assert_eq!(labels, ["Account", "Playback", "Chat", "Diagnostics"]);
+        assert_eq!(
+            labels,
+            ["Account", "Playback", "Chat", "Keys", "Diagnostics"]
+        );
         let ids: std::collections::BTreeSet<&str> = SettingsSection::ALL
             .iter()
             .map(|section| section.id())
@@ -24464,6 +24964,7 @@ mod tests {
                 SettingsSection::Account => "fn settings_account",
                 SettingsSection::Playback => "fn settings_playback",
                 SettingsSection::Chat => "fn settings_chat",
+                SettingsSection::Keys => "fn settings_keys",
                 SettingsSection::Diagnostics => "fn settings_diagnostics",
             }
         }
@@ -24651,14 +25152,16 @@ mod tests {
             [0, 2, 3, 4]
         );
 
-        // The quality memory row sits above decode and delivery, and the
-        // startup, VOD, taskbar, and live notification switches come last.
+        // The quality memory row sits above decode and delivery, the DVR row
+        // follows the proxy, and the startup, VOD, taskbar, and live
+        // notification switches come last.
         assert_painted_in_order(
             SettingsSection::Playback,
             &[
                 "settings-remember-quality",
                 "settings-hardware-decode",
                 "settings-hls-proxy",
+                "settings-dvr-window",
                 "settings-resume-channel",
                 "settings-vod-resume",
                 "settings-flash-live",
@@ -24669,6 +25172,7 @@ mod tests {
             "settings-remember-quality",
             "settings-hardware-decode",
             "settings-hls-proxy",
+            "settings-dvr-window",
             "settings-resume-channel",
             "settings-vod-resume",
             "settings-flash-live",
@@ -24682,13 +25186,13 @@ mod tests {
         );
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &settings, signed_in),
-            [0, 1, 3, 4, 5, 6, 7]
+            [0, 1, 3, 4, 5, 6, 7, 8]
         );
         let mut hardware_off = settings.clone();
         hardware_off.hardware_decode = !spectate_store::DEFAULT_HARDWARE_DECODE;
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &hardware_off, signed_in),
-            [0, 1, 2, 3, 4, 5, 6, 7]
+            [0, 1, 2, 3, 4, 5, 6, 7, 8]
         );
         assert_tab_order_matches_paint(
             SettingsSection::Playback,

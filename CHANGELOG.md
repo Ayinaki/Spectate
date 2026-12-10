@@ -6,6 +6,7 @@ What changed in each Spectate build, newest first.
 
 ### Playback and ads
 
+- Settings, Playback has a DVR window choice: Short 60 seconds, Normal 180 (the default), or Long 300. Changing it restarts live playback. In five minute live runs the shared 64 MiB cache peaked at about 62.5 MiB for all three, and a seek reached 62, 174, and 294 seconds back.
 - The player bar's Live control shows how far playback sits behind the live edge, for example `Live 12s`. When it is behind, a click seeks to the edge in place; at the edge it is a muted label.
 - A live stream that ends on its own reconnects without pressing Watch. It reloads the same proxy playlist first, then asks Twitch for a fresh playback token, and shows a failure line when its retry allowance runs out.
 - Returning from an ad break through the ad-free proxy lands on the newest normal segment when the normal stream is more than two seconds ahead, so the break is not replayed.
@@ -94,7 +95,7 @@ Still unverified in a running window: a pairing login, the login card keyboard, 
 
 ### Account
 
-- The Session token tab now says that a pasted token is the whole account session, names how to revoke it, and points to the pairing login as the safer choice. The app also asks once per token before it saves it.
+- The Session token tab says the token is the whole signed-in session, not a Spectate login: anyone who holds it can act as the account, it can be ended from any device, and the followed list usually stops working. The pairing code is named as the safer choice in the login panel, the confirmation, and Account settings, the confirmation's safe answer is the highlighted one, and the token field and the Client ID field name their paste target. A prefixed or overlong token pasted into the Client ID field is rejected instead of saved.
 
 ### Keyboard
 
