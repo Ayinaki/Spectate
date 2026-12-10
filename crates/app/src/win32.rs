@@ -1359,6 +1359,46 @@ fn fitted_rect(
 #[cfg(not(windows))]
 pub fn fit_window_to_work_area(_: isize) {}
 
+/// Size the window so its outer rectangle is `width` by `height` logical
+/// pixels, keeping the place it already has.
+///
+/// GPUI's window bounds size the client area, and Windows adds an invisible
+/// frame around it, so a size asked for on the command line would otherwise
+/// come out a frame larger than requested. Native pixels keep this correct at
+/// any DPI.
+#[cfg(windows)]
+pub fn set_outer_size(owner: isize, width: f32, height: f32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos,
+    };
+
+    let scale = window_dpi(owner) as f32 / 96.0;
+    let width = (width * scale).round() as i32;
+    let height = (height * scale).round() as i32;
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    if let Err(err) = unsafe {
+        SetWindowPos(
+            HWND(owner),
+            HWND(0),
+            0,
+            0,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOMOVE,
+        )
+    } {
+        tracing::warn!(error = %err, "could not size the window");
+    } else {
+        tracing::info!(width, height, "window sized to the outer size");
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_outer_size(_: isize, _: f32, _: f32) {}
+
 /// Debug builds attach a console, and Windows is free to open it on the primary
 /// display. Put it at the top of the display the app window is on, so the
 /// development console does not cover the primary monitor. A maximized console
