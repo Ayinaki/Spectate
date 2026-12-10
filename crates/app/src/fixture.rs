@@ -5,6 +5,8 @@
 //! rendition so `begin_session`, the player bar, and the player itself run
 //! unchanged. A release build does not compile this module.
 
+use std::time::Duration;
+
 use spectate_player::Url;
 use spectate_twitch::{MasterPlaylist, Resolved, TokenInfo, parse_master};
 
@@ -27,6 +29,34 @@ pub fn playlist_url() -> Option<Url> {
             None
         }
     }
+}
+
+/// The body the live usher sends for a channel with no stream up. The fixture
+/// answers the playlist with it once its stream goes offline, so the app meets
+/// the same 404 a real end of stream leaves behind.
+const OFFLINE_BODY: &str = "Can not find channel";
+
+/// Ask the fixture playlist whether its stream has gone offline. This is the
+/// resolve the app would make against Twitch, previewed on loopback: a 404
+/// carrying the usher's body means the channel is not live, which is a final
+/// answer. A transport error or any other status is not an offline channel, so
+/// the caller carries on and the player reports the real failure.
+pub fn went_offline(url: &Url) -> bool {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(2)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let Ok(mut response) = agent.get(url.as_str()).call() else {
+        return false;
+    };
+    if response.status().as_u16() != 404 {
+        return false;
+    }
+    let Ok(body) = response.body_mut().read_to_string() else {
+        return false;
+    };
+    body.contains(OFFLINE_BODY)
 }
 
 /// Build the session from one rendition, so the rest of the playback path runs

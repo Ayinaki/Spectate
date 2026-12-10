@@ -1079,6 +1079,8 @@ struct SpectateApp {
     /// second automatic attempt.
     wake_retry: bool,
     playing_channel: Option<String>,
+    /// Set when file-loaded arrived before mpv reported a frame rate.
+    fps_log_pending: bool,
     stream_info: Option<StreamMetadata>,
     stream_info_error: Option<SharedString>,
     stream_info_generation: u64,
@@ -2654,6 +2656,7 @@ impl SpectateApp {
             wake: wake::Watch::new(),
             wake_retry: false,
             playing_channel: None,
+            fps_log_pending: false,
             stream_info: None,
             stream_info_error: None,
             stream_info_generation: 0,
@@ -8111,6 +8114,23 @@ impl SpectateApp {
         // a debug build, and an unset variable leaves this path untouched.
         #[cfg(debug_assertions)]
         if let Some(url) = crate::fixture::playlist_url() {
+            if crate::fixture::went_offline(&url) {
+                // The fixture reproduced a real end of stream: the playlist
+                // answers the usher's 404. Report it the way a real resolve
+                // does, so the run covers the offline notice and the stop.
+                tracing::warn!(
+                    error = "the channel is not live",
+                    "could not resolve channel"
+                );
+                let notice =
+                    failure::from_twitch(&spectate_twitch::Error::Offline, crate::fixture::CHANNEL);
+                self.stop_offline(cx);
+                self.status = SharedString::from(notice.display());
+                self.failure = Some(notice);
+                self.status_is_error = true;
+                cx.notify();
+                return;
+            }
             match crate::fixture::resolved(url) {
                 Some(resolved) => {
                     tracing::info!(url = %resolved.selected.url, "fixture playback");
@@ -8194,6 +8214,14 @@ impl SpectateApp {
                             this.load_url(&url, "Returning to live...", false, cx);
                             return;
                         }
+                        let definitive = definitive_failure(&err);
+                        if definitive {
+                            // An offline channel or a login with no account is a
+                            // final answer. Asking again cannot change it, so the
+                            // ladder stops here instead of cycling over a dead
+                            // channel with a retry line.
+                            this.stop_offline(cx);
+                        }
                         let channel_name = notice_channel;
                         let notice = if woke {
                             // One quiet attempt per wake. A second automatic
@@ -8209,7 +8237,7 @@ impl SpectateApp {
                         } else {
                             failure::from_twitch(&err, &channel_name)
                         };
-                        let notice = if was_recovering && !woke {
+                        let notice = if was_recovering && !woke && !definitive {
                             let delay = this.recovery_backoff.next_delay();
                             this.recovery_attempt = this.recovery_backoff.attempt();
                             this.recovery_delay = delay;
@@ -10255,6 +10283,21 @@ impl SpectateApp {
         true
     }
 
+    /// Put the app in its offline state: no player, no ladder, no retries. The
+    /// caller sets the notice that names the channel.
+    fn stop_offline(&mut self, cx: &mut Context<Self>) {
+        self.recover_at = None;
+        self.recovery_backoff.reset();
+        self.recovery_attempt = 0;
+        self.recovery_delay = Duration::ZERO;
+        self.recovering = false;
+        live_end_reset(&mut self.live_end_retries);
+        // The channel is gone, so the player goes too. Left running it reports
+        // the same end again, and every report would ask Twitch once more.
+        self.stop_playback(cx);
+        self.show_video(false);
+    }
+
     /// A live file that ends on its own is a dropped stream, not the end of
     /// the broadcast. Keep the last frame up, reload the cheap local proxy
     /// first, then recover the channel. The retries stop after
@@ -10266,10 +10309,14 @@ impl SpectateApp {
                 attempts = self.live_end_retries,
                 "live stream did not come back; stopping the reconnect"
             );
+            self.recover_at = None;
+            // Stop the player too. A dead stream that keeps its file open
+            // reports the end again, which would re-enter this branch every
+            // few seconds and read as a retry loop.
+            self.stop_playback(cx);
             self.video_ready = false;
             self.video_started = false;
             self.show_video(false);
-            self.recover_at = None;
             let notice = failure::stream_did_not_start();
             self.status = SharedString::from(notice.display());
             self.status_is_error = true;
@@ -10412,6 +10459,19 @@ impl SpectateApp {
         // A dead proxy restarts mpv on the direct stream, so settle that before
         // reading events from the player it replaced.
         let mut notify = self.update_proxy(cx);
+
+        // file-loaded can arrive before mpv reports estimated-vf-fps. The first
+        // playback started line then has no rate; log it once when it arrives.
+        if self.fps_log_pending
+            && let Some(fps) = self.mpv.as_ref().and_then(|mpv| mpv.stats().fps)
+        {
+            tracing::info!(
+                channel = self.playing_channel.as_deref().unwrap_or("?"),
+                fps,
+                "playback frame rate"
+            );
+            self.fps_log_pending = false;
+        }
 
         if self.recover_at.is_some_and(|at| Instant::now() >= at) {
             self.recover_due(cx);
@@ -10736,6 +10796,7 @@ impl SpectateApp {
                     self.loaded_at = Some(Instant::now());
                     self.recover_at = None;
                     let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
+                    self.fps_log_pending = stats.fps.is_none();
                     // A successful load clears the identity block's status line;
                     // the player bar and Stats carry the decoded resolution.
                     let preview = self
@@ -21648,6 +21709,16 @@ fn next_live_end_attempt(attempts: &mut u8) -> bool {
     true
 }
 
+/// An offline channel or a login with no account is a final answer. The
+/// recovery ladder must stop on it: another resolve asks Twitch the same
+/// question and gets the same 404.
+fn definitive_failure(err: &spectate_twitch::Error) -> bool {
+    matches!(
+        err,
+        spectate_twitch::Error::Offline | spectate_twitch::Error::NotFound
+    )
+}
+
 /// A healthy stretch, or a manual start, gives the live end retries back.
 fn live_end_reset(attempts: &mut u8) {
     *attempts = 0;
@@ -24994,6 +25065,19 @@ mod tests {
             Some((later, 1)),
             "a spent allowance refills after the window"
         );
+    }
+
+    #[test]
+    fn an_offline_channel_ends_the_recovery_ladder() {
+        assert!(super::definitive_failure(&spectate_twitch::Error::Offline));
+        assert!(super::definitive_failure(&spectate_twitch::Error::NotFound));
+        assert!(!super::definitive_failure(&spectate_twitch::Error::Http(
+            "reset".to_string()
+        )));
+        assert!(!super::definitive_failure(&spectate_twitch::Error::Status(
+            503,
+            String::new()
+        )));
     }
 
     #[test]
