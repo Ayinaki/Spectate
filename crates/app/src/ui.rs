@@ -19,8 +19,8 @@ use gpui::{
 };
 use spectate_chat::{
     Bttv, ChatConnection, ChatCredentials, ChatEvent, ChatMessage, ChatReplay, Composer, Emote,
-    EmoteSet, Ffz, Fragment, LocalHighlight, ReplayMessage, RoomModes, SendBudget, SevenTv,
-    SevenTvEvents, emotes_only, next_page_offset, probe_page_offset, resolve,
+    EmoteSet, Ffz, Fragment, LinkRun, LocalHighlight, ReplayMessage, RoomModes, SendBudget,
+    SevenTv, SevenTvEvents, emotes_only, next_page_offset, probe_page_offset, resolve, split_links,
 };
 use spectate_player::{
     BackendStats, Event, Mpv, MpvOptions, Url, VideoBackend, compact_label, next_speed,
@@ -51,6 +51,7 @@ use crate::resume::{self, LaunchCheck};
 use crate::shortcuts::{
     PanelAction, TransportAction, panel_action, toggled_pause, transport_action_for,
 };
+use crate::sleep_timer;
 use crate::time_display::{TimeDisplay, format_time_label};
 use crate::update::{self, UpdateInfo};
 use crate::wake;
@@ -271,9 +272,10 @@ const HOVER: u32 = 0x212124;
 const SELECTED: u32 = 0x2a2926;
 const CHAT_ALT: u32 = 0x161618;
 const BORDER: u32 = 0x27272b;
-/// A boundary that carries meaning: the outline of a text field, which nothing
-/// else on the panel marks. It clears 3:1 on every surface a field sits on, so
-/// the box stays visible without a fill of its own. Dividers keep BORDER.
+/// A boundary that carries meaning: the outline of a text field or a secondary
+/// control, which nothing else on the panel marks. It clears 3:1 on every
+/// surface one of those sits on, so the box stays visible without a fill of its
+/// own. Dividers keep BORDER.
 const EDGE: u32 = 0x767068;
 const TRACK: u32 = 0x2d2c29;
 const TEXT: u32 = 0xf4f1ea;
@@ -305,6 +307,9 @@ const ACCENT_SELECTION: u32 = (ACCENT << 8) | 0x55;
 const ACCENT_RING: u32 = accent_on(PANEL);
 /// The accent as text or an icon on the graphite chrome.
 const ACCENT_ON_DARK: u32 = accent_on(BG);
+/// A chat link: the accent lifted until it reads as ordinary text on every row
+/// stripe, so a link stays in the accent family without sinking into the panel.
+const LINK: u32 = mix(ACCENT, 0xffffff, 55);
 /// Destructive chrome. A deeper red than anything the accent could mix to, so a
 /// control that deletes never wears the accent. Failure text keeps ERROR.
 const DANGER: u32 = 0xb3261e;
@@ -944,6 +949,9 @@ struct SpectateApp {
     /// In-place reloads of the same proxy playlist, with the moment the count
     /// started. Two inside the window then the full recovery takes over.
     reload_window: Option<(Instant, u8)>,
+    /// Live ends since the last healthy stretch. A stream that keeps ending
+    /// without playing for `HEALTHY_PLAYBACK` stops after `LIVE_END_RETRIES`.
+    live_end_retries: u8,
     /// The retry ladder for recovery and mpv restarts.
     recovery_backoff: RecoveryBackoff,
     /// The network side of a wake, so a stopped stream is retried once when
@@ -1023,6 +1031,12 @@ struct SpectateApp {
     pending_drag: Option<(i32, i32, i32, i32)>,
     /// When the shell move loop was requested for the pending press.
     move_requested_at: Option<Instant>,
+    /// The sleep timer pauses playback at a deadline set from the player bar.
+    /// It lives in memory only, so a restart clears it.
+    sleep_timer: sleep_timer::SleepTimer,
+    /// The countdown text the poll painted last, so a tick repaints only when
+    /// the label changes.
+    sleep_label: Option<String>,
     quality_open: bool,
     /// 0 is closed and 1 is fully open. The drawer height and the video
     /// margins animate on the same value so the player does not jump.
@@ -1065,6 +1079,9 @@ struct SpectateApp {
     chat_wait_seconds: u64,
     chat_composer: Composer,
     chat_focus: FocusHandle,
+    /// The composer's horizontal scroll, so a message longer than the field
+    /// keeps its newest text and caret in view.
+    chat_composer_scroll: ScrollHandle,
     /// The message the last click landed on, so Ctrl+C and the copy menu know
     /// which row the user meant. Cleared with the rows.
     chat_focused: Option<String>,
@@ -1315,6 +1332,29 @@ struct EmoteHover {
     point: Point<Pixels>,
     since: Instant,
     shown: bool,
+}
+
+/// The full stream title, shown on hover when the channel bar has to shorten
+/// it. The bar keeps one line, so this is the only place the whole title is
+/// readable.
+struct TitleTooltip {
+    text: SharedString,
+}
+
+impl Render for TitleTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(480.0))
+            .px(px(8.0))
+            .py(px(5.0))
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(RAISED))
+            .text_size(px(12.0))
+            .text_color(rgb(TEXT))
+            .child(self.text.clone())
+    }
 }
 
 struct EmoteCardView {
@@ -2118,6 +2158,7 @@ impl SpectateApp {
             recovering: false,
             recover_at: None,
             reload_window: None,
+            live_end_retries: 0,
             recovery_backoff: RecoveryBackoff::default(),
             wake: wake::Watch::new(),
             wake_retry: false,
@@ -2168,6 +2209,8 @@ impl SpectateApp {
             window_drag: None,
             pending_drag: None,
             move_requested_at: None,
+            sleep_timer: sleep_timer::SleepTimer::default(),
+            sleep_label: None,
             quality_open: false,
             quality_amount: 0.0,
             quality_anim: None,
@@ -2195,6 +2238,7 @@ impl SpectateApp {
             chat_wait_seconds: 0,
             chat_composer: Composer::default(),
             chat_focus: cx.focus_handle(),
+            chat_composer_scroll: ScrollHandle::new(),
             volume_focus: cx.focus_handle(),
             chat_focused: None,
             chat_menu: false,
@@ -4468,6 +4512,7 @@ impl SpectateApp {
             tiny: player_bar_layout(self.video_pane_width(window)) == PlayerBarLayout::Tiny,
             fullscreen: self.fullscreen,
             fullscreen_chat_available: self.chat_available(),
+            sleep_running: self.sleep_timer.running(),
         }
     }
 
@@ -4598,6 +4643,8 @@ impl SpectateApp {
             PlayerBarControl::SkipMuted => self.toggle_skip_muted(cx),
             PlayerBarControl::Replay => self.toggle_vod_chat(cx),
             PlayerBarControl::Mute => self.toggle_mute(cx),
+            PlayerBarControl::Sleep => self.cycle_sleep_timer(cx),
+            PlayerBarControl::SleepOff => self.cancel_sleep_timer(cx),
             PlayerBarControl::Fullscreen => self.toggle_fullscreen(window, cx),
             PlayerBarControl::Fill => self.toggle_fill_window(window, cx),
             PlayerBarControl::Chat => self.toggle_fullscreen_chat(cx),
@@ -5658,6 +5705,8 @@ impl SpectateApp {
         self.status = SharedString::from(format!("Resolving {channel}..."));
         self.status_is_error = false;
         self.stop_playback(cx);
+        // A new channel must not pause at the old deadline.
+        self.sleep_timer.channel_switched();
         self.session = None;
         // A channel switch is a fresh session, not a retry of the old one.
         self.recovery_backoff.reset();
@@ -6856,6 +6905,11 @@ impl SpectateApp {
         // starts as a normal one; `wake_retry` marks the one wake attempt.
         self.recover_at = None;
         self.wake_retry = false;
+        // A manual start gets a fresh reconnect allowance. A recovery keeps
+        // the count, so a stream that keeps ending still gives up.
+        if !self.recovering {
+            live_end_reset(&mut self.live_end_retries);
+        }
         if let Some(cancel) = self.resolve_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -7506,6 +7560,31 @@ impl SpectateApp {
         {
             tracing::warn!(error = %err, "could not toggle pause");
         }
+        cx.notify();
+    }
+
+    /// Start the next sleep duration, or turn the timer off after 90 minutes.
+    /// A manual pause does not cancel it; only the deadline, this button, or a
+    /// channel switch clears it.
+    fn cycle_sleep_timer(&mut self, cx: &mut Context<Self>) {
+        if self.mpv.is_none() {
+            return;
+        }
+        self.sleep_timer.cycle(Instant::now());
+        self.status = match self.sleep_timer.minutes_left(Instant::now()) {
+            Some(minutes) => SharedString::from(format!(
+                "Sleep timer set for {minutes} minutes. Playback then pauses and the stream stays connected."
+            )),
+            None => SharedString::from("Sleep timer off."),
+        };
+        self.status_is_error = false;
+        cx.notify();
+    }
+
+    fn cancel_sleep_timer(&mut self, cx: &mut Context<Self>) {
+        self.sleep_timer.cancel();
+        self.status = SharedString::from("Sleep timer off.");
+        self.status_is_error = false;
         cx.notify();
     }
 
@@ -8596,6 +8675,50 @@ impl SpectateApp {
         true
     }
 
+    /// A live file that ends on its own is a dropped stream, not the end of
+    /// the broadcast. Keep the last frame up, reload the cheap local proxy
+    /// first, then recover the channel. The retries stop after
+    /// `LIVE_END_RETRIES`, so a stream that never comes back shows the error
+    /// state instead of a frozen frame.
+    fn live_end(&mut self, reason: &str, cx: &mut Context<Self>) {
+        if !next_live_end_attempt(&mut self.live_end_retries) {
+            tracing::warn!(
+                attempts = self.live_end_retries,
+                "live stream did not come back; stopping the reconnect"
+            );
+            self.video_ready = false;
+            self.video_started = false;
+            self.show_video(false);
+            self.recover_at = None;
+            self.status = SharedString::from("The stream did not start.");
+            self.status_is_error = true;
+            return;
+        }
+
+        tracing::warn!(
+            attempt = self.live_end_retries,
+            reason = %reason,
+            "live stream ended; reconnecting"
+        );
+        if reason == "eof" {
+            self.log_mpv_tail(reason);
+        }
+        self.video_ready = false;
+        self.capture_hold_frame();
+        if self.reload_in_place() {
+            self.status = SharedString::from("Reloading...");
+            self.status_is_error = false;
+            return;
+        }
+        self.status = if reason == "eof" {
+            SharedString::from("Reconnecting...")
+        } else {
+            SharedString::from(format!("Reconnecting after {reason}..."))
+        };
+        self.status_is_error = false;
+        self.schedule_recovery(cx);
+    }
+
     fn log_mpv_tail(&self, reason: &str) {
         let Some(mpv) = self.mpv.as_ref() else {
             return;
@@ -8710,6 +8833,38 @@ impl SpectateApp {
 
         if self.recover_at.is_some_and(|at| Instant::now() >= at) {
             self.recover_due(cx);
+            notify = true;
+        }
+
+        // The deadline check clears the timer, so it can fire once. A manual
+        // pause is not a cancel, so it still fires while playback is paused and
+        // leaves an already paused player alone.
+        let paused = self
+            .mpv
+            .as_ref()
+            .and_then(|mpv| mpv.stats().paused)
+            .unwrap_or(false);
+        if let Some(pause_now) =
+            sleep_timer::pause_due(&mut self.sleep_timer, Instant::now(), paused)
+        {
+            if pause_now
+                && let Some(mpv) = self.mpv.as_mut()
+                && let Err(err) = mpv.set_paused(true)
+            {
+                tracing::warn!(error = %err, "could not pause for the sleep timer");
+            }
+            self.status = SharedString::from(
+                "Sleep timer ended. Playback is paused and the stream stays connected.",
+            );
+            self.status_is_error = false;
+            notify = true;
+        }
+
+        // The countdown label counts whole minutes, so repaint only when the
+        // text changes.
+        let sleep_label = self.sleep_timer.label(Instant::now());
+        if sleep_label != self.sleep_label {
+            self.sleep_label = sleep_label;
             notify = true;
         }
 
@@ -8845,6 +9000,7 @@ impl SpectateApp {
             {
                 self.loaded_at = None;
                 self.recovery_backoff.reset();
+                live_end_reset(&mut self.live_end_retries);
             }
         } else {
             self.loaded_at = None;
@@ -9064,41 +9220,26 @@ impl SpectateApp {
                             self.status = SharedString::from("VOD ended.");
                             self.status_is_error = false;
                         } else {
-                            // A live file that ends on its own is a dropped
-                            // stream, not the end of the broadcast; the resolve
-                            // that follows is what discovers an offline
-                            // channel. The held frame stays up only while a
-                            // retry waits for that resolve; a reload in place
-                            // hides the host, so the app's background shows
-                            // until the new file has a frame. Every other live
-                            // end is a real stop and hides it as before.
-                            if reason == "eof" {
-                                self.log_mpv_tail(&reason);
-                            }
-                            // Capture for any live end that keeps the window
-                            // up, not only eof: a decode error clears the same
-                            // way.
-                            self.capture_hold_frame();
-                            if self.reload_in_place() {
-                                self.status = SharedString::from("Reloading...");
-                                self.status_is_error = false;
-                                notify = true;
-                                continue;
-                            }
-                            self.status = if reason == "eof" {
-                                SharedString::from("Reconnecting...")
-                            } else {
-                                SharedString::from(format!("Reconnecting after {reason}..."))
-                            };
-                            self.status_is_error = false;
-                            self.schedule_recovery(cx);
+                            self.live_end(&reason, cx);
                         }
                     } else {
                         self.show_video(false);
                     }
                     notify = true;
                 }
-                Event::PropertyChange { name, .. } => {
+                Event::PropertyChange { name, value } => {
+                    // mpv with keep-open holds the file open and sends no
+                    // end-file, so this property is the only live end signal.
+                    if live_end_reached(
+                        &name,
+                        value.as_bool() == Some(true),
+                        self.session.as_ref().is_some_and(|session| session.vod),
+                        self.loading,
+                        self.video_ready,
+                    ) {
+                        self.live_end("eof", cx);
+                        notify = true;
+                    }
                     // A clock that moves means a frame is up. This covers a
                     // player that sends no playback restart.
                     if name == "time-pos" && self.video_ready && !self.video_started {
@@ -9529,6 +9670,13 @@ impl SpectateApp {
         self.reset_chat_follow();
     }
 
+    /// Keep the newest text and the caret in the composer's window. The offset
+    /// goes past the end and the next paint clamps it to the real right edge.
+    fn keep_chat_composer_in_view(&self) {
+        self.chat_composer_scroll
+            .set_offset(point(px(-1_000_000.0), px(0.0)));
+    }
+
     fn on_chat_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         if keystroke.modifiers.control
@@ -9539,6 +9687,7 @@ impl SpectateApp {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
                 && self.chat_composer.input(&text)
             {
+                self.keep_chat_composer_in_view();
                 cx.notify();
             }
             cx.stop_propagation();
@@ -9569,6 +9718,7 @@ impl SpectateApp {
         }
         if keystroke.key.eq_ignore_ascii_case("backspace") {
             if self.chat_composer.backspace() {
+                self.keep_chat_composer_in_view();
                 cx.notify();
             }
             cx.stop_propagation();
@@ -9580,6 +9730,7 @@ impl SpectateApp {
         if let Some(text) = keystroke.key_char.as_deref()
             && self.chat_composer.input(text)
         {
+            self.keep_chat_composer_in_view();
             cx.notify();
         }
         cx.stop_propagation();
@@ -10266,6 +10417,7 @@ impl SpectateApp {
             .px(px(8.0))
             .py(px(density.row_padding()))
             .w(px((chat_width - 18.0).max(1.0)))
+            .overflow_hidden()
             .pb(px(CHAT_ROW_GAP))
             .text_size(px(density.font_size()))
             .line_height(px(density.line_height()));
@@ -10380,10 +10532,16 @@ impl SpectateApp {
             }
         };
         let mut previous_emote = false;
+        let mut link_ordinal = 0usize;
+        // The row width without its 8px side padding. A text span capped here
+        // gets a definite width to wrap inside, so a URL or a long word breaks
+        // in the column instead of running under the panel border.
+        let text_max = px((chat_width - 34.0).max(1.0));
         let text_span = |text: &str, color: u32| {
             div()
                 .flex_shrink()
                 .min_w(px(0.0))
+                .max_w(text_max)
                 .text_color(rgb(color))
                 .child(SharedString::from(text.to_string()))
         };
@@ -10391,29 +10549,62 @@ impl SpectateApp {
             match part {
                 ChatPart::Text(text) => {
                     previous_emote = false;
-                    // Another user naming the viewer gets the name in the
-                    // accent colour. The rest of the line keeps the normal
-                    // text colour.
-                    let login = viewer
-                        .filter(|_| !own_row)
-                        .map(|auth| auth.login.as_str())
-                        .filter(|login| !login.is_empty());
-                    let ranges = login
-                        .map(|login| mention_ranges(text, login))
-                        .unwrap_or_default();
-                    if ranges.is_empty() {
-                        row = row.child(text_span(text, TEXT));
-                    } else {
-                        let mut cursor = 0;
-                        for range in ranges {
-                            if cursor < range.start {
-                                row = row.child(text_span(&text[cursor..range.start], TEXT));
+                    for run in split_links(text) {
+                        match run {
+                            LinkRun::Text(text) => {
+                                // Another user naming the viewer gets the name
+                                // in the accent colour. The rest of the line
+                                // keeps the normal text colour.
+                                let login = viewer
+                                    .filter(|_| !own_row)
+                                    .map(|auth| auth.login.as_str())
+                                    .filter(|login| !login.is_empty());
+                                let ranges = login
+                                    .map(|login| mention_ranges(text, login))
+                                    .unwrap_or_default();
+                                if ranges.is_empty() {
+                                    row = row.child(text_span(text, TEXT));
+                                } else {
+                                    let mut cursor = 0;
+                                    for range in ranges {
+                                        if cursor < range.start {
+                                            row = row
+                                                .child(text_span(&text[cursor..range.start], TEXT));
+                                        }
+                                        row = row.child(text_span(
+                                            &text[range.start..range.end],
+                                            ACCENT,
+                                        ));
+                                        cursor = range.end;
+                                    }
+                                    if cursor < text.len() {
+                                        row = row.child(text_span(&text[cursor..], TEXT));
+                                    }
+                                }
                             }
-                            row = row.child(text_span(&text[range.start..range.end], ACCENT));
-                            cursor = range.end;
-                        }
-                        if cursor < text.len() {
-                            row = row.child(text_span(&text[cursor..], TEXT));
+                            LinkRun::Link(url) => {
+                                // A click opens the link and stops there: the
+                                // row has no selection of its own, and the
+                                // channel stays as it is.
+                                let ordinal = link_ordinal;
+                                link_ordinal += 1;
+                                let opened = url.to_string();
+                                row = row.child(
+                                    text_span(url, LINK)
+                                        .id(SharedString::from(format!(
+                                            "chat-link:{sequence}:{ordinal}"
+                                        )))
+                                        .cursor_pointer()
+                                        .underline()
+                                        .hover(|style| style.text_color(rgb(TEXT)))
+                                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            if !win32::open_url(&opened) {
+                                                tracing::warn!("could not open a chat link");
+                                            }
+                                        })),
+                                );
+                            }
                         }
                     }
                 }
@@ -12200,6 +12391,36 @@ impl SpectateApp {
                 }));
         }
         buttons = buttons.child(time_label);
+        // The sleep timer cycles Off, 15, 30, 60, and 90 minutes. Off appears
+        // as its own button while a timer runs so it can be cancelled at once.
+        let sleep = self.sleep_timer.label(Instant::now());
+        let sleep_text = match &sleep {
+            Some(left) => SharedString::from(format!("Sleep {left}")),
+            None => SharedString::from("Sleep"),
+        };
+        buttons = buttons.child(
+            player_button(sleep_text)
+                .id("sleep-timer")
+                .track_focus(self.player_bar_handle(PlayerBarControl::Sleep))
+                .focus(focus::style)
+                .bg(if sleep.is_some() {
+                    rgb(SELECTED)
+                } else {
+                    rgb(RAISED)
+                })
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cycle_sleep_timer(cx))),
+        );
+        if sleep.is_some() {
+            buttons = buttons.child(
+                player_button("Off")
+                    .id("sleep-off")
+                    .track_focus(self.player_bar_handle(PlayerBarControl::SleepOff))
+                    .focus(focus::style)
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_sleep_timer(cx)),
+                    ),
+            );
+        }
         if !is_vod && self.proxy.is_none() && !self.settings.hls_proxy {
             // Make the missing DVR window visible without opening Stats. The
             // proxy toggle and the window length live in the settings sheet.
@@ -12588,8 +12809,8 @@ impl SpectateApp {
                     .into_any_element(),
             );
         } else if let Some(identity) = self.settings.last_identity.clone() {
-            // The remembered account stays visible but dimmed, clearly not the
-            // current user, with one click to bring it back.
+            // The remembered account stays visible with a quieter name than a
+            // signed-in row, and the log-in button is the action it offers.
             let image = self.images.get(&avatar_key(&identity.avatar_url)).cloned();
             let login_label = format!("Log in as {}", identity.display_name);
             rows.push(
@@ -12600,7 +12821,7 @@ impl SpectateApp {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(div().flex_none().opacity(0.55).child(round_avatar(
+                    .child(div().flex_none().child(round_avatar(
                         image,
                         initial(&identity.display_name),
                         36.0,
@@ -12612,11 +12833,11 @@ impl SpectateApp {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .opacity(0.55)
                             .child(
                                 div()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(MUTED))
                                     .truncate()
                                     .child(SharedString::from(identity.display_name.clone())),
                             )
@@ -14548,27 +14769,35 @@ impl Render for SpectateApp {
                     div()
                 }),
         );
-        // Keep the full title on one line and let the identity column clip its
-        // tail. A truncate container here was collapsing to just its ellipsis.
-        let title_line = match channel_title {
-            Some(title) => div()
-                .w_full()
-                .flex_none()
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_size(px(12.0))
-                .text_color(rgb(TEXT))
-                .child(SharedString::from(title)),
-            None => div()
-                .w_full()
-                .flex_none()
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_size(px(12.0))
-                .text_color(rgb(MUTED))
-                .child("Not streaming right now."),
-        };
-        identity = identity.child(title_line);
+        // The title slot holds the stream title only. Keep it on one line and
+        // let the identity column clip its tail: a truncate container here was
+        // collapsing to just its ellipsis. The ellipsis makes the cut read as
+        // deliberate, and the tooltip is where the rest of the title is read.
+        // With no title the slot stays empty, because the channel name is the
+        // heading above it and playback state has its own line below.
+        if let Some(title) = channel_title {
+            identity = identity.child(
+                div()
+                    .id("channel-title")
+                    .w_full()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .text_size(px(12.0))
+                    .text_color(rgb(TEXT))
+                    .tooltip({
+                        let title = title.clone();
+                        move |_, cx| {
+                            cx.new(|_| TitleTooltip {
+                                text: SharedString::from(title.clone()),
+                            })
+                            .into()
+                        }
+                    })
+                    .child(SharedString::from(title)),
+            );
+        }
         if channel_game.is_some() || joined.is_some() {
             let mut meta = div().flex().items_center().gap(px(6.0));
             if let Some(game) = channel_game.as_ref() {
@@ -14777,10 +15006,15 @@ impl Render for SpectateApp {
             .px(px(6.0))
             .py(px(3.0))
             .rounded(px(3.0))
+            // Only the open panel looks pressed. At rest this reads as a
+            // plain label, and hover is the only other fill.
             .bg(if self.stats_open {
                 rgb(SELECTED)
             } else {
-                rgb(RAISED)
+                rgb(PANEL)
+            })
+            .when(!self.stats_open, |button| {
+                button.hover(|style| style.bg(rgb(HOVER)))
             })
             .text_size(px(10.0))
             .text_color(rgb(TEXT))
@@ -14899,7 +15133,10 @@ impl Render for SpectateApp {
                 .h_full()
                 .flex()
                 .items_center()
-                .overflow_hidden()
+                // The field scrolls sideways instead of cutting the message at
+                // an ellipsis, so the newest text stays readable while typing.
+                .overflow_x_scroll()
+                .track_scroll(&self.chat_composer_scroll)
                 .track_focus(&self.chat_focus)
                 .on_key_down(cx.listener(Self::on_chat_key))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -14917,8 +15154,8 @@ impl Render for SpectateApp {
             } else {
                 input = input.child(
                     div()
-                        .min_w(px(0.0))
-                        .truncate()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .text_color(rgb(TEXT))
                         .child(SharedString::from(self.chat_composer.text().to_string())),
                 );
@@ -16716,12 +16953,13 @@ fn settings_reset(
         .justify_center()
         .rounded(px(4.0))
         .border_1()
-        // The ring's 1px is always laid out; only its colour changes, and only
-        // the keyboard cursor brings it in.
+        // The 1px outline is always laid out. The quiet EDGE outline reads on
+        // the panel at 3:1, so the control is one box rather than a word beside
+        // the value, and only the keyboard cursor lifts it to the accent ring.
         .border_color(if keyboard_focus {
             rgb(ACCENT_RING)
         } else {
-            rgba(0x00000000)
+            rgb(EDGE)
         })
         .text_size(px(9.5))
         .text_color(rgb(if keyboard_focus {
@@ -18741,6 +18979,40 @@ fn badge_label(name: &str) -> Option<&'static str> {
         "partner" => Some("PARTNER"),
         _ => None,
     }
+}
+
+/// How many live ends without a healthy stretch are retried before the
+/// stream is reported as stopped.
+const LIVE_END_RETRIES: u8 = 5;
+
+/// Count one live end. False means the allowance is spent and the caller
+/// shows the error state instead of reconnecting again.
+fn next_live_end_attempt(attempts: &mut u8) -> bool {
+    if *attempts >= LIVE_END_RETRIES {
+        return false;
+    }
+    *attempts = attempts.saturating_add(1);
+    true
+}
+
+/// A healthy stretch, or a manual start, gives the live end retries back.
+fn live_end_reset(attempts: &mut u8) {
+    *attempts = 0;
+}
+
+/// Whether an mpv property change is a live end of file. `eof-reached` is
+/// mpv's own signal when `--keep-open` holds the file open, and it never
+/// sends `end-file` in that mode. A VOD end and a load in flight do not
+/// reconnect: a VOD keeps its own end path, and a load already owns the
+/// attempt.
+fn live_end_reached(
+    name: &str,
+    reached: bool,
+    vod: bool,
+    loading: bool,
+    video_ready: bool,
+) -> bool {
+    !vod && !loading && video_ready && name == "eof-reached" && reached
 }
 
 /// The next in-place reload, or none when the allowance is spent: two inside
@@ -21785,6 +22057,68 @@ mod tests {
             super::next_reload(Some((now, 2)), later),
             Some((later, 1)),
             "a spent allowance refills after the window"
+        );
+    }
+
+    #[test]
+    fn a_live_end_of_file_asks_for_a_reconnect() {
+        let mut attempts = 0;
+
+        assert!(super::live_end_reached(
+            "eof-reached",
+            true,
+            false,
+            false,
+            true
+        ));
+        assert!(super::next_live_end_attempt(&mut attempts));
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn a_failed_reconnect_keeps_retrying_until_the_cap() {
+        let mut attempts = 0;
+
+        for expected in 1..=super::LIVE_END_RETRIES {
+            assert!(super::next_live_end_attempt(&mut attempts));
+            assert_eq!(attempts, expected);
+        }
+
+        assert!(
+            !super::next_live_end_attempt(&mut attempts),
+            "the attempt after the cap must give up"
+        );
+        assert_eq!(attempts, super::LIVE_END_RETRIES);
+    }
+
+    #[test]
+    fn a_healthy_stretch_gives_the_live_end_retries_back() {
+        let mut attempts = super::LIVE_END_RETRIES;
+
+        // The poll clears the count once playback has been healthy.
+        super::live_end_reset(&mut attempts);
+
+        assert!(super::next_live_end_attempt(&mut attempts));
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn a_vod_end_of_file_keeps_its_own_path() {
+        assert!(
+            !super::live_end_reached("eof-reached", true, true, false, true),
+            "a VOD must not take the live reconnect path"
+        );
+        assert!(
+            !super::live_end_reached("eof-reached", true, false, true, true),
+            "a load in flight already owns the attempt"
+        );
+        assert!(
+            !super::live_end_reached("eof-reached", false, false, false, true),
+            "only a true eof-reached is an end"
+        );
+        assert!(
+            !super::live_end_reached("pause", true, false, false, true),
+            "another property must not reconnect"
         );
     }
 

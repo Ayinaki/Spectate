@@ -60,7 +60,7 @@ Chat shows badges, colours, native Twitch emotes, and the 7TV, FFZ, and BTTV cha
 
 The list keeps the newest 200 messages. Scroll up and the follow pauses behind a pill that counts the new messages; scroll back down or press the return button to follow again.
 
-Right-click a message to copy the message or the username. Your own messages carry the same stripe as a highlighted row, and a line that names your login in full draws it in the accent colour.
+Right-click a message to copy the message or the username. A link in a message opens in your browser when you click it. Your own messages carry the same stripe as a highlighted row, and a line that names your login in full draws it in the accent colour.
 
 Chat replay on a VOD is read-only and off by default.
 
@@ -77,6 +77,10 @@ Right-click a followed channel for Add to favourites, Remove from favourites, an
 The History button opens the last 50 VODs you started, and the channel bar's VODs button opens that channel's archive. Previous VOD and Next VOD step through the open archive.
 
 The seek bar shows a preview frame while you rest the pointer on it, and names the whole muted stretch under the pointer. Speed runs from 0.5x to 2x. Reopening a VOD asks whether to continue from the saved position when Resume VODs is on.
+
+### Sleep timer
+
+The player bar's Sleep button pauses playback after 15, 30, 60, or 90 minutes, and the button shows the minutes left. Off cancels it. The stream stays connected while it is paused, pausing by hand does not cancel the timer, and a channel switch does. A restart clears it.
 
 ### Fullscreen
 
