@@ -2354,3 +2354,212 @@ mod work_area_tests {
         }
     }
 }
+
+// The machine facts the diagnostics copy reports. The two calls are declared
+// here instead of enabling more `windows` crate features, as with
+// `GetLocalTime` above.
+
+#[cfg(windows)]
+const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+#[cfg(windows)]
+const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+#[cfg(windows)]
+const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+#[cfg(windows)]
+const NT_KEY: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+#[cfg(windows)]
+const CPU_KEY: &str = "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0";
+#[cfg(windows)]
+const GPU_KEY: &str =
+    "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000";
+
+#[cfg(windows)]
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn RegGetValueW(
+        key: isize,
+        subkey: *const u16,
+        value: *const u16,
+        flags: u32,
+        kind: *mut u32,
+        data: *mut std::ffi::c_void,
+        size: *mut u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct MemoryStatusEx {
+    length: u32,
+    memory_load: u32,
+    total_phys: u64,
+    avail_phys: u64,
+    total_page_file: u64,
+    avail_page_file: u64,
+    total_virtual: u64,
+    avail_virtual: u64,
+    avail_extended_virtual: u64,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+}
+
+#[cfg(windows)]
+fn utf16(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// A registry string value, trimmed. None on a missing key or value.
+#[cfg(windows)]
+fn registry_string(subkey: &str, value: &str) -> Option<String> {
+    use std::ptr::null_mut;
+
+    let subkey = utf16(subkey);
+    let value = utf16(value);
+    let mut size = 0u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            null_mut(),
+            &mut size,
+        )
+    };
+    if status != 0 || size == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; size as usize / 2 + 1];
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let len = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..len]).trim().to_string())
+}
+
+#[cfg(windows)]
+fn registry_dword(subkey: &str, value: &str) -> Option<u32> {
+    use std::ptr::null_mut;
+
+    let subkey = utf16(subkey);
+    let value = utf16(value);
+    let mut data = 0u32;
+    let mut size = 4u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    (status == 0 && size == 4).then_some(data)
+}
+
+#[cfg(windows)]
+fn memory_gib() -> Option<(f64, f64)> {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let mut status = MemoryStatusEx {
+        length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (ok != 0).then_some((
+        status.total_phys as f64 / GIB,
+        status.avail_phys as f64 / GIB,
+    ))
+}
+
+/// Windows name, display version, and build with UBR. `ProductName` still
+/// says "Windows 10" on Windows 11, so a build at 22000 or later corrects it.
+#[cfg(windows)]
+pub fn windows_version() -> String {
+    let product = registry_string(NT_KEY, "ProductName");
+    let display = registry_string(NT_KEY, "DisplayVersion");
+    let build =
+        registry_string(NT_KEY, "CurrentBuildNumber").and_then(|text| text.parse::<u32>().ok());
+    let ubr = registry_dword(NT_KEY, "UBR");
+
+    let mut name = product.unwrap_or_else(|| "Windows".to_string());
+    if build.is_some_and(|build| build >= 22000) && name.starts_with("Windows 10") {
+        name = name.replacen("Windows 10", "Windows 11", 1);
+    }
+    if let Some(display) = display {
+        name.push(' ');
+        name.push_str(&display);
+    }
+    match build {
+        Some(build) => match ubr {
+            Some(ubr) => format!("{name} (build {build}.{ubr})"),
+            None => format!("{name} (build {build})"),
+        },
+        None => format!("{name} (build unknown)"),
+    }
+}
+
+#[cfg(windows)]
+pub fn cpu_name() -> String {
+    registry_string(CPU_KEY, "ProcessorNameString").unwrap_or_else(|| "unknown CPU".to_string())
+}
+
+#[cfg(windows)]
+pub fn gpu_name() -> String {
+    let name = registry_string(GPU_KEY, "DriverDesc");
+    let driver = registry_string(GPU_KEY, "DriverVersion");
+    match (name, driver) {
+        (Some(name), Some(driver)) => format!("{name} (driver {driver})"),
+        (Some(name), None) => name,
+        (None, _) => "unknown GPU".to_string(),
+    }
+}
+
+#[cfg(windows)]
+pub fn memory_summary() -> String {
+    match memory_gib() {
+        Some((total, free)) => format!("{total:.1} GiB total, {free:.1} GiB free"),
+        None => "unknown memory".to_string(),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn windows_version() -> String {
+    "Windows (unavailable)".to_string()
+}
+
+#[cfg(not(windows))]
+pub fn cpu_name() -> String {
+    "unknown CPU".to_string()
+}
+
+#[cfg(not(windows))]
+pub fn gpu_name() -> String {
+    "unknown GPU".to_string()
+}
+
+#[cfg(not(windows))]
+pub fn memory_summary() -> String {
+    "unknown memory".to_string()
+}
