@@ -48,6 +48,59 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.Drawing
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public class SmokeCapture {
+            [StructLayout(LayoutKind.Sequential)]
+            public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+            [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
+            [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+          }
+          '@
+
+          # Saves the app window and its bottom strip as PNGs. A capture problem
+          # is a warning, never a job failure: the smoke check comes first.
+          function Save-WindowCapture {
+            param([int]$AppId, [string]$Path, [string]$BarPath)
+            $bitmap = $null
+            try {
+              $window = Get-Process -Id $AppId -ErrorAction Stop
+              $hwnd = $window.MainWindowHandle
+              if ($hwnd -eq [IntPtr]::Zero) { Write-Output 'warning: the app has no main window handle'; return }
+              [SmokeCapture]::SetProcessDPIAware() | Out-Null
+              $rect = New-Object SmokeCapture+RECT
+              if (-not [SmokeCapture]::GetWindowRect($hwnd, [ref]$rect)) { Write-Output 'warning: GetWindowRect failed'; return }
+              $width = $rect.Right - $rect.Left
+              $height = $rect.Bottom - $rect.Top
+              if ($width -le 0 -or $height -le 0) { Write-Output 'warning: the window has no size'; return }
+              $bitmap = New-Object System.Drawing.Bitmap($width, $height)
+              $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+              $hdc = $graphics.GetHdc()
+              $printed = [SmokeCapture]::PrintWindow($hwnd, $hdc, 2)
+              if (-not $printed) { $printed = [SmokeCapture]::PrintWindow($hwnd, $hdc, 0) }
+              $graphics.ReleaseHdc($hdc)
+              $graphics.Dispose()
+              $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+              Write-Output "captured $Path ${width}x${height} $((Get-Item $Path).Length) bytes (PrintWindow=$printed)"
+              # The player bar sits above the bottom channel row, so the last
+              # 200 pixels cover it at every window height this job opens.
+              $barHeight = [int][Math]::Min(200, $height)
+              $barTop = [int]($height - $barHeight)
+              $barRect = [System.Drawing.Rectangle]::new(0, $barTop, [int]$width, $barHeight)
+              $bar = $bitmap.Clone($barRect, $bitmap.PixelFormat)
+              $bar.Save($BarPath, [System.Drawing.Imaging.ImageFormat]::Png)
+              $bar.Dispose()
+              Write-Output "captured $BarPath ${width}x${barHeight} $((Get-Item $BarPath).Length) bytes"
+            } catch {
+              Write-Output "warning: window capture failed: $($_.Exception.Message)"
+            } finally {
+              if ($null -ne $bitmap) { $bitmap.Dispose() }
+            }
+          }
+
           $log = Join-Path $env:APPDATA 'Spectate\spectate.log'
           $fixtureOut = Join-Path $env:RUNNER_TEMP 'fixture.out'
           $fixtureErr = Join-Path $env:RUNNER_TEMP 'fixture.err'
@@ -128,6 +181,9 @@ jobs:
                 if ($app.HasExited) {
                   Write-Output "the app exited with $($app.ExitCode) after playback started"
                   $failed = $true
+                } else {
+                  $root = (Resolve-Path '.').Path
+                  Save-WindowCapture -AppId $app.Id -Path (Join-Path $root 'smoke-window.png') -BarPath (Join-Path $root 'smoke-player-bar.png')
                 }
               }
               if (Test-Path $log) {
@@ -150,6 +206,16 @@ jobs:
           }
 
           if ($failed) { exit 1 }
+
+      - name: Upload window capture
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-window
+          path: |
+            smoke-window.png
+            smoke-player-bar.png
+          if-no-files-found: ignore
 
   # A debug build compiles code a release build drops, so the workspace is
   # checked once more with release cfgs before a tag can reach a release.
