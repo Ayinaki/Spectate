@@ -29,6 +29,13 @@ pub fn chat_filter_demo() -> bool {
     std::env::var("SPECTATE_FAKE_CHAT_FILTERS").is_ok_and(|value| value == "1")
 }
 
+/// The person card demo. The app adds a plain, a moderator, a mention, and a
+/// broadcaster row, then opens the card and runs each action on a timer, so
+/// one run shows the card, the reply, the hidden count, and the settings undo.
+pub fn person_card_demo() -> bool {
+    std::env::var("SPECTATE_FAKE_PERSON_CARD").is_ok_and(|value| value == "1")
+}
+
 /// A fake session token for the login warning check. The value is never a real
 /// token and is never logged.
 pub fn login_token() -> Option<String> {
