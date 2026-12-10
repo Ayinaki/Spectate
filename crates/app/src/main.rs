@@ -141,7 +141,7 @@ fn main() {
     }
     let settings_path = spectate_store::settings_path();
 
-    let settings = match spectate_store::load(&settings_path) {
+    let mut settings = match spectate_store::load(&settings_path) {
         Ok(settings) => {
             tracing::info!(path = %settings_path.display(), "settings loaded");
             settings
@@ -172,6 +172,16 @@ fn main() {
             Settings::default()
         }
     };
+
+    // A hand-edited or older file may name an action that is gone, repeat a
+    // chord, or bind a bare key the shell reads while the viewer types. The
+    // repaired map is saved so the next load starts clean.
+    if ui::sanitize_bindings(&mut settings.keys) {
+        tracing::info!("key bindings kept sane on load");
+        if let Err(err) = spectate_store::save(&settings_path, &settings) {
+            tracing::warn!(error = %err, "could not save the repaired key bindings");
+        }
+    }
 
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "spectate starting");
     ui::run(settings, settings_path, launch);
