@@ -44,6 +44,12 @@ const SEGMENT_GRACE: u64 = 300;
 const INIT_CACHE_ENTRIES: usize = 8;
 /// Keep init bodies well under a segment's size, even for a long VOD.
 const INIT_CACHE_BYTES: usize = 4 * 1024 * 1024;
+/// Segment bodies kept for a seek back. A few minutes of a live stream fit.
+const SEGMENT_CACHE_ENTRIES: usize = 60;
+/// The segment cache's hard byte budget.
+const SEGMENT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// A single body over this size is served but not kept.
+const SEGMENT_CACHE_MAX_BODY: usize = 8 * 1024 * 1024;
 /// A wait this long for the playlist lock can hold up a segment request, so
 /// it gets a log line.
 const LOCK_WAIT: Duration = Duration::from_millis(50);
@@ -168,9 +174,9 @@ pub struct ProxyMetrics {
     pub segments_served: u64,
     /// Master and media playlist responses served with a 200.
     pub playlists_served: u64,
-    /// Init sections returned from the cache without an upstream read.
+    /// Segment or init bodies returned from a cache without an upstream read.
     pub cache_hits: u64,
-    /// Init sections that had to be fetched upstream.
+    /// Segment or init bodies that had to be fetched upstream.
     pub cache_misses: u64,
     /// Segment and init upstream reads that returned an error or an empty body.
     pub fetch_failures: u64,
@@ -254,6 +260,8 @@ struct Shared {
     /// Counters for the app's Stats panel.
     metrics: Metrics,
     init_cache: InitCache,
+    /// Segment bodies kept for a seek back, keyed by absolute URL.
+    segment_cache: SegmentCache,
     /// Media playlist request counts, reported once a second.
     playlist: PlaylistStats,
     /// Stamped by the poll loop, read by the watchdog.
@@ -361,6 +369,102 @@ impl InitCache {
         let used = state.clock;
         state.bytes += len;
         state.entries.insert(key, CachedInit { bytes, used });
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.state
+            .lock()
+            .map(|state| state.entries.len())
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.state.lock().map(|state| state.bytes).unwrap_or(0)
+    }
+}
+
+struct CachedSegment {
+    bytes: Arc<Vec<u8>>,
+    used: u64,
+}
+
+/// A bounded LRU for served segment bodies. The key is the absolute upstream
+/// URL, so two ids that name the same body share one entry. The lock covers
+/// bookkeeping only; the fetch happens before insertion.
+struct SegmentCache {
+    max_entries: usize,
+    max_bytes: usize,
+    max_body: usize,
+    state: Mutex<SegmentCacheState>,
+}
+
+#[derive(Default)]
+struct SegmentCacheState {
+    clock: u64,
+    bytes: usize,
+    entries: HashMap<String, CachedSegment>,
+}
+
+impl SegmentCache {
+    fn new(max_entries: usize, max_bytes: usize, max_body: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            max_bytes,
+            max_body,
+            state: Mutex::new(SegmentCacheState::default()),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+        let mut state = self.state.lock().ok()?;
+        state.clock = state.clock.wrapping_add(1);
+        let used = state.clock;
+        let entry = state.entries.get_mut(key)?;
+        entry.used = used;
+        Some(Arc::clone(&entry.bytes))
+    }
+
+    fn insert(&self, key: String, bytes: Vec<u8>) {
+        let bytes = Arc::new(bytes);
+        let len = bytes.len();
+        if len > self.max_body || len > self.max_bytes {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+
+        if let Some(old) = state.entries.remove(&key) {
+            state.bytes = state.bytes.saturating_sub(old.bytes.len());
+        }
+        while !state.entries.is_empty()
+            && (state.entries.len() >= self.max_entries || state.bytes + len > self.max_bytes)
+        {
+            let Some(oldest) = state
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some(old) = state.entries.remove(&oldest) {
+                state.bytes = state.bytes.saturating_sub(old.bytes.len());
+            }
+        }
+
+        state.clock = state.clock.wrapping_add(1);
+        let used = state.clock;
+        state.bytes += len;
+        state.entries.insert(key, CachedSegment { bytes, used });
+    }
+
+    fn clear(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            *state = SegmentCacheState::default();
+        }
     }
 
     #[cfg(test)]
@@ -647,6 +751,11 @@ impl Proxy {
             segments: AtomicUsize::new(0),
             metrics: Metrics::default(),
             init_cache: InitCache::new(INIT_CACHE_ENTRIES, INIT_CACHE_BYTES),
+            segment_cache: SegmentCache::new(
+                SEGMENT_CACHE_ENTRIES,
+                SEGMENT_CACHE_BYTES,
+                SEGMENT_CACHE_MAX_BODY,
+            ),
             playlist: PlaylistStats::new(),
             heartbeat: Heartbeat::new(),
             stage: StageClock::new(),
@@ -742,6 +851,10 @@ impl Proxy {
 
 impl Drop for Proxy {
     fn drop(&mut self) {
+        // One proxy is one live session. A channel or quality change drops it,
+        // so release the segment cache here instead of waiting for the last
+        // request thread to let go of `Shared`.
+        self.shared.segment_cache.clear();
         self.shared.stop.store(true, Ordering::Relaxed);
 
         // A media request waiting for its first playlist holds this condvar.
@@ -1302,6 +1415,16 @@ fn segment(shared: &Shared, id: &str) -> Response {
         return Response::not_found();
     };
 
+    // Only content segment ids reach this map. The splicer never appends an ad
+    // segment, so an ad body cannot enter the cache.
+    let key = url.as_str().to_string();
+    if let Some(bytes) = shared.segment_cache.get(&key) {
+        shared.metrics.note_cache_hit();
+        shared.metrics.note_segment();
+        return Response::media((*bytes).clone());
+    }
+    shared.metrics.note_cache_miss();
+
     let started = Instant::now();
     let result = shared.upstream.bytes(&url);
     let waited = started.elapsed();
@@ -1318,6 +1441,7 @@ fn segment(shared: &Shared, id: &str) -> Response {
             Response::text(502, "the upstream segment was empty")
         }
         Ok(bytes) => {
+            shared.segment_cache.insert(key, bytes.clone());
             shared.metrics.note_segment();
             Response::media(bytes)
         }
@@ -2330,7 +2454,8 @@ mod tests {
         BreakState, FETCH_STALL, FetchPool, Heartbeat, InitCache, InitKey, Inner, MAX_CONNECTIONS,
         Metrics, PLAYLIST_CONNECTIONS, POLL_DEAD, POLL_STAGES, POLL_STALL, PendingPlaylist,
         PendingResolve, PlaylistStats, Proxy, ProxyConfig, ProxyMetrics, ProxyStatus, ResolveKind,
-        SLOW_POLL, Shared, StageClock, append, fatal_reason, init, resolve_overdue, segment,
+        SEGMENT_CACHE_BYTES, SEGMENT_CACHE_ENTRIES, SEGMENT_CACHE_MAX_BODY, SLOW_POLL,
+        SegmentCache, Shared, StageClock, append, fatal_reason, init, resolve_overdue, segment,
         set_fatal, set_status, slow, stalled, stop_with_fatal,
     };
     use crate::Error;
@@ -2721,6 +2846,49 @@ mod tests {
         }
     }
 
+    /// A fake upstream that serves the recorded playlist and one small body,
+    /// so a proxy can run through the real segment path. `calls` counts bodies.
+    struct CacheUpstream {
+        calls: AtomicUsize,
+    }
+
+    impl CacheUpstream {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Upstream for CacheUpstream {
+        fn media_playlist(&self, url: &Url) -> Result<MediaPlaylist, Error> {
+            parse_media(PLAYLIST, url).map_err(|err| Error::Upstream(err.to_string()))
+        }
+
+        fn bytes(&self, _url: &Url) -> Result<Vec<u8>, Error> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![9u8; 4])
+        }
+
+        fn clean_session(
+            &self,
+            _channel: &str,
+            _wanted: &Variant,
+            _cancel: &Arc<AtomicBool>,
+        ) -> Result<CleanSession, Error> {
+            Err(Error::Upstream("no clean session in this test".to_string()))
+        }
+
+        fn preview_session(
+            &self,
+            _channel: &str,
+            _wanted: &Variant,
+            _cancel: &Arc<AtomicBool>,
+        ) -> Result<CleanSession, Error> {
+            Err(Error::Upstream("no preview in this test".to_string()))
+        }
+    }
+
     fn variant() -> Variant {
         Variant {
             id: "720p60".to_string(),
@@ -2844,6 +3012,11 @@ mod tests {
             segments: AtomicUsize::new(0),
             metrics: Metrics::default(),
             init_cache: InitCache::new(4, 1024),
+            segment_cache: SegmentCache::new(
+                SEGMENT_CACHE_ENTRIES,
+                SEGMENT_CACHE_BYTES,
+                SEGMENT_CACHE_MAX_BODY,
+            ),
             playlist: PlaylistStats::new(),
             heartbeat: Heartbeat::new(),
             stage: StageClock::new(),
@@ -2880,7 +3053,7 @@ mod tests {
 
         let metrics = shared.metrics.snapshot();
         assert_eq!(metrics.segments_served, 1);
-        assert_eq!(metrics.cache_misses, 1);
+        assert_eq!(metrics.cache_misses, 2);
         assert_eq!(metrics.cache_hits, 1);
         assert!(
             metrics.longest_wait_ms > 0,
@@ -2902,6 +3075,145 @@ mod tests {
         assert_eq!(metrics.fetch_failures, 1);
         assert_eq!(metrics.segments_served, 0);
         assert!(metrics.longest_wait_ms > 0);
+    }
+
+    #[test]
+    fn a_segment_cache_hit_skips_the_upstream_read() {
+        let upstream = Arc::new(BodyUpstream::new(false));
+        let shared = shared_with(upstream.clone());
+        {
+            let mut inner = shared.inner.lock().unwrap();
+            inner
+                .segments
+                .insert(0, Url::parse("https://video.test/seg.ts").unwrap());
+        }
+
+        let first = segment(&shared, "0");
+        let second = segment(&shared, "0");
+
+        assert_eq!(first.status, 200);
+        assert_eq!(second.status, 200);
+        assert_eq!(first.content_type, second.content_type);
+        assert_eq!(first.body, second.body);
+        assert_eq!(upstream.calls.load(Ordering::Relaxed), 1);
+
+        let metrics = shared.metrics.snapshot();
+        assert_eq!(metrics.segments_served, 2);
+        assert_eq!(metrics.cache_misses, 1);
+        assert_eq!(metrics.cache_hits, 1);
+    }
+
+    #[test]
+    fn the_segment_cache_evicts_at_sixty_entries() {
+        let cache = SegmentCache::new(
+            SEGMENT_CACHE_ENTRIES,
+            SEGMENT_CACHE_BYTES,
+            SEGMENT_CACHE_MAX_BODY,
+        );
+        for i in 0..61 {
+            cache.insert(format!("u{i}"), vec![i as u8]);
+        }
+
+        assert_eq!(cache.len(), 60);
+        assert!(cache.get("u0").is_none(), "the first entry was not evicted");
+        assert!(cache.get("u60").is_some(), "the newest entry was not kept");
+    }
+
+    #[test]
+    fn the_segment_cache_evicts_to_fit_the_byte_budget() {
+        let cache = SegmentCache::new(60, 10, 10);
+        cache.insert("a".to_string(), vec![0u8; 6]);
+        cache.insert("b".to_string(), vec![1u8; 6]);
+
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.bytes(), 6);
+        assert!(
+            cache.get("a").is_none(),
+            "the byte budget kept the old entry"
+        );
+        assert!(cache.get("b").is_some());
+    }
+
+    #[test]
+    fn a_segment_over_the_body_limit_is_not_cached() {
+        let cache = SegmentCache::new(60, 100, 8);
+        cache.insert("big".to_string(), vec![0u8; 9]);
+
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.bytes(), 0);
+    }
+
+    #[test]
+    fn the_segment_cache_evicts_the_least_recently_used() {
+        let cache = SegmentCache::new(2, 100, 100);
+        cache.insert("a".to_string(), vec![1u8]);
+        cache.insert("b".to_string(), vec![2u8]);
+        assert!(cache.get("a").is_some());
+        cache.insert("c".to_string(), vec![3u8]);
+
+        assert!(cache.get("a").is_some(), "the used entry was evicted");
+        assert!(cache.get("b").is_none(), "the stale entry was kept");
+        assert!(cache.get("c").is_some());
+    }
+
+    #[test]
+    fn clearing_the_segment_cache_empties_it() {
+        let cache = SegmentCache::new(2, 100, 100);
+        cache.insert("a".to_string(), vec![1u8; 4]);
+        cache.clear();
+
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.bytes(), 0);
+        assert!(cache.get("a").is_none());
+    }
+
+    #[test]
+    fn dropping_a_proxy_clears_the_segment_cache() {
+        let proxy = proxy(TestUpstream { block: false });
+        proxy
+            .shared
+            .segment_cache
+            .insert("https://video.test/seg.ts".to_string(), vec![1, 2, 3]);
+        let shared = Arc::clone(&proxy.shared);
+        drop(proxy);
+
+        assert_eq!(shared.segment_cache.len(), 0);
+        assert_eq!(shared.segment_cache.bytes(), 0);
+    }
+
+    #[test]
+    fn a_new_session_does_not_reuse_the_segment_cache() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let first_upstream = Arc::new(CacheUpstream::new());
+        let first = proxy_with(first_upstream.clone());
+        let body = wait_for_playlist(&first);
+        let path = body
+            .lines()
+            .find(|line| line.starts_with('/'))
+            .expect("a segment path")
+            .to_string();
+        let url = first.playlist_url().join(&path).unwrap();
+        assert_eq!(get(&url).expect("the first segment").0, 200);
+        assert_eq!(first_upstream.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(first.metrics().cache_misses, 1);
+        assert_eq!(first.metrics().cache_hits, 0);
+        drop(first);
+
+        let second_upstream = Arc::new(CacheUpstream::new());
+        let second = proxy_with(second_upstream.clone());
+        let body = wait_for_playlist(&second);
+        let path = body
+            .lines()
+            .find(|line| line.starts_with('/'))
+            .expect("a segment path")
+            .to_string();
+        let url = second.playlist_url().join(&path).unwrap();
+        assert_eq!(get(&url).expect("the second segment").0, 200);
+        assert_eq!(second_upstream.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(second.metrics().cache_misses, 1);
+        assert_eq!(second.metrics().cache_hits, 0);
     }
 
     #[test]
