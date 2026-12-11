@@ -85,6 +85,7 @@ use player_bar_keys::PlayerBarControl;
 
 #[cfg(debug_assertions)]
 mod proxy_check;
+mod proxy_retry;
 
 const CHANNEL_MAX_LEN: usize = 25;
 const TOKEN_MAX_LEN: usize = 200;
@@ -1330,6 +1331,11 @@ struct SpectateApp {
     /// The proxy window mirrored from its poll, so a paint does not lock it.
     proxy_seekable: bool,
     proxy_window_seconds: f64,
+    /// Why the viewer has no DVR window after a proxy failed to start or
+    /// stopped. None while the proxy runs or the switch is off.
+    proxy_note: Option<SharedString>,
+    /// Retry budget for a proxy that failed to start or stopped.
+    proxy_retry: proxy_retry::ProxyRetry,
     /// The estimated distance behind live after a relative DVR step.
     live_behind: Option<f64>,
     /// Adaptive quality decisions for the current live playback.
@@ -3029,6 +3035,8 @@ impl SpectateApp {
             proxy_shown: None,
             proxy_seekable: false,
             proxy_window_seconds: 0.0,
+            proxy_note: None,
+            proxy_retry: proxy_retry::ProxyRetry::default(),
             live_behind: None,
             adaptive: adaptive::AdaptiveQuality::default(),
             adaptive_clock: Instant::now(),
@@ -11908,8 +11916,18 @@ impl SpectateApp {
             cancel.store(true, Ordering::Release);
         }
         self.drop_proxy(cx);
+        self.proxy_note = None;
         self.recover_at = None;
         let channel = resolved.channel.clone();
+        // A new channel starts with a full retry budget. A restart of the same
+        // channel keeps it, so a failing proxy cannot retry forever.
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|session| session.channel != channel)
+        {
+            self.proxy_retry.reset();
+        }
         let selected = resolved.selected.clone();
         let is_vod = vod.is_some();
         // Read before the new stream replaces the old one in self.session.
@@ -12135,6 +12153,8 @@ impl SpectateApp {
         master: &MasterPlaylist,
         selected: &Variant,
     ) -> Option<Url> {
+        // A new attempt owns the note. It is set again below if this one fails.
+        self.proxy_note = None;
         let config = self.hls_proxy_config(channel, master_text, master, selected)?;
         // The debug self check injects one fault. An ordinary launch never
         // sets it, and a release build does not have the field.
@@ -12160,15 +12180,75 @@ impl SpectateApp {
                 self.proxy_shown = Some((false, false));
                 self.proxy_seekable = false;
                 self.proxy_window_seconds = 0.0;
+                self.proxy_retry.succeeded();
                 Some(url)
             }
             Err(err) => {
                 // A proxy failure must not take playback down: the direct
                 // URL remains a working fallback.
                 tracing::warn!(error = %err, pane = 1, "local HLS proxy failed; streaming directly");
+                self.proxy_retry.failed();
+                self.proxy_note = Some(SharedString::from(format!(
+                    "The local proxy did not start ({err}); streaming directly."
+                )));
                 None
             }
         }
+    }
+
+    /// Retry the proxy for the current session. The caller runs this at the
+    /// start of a break, so one break spends at most one attempt. The direct
+    /// stream keeps playing until the new proxy is up.
+    fn retry_hls_proxy(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((channel, master_text, master, variant)) =
+            self.session.as_ref().and_then(|session| {
+                if session.vod {
+                    return None;
+                }
+                let variant = session
+                    .master
+                    .variants
+                    .iter()
+                    .find(|variant| variant.id == session.selected)?
+                    .clone();
+                Some((
+                    session.channel.clone(),
+                    session.master_text.clone(),
+                    session.master.clone(),
+                    variant,
+                ))
+            })
+        else {
+            return false;
+        };
+        let Some(url) = self.start_hls_proxy_with(&channel, &master_text, &master, &variant) else {
+            return false;
+        };
+        // The proxy owns the break from here and reports its own state. The
+        // direct poll's break flags must not outlive it.
+        if let Some(session) = self.session.as_mut() {
+            session.in_break = false;
+            session.clean_backup = false;
+            session.low_quality = false;
+            session.clean_pending = false;
+            session.clean_retry_at = None;
+        }
+        tracing::info!(channel = %channel, "local HLS proxy retried during an ad break");
+        if self.mpv.is_some() {
+            if !self.load_url(
+                &url,
+                "Ad break. DVR restored through the local proxy.",
+                false,
+                cx,
+            ) {
+                self.proxy_retry.failed();
+                self.drop_proxy(cx);
+                return false;
+            }
+        } else {
+            self.start_playback(&url, &channel, cx);
+        }
+        true
     }
 
     /// Start the second pane's own proxy. It uses the same settings as the
@@ -12277,6 +12357,7 @@ impl SpectateApp {
         if let Some(fatal) = status.fatal.clone() {
             tracing::warn!(error = %fatal, "local HLS proxy stopped; streaming directly");
             self.drop_proxy(cx);
+            self.proxy_retry.failed();
             // The direct start below is this attempt. A ladder retry that was
             // already queued would fire a moment later and resolve over it, so
             // it goes the way `retry_failure` clears one before its attempt.
@@ -12288,14 +12369,22 @@ impl SpectateApp {
             else {
                 return false;
             };
+            // The fallback plays the break the proxy died in. Marking it stops
+            // the direct poll from treating that same break as new and spending
+            // a retry on it.
+            if let Some(session) = self.session.as_mut() {
+                session.in_break = status.in_break;
+            }
             self.start_playback(&url, &channel, cx);
             self.watch_ads(cx);
             // The switch runs here so a playing stream is not left on a dead
             // proxy. The action stays up for a picture that did not follow it.
             let notice = failure::proxy_stopped(true);
-            self.status = SharedString::from(notice.display());
+            let note = format!("The local proxy stopped ({fatal}); streaming directly.");
+            self.status = SharedString::from(format!("DVR off: {note}"));
             self.status_is_error = false;
             self.failure = Some(notice);
+            self.proxy_note = Some(SharedString::from(note));
             return true;
         }
 
@@ -17336,6 +17425,16 @@ impl SpectateApp {
                             SharedString::from("Ad break. Finding a clean full-quality stream...");
                         self.status_is_error = false;
                         cx.notify();
+                        // This block runs on the false-to-true edge of the
+                        // break, so one break spends at most one attempt. A
+                        // running proxy takes the break over and the direct
+                        // ad poll stops.
+                        if self.proxy.is_none()
+                            && self.proxy_retry.can_retry()
+                            && self.retry_hls_proxy(cx)
+                        {
+                            return false;
+                        }
                     }
 
                     // Once a clean backup is playing, polling the original
@@ -18890,15 +18989,24 @@ impl SpectateApp {
                     ),
             );
         }
-        if !is_vod && self.proxy.is_none() && !self.settings.hls_proxy {
+        if !is_vod
+            && self.proxy.is_none()
+            && (!self.settings.hls_proxy || self.proxy_note.is_some())
+        {
             // Make the missing DVR window visible without opening Stats. The
-            // proxy toggle and the window length live in the settings sheet.
+            // chip also names a proxy that failed to start or stopped.
             buttons = buttons.child(
                 div()
                     .flex_none()
                     .text_size(px(9.0))
                     .text_color(rgb(DIM))
-                    .child(if tiny { "DVR" } else { "DVR off" }),
+                    .child(if tiny {
+                        "DVR"
+                    } else if self.proxy_note.is_some() && self.settings.hls_proxy {
+                        "DVR failed"
+                    } else {
+                        "DVR off"
+                    }),
             );
         }
         buttons = buttons.child(
@@ -22411,6 +22519,9 @@ impl Render for SpectateApp {
                 } else {
                     stats_panel = stats_panel.child(stat_row(label, value));
                 }
+            }
+            if let Some(note) = self.proxy_note.clone() {
+                stats_panel = stats_panel.child(stat_row("DVR", note.to_string()));
             }
             stats_panel
         };
