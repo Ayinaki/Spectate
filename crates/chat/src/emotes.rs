@@ -127,18 +127,6 @@ pub fn resolve(
     fragments
 }
 
-/// Whether every word in `text` is a channel or global emote. An emote-only
-/// room accepts nothing else, so the composer can refuse the send locally.
-///
-/// shortcut: the loaded 7TV, BTTV, and FFZ sets do not carry Twitch's native
-/// emote codes, so one of those sent alone reads as text and is refused;
-/// upgrade when the client has a native emote list.
-pub fn emotes_only(text: &str, channel: &EmoteSet, global: &EmoteSet) -> bool {
-    let mut words = text.split_whitespace().peekable();
-    words.peek().is_some()
-        && words.all(|word| channel.get(word).or_else(|| global.get(word)).is_some())
-}
-
 fn flush_text(out: &mut Vec<Fragment>, text: &str, channel: &EmoteSet, global: &EmoteSet) {
     let mut word = String::new();
 
@@ -180,7 +168,7 @@ fn push_text(out: &mut Vec<Fragment>, text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Emote, EmoteSet, Fragment, emotes_only, merge_sets, resolve};
+    use super::{Emote, EmoteSet, Fragment, merge_sets, resolve};
     use crate::NativeEmote;
 
     fn set(emotes: &[(&str, &str)]) -> EmoteSet {
@@ -241,24 +229,6 @@ mod tests {
         let emote = Emote::twitch("25", "Kappa");
         assert!(!emote.seven_tv);
         assert_eq!(emote.owner, None);
-    }
-
-    #[test]
-    fn only_emote_words_pass_an_emote_only_room() {
-        let channel = set(&[("one", "Wave")]);
-        let global = set(&[("three", "Global")]);
-
-        assert!(emotes_only("Wave", &channel, &global));
-        assert!(emotes_only("  Wave   Global  ", &channel, &global));
-        assert!(!emotes_only("Wave hello", &channel, &global));
-        assert!(!emotes_only("wave", &channel, &global));
-        assert!(!emotes_only("", &channel, &global));
-        assert!(!emotes_only("   ", &channel, &global));
-        assert!(!emotes_only(
-            "Wave",
-            &EmoteSet::default(),
-            &EmoteSet::default()
-        ));
     }
 
     #[test]

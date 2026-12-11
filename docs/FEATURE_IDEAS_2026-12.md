@@ -36,14 +36,19 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 1. Room-mode aware composer
 
-- What: read emote-only, slow, and followers-only from `ROOMSTATE` and gate the composer, instead of
-  letting Twitch reject a send the viewer could have predicted.
+- What: read emote-only, slow, and followers-only from `ROOMSTATE` and use them in the composer:
+  a countdown for slow mode, a note for followers-only and subs-only, and the room's emote-only
+  flag on the input hint. Emote-only text stays sendable. Twitch judges that room, and its
+  `msg_emoteonly` notice answers a text message, which the app already shows on `chat_status`.
+  A local block cannot replace the notice: the client carries no Twitch native global or channel
+  emote list, so the loaded 7TV, BTTV, and FFZ sets read a code like `Kappa` as text and the
+  composer would refuse a message Twitch accepts.
 - Where: `crates/chat/src/irc.rs:82-88` parses `ROOMSTATE` for `room-id` only while
   `docs/PROTOCOL.md:449` claims emote-only mode is parsed. The send path behind
   `crates/app/src/ui.rs:10074` and `crates/chat/src/compose.rs` carries no mode state.
 - Effort S. Impact Med.
-- Why now: the docs and the parser disagree, and today a viewer in an emote-only room learns only
-  after the rejection lands on `chat_status` (`crates/app/src/ui.rs:6143`).
+- Why now: the docs and the parser disagree, and a viewer learns the room rules only after a
+  rejection lands on `chat_status` (`crates/app/src/ui.rs:6143`).
 
 ### 2. Slow-mode countdown in the composer
 
@@ -209,8 +214,8 @@ Six groups, each small enough for one focused chat.
 ### W1. Chat room modes (ideas 1, 2)
 
 Order: 1, then 2.
-Done when: the composer blocks text in an emote-only room before a send, and slow mode shows a
-countdown instead of a rejection.
+Done when: slow mode shows a countdown instead of a rejection, and the composer names the room's
+other modes without blocking a send Twitch would accept.
 
 ### W2. Chat fidelity (ideas 4, 3)
 
@@ -245,8 +250,8 @@ returns to global preferences, and history clears in one action.
 ## Starting point
 
 W1, idea 1. It is the smallest change in the menu, it closes a disagreement between
-`docs/PROTOCOL.md:449` and `crates/chat/src/irc.rs:82-88`, and it removes a rejection a viewer hits
-the first day they join a channel that runs emote-only.
+`docs/PROTOCOL.md:449` and `crates/chat/src/irc.rs:82-88`, and it shows a viewer the room's modes
+before Twitch has to answer a send.
 
 If support matters more than chat this week, W4 idea 7 is a single-file change in
 `crates/app/src/logging.rs`.
