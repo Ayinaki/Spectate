@@ -2058,6 +2058,11 @@ struct VodReplay {
     started: bool,
     fetching: bool,
     exhausted: bool,
+    /// The offset of the last comment drawn from the queue. The end row waits
+    /// for the playhead to reach it.
+    delivered_to: f64,
+    /// The end row has been added for this position already.
+    ended_row: bool,
     errors: u8,
     /// Consecutive pages with no comments. A quiet stretch is worth probing;
     /// a VOD with chat disabled is not worth hundreds of requests.
@@ -15428,6 +15433,8 @@ impl SpectateApp {
             empty_probes: 0,
             retry_at: None,
             generation: 0,
+            delivered_to: 0.0,
+            ended_row: false,
         });
         cx.notify();
     }
@@ -15468,6 +15475,7 @@ impl SpectateApp {
             .is_some_and(|message| message.offset <= position + 0.4)
         {
             if let Some(message) = replay.queue.pop_front() {
+                replay.delivered_to = replay.delivered_to.max(message.offset);
                 delivered.push(message);
             }
         }
@@ -15476,6 +15484,17 @@ impl SpectateApp {
             && replay_fetch_allowed(replay.fetching, replay.exhausted)
             && replay.retry_at.is_none_or(|at| at <= Instant::now());
         let next_offset = replay.last_offset.floor() as u64;
+
+        let end_row = !replay.ended_row
+            && replay_end_reached(
+                replay.exhausted,
+                replay.queue.is_empty(),
+                replay.delivered_to,
+                position,
+            );
+        if end_row {
+            replay.ended_row = true;
+        }
 
         let pushed = !delivered.is_empty();
         if reset {
@@ -15496,6 +15515,12 @@ impl SpectateApp {
         }
         for message in delivered {
             self.push_filtered_chat_message(message.message, cx);
+        }
+        if end_row {
+            self.push_chat_system(
+                replay_notice("replay-end", "End of replay chat.".to_string()),
+                cx,
+            );
         }
         if reset {
             self.request_replay_page(position.floor() as u64, cx);
@@ -15549,6 +15574,7 @@ impl SpectateApp {
 
         replay.fetching = false;
         let mut page_channel_id = None;
+        let mut gap_minutes = None;
         match result {
             Ok(page) => {
                 let spectate_chat::ReplayPage {
@@ -15622,12 +15648,18 @@ impl SpectateApp {
                     }
                     ReplayRetry::SkipAhead => {
                         replay.errors = 0;
+                        gap_minutes =
+                            replay_gap_minutes(replay.last_offset, replay.last_offset + 60.0);
                         replay.last_offset += 60.0;
                         replay.retry_at = Some(Instant::now() + Duration::from_secs(10));
                     }
                 }
                 tracing::warn!(error = %err, "could not load VOD chat");
             }
+        }
+
+        if let Some(minutes) = gap_minutes {
+            self.push_chat_system(replay_notice("replay-gap", replay_gap_text(minutes)), cx);
         }
 
         if let Some(channel_id) = page_channel_id {
@@ -25504,7 +25536,47 @@ fn replay_seek_reset(
     replay.empty_probes = 0;
     replay.retry_at = None;
     replay.fetching = false;
+    replay.delivered_to = position;
+    replay.ended_row = false;
     rows.drain(..).collect()
+}
+
+/// The end row marks where replay chat runs out. Exhaustion alone is not
+/// enough: a page can run out ahead of the playhead, so the row waits until
+/// the queue is empty and the playhead has passed the last comment the replay
+/// kept. A seek resets the replay, which drops the row with the other rows.
+fn replay_end_reached(
+    exhausted: bool,
+    queue_empty: bool,
+    delivered_to: f64,
+    position: f64,
+) -> bool {
+    exhausted && queue_empty && position + 0.4 >= delivered_to
+}
+
+/// A page that failed past its retries is skipped, so the comments in that
+/// span are missing. Say so in whole minutes instead of letting the chat look
+/// continuous. An empty page is quiet chat, not a gap.
+fn replay_gap_minutes(from: f64, to: f64) -> Option<u64> {
+    let minutes = ((to - from) / 60.0).floor() as i64;
+    (minutes > 0).then_some(minutes as u64)
+}
+
+/// The sentence a skipped page shows.
+fn replay_gap_text(minutes: u64) -> String {
+    match minutes {
+        1 => "1 minute of chat skipped".to_string(),
+        _ => format!("{minutes} minutes of chat skipped"),
+    }
+}
+
+/// A replay notice is a system row with no user behind it.
+fn replay_notice(id: &str, text: String) -> UserNotice {
+    UserNotice {
+        message_id: id.to_string(),
+        login: String::new(),
+        text,
+    }
 }
 
 /// A page request is refused while one is in flight, and after the replay has
@@ -28677,6 +28749,28 @@ mod tests {
     }
 
     #[test]
+    fn the_end_row_waits_for_the_playhead_to_reach_the_chat() {
+        // A page can run out ahead of the playhead, so the row waits for it.
+        assert!(super::replay_end_reached(true, true, 300.0, 300.2));
+        assert!(!super::replay_end_reached(true, true, 300.0, 290.0));
+        // A queued page means there is still chat to show.
+        assert!(!super::replay_end_reached(true, false, 300.0, 300.0));
+        // A seek clears the flag, so the row leaves with the other rows.
+        assert!(!super::replay_end_reached(false, true, 300.0, 300.0));
+    }
+
+    #[test]
+    fn a_skipped_page_reports_its_gap_in_minutes() {
+        assert_eq!(super::replay_gap_minutes(1200.0, 1260.0), Some(1));
+        assert_eq!(super::replay_gap_minutes(1200.0, 1380.0), Some(3));
+        // A page step is not a gap, and a step back is not one either.
+        assert_eq!(super::replay_gap_minutes(1200.0, 1230.0), None);
+        assert_eq!(super::replay_gap_minutes(1260.0, 1200.0), None);
+        assert_eq!(super::replay_gap_text(1), "1 minute of chat skipped");
+        assert_eq!(super::replay_gap_text(3), "3 minutes of chat skipped");
+    }
+
+    #[test]
     fn a_seek_drops_the_rows_and_the_ids_from_the_old_position() {
         use std::collections::VecDeque;
 
@@ -28724,6 +28818,8 @@ mod tests {
             errors: 2,
             empty_probes: 3,
             retry_at: Some(Instant::now()),
+            delivered_to: 240.0,
+            ended_row: true,
             generation: 7,
         };
         let mut rows = VecDeque::from([row("first"), row("second")]);

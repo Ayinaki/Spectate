@@ -245,9 +245,77 @@ fn to_replay(node: RawComment) -> Option<ReplayMessage> {
             },
             text,
             emotes,
-            sent_at: None,
+            sent_at: parse_created_at(node.created_at.trim()),
         },
     })
+}
+
+/// Twitch sends a comment's `createdAt` as `2026-12-03T19:17:38.268Z`. A
+/// replay row shows the clock the message was sent at, the same as a live row,
+/// so this returns Unix epoch milliseconds and leaves the local offset to the
+/// renderer. A missing or malformed value leaves the row without a clock.
+fn parse_created_at(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let number = |start: usize, len: usize| text.get(start..start + len)?.parse::<u32>().ok();
+    let year = number(0, 4)? as i64;
+    let month = number(5, 2)?;
+    let day = number(8, 2)?;
+    let hour = number(11, 2)?;
+    let minute = number(14, 2)?;
+    let second = number(17, 2)?;
+    if day == 0 || day > days_in_month(year, month) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+
+    let mut millis = 0u64;
+    let mut rest = text.get(19..)?;
+    if let Some(fraction) = rest.strip_prefix('.') {
+        let digits: String = fraction.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() || digits.len() > 3 {
+            return None;
+        }
+        millis = digits.parse::<u64>().ok()? * 10u64.pow(3 - digits.len() as u32);
+        rest = &fraction[digits.len()..];
+    }
+    if !matches!(rest, "" | "Z" | "z") {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day);
+    let seconds = days * 86_400 + hour as i64 * 3_600 + minute as i64 * 60 + second as i64;
+    Some(seconds.max(0) as u64 * 1_000 + millis)
+}
+
+/// The number of days a month has, so a date like February 31 is rejected
+/// instead of rolling into the next month.
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let shifted = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * shifted + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 #[derive(Deserialize)]
@@ -295,6 +363,8 @@ struct RawComment {
     content_offset_seconds: f64,
     #[serde(default)]
     id: String,
+    #[serde(default, rename = "createdAt")]
+    created_at: String,
     #[serde(default)]
     commenter: Option<RawCommenter>,
     #[serde(default)]
@@ -349,7 +419,10 @@ struct GqlError {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatReplay, next_page_offset, parse_page, probe_page_offset, replay_request};
+    use super::{
+        ChatReplay, next_page_offset, parse_created_at, parse_page, probe_page_offset,
+        replay_request,
+    };
     use serde_json::Value;
 
     /// Recorded from video 2948219250 (shroud) at offset 0 on 2026-12-04.
@@ -460,6 +533,60 @@ mod tests {
 
         let text = r#"[{"data":{"video":{"id":"2948219250","comments":null}}}]"#;
         assert_eq!(parse_page(text).unwrap().channel_id, None);
+    }
+
+    #[test]
+    fn a_replay_page_carries_the_send_time_of_each_comment() {
+        let messages = parse_page(PAGE).unwrap().messages;
+        assert_eq!(messages[0].message.sent_at, Some(1_796_325_458_268));
+        assert_eq!(messages[1].message.sent_at, Some(1_796_325_488_217));
+    }
+
+    #[test]
+    fn a_created_at_becomes_unix_milliseconds() {
+        assert_eq!(
+            parse_created_at("2026-12-03T19:17:38.268Z"),
+            Some(1_796_325_458_268)
+        );
+        assert_eq!(
+            parse_created_at("2026-12-03T19:18:08.217Z"),
+            Some(1_796_325_488_217)
+        );
+        assert_eq!(
+            parse_created_at("2024-02-29T00:00:00.000Z"),
+            Some(1_709_164_800_000)
+        );
+        assert_eq!(
+            parse_created_at("2026-12-03T19:17:38Z"),
+            Some(1_796_325_458_000)
+        );
+        assert_eq!(
+            parse_created_at("2026-12-03T19:17:38.2Z"),
+            Some(1_796_325_458_200)
+        );
+    }
+
+    #[test]
+    fn a_bad_created_at_leaves_the_comment_without_a_time() {
+        assert_eq!(parse_created_at(""), None);
+        assert_eq!(parse_created_at("2026-12-03"), None);
+        assert_eq!(parse_created_at("2026-13-03T19:17:38.268Z"), None);
+        assert_eq!(parse_created_at("2023-02-29T00:00:00.000Z"), None);
+        assert_eq!(parse_created_at("2026-12-03T24:17:38.268Z"), None);
+        assert_eq!(parse_created_at("2026-12-03T19:17:38.268X"), None);
+    }
+
+    #[test]
+    fn a_comment_without_a_time_still_parses() {
+        let text = r#"[{"data":{"video":{"id":"1","comments":{"edges":[
+            {"node":{"id":"a","commenter":{"login":"x","displayName":"X"},"contentOffsetSeconds":5,"message":{"fragments":[{"text":"hi"}],"userBadges":[]}}},
+            {"node":{"id":"b","commenter":{"login":"x","displayName":"X"},"contentOffsetSeconds":6,"createdAt":"not a date","message":{"fragments":[{"text":"yo"}],"userBadges":[]}}}
+        ]}}}}]"#;
+
+        let messages = parse_page(text).unwrap().messages;
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].message.sent_at, None);
+        assert_eq!(messages[1].message.sent_at, None);
     }
 
     #[test]

@@ -297,13 +297,13 @@ One fetch returns a window of comments around that second, not only the comments
 [0].data.video
   { creator { id },
     comments.edges[].node
-      { id, contentOffsetSeconds, commenter { displayName, login },
+      { id, contentOffsetSeconds, createdAt, commenter { displayName, login },
         message { fragments[], userColor, userBadges[] } } }
 ```
 
-`video.creator.id` is the VOD channel's numeric Twitch id and is present even when `comments` is null. Spectate uses it to start the channel and global 7TV sets from the first replay page.
+`video.creator.id` is the VOD channel's numeric Twitch id and is present even when `comments` is null. Spectate uses it to start the channel and global 7TV sets from the first replay page. `createdAt` is the comment's real wall clock, and the row shows it in the same local time format live chat uses.
 
-A null commenter or message is skipped, and a null `video` or `comments` is an empty page. An empty page at an offset is not necessarily the end: it can be a quiet stretch or a VOD whose chat starts late, so Spectate probes forward by a minute, up to the VOD's length, before it stops the replay. Twitch can also reject the very end with a service error even when a nearby page works; a fresh start that lands there steps back a minute once, and a failure still at the end stops the replay. The hash belongs to the web player and can change without notice, like the seekbar hash.
+A null commenter or message is skipped, and a null `video` or `comments` is an empty page. An empty page at an offset is not necessarily the end: it can be a quiet stretch or a VOD whose chat starts late, so Spectate probes forward by a minute, up to the VOD's length, before it stops the replay. Twitch can also reject the very end with a service error even when a nearby page works; a fresh start that lands there steps back a minute once, and a failure still at the end stops the replay. A page skipped after its retries leaves one notice row with the minutes it covered, so a gap does not look like continuous chat; an empty page is quiet chat and leaves no notice. The hash belongs to the web player and can change without notice, like the seekbar hash.
 
 ### Seek previews
 
