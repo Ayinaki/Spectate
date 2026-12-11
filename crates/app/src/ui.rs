@@ -820,6 +820,13 @@ fn should_remember_quality(remember: bool, vod: bool) -> bool {
     remember && !vod
 }
 
+/// A resolve can land on the stream that is already playing, which only
+/// replaces the player. The channel and VOD names are what decide that: same
+/// stream keeps the rendition picked by hand, any other start is a new one.
+fn continues_stream(playing: Option<(&str, Option<&str>)>, next: (&str, Option<&str>)) -> bool {
+    playing == Some(next)
+}
+
 /// The quality a playback starts on, or None for Auto. The memory is read once,
 /// when the rendition is resolved, so a session that is already playing is
 /// never re-pointed. A channel the viewer has not picked a quality for starts
@@ -11755,6 +11762,16 @@ impl SpectateApp {
         let channel = resolved.channel.clone();
         let selected = resolved.selected.clone();
         let is_vod = vod.is_some();
+        // Read before the new stream replaces the old one in self.session.
+        let keeps_quality = continues_stream(
+            self.session.as_ref().map(|session| {
+                (
+                    session.channel.as_str(),
+                    self.current_vod.as_ref().map(|vod| vod.id.as_str()),
+                )
+            }),
+            (channel.as_str(), vod.as_ref().map(|vod| vod.id.as_str())),
+        );
         let web_session = resolved.web_session;
         tracing::info!(
             channel = %channel,
@@ -11818,6 +11835,15 @@ impl SpectateApp {
         } else {
             self.start_hls_proxy(&resolved)
         };
+
+        // A resolve of the stream that is already playing only replaces the
+        // player. Anything else begins a new stream, which starts with no hand
+        // pick, no ceiling, and no note left over from the last one.
+        if !keeps_quality {
+            self.adaptive_note = None;
+            self.quality_pinned = false;
+            self.quality_ceiling = None;
+        }
 
         self.session = Some(PlaybackSession {
             channel: channel.clone(),
@@ -12992,9 +13018,9 @@ impl SpectateApp {
         self.muted_skip_at = None;
         self.live_behind = None;
         self.adaptive.reset();
-        self.adaptive_note = None;
-        self.quality_pinned = false;
-        self.quality_ceiling = None;
+        // A new player for the stream that is already playing keeps the
+        // rendition picked by hand, its ceiling, and the last automatic note.
+        // Only a resolve that starts a new stream clears them, in begin_session.
         self.show_video(false);
 
         if self.hwnd.is_none() {
@@ -27536,6 +27562,33 @@ mod tests {
         assert!(super::should_remember_quality(true, false));
         assert!(!super::should_remember_quality(true, true));
         assert!(!super::should_remember_quality(false, false));
+    }
+
+    /// A rendition picked by hand must outlive the player that was replaced
+    /// for the same stream, and must not follow the viewer to another one.
+    #[test]
+    fn a_restart_keeps_a_hand_picked_quality_and_a_new_stream_drops_it() {
+        assert!(super::continues_stream(
+            Some(("shroud", None)),
+            ("shroud", None)
+        ));
+        assert!(super::continues_stream(
+            Some(("shroud", Some("123"))),
+            ("shroud", Some("123"))
+        ));
+        assert!(!super::continues_stream(None, ("shroud", None)));
+        assert!(!super::continues_stream(
+            Some(("shroud", None)),
+            ("ninja", None)
+        ));
+        assert!(!super::continues_stream(
+            Some(("shroud", Some("123"))),
+            ("shroud", Some("456"))
+        ));
+        assert!(!super::continues_stream(
+            Some(("shroud", Some("123"))),
+            ("shroud", None)
+        ));
     }
 
     #[test]
