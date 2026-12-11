@@ -790,6 +790,14 @@ fn recovery_step(resolving: bool, live: bool, vod: bool, channel_known: bool) ->
     }
 }
 
+/// The channel bar shows the stream title, game and viewer count from the
+/// moment the session started, so a live session asks again on the minute
+/// tick. A VOD, a stopped player, a minimised window, and a request already in
+/// flight all keep the last answer.
+fn metadata_refresh_due(live: bool, minimized: bool, refreshing: bool) -> bool {
+    live && !minimized && !refreshing
+}
+
 /// A live stream that never reaches `FileLoaded` is a failed attempt like any
 /// other, so it waits on the ladder. A VOD has no ladder; it just reports the
 /// failure.
@@ -1287,6 +1295,11 @@ struct SpectateApp {
     stream_info: Option<StreamMetadata>,
     stream_info_error: Option<SharedString>,
     stream_info_generation: u64,
+    /// Guards a refresh of the playing channel's metadata, so an older reply
+    /// cannot replace a newer one or land after a channel switch.
+    metadata_refresh_generation: u64,
+    /// A refresh request is out, so the next tick waits for it.
+    metadata_refreshing: bool,
     metadata_cancel: Option<Arc<AtomicBool>>,
     resolve_cancel: Option<Arc<AtomicBool>>,
     seven_tv_cancel: Option<Arc<AtomicBool>>,
@@ -2984,6 +2997,8 @@ impl SpectateApp {
             stream_info: None,
             stream_info_error: None,
             stream_info_generation: 0,
+            metadata_refresh_generation: 0,
+            metadata_refreshing: false,
             metadata_cancel: None,
             resolve_cancel: None,
             seven_tv_cancel: None,
@@ -3249,6 +3264,7 @@ impl SpectateApp {
 
         app.restore_auth(cx);
         app.start_follow_refresh(cx);
+        app.start_metadata_refresh(cx);
         app.start_update_check(cx, false);
 
         app.bounds_subscription =
@@ -5316,6 +5332,86 @@ impl SpectateApp {
                     break;
                 }
             }
+        })
+        .detach();
+    }
+
+    /// The join metadata goes stale while the channel plays, so the same
+    /// minute cadence the followed list uses asks for it again.
+    fn start_metadata_refresh(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+
+                let alive = this
+                    .update(cx, |this, cx| {
+                        this.refresh_live_metadata(cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Ask for the playing channel's metadata again. Unlike `start_metadata`,
+    /// this keeps the last title and viewer count on screen, skips the profile
+    /// request, and never runs for a VOD or a stopped player.
+    fn refresh_live_metadata(&mut self, cx: &mut Context<Self>) {
+        let live =
+            self.session.as_ref().is_some_and(|session| !session.vod) && self.current_vod.is_none();
+        let minimized = self.hwnd.is_some_and(win32::is_window_minimized);
+        if !metadata_refresh_due(live, minimized, self.metadata_refreshing) {
+            return;
+        }
+        let Some(channel) = self.playing_channel.clone() else {
+            return;
+        };
+
+        self.metadata_refresh_generation = self.metadata_refresh_generation.wrapping_add(1);
+        let refresh = self.metadata_refresh_generation;
+        // A channel switch starts a new join, so its reply drops this one.
+        let join = self.stream_info_generation;
+        self.metadata_refreshing = true;
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { Client::for_metadata().stream_metadata(&channel) })
+                .await;
+
+            this.update(cx, |this, cx| {
+                if this.metadata_refresh_generation != refresh {
+                    return;
+                }
+                this.metadata_refreshing = false;
+                if this.stream_info_generation != join || this.playing_channel.is_none() {
+                    return;
+                }
+
+                match result {
+                    Ok(info) => {
+                        tracing::debug!(
+                            channel = %info.channel,
+                            viewers = ?info.viewers,
+                            "stream metadata refreshed"
+                        );
+                        this.stream_info = Some(info);
+                        this.stream_info_error = None;
+                        cx.notify();
+                    }
+                    // A failed refresh keeps the last title and count.
+                    Err(err) => {
+                        tracing::debug!(error = %err, "could not refresh stream metadata");
+                    }
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -27277,6 +27373,16 @@ mod tests {
         // A VOD has no ladder, and a stopped session has nothing to play.
         assert_eq!(super::recovery_step(false, false, true, true), Retire);
         assert_eq!(super::recovery_step(false, false, false, false), Retire);
+    }
+
+    #[test]
+    fn metadata_refresh_runs_only_for_a_visible_live_session() {
+        assert!(super::metadata_refresh_due(true, false, false));
+        // A VOD or a stopped player, a minimised window, and a request
+        // already out all keep the last title and count.
+        assert!(!super::metadata_refresh_due(false, false, false));
+        assert!(!super::metadata_refresh_due(true, true, false));
+        assert!(!super::metadata_refresh_due(true, false, true));
     }
 
     #[test]
