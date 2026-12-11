@@ -19055,6 +19055,61 @@ impl SpectateApp {
         }
     }
 
+    /// The channel bar's failure row, drawn over the frame when that bar is
+    /// not on screen. The channel bar is the only place a failure names its
+    /// cause, and fullscreen and the windowed fill hide it. The row keeps the
+    /// same line and the same action in reach without moving the video or
+    /// waiting for the player bar to fade in.
+    fn render_player_failure(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let notice = self.failure.as_ref()?;
+        let line = player_failure_line(Some(notice), self.fill_progress() < 1.0)?;
+        let mut row = div()
+            .absolute()
+            .left(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(18.0))
+            .py(px(6.0))
+            .bg(rgb(BG))
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .flex_1()
+                    .truncate()
+                    .text_size(px(11.0))
+                    .text_color(if self.status_is_error {
+                        rgb(ERROR)
+                    } else {
+                        rgb(MUTED)
+                    })
+                    .child(line),
+            );
+        if let Some(action) = notice.action() {
+            let retrying = self.recovering;
+            let mut button = bar_button(
+                if retrying {
+                    SharedString::from("Trying...")
+                } else {
+                    SharedString::from(action.label())
+                },
+                false,
+            )
+            .id("player-failure-action");
+            if !retrying {
+                button = button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.run_failure_action(action, window, cx)
+                }));
+            }
+            row = row.child(button);
+        }
+        Some(row)
+    }
+
     fn render_player_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         // The bar, the transport, and the volume slider read the focused pane.
         let stats = self.focused_stats();
@@ -23436,6 +23491,12 @@ impl Render for SpectateApp {
                     .child(stats),
             );
         }
+        // The channel bar owns the failure line, and fullscreen and the fill
+        // hide it. This row sits on the bottom edge of the frame, so the video
+        // never gives up a row for it.
+        if let Some(failure) = self.render_player_failure(cx) {
+            video_area = video_area.child(failure);
+        }
 
         let amount = self.controls_amount.clamp(0.0, 1.0);
         let chrome_height = self.fill_chrome_height();
@@ -27066,6 +27127,20 @@ fn player_bar_layout(pane_width: f32) -> PlayerBarLayout {
     } else {
         PlayerBarLayout::Tiny
     }
+}
+
+/// The failure line a layout still has to show. The channel bar draws it in
+/// the normal layouts; fullscreen and the windowed fill hide that bar, so the
+/// player draws the same line over the frame. A plain status string has no
+/// notice and no action, so the normal states stay out of this row.
+fn player_failure_line(
+    notice: Option<&failure::Notice>,
+    channel_bar_drawn: bool,
+) -> Option<SharedString> {
+    if channel_bar_drawn {
+        return None;
+    }
+    notice.map(|notice| SharedString::from(notice.display()))
 }
 
 /// The channel bar's VOD actions and viewer block follow the video pane, not the
@@ -31832,6 +31907,29 @@ mod tests {
             Tiny
         );
         assert_eq!(super::player_bar_layout(300.0), Tiny);
+    }
+
+    #[test]
+    fn the_player_takes_the_failure_line_only_when_the_channel_bar_is_gone() {
+        let notice = super::failure::proxy_stopped(true);
+
+        assert_eq!(super::player_failure_line(Some(&notice), true), None);
+        assert_eq!(
+            super::player_failure_line(Some(&notice), false).map(|line| line.to_string()),
+            Some(notice.display())
+        );
+        assert_eq!(super::player_failure_line(None, false), None);
+        assert_eq!(super::player_failure_line(None, true), None);
+    }
+
+    #[test]
+    fn a_retrying_failure_keeps_its_wait_in_the_player_row() {
+        let notice = super::failure::with_retry(super::failure::player_stopped(), 5);
+        let line = super::player_failure_line(Some(&notice), false)
+            .expect("a failure with no channel bar has no line");
+
+        assert!(line.contains("Retrying in 5s."));
+        assert_eq!(notice.action(), Some(super::failure::Action::Retry));
     }
 
     #[test]
