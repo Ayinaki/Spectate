@@ -9,6 +9,13 @@ pub use url::Url;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// A range mpv can seek inside, in the same seconds timeline as `time_pos`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeekableRange {
+    pub start: f64,
+    pub end: f64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BackendStats {
     pub width: Option<u32>,
@@ -23,6 +30,9 @@ pub struct BackendStats {
     pub hwdec: Option<String>,
     pub paused: Option<bool>,
     pub volume: Option<f32>,
+    /// The last range mpv reports as seekable, when it reports one. A live
+    /// playlist has one range that moves as its window slides.
+    pub seekable: Option<SeekableRange>,
     pub time_pos: Option<f64>,
     pub duration: Option<f64>,
     pub speed: Option<f64>,

@@ -11517,8 +11517,11 @@ impl SpectateApp {
         } else {
             None
         };
-        if live_edge::delay(stats.duration, stats.time_pos).is_none() && behind.is_none() {
-            if stats.duration.is_some() && stats.time_pos.is_some() {
+        let range = live_edge::window(stats.seekable, stats.time_pos);
+        if live_edge::delay(stats.seekable, stats.duration, stats.time_pos).is_none()
+            && behind.is_none()
+        {
+            if range.is_some() || (stats.duration.is_some() && stats.time_pos.is_some()) {
                 // Measured, and the viewer is already at the edge.
                 return;
             }
@@ -11528,7 +11531,7 @@ impl SpectateApp {
             return;
         }
         let result = match self.focused_mpv_mut() {
-            Some(mpv) => match (live_edge::target(stats.duration), behind) {
+            Some(mpv) => match (live_edge::target(range, stats.duration), behind) {
                 (Some(target), _) => Some(mpv.seek(target)),
                 (None, Some(behind)) => Some(mpv.seek_relative(behind)),
                 (None, None) => None,
@@ -11569,8 +11572,10 @@ impl SpectateApp {
         self.show_video(!audio_only);
     }
 
-    /// Step back inside the proxy's DVR window on live. The proxy playlist has
-    /// no program date time, so this is a relative mpv seek, not a timestamp.
+    /// Step back inside the DVR window on live. A range mpv reports is the
+    /// real position, so the step lands ten seconds before the playhead and
+    /// stops at the oldest point. A player without a range keeps the old
+    /// relative step, counted from the presses this bar saw.
     fn live_seek_back(&mut self, cx: &mut Context<Self>) {
         if self.current_vod.is_some() {
             return;
@@ -11583,6 +11588,24 @@ impl SpectateApp {
         } else {
             None
         };
+        let stats = self.focused_stats();
+        if let Some(range) = live_edge::window(stats.seekable, stats.time_pos) {
+            let position = stats
+                .time_pos
+                .filter(|value| value.is_finite())
+                .unwrap_or(range.end);
+            match live_edge::step(range, position, -live_edge::STEP_SECONDS) {
+                live_edge::Step::Target(target) if target < position => {
+                    self.live_seek_to(target, cx);
+                }
+                _ => {
+                    self.status = SharedString::from("This is the oldest point you can rewind to.");
+                    self.status_is_error = false;
+                    cx.notify();
+                }
+            }
+            return;
+        }
         let Some(behind) = live_seek_target(seekable, behind, self.focused_dvr_window_seconds())
         else {
             self.status = SharedString::from(if seekable {
@@ -11594,7 +11617,9 @@ impl SpectateApp {
             cx.notify();
             return;
         };
-        let result = self.focused_mpv_mut().map(|mpv| mpv.seek_relative(-10.0));
+        let result = self
+            .focused_mpv_mut()
+            .map(|mpv| mpv.seek_relative(-live_edge::STEP_SECONDS));
         match result {
             Some(Ok(())) => {
                 if self.focus == Pane::Primary {
@@ -11611,6 +11636,58 @@ impl SpectateApp {
             Some(Err(err)) => {
                 tracing::warn!(error = %err, "could not step back in the proxy window");
                 self.status = SharedString::from("Could not step back. Try again.");
+                self.status_is_error = true;
+            }
+            None => {}
+        }
+        cx.notify();
+    }
+
+    /// Step toward the live edge. A step that would pass the edge goes there
+    /// through the same jump the live control uses.
+    fn live_seek_forward(&mut self, cx: &mut Context<Self>) {
+        if self.current_vod.is_some() {
+            return;
+        }
+        let stats = self.focused_stats();
+        let Some(range) = live_edge::window(stats.seekable, stats.time_pos) else {
+            // No range means no timeline to step inside.
+            self.status = SharedString::from("The DVR window is still filling.");
+            self.status_is_error = false;
+            cx.notify();
+            return;
+        };
+        let position = stats
+            .time_pos
+            .filter(|value| value.is_finite())
+            .unwrap_or(range.end);
+        match live_edge::step(range, position, live_edge::STEP_SECONDS) {
+            live_edge::Step::Edge => self.jump_to_live(cx),
+            live_edge::Step::Target(target) => self.live_seek_to(target, cx),
+        }
+    }
+
+    /// Seek the focused pane to a position inside the window mpv reports.
+    fn live_seek_to(&mut self, target: f64, cx: &mut Context<Self>) {
+        let stats = self.focused_stats();
+        let Some(range) = live_edge::window(stats.seekable, stats.time_pos) else {
+            return;
+        };
+        let target = target.clamp(range.start, live_edge::edge(range));
+        let result = self.focused_mpv_mut().map(|mpv| mpv.seek(target));
+        match result {
+            Some(Ok(())) => {
+                // The player reports the new position now, so the old press
+                // count must not label it.
+                if self.focus == Pane::Primary {
+                    self.live_behind = None;
+                }
+                self.status = SharedString::from("Playing behind live.");
+                self.status_is_error = false;
+            }
+            Some(Err(err)) => {
+                tracing::warn!(error = %err, "could not seek inside the live window");
+                self.status = SharedString::from("Could not seek in the DVR window.");
                 self.status_is_error = true;
             }
             None => {}
@@ -18632,11 +18709,6 @@ impl SpectateApp {
     }
 
     fn seek_preview_at(&self, pointer_x: f32, window: &Window) -> Option<f64> {
-        self.current_vod.as_ref()?;
-        let duration = self.duration_seconds();
-        if duration <= 0.0 {
-            return None;
-        }
         let pane_left = if self.video_fills_window() {
             0.0
         } else {
@@ -18644,18 +18716,34 @@ impl SpectateApp {
         };
         let track_width = (self.video_pane_width(window) - PLAYER_BAR_PADDING * 2.0).max(1.0);
         let fraction = seek_fraction(pointer_x, pane_left + PLAYER_BAR_PADDING, track_width);
-        Some(fraction as f64 * duration)
+        if self.current_vod.is_some() {
+            let duration = self.duration_seconds();
+            if duration <= 0.0 {
+                return None;
+            }
+            return Some(fraction as f64 * duration);
+        }
+        // Live: a click inside the range mpv reports seeks there. Without a
+        // range there is no timeline to land on, so the rail stays inert.
+        let stats = self.focused_stats();
+        let range = live_edge::window(stats.seekable, stats.time_pos)?;
+        Some(live_edge::position_at(range, fraction))
     }
 
     fn commit_seek(&mut self, target: f64, cx: &mut Context<Self>) {
         self.pending_seek = None;
-        let target = clamp_seek_target(target, self.duration_seconds());
-        if let Some(mpv) = self.mpv.as_mut()
-            && let Err(err) = mpv.seek(target)
-        {
-            tracing::warn!(error = %err, "could not seek VOD");
+        if self.current_vod.is_some() {
+            let target = clamp_seek_target(target, self.duration_seconds());
+            if let Some(mpv) = self.mpv.as_mut()
+                && let Err(err) = mpv.seek(target)
+            {
+                tracing::warn!(error = %err, "could not seek VOD");
+            }
+            cx.notify();
+            return;
         }
-        cx.notify();
+        // A live rail click lands inside the window mpv reports.
+        self.live_seek_to(target, cx);
     }
 
     fn nudge_seek(&mut self, delta: f64, cx: &mut Context<Self>) {
@@ -18687,17 +18775,33 @@ impl SpectateApp {
         let short = layout == PlayerBarLayout::Short;
         let tiny = layout == PlayerBarLayout::Tiny;
         let duration = self.duration_seconds();
+        // The window mpv reports on live, when there is one to seek inside.
+        let live_range = if is_vod {
+            None
+        } else {
+            live_edge::window(stats.seekable, stats.time_pos)
+        };
+        let position_limit = match live_range {
+            Some(range) => range.end,
+            None => duration.max(0.0),
+        };
         let position = self
             .seek_preview
             .or(stats.time_pos)
             .unwrap_or(0.0)
-            .clamp(0.0, duration.max(0.0));
+            .clamp(0.0, position_limit);
         let track_width = (pane_width - PLAYER_BAR_PADDING * 2.0).max(1.0);
-        let progress = if duration > 0.0 {
+        let progress = if is_vod && duration > 0.0 {
+            (position / duration) as f32
+        } else if let Some(range) = live_range {
+            live_edge::fraction(range, position)
+        } else if duration > 0.0 {
             (position / duration) as f32
         } else {
             0.0
         };
+        // Seconds behind the edge mpv reports, or None at the edge.
+        let measured_delay = live_edge::delay(stats.seekable, stats.duration, stats.time_pos);
         let resolution = if full {
             decoded_resolution(&stats).map(SharedString::from)
         } else {
@@ -18753,8 +18857,9 @@ impl SpectateApp {
             );
         }
 
-        // Without a duration there is nothing to drag, so the handle is absent.
-        let thumb = if duration > 0.0 {
+        // Without a range or a duration there is nothing to drag, so the
+        // handle is absent.
+        let thumb = if duration > 0.0 || live_range.is_some() {
             div()
                 .absolute()
                 .left(px((track_width * progress - 5.0).max(0.0)))
@@ -18862,24 +18967,20 @@ impl SpectateApp {
             // the label without a number.
             let primary = self.focus == Pane::Primary;
             let measured = primary || self.focused_proxy().is_some();
-            let live_delay = live_edge::delay(stats.duration, stats.time_pos);
             let shown_delay = if paused || !measured {
                 None
             } else {
-                live_delay
+                measured_delay
             };
             // With no range to measure the control cannot tell the edge from
             // the gap, so it stays clickable and reloads, as it used to.
-            let range_known = stats.duration.is_some() && stats.time_pos.is_some();
+            let range_known = live_edge::window(stats.seekable, stats.time_pos).is_some()
+                || (stats.duration.is_some() && stats.time_pos.is_some());
             let can_jump = measured
-                && (live_delay.is_some()
+                && (measured_delay.is_some()
                     || (primary && self.live_behind.is_some())
                     || !range_known);
-            let label = match shown_delay {
-                Some(seconds) => format!("Live {seconds}s"),
-                None => "Live".to_string(),
-            };
-            let mut live = player_button(label)
+            let mut live = player_button(live_edge::control_label(shown_delay))
                 .w(px(PLAYER_BAR_LIVE_WIDTH))
                 .id("go-live")
                 .track_focus(self.player_bar_handle(PlayerBarControl::GoLive))
@@ -18908,6 +19009,20 @@ impl SpectateApp {
                         .focus(focus::style)
                         .on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.live_seek_back(cx)),
+                        ),
+                );
+                let forward = if tiny {
+                    player_icon_button(icons::FORWARD)
+                } else {
+                    player_icon_label_button(icons::FORWARD, "+10s")
+                };
+                buttons = buttons.child(
+                    forward
+                        .id("live-forward")
+                        .track_focus(self.player_bar_handle(PlayerBarControl::SeekForward))
+                        .focus(focus::style)
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.live_seek_forward(cx)),
                         ),
                 );
             } else if self.focused_proxy().is_some() {
@@ -19038,6 +19153,15 @@ impl SpectateApp {
                     .child(resolution),
             );
         }
+        // The measured gap is the true distance. The press count only labels
+        // a primary pane whose player reports no range.
+        let behind = measured_delay.or_else(|| {
+            if self.focus == Pane::Primary {
+                self.live_behind.map(|behind| behind.max(0.0) as u32)
+            } else {
+                None
+            }
+        });
         let mut time_label = div()
             .id("time-display")
             .flex_none()
@@ -19045,12 +19169,8 @@ impl SpectateApp {
             .text_color(if is_vod { rgb(MUTED) } else { rgb(LIVE_TEXT) })
             .child(SharedString::from(if is_vod {
                 format_time_label(position, duration, self.time_display)
-            } else if self.focus == Pane::Primary
-                && let Some(behind) = self.live_behind
-            {
-                format!("LIVE -{behind:.0}s")
             } else {
-                "LIVE".to_string()
+                live_edge::time_label(behind)
             }));
         if is_vod {
             time_label = time_label
@@ -22593,7 +22713,11 @@ impl Render for SpectateApp {
                     .as_ref()
                     .and_then(|proxy| proxy.playlist_url().port()),
                 self.proxy.as_ref().map(Proxy::metrics),
-                live_edge::delay(primary_stats.duration, primary_stats.time_pos),
+                live_edge::delay(
+                    primary_stats.seekable,
+                    primary_stats.duration,
+                    primary_stats.time_pos,
+                ),
             );
             if let Some(pane) = self.split.as_ref() {
                 proxy_rows.extend(proxy_pane_rows(
@@ -22602,7 +22726,11 @@ impl Render for SpectateApp {
                         .as_ref()
                         .and_then(|proxy| proxy.playlist_url().port()),
                     pane.proxy.as_ref().map(Proxy::metrics),
-                    live_edge::delay(second_stats.duration, second_stats.time_pos),
+                    live_edge::delay(
+                        second_stats.seekable,
+                        second_stats.duration,
+                        second_stats.time_pos,
+                    ),
                 ));
             }
             for (label, value) in proxy_rows {

@@ -58,7 +58,7 @@ Stats (S) shows resolution, codec, bitrate, buffer, dropped frames, and the dela
 
 P or the player bar's Split button opens a second pane on the right half. The panes split the video area evenly with a fixed divider, so the focused pane never grows at the other's cost. Click a pane to focus it: the accent frame, the quality control, the volume slider, the transport keys, and the chat column all follow that pane.
 
-Each pane keeps its own channel, quality, volume, and mute, saved per channel the same way the single view saves them. Type a login or pick a followed channel while the second pane has the focus and that pane changes channel. The channel bar under the video follows the focus too, with that pane's name, badges, title, and uptime. Each pane runs its own local HLS proxy on its own loopback port, so an ad break in either pane is spliced the same way and the DVR window setting applies to both. Closing the split stops the second pane's proxy and leaves the first pane's running. Each pane measures its own live edge, so the Live label and the -10s step follow the focused pane. The second pane still has no adaptive quality and no VOD. A pane that stops, freezes, or never starts goes back on the same retry ladder as the first pane: one, two, five, ten, then thirty seconds. Go live restarts it when it has the focus.
+Each pane keeps its own channel, quality, volume, and mute, saved per channel the same way the single view saves them. Type a login or pick a followed channel while the second pane has the focus and that pane changes channel. The channel bar under the video follows the focus too, with that pane's name, badges, title, and uptime. Each pane runs its own local HLS proxy on its own loopback port, so an ad break in either pane is spliced the same way and the DVR window setting applies to both. Closing the split stops the second pane's proxy and leaves the first pane's running. Each pane measures its own live edge, so the Live label and the DVR steps follow the focused pane. The second pane still has no adaptive quality and no VOD. A pane that stops, freezes, or never starts goes back on the same retry ladder as the first pane: one, two, five, ten, then thirty seconds. Go live restarts it when it has the focus.
 
 ### Read and send chat
 
@@ -116,7 +116,7 @@ Window: F11 is borderless fullscreen, F12 or F fills the window, P splits the vi
 
 ### Skip the ad break
 
-Release builds play live video through a local proxy by default. The proxy splices clean segments through an ad break and keeps a short DVR window, so the break costs no reload; once the window is seekable the player bar adds a `-10s` button.
+Release builds play live video through a local proxy by default. The proxy splices clean segments through an ad break and keeps a short DVR window, so the break costs no reload; once the window is seekable the player bar adds `-10s` and `+10s` buttons, the Live label shows the measured delay behind the edge, and the seek rail seeks inside the window mpv reports.
 
 With the proxy off, Spectate moves to one clean full-quality session for each break and returns to the original playlist when it is clean again. If every full-quality session is in the break, it shows a labelled 360p preview and keeps retrying.
 
