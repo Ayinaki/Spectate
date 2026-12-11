@@ -30019,6 +30019,53 @@ mod tests {
         ));
     }
 
+    /// One drag, walked through the two steps the widget runs: the pointer
+    /// table names the slider that owns the press, and the edit table writes
+    /// that slider's field. This is the report's path, so a width drag that
+    /// wrote the text size again would fail here.
+    #[test]
+    fn a_drag_writes_only_the_field_of_the_slider_it_pressed() {
+        use super::{
+            SettingsSlider, SliderPointer, apply_slider_edit, next_slider_drag,
+            slider_accepts_drag, slider_edit,
+        };
+
+        fn drag(kind: SettingsSlider, settings: &mut spectate_store::Settings) {
+            let mut held = None;
+            for pointer in [
+                SliderPointer::Press(kind),
+                SliderPointer::Move,
+                SliderPointer::Move,
+                SliderPointer::Release,
+            ] {
+                held = next_slider_drag(held, pointer);
+                for slider in [SettingsSlider::ChatText, SettingsSlider::ChatWidth] {
+                    if slider_accepts_drag(held, slider) {
+                        apply_slider_edit(settings, slider_edit(slider, 0.5));
+                    }
+                }
+            }
+        }
+
+        let mut settings = spectate_store::Settings::default();
+        let text = settings.chat_density;
+        drag(SettingsSlider::ChatWidth, &mut settings);
+        assert_eq!(settings.chat_width, 330.0);
+        assert_eq!(
+            settings.chat_density, text,
+            "a width drag moved the text size"
+        );
+
+        let mut settings = spectate_store::Settings::default();
+        let width = settings.chat_width;
+        drag(SettingsSlider::ChatText, &mut settings);
+        assert_eq!(settings.chat_density, 13.0);
+        assert_eq!(
+            settings.chat_width, width,
+            "a text drag moved the panel width"
+        );
+    }
+
     /// The held press ends on a release, on a window that goes inactive, and on
     /// a pointer that leaves the window, because none of those can deliver the
     /// rest of the drag. A move keeps the press, so the pointer can leave the
