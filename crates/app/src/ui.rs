@@ -47,7 +47,10 @@ use crate::chat_style::{AuthorColors, ChatDensity, is_own_author, mention_ranges
 use crate::failure;
 use crate::icons;
 use crate::image_cache::{FrameTiming, ImageCache};
-use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shell_layout};
+use crate::layout::{
+    CHAT_COMPACT_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, StatsPlacement, TOP_BAR_HEIGHT,
+    shell_layout, stats_placement,
+};
 use crate::live_edge;
 use crate::live_notice::newly_live;
 use crate::login_warning::{self, TokenConsent};
@@ -21735,11 +21738,13 @@ impl Render for SpectateApp {
                     .text_color(rgb(MUTED))
                     .child(placeholder_sub),
             );
-        let video_area = div()
+        let mut video_area = div()
             .id("video-area")
             .flex_1()
             .min_w(px(0.0))
             .min_h(px(0.0))
+            .relative()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(rgb(0x000000))
@@ -22411,6 +22416,24 @@ impl Render for SpectateApp {
             }
             stats_panel
         };
+        // One open state for every layout. Its home follows what the shell
+        // draws: the chat column, the archive column that replaces it, or the
+        // video when neither column has any width.
+        let mut stats_panel = self.stats_open.then_some(stats_panel);
+        let archive_open = self.vods_open || self.vods_anim.is_some();
+        let right_width = self.right_panel_width_for(window_width);
+        let right_clip = if self.fullscreen_chat_column() {
+            1.0
+        } else {
+            visible
+        };
+        let right_visible_width = right_width * right_clip;
+        let stats_home = stats_placement(
+            !archive_open
+                && (chat_visible || self.chat_amount > 0.001)
+                && right_visible_width > 0.5,
+            right_visible_width,
+        );
 
         let chat_list: AnyElement = if self.chat_rows.is_empty() {
             div()
@@ -22575,8 +22598,10 @@ impl Render for SpectateApp {
             .overflow_hidden()
             .flex()
             .flex_col();
-        if self.stats_open {
-            chat_body = chat_body.child(stats_panel);
+        if stats_home == StatsPlacement::Chat
+            && let Some(stats) = stats_panel.take()
+        {
+            chat_body = chat_body.child(stats);
         }
 
         let mut chat_area = div()
@@ -22664,20 +22689,27 @@ impl Render for SpectateApp {
             .children(search_panel)
             .child(chat_body);
 
-        let right_width = self.right_panel_width_for(window_width);
-        let right_panel = if self.vods_open || self.vods_anim.is_some() {
-            Some(self.render_vods(cx))
+        let right_panel = if archive_open {
+            let vods = self.render_vods(cx);
+            let stats = if stats_home == StatsPlacement::RightColumn {
+                stats_panel.take()
+            } else {
+                None
+            };
+            Some(match stats {
+                Some(stats) => div()
+                    .flex()
+                    .flex_col()
+                    .h_full()
+                    .child(stats)
+                    .child(vods.flex_1().min_h(px(0.0))),
+                None => vods,
+            })
         } else if chat_visible || self.chat_amount > 0.001 {
             Some(chat)
         } else {
             None
         };
-        let right_clip = if self.fullscreen_chat_column() {
-            1.0
-        } else {
-            visible
-        };
-        let right_visible_width = right_width * right_clip;
         let right_panel = right_panel.map(|panel| {
             div()
                 .w(px(right_visible_width))
@@ -22686,6 +22718,26 @@ impl Render for SpectateApp {
                 .overflow_hidden()
                 .child(panel.w(px(chat_width)).h_full())
         });
+
+        // No drawn column: the card sits over the video, sized like the compact
+        // chat column so the rows keep their line lengths.
+        if let Some(stats) = stats_panel.take() {
+            video_area = video_area.child(
+                div()
+                    .id("stats-overlay")
+                    .absolute()
+                    .top(px(8.0))
+                    .right(px(8.0))
+                    .w(px(CHAT_COMPACT_WIDTH))
+                    .max_h_full()
+                    .overflow_y_scroll()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(PANEL))
+                    .child(stats),
+            );
+        }
 
         let amount = self.controls_amount.clamp(0.0, 1.0);
         let chrome_height = self.fill_chrome_height();

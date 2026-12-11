@@ -53,6 +53,26 @@ pub fn shell_layout(width: f32, height: f32, signed_in: bool) -> ShellLayout {
     }
 }
 
+/// Where the open Stats panel draws. The chat column keeps it above the
+/// messages, the archive column takes it when that column replaces chat, and
+/// with no drawn right column it floats over the video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatsPlacement {
+    Chat,
+    RightColumn,
+    Video,
+}
+
+pub fn stats_placement(chat_column: bool, right_column_width: f32) -> StatsPlacement {
+    if chat_column {
+        StatsPlacement::Chat
+    } else if right_column_width > 0.5 {
+        StatsPlacement::RightColumn
+    } else {
+        StatsPlacement::Video
+    }
+}
+
 /// Insets for the two panes of a split video area, as (left, right) measured
 /// from the window's client edges. The halves are equal and one `gap` wide
 /// divider sits between them, so no pane takes the larger share of the surface.
@@ -75,7 +95,8 @@ pub fn pane_at_point(x: f32, area_left: f32, area_width: f32, split: bool) -> bo
 mod tests {
     use super::{
         CHANNEL_BAR_COMPACT_HEIGHT, CHANNEL_BAR_HEIGHT, CHAT_COMPACT_WIDTH, CHAT_WIDTH,
-        SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, pane_at_point, shell_layout, split_insets,
+        SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, StatsPlacement, pane_at_point, shell_layout,
+        split_insets, stats_placement,
     };
 
     #[test]
@@ -106,6 +127,20 @@ mod tests {
         assert!(!pane_at_point(300.0, 220.0, 800.0, true));
         assert!(!pane_at_point(619.0, 220.0, 800.0, true));
         assert!(pane_at_point(620.0, 220.0, 800.0, true));
+    }
+
+    #[test]
+    fn an_open_stats_panel_follows_the_right_column_or_the_video() {
+        assert_eq!(stats_placement(true, 320.0), StatsPlacement::Chat);
+        assert_eq!(stats_placement(false, 320.0), StatsPlacement::RightColumn);
+        // A 640px window draws no chat column, and windowed fill clips the right
+        // column to zero, so the panel floats over the video.
+        let narrow = shell_layout(640.0, 480.0, true);
+        assert!(!narrow.chat_visible);
+        assert_eq!(
+            stats_placement(narrow.chat_visible, 0.0),
+            StatsPlacement::Video
+        );
     }
 
     #[test]
