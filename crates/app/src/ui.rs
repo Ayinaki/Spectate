@@ -22226,7 +22226,9 @@ impl Render for SpectateApp {
         };
         let right_visible_width = right_width * right_clip;
         let stats_home = stats_placement(
-            !archive_open && (chat_visible || self.chat_amount > 0.001),
+            !archive_open
+                && (chat_visible || self.chat_amount > 0.001)
+                && right_visible_width > 0.5,
             right_visible_width,
         );
 
