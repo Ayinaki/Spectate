@@ -20,8 +20,8 @@ use gpui::{
 use spectate_chat::{
     Bttv, ChatConnection, ChatCredentials, ChatEvent, ChatMessage, ChatReplay, Composer, Emote,
     EmoteSet, Ffz, Fragment, LinkRun, LocalHighlight, RaidNotice, ReplayMessage, RoomModes,
-    SendBudget, SevenTv, SevenTvEvents, emotes_only, next_page_offset, probe_page_offset, resolve,
-    split_links,
+    SendBudget, SevenTv, SevenTvEvents, UserNotice, emotes_only, next_page_offset,
+    probe_page_offset, resolve, split_links,
 };
 use spectate_player::{
     BackendStats, Event, Mpv, MpvOptions, Url, VideoBackend, compact_label, next_speed,
@@ -9680,7 +9680,7 @@ impl SpectateApp {
     fn open_newest_person_card(&mut self, cx: &mut Context<Self>) {
         let Some(message) = self.chat_rows.iter().rev().find_map(|row| match row {
             ChatRow::Message(message) => Some(message.clone()),
-            ChatRow::Raid(_) => None,
+            ChatRow::Raid(_) | ChatRow::System(_) => None,
         }) else {
             tracing::info!("person card keyboard open skipped: no chat rows");
             return;
@@ -9759,7 +9759,7 @@ impl SpectateApp {
                         login: &message.author.login,
                         text: &message.text,
                     }),
-                    ChatRow::Raid(_) => None,
+                    ChatRow::Raid(_) | ChatRow::System(_) => None,
                 })
                 .collect();
             chat_search::find(&rows, &query)
@@ -14199,6 +14199,10 @@ impl SpectateApp {
                     self.push_chat_raid(raid, cx);
                     notify = true;
                 }
+                ChatEvent::UserNotice(notice) => {
+                    self.push_chat_system(notice, cx);
+                    notify = true;
+                }
                 ChatEvent::SendDropped(count) => {
                     // The socket went away before these were written. Remove
                     // their local echoes and say so, rather than leaving text
@@ -14606,6 +14610,7 @@ impl SpectateApp {
                 match row {
                     ChatRow::Message(message) => self.push_chat_message(message, cx),
                     ChatRow::Raid(raid) => self.push_chat_raid(raid, cx),
+                    ChatRow::System(notice) => self.push_chat_system(notice, cx),
                 }
             }
             self.reset_chat_follow();
@@ -15703,6 +15708,12 @@ impl SpectateApp {
         self.push_chat_row(ChatRow::Raid(raid), cx);
     }
 
+    /// A sub, resub, gift, or announcement owns no fragments and no emote
+    /// images, so it joins the list the same way a raid does.
+    fn push_chat_system(&mut self, notice: UserNotice, cx: &mut Context<Self>) {
+        self.push_chat_row(ChatRow::System(notice), cx);
+    }
+
     fn push_chat_row(&mut self, row: ChatRow, cx: &mut Context<Self>) {
         if !self.chat_at_bottom() {
             self.chat_follow = false;
@@ -16067,6 +16078,7 @@ impl SpectateApp {
         let message = match row {
             ChatRow::Message(message) => message,
             ChatRow::Raid(raid) => return self.render_raid_row(raid, sequence, chat_width, cx),
+            ChatRow::System(notice) => return self.render_system_row(notice, sequence, chat_width),
         };
         let mut emote_ordinal = 0usize;
         let density = self.chat_density;
@@ -16492,6 +16504,37 @@ impl SpectateApp {
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.watch_channel(login.clone(), cx)
                     })),
+            )
+            .into_any_element()
+    }
+
+    /// One sub, resub, gift, or announcement line. Twitch's `system-msg` already
+    /// names the user and the tier, so the row shows that sentence and nothing
+    /// else.
+    fn render_system_row(&self, notice: &UserNotice, sequence: u64, chat_width: f32) -> AnyElement {
+        let density = self.chat_density;
+
+        div()
+            .id(SharedString::from(format!("chat-system:{sequence}")))
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(8.0))
+            .py(px(density.row_padding()))
+            .w(px((chat_width - 18.0).max(1.0)))
+            .overflow_hidden()
+            .pb(px(CHAT_ROW_GAP))
+            .text_size(px(density.font_size()))
+            .line_height(px(density.line_height()))
+            .bg(rgb(RAISED))
+            .child(
+                div()
+                    .flex_shrink()
+                    .min_w(px(0.0))
+                    .text_color(rgb(TEXT))
+                    .child(SharedString::from(notice.text.clone())),
             )
             .into_any_element()
     }
@@ -24329,12 +24372,13 @@ fn chat_send_time(
     sent_at.map(|sent_at| chat_clock(sent_at, local_utc_offset))
 }
 
-/// One retained chat row. A raid carries no message text, so it keeps its own
-/// shape instead of a faked message.
+/// One retained chat row. A raid and a system notice carry no message text, so
+/// each keeps its own shape instead of a faked message.
 #[derive(Clone)]
 enum ChatRow {
     Message(ChatMessage),
     Raid(RaidNotice),
+    System(UserNotice),
 }
 
 impl ChatRow {
@@ -24342,7 +24386,7 @@ impl ChatRow {
     fn message(&self) -> Option<&ChatMessage> {
         match self {
             ChatRow::Message(message) => Some(message),
-            ChatRow::Raid(_) => None,
+            ChatRow::Raid(_) | ChatRow::System(_) => None,
         }
     }
 }
@@ -24377,7 +24421,7 @@ fn chat_copy_username(message: &ChatMessage) -> String {
 
 /// The message a copy takes: the one the user clicked, else the newest. A
 /// clicked row that has left the retained list falls back to the newest. A raid
-/// row is not a message, so a copy skips it.
+/// or system row is not a message, so a copy skips it.
 fn chat_copy_target<'a>(
     rows: &'a VecDeque<ChatRow>,
     focused: Option<&str>,
