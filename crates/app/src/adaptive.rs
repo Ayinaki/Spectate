@@ -69,6 +69,17 @@ impl AdaptiveQuality {
         *self = Self::default();
     }
 
+    /// Start a clean measurement window for a new file. A load drops frames on
+    /// its own, so the window, the warmup, and the clean streak begin again.
+    /// The cooldown from an earlier step keeps running.
+    pub fn reload(&mut self) {
+        self.started = None;
+        self.last = None;
+        self.window_drops = 0;
+        self.window_span = Duration::ZERO;
+        self.clean = Duration::ZERO;
+    }
+
     /// Feed one reading of the summed drop counters. `now` is monotonic, such
     /// as the process clock, and must not repeat.
     pub fn sample(&mut self, now: Duration, dropped: u64, limits: Limits) -> Option<Step> {
@@ -359,6 +370,34 @@ mod tests {
         assert!(
             after.is_empty(),
             "the load's drops caused a step: {after:?}"
+        );
+    }
+
+    #[test]
+    fn a_load_does_not_step_again_after_a_step() {
+        let mut runner = Runner::new();
+        let first = runner.feed(17, 20, Limits::default());
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].1, Step::Down);
+
+        // The step reloads the rendition, and the new one plays clean until
+        // the cooldown is over.
+        runner.reload(0);
+        runner.engine.reload();
+        runner.feed(30, 0, Limits::default());
+
+        // A rendition loads at the end of the cooldown. The load drops 200
+        // frames a second of its own, and no cooldown covers it now.
+        runner.reload(0);
+        runner.engine.reload();
+        let load = runner.feed(6, 200, Limits::default());
+        let after = runner.feed(120, 0, Limits::default());
+
+        let steps: Vec<_> = load.iter().chain(after.iter()).collect();
+        assert_eq!(
+            steps.iter().filter(|(_, step)| *step == Step::Down).count(),
+            0,
+            "the load's drops caused a second step: {steps:?}"
         );
     }
 

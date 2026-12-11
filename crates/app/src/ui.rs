@@ -12441,6 +12441,9 @@ impl SpectateApp {
                 }
             })
             .unwrap_or(0.0);
+        // The second player's start costs the primary frames too, so the
+        // sampled window starts clean rather than counting them.
+        self.adaptive.reload();
         if let Some(mpv) = self.split.as_mut().and_then(|pane| pane.mpv.take()) {
             self.retire_mpv(mpv, cx);
         }
@@ -13095,6 +13098,10 @@ impl SpectateApp {
         if let Some(mpv) = self.mpv.as_mut() {
             match mpv.load(url, start_paused) {
                 Ok(()) => {
+                    // A new file is a new window: the load's own drops are not
+                    // the stream's, and the cooldown from an earlier step runs
+                    // on.
+                    self.adaptive.reload();
                     // The new file tears the old output window down. Keep the
                     // host hidden until the new frame is up.
                     self.video_started = false;
@@ -13292,6 +13299,7 @@ impl SpectateApp {
             return false;
         }
 
+        self.adaptive.reload();
         self.video_started = false;
         self.video_ready = false;
         self.show_video(false);
