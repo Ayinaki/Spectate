@@ -30,8 +30,8 @@ pub use emotes::{Emote, EmoteSet, Fragment, merge_sets, resolve};
 pub use ffz::Ffz;
 pub use highlight::LocalHighlight;
 pub use irc::{
-    Author, Badge, ChatMessage, NativeEmote, ParsedLine, RaidNotice, RoomModes, RoomStateUpdate,
-    UserNotice, parse_line,
+    Author, Badge, ChatMessage, NativeEmote, ParsedLine, RaidNotice, ReplyContext, RoomModes,
+    RoomStateUpdate, UserNotice, parse_line,
 };
 pub use limit::SendBudget;
 /// Http and https runs in a message, split out so the chat row can paint a

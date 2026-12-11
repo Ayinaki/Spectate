@@ -137,6 +137,7 @@ mod tests {
             text: text.to_string(),
             emotes: Vec::new(),
             sent_at: None,
+            reply: None,
         }
     }
 

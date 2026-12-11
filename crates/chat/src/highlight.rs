@@ -55,6 +55,7 @@ mod tests {
             text: "hello".to_string(),
             emotes: Vec::new(),
             sent_at: None,
+            reply: None,
         }
     }
 
