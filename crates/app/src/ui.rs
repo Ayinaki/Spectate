@@ -7011,7 +7011,7 @@ impl SpectateApp {
         {
             self.set_volume(target, cx);
             cx.stop_propagation();
-        } else if self.mpv.is_some()
+        } else if self.focused_mpv_mut().is_some()
             && !self.follow_menu
             && self.vod_menu.is_none()
             && !self.quality_open
@@ -7046,10 +7046,7 @@ impl SpectateApp {
                     let volume = if self.muted {
                         self.last_volume
                     } else {
-                        self.mpv
-                            .as_ref()
-                            .and_then(|mpv| mpv.stats().volume)
-                            .unwrap_or(self.last_volume)
+                        self.focused_stats().volume.unwrap_or(self.last_volume)
                     };
                     self.set_volume((volume + delta).clamp(0.0, MAX_VOLUME), cx);
                 }
@@ -7843,8 +7840,8 @@ impl SpectateApp {
         if self.focus == Pane::Second && self.split.is_some() {
             self.set_channel_input(channel.clone());
             self.close_channel_search(cx);
-            self.settings.channel = channel.clone();
-            self.persist_settings("channel");
+            // The pane's channel is not the saved one: writing it here would
+            // make the primary channel the one that opens with the app.
             tracing::info!(channel = %channel, pane = 2, "watching channel in the second pane");
             self.status = SharedString::from(format!("Second pane: resolving {channel}..."));
             self.status_is_error = false;
@@ -10637,13 +10634,20 @@ impl SpectateApp {
         .detach();
     }
 
+    /// True while the toast stack would sit over something the viewer is
+    /// using: the whole-window video, the settings sheet, or the switcher
+    /// overlay. The stack steps aside until it closes.
+    fn toasts_hidden(&self) -> bool {
+        self.video_fills_window() || self.settings_open || self.switcher_open
+    }
+
     /// Drop cards past their deadline, and hide or show the stack when the
     /// window went fullscreen or came back.
     fn tick_live_toasts(&mut self, cx: &mut Context<Self>) {
         if self.toasts.tick(Instant::now()) {
             self.sync_live_toasts(cx);
         }
-        if self.video_fills_window() != self.toast_suppressed {
+        if self.toasts_hidden() != self.toast_suppressed {
             self.sync_live_toasts(cx);
         }
     }
@@ -10683,7 +10687,7 @@ impl SpectateApp {
     /// to show. A new count reopens the window at the new height, because the
     /// empty part of a taller window would swallow presses meant for the video.
     fn sync_live_toasts(&mut self, cx: &mut Context<Self>) {
-        self.toast_suppressed = self.video_fills_window();
+        self.toast_suppressed = self.toasts_hidden();
         if self.toasts.is_empty() || self.toast_suppressed {
             self.close_live_toasts(cx);
             return;
@@ -12020,7 +12024,7 @@ impl SpectateApp {
             .filter(|followed| followed.live && followed.login != current)
             .map(|followed| followed.login.clone())
             .next();
-        let channel = next.or_else(|| (!current.is_empty()).then(|| current.clone()));
+        let channel = next;
         // A debug run can name the second pane's channel, the way
         // SPECTATE_AUTOPLAY names the first one.
         #[cfg(debug_assertions)]
@@ -12030,7 +12034,7 @@ impl SpectateApp {
             .filter(|value| !value.is_empty())
             .or(channel);
         let Some(channel) = channel else {
-            self.status = SharedString::from("Watch a channel before opening a second pane.");
+            self.status = SharedString::from("No second live channel is available.");
             self.status_is_error = true;
             cx.notify();
             return;
@@ -12419,7 +12423,14 @@ impl SpectateApp {
             return;
         }
         match result {
-            Ok(mpv) => {
+            Ok(mut mpv) => {
+                // The primary stopped while this player was starting, so the
+                // new pane must not play under a hidden window.
+                if self.playing_channel.is_none()
+                    && let Err(err) = mpv.set_paused(true)
+                {
+                    tracing::warn!(error = %err, pane = 2, "could not pause the second pane");
+                }
                 if let Some(pane) = self.split.as_mut() {
                     pane.mpv = Some(mpv);
                 }
@@ -12474,6 +12485,11 @@ impl SpectateApp {
         } else {
             None
         };
+        // A proxy that stops later falls back to this rendition's own URL, so
+        // the pane does not go back to the first pane's stream.
+        if let Some(pane) = self.split.as_mut() {
+            pane.direct_url = Some(variant.url.clone());
+        }
         self.load_second_pane(url.as_ref().unwrap_or(&variant.url), cx);
         cx.notify();
     }
@@ -12696,7 +12712,12 @@ impl SpectateApp {
             notify = true;
         }
 
-        let restart = pane.mpv.is_none() && pane.retry_at.is_some_and(|at| at <= Instant::now());
+        // A retry waits while the primary has no channel, so a pane that was
+        // recovering when the primary stopped cannot bring its sound back
+        // under a hidden window.
+        let restart = self.playing_channel.is_some()
+            && pane.mpv.is_none()
+            && pane.retry_at.is_some_and(|at| at <= Instant::now());
         let channel = pane.channel.clone();
         self.split = Some(pane);
         if restart {
@@ -12883,6 +12904,14 @@ impl SpectateApp {
         if let Some(mpv) = self.mpv.take() {
             self.retire_mpv(mpv, cx);
             tracing::info!("playback stopped");
+        }
+        // The second pane's window hides with the primary's, so its sound stops
+        // in the same call. A pause keeps its frame and its own controls, and
+        // the split stays open the way the primary stop left it.
+        if let Some(mpv) = self.split.as_mut().and_then(|pane| pane.mpv.as_mut())
+            && let Err(err) = mpv.set_paused(true)
+        {
+            tracing::warn!(error = %err, pane = 2, "could not pause the second pane");
         }
         if let Some(video) = self.video_hwnd {
             win32::clear_video_frame(video);
