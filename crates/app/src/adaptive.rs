@@ -71,7 +71,8 @@ impl AdaptiveQuality {
 
     /// Start a clean measurement window for a new file. A load drops frames on
     /// its own, so the window, the warmup, and the clean streak begin again.
-    /// The cooldown from an earlier step keeps running.
+    /// The cooldown from an earlier step keeps running, and the pin and the
+    /// ceiling are the view's, so a reload never clears them.
     pub fn reload(&mut self) {
         self.started = None;
         self.last = None;
@@ -398,6 +399,34 @@ mod tests {
             steps.iter().filter(|(_, step)| *step == Step::Down).count(),
             0,
             "the load's drops caused a second step: {steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_reload_keeps_the_cooldown() {
+        let mut runner = Runner::new();
+        let first = runner.feed(17, 20, Limits::default());
+        assert_eq!(first.len(), 1, "{first:?}");
+        let stepped_at = first[0].0;
+
+        // The step reloads the rendition, which stutters as soon as its warmup
+        // ends, still inside the cooldown from the step.
+        runner.reload(0);
+        runner.engine.reload();
+        let inside = runner.feed(20, 20, Limits::default());
+
+        assert!(
+            inside.is_empty(),
+            "the reload lifted the cooldown: {inside:?}"
+        );
+        assert!(runner.now < stepped_at + COOLDOWN);
+
+        // The cooldown keeps its own deadline: the next step waits it out.
+        let after = runner.feed(COOLDOWN.as_secs(), 20, Limits::default());
+        let next = after.first().copied();
+        assert!(
+            next.is_some_and(|(at, step)| at >= stepped_at + COOLDOWN && step == Step::Down),
+            "the reload moved the cooldown: {after:?}"
         );
     }
 
