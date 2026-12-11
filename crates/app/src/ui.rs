@@ -16747,6 +16747,9 @@ impl SpectateApp {
         self.ad_cancel = Some(cancel.clone());
 
         cx.spawn(async move |this, cx| {
+            // One client for the whole watch. A new one per poll would build an
+            // agent and open a TLS connection every second.
+            let client = Client::for_metadata();
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
 
@@ -16758,14 +16761,10 @@ impl SpectateApp {
                     break;
                 }
 
-                let request_cancel = cancel.clone();
+                let request = client.cancellable(cancel.clone());
                 let result = cx
                     .background_executor()
-                    .spawn(async move {
-                        Client::for_metadata()
-                            .with_cancel(request_cancel)
-                            .media_playlist(&url)
-                    })
+                    .spawn(async move { request.media_playlist(&url) })
                     .await;
 
                 let keep = this
@@ -22849,7 +22848,7 @@ impl Render for SpectateApp {
                             .text_size(px(11.0))
                             .text_color(rgb(MUTED))
                             .child(SharedString::from(format!(
-                                "This code expires in {} minutes. Approving it grants the user:read:follows scope.",
+                                "This code expires in {} minutes. Approving it lets Spectate show your followed channels, read chat, and send chat messages.",
                                 device.expires_in.div_ceil(60)
                             ))),
                     )
