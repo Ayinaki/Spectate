@@ -6958,6 +6958,17 @@ impl SpectateApp {
             return;
         }
 
+        // The Stats card can draw over the video or the archive column, away
+        // from the chat header that owns its toggle. Escape puts it away before
+        // any control behind it takes the key. The dialogs returned above, so
+        // they keep their own Escape.
+        if self.stats_open && event.keystroke.key.eq_ignore_ascii_case("escape") {
+            self.stats_open = false;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
         // A focused bar control, drawer chip, or the quality button owns Enter,
         // Space, Tab, and its own arrows. The dialogs returned above, so this
         // only runs in the shell.
@@ -22421,6 +22432,51 @@ impl Render for SpectateApp {
                 && right_visible_width > 0.5,
             right_visible_width,
         );
+        // The chat column's own header holds the Stats button. Every other
+        // home draws that same button on the panel, so the mouse can close it.
+        if stats_home.needs_header()
+            && let Some(panel) = stats_panel.take()
+        {
+            stats_panel = Some(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .justify_end()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .border_b_1()
+                            .border_color(rgb(BORDER))
+                            .child(
+                                div()
+                                    .id("stats-close")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.toggle_stats(cx)
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .min_w(px(28.0))
+                                    .min_h(px(28.0))
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(3.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(SELECTED))
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(TEXT))
+                                            .child("Stats"),
+                                    ),
+                            ),
+                    )
+                    .child(panel),
+            );
+        }
 
         let chat_list: AnyElement = if self.chat_rows.is_empty() {
             div()
