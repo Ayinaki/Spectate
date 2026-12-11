@@ -1177,6 +1177,13 @@ impl Proxy {
         status
     }
 
+    /// Hold or release the DVR window for a paused live playback. The poll
+    /// keeps appending, so the playlist grows; only the prune stops, and the
+    /// next append after release trims back to the window. Idempotent.
+    pub fn hold(&self, hold: bool) {
+        lock_inner(&self.shared, "hold").splicer.hold(hold);
+    }
+
     /// The proxy's own counters. Every field is atomic, so this never waits for
     /// a playlist render or an upstream read.
     pub fn metrics(&self) -> ProxyMetrics {
