@@ -156,4 +156,14 @@ A paused or rewound stream moves the handle slowly left by design, because the r
 - Whether a click on Live while paused should also resume playback: `jump_to_live` only seeks.
 - Whether a rail click on live while paused should keep the pause: the seek never touches the pause, but no comment or test states the intended result.
 - What the paused proxy break should look like beyond the splice: the pause is held only by the player never being reloaded, and no line names it.
-- A failed chat connect and a plain disconnect, where the changelog promises a full-text row and `is_fault` does not open one.
+- A failed chat connect and a plain disconnect: this is the gap in the section below.
+
+## Known gap: a failed chat connect opens no row
+
+`CHANGELOG.md` says a refused send, a failed connect, a Twitch refusal or a dropped connection "shows its whole text on two lines for 12 seconds" above the composer, and `docs/PLAN.md` describes the same row. The code does it for two of the four: a refused or dropped send, whose status contains `not sent`, and a Twitch refusal, whose status starts with `Twitch: `.
+
+A failed connect and a plain disconnect never open the row. `chat_notice::is_fault` looks for the prefixes `Chat unavailable: `, `Twitch: ` and `Reconnecting: `, or for the phrase `not sent`. The shell writes `Chat did not connect. Retrying in {}s.` and `Chat disconnected. Reconnecting now.`, and neither string matches a prefix.
+
+The connect failure used to read `Chat unavailable: {err}. Retrying in {}s.`, and that string was replaced by `Chat did not connect. Retrying in {}s.` two days before the classifier was written. The classifier kept the old prefix, so two of its three prefixes point at text nothing produces. Its own doc comment names a refused connect as one of the causes the row is for.
+
+That makes this a code gap, not a wording error: the changelog and the plan describe the intended row, and `is_fault` misses the strings the shell sets. No code changed here. Until it does, both statuses stay in the header's 70 px label, where they are cut to a fragment, and the row above the composer stays down.
