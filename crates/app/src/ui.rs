@@ -109,6 +109,10 @@ const HISTORY_ROW_STEP: f32 = 25.0;
 /// from filling the field.
 const HISTORY_FILTER_MAX: usize = 24;
 const PLAYER_BAR_PADDING: f32 = 12.0;
+/// The live control holds one width, the measure of "Live 9999s" at this text
+/// size, so the delay ticking down cannot widen the button and shift the
+/// controls beside it.
+const PLAYER_BAR_LIVE_WIDTH: f32 = 64.0;
 /// The control row keeps every labelled action above this width.
 const PLAYER_BAR_FULL_WIDTH: f32 = 980.0;
 /// Below the full width, labels shorten before any action is hidden.
@@ -18030,6 +18034,7 @@ impl SpectateApp {
                 None => "Live".to_string(),
             };
             let mut live = player_button(label)
+                .w(px(PLAYER_BAR_LIVE_WIDTH))
                 .id("go-live")
                 .track_focus(self.player_bar_handle(PlayerBarControl::GoLive))
                 .focus(focus::style);
