@@ -97,6 +97,23 @@ pub fn delay(
     (gap >= EDGE_TOLERANCE_SECONDS).then_some(gap as u32)
 }
 
+/// The exact gap behind the live edge, when the viewer is rewound. A player at
+/// the edge and a player with no timeline report none. The end is the one
+/// `delay` uses: a reported range wins, `duration` is the fallback.
+pub fn behind(
+    range: Option<SeekableRange>,
+    duration: Option<f64>,
+    time_pos: Option<f64>,
+) -> Option<f64> {
+    let time_pos = time_pos.filter(|value| value.is_finite() && *value >= 0.0)?;
+    let end = match window(range, Some(time_pos)) {
+        Some(range) => range.end,
+        None => duration.filter(|value| value.is_finite() && *value > 0.0)?,
+    };
+    let gap = end - time_pos;
+    (gap >= EDGE_TOLERANCE_SECONDS).then_some(gap)
+}
+
 /// The position a jump to the live edge seeks to, or None when there is no
 /// range to land inside.
 pub fn target(range: Option<SeekableRange>, duration: Option<f64>) -> Option<f64> {
@@ -107,6 +124,32 @@ pub fn target(range: Option<SeekableRange>, duration: Option<f64>) -> Option<f64
             .and_then(|duration| {
                 (duration > EDGE_MARGIN_SECONDS).then_some(duration - EDGE_MARGIN_SECONDS)
             }),
+    }
+}
+
+/// What a quality switch does with the gap the viewer had. A window that
+/// reaches back to it keeps the gap; one that does not starts at its oldest
+/// point instead.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Resume {
+    /// The gap fits inside the new window, so the seek lands this far before
+    /// its edge.
+    Kept(f64),
+    /// The gap is older than the new window, so the seek lands on its start.
+    Clamped(f64),
+}
+
+/// Where a quality switch puts the playhead once the new player reports its
+/// window. The old gap is kept against the new edge; a window that cannot
+/// reach that far back starts at its oldest point, and no window means no
+/// seek.
+pub fn resume(range: Option<SeekableRange>, behind: f64) -> Option<Resume> {
+    let range = sane_range(range)?;
+    let target = edge(range) - behind.max(0.0);
+    if target < range.start {
+        Some(Resume::Clamped(range.start))
+    } else {
+        Some(Resume::Kept(target))
     }
 }
 
@@ -130,8 +173,10 @@ pub fn time_label(delay: Option<u32>) -> String {
 mod tests {
     use super::{
         EDGE_MARGIN_SECONDS,
+        Resume::{Clamped, Kept},
         Step::{self, Edge, Target},
-        control_label, delay, fraction, position_at, step, target, time_label, window,
+        behind, control_label, delay, fraction, position_at, resume, step, target, time_label,
+        window,
     };
     use spectate_player::SeekableRange;
 
@@ -272,6 +317,31 @@ mod tests {
         // the press count in live_seek_target.
         assert_eq!(window(None, Some(20.0)), None);
         assert_eq!(delay(None, Some(30.0), Some(20.0)), Some(10));
+    }
+
+    #[test]
+    fn a_gap_behind_the_edge_is_measured() {
+        assert_eq!(behind(range(40.0, 220.0), None, Some(160.0)), Some(60.0));
+        assert_eq!(behind(None, Some(30.0), Some(0.0)), Some(30.0));
+        assert_eq!(behind(range(40.0, 220.0), Some(50.0), Some(219.0)), None);
+        assert_eq!(behind(None, None, Some(5.0)), None);
+    }
+
+    #[test]
+    fn a_rewind_inside_the_new_window_is_kept() {
+        assert_eq!(resume(range(0.0, 220.0), 60.0), Some(Kept(159.0)));
+    }
+
+    #[test]
+    fn a_rewind_past_the_oldest_point_clamps() {
+        assert_eq!(resume(range(0.0, 30.0), 60.0), Some(Clamped(0.0)));
+        assert_eq!(resume(range(40.0, 220.0), 300.0), Some(Clamped(40.0)));
+    }
+
+    #[test]
+    fn a_player_without_a_window_does_not_seek() {
+        assert_eq!(resume(None, 60.0), None);
+        assert_eq!(resume(range(10.0, 10.0), 60.0), None);
     }
 
     #[test]
