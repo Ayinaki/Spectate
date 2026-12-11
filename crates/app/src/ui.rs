@@ -2061,6 +2061,10 @@ struct VodReplay {
     /// The offset of the last comment drawn from the queue. The end row waits
     /// for the playhead to reach it.
     delivered_to: f64,
+    /// The offset each replay message arrived at, oldest first and by message
+    /// id. A drawn row keeps no offset of its own, so a seek reads its place
+    /// here.
+    drawn: VecDeque<(String, f64)>,
     /// The end row has been added for this position already.
     ended_row: bool,
     errors: u8,
@@ -15357,6 +15361,7 @@ impl SpectateApp {
             retry_at: None,
             generation: 0,
             delivered_to: 0.0,
+            drawn: VecDeque::new(),
             ended_row: false,
         });
         cx.notify();
@@ -15399,6 +15404,14 @@ impl SpectateApp {
         {
             if let Some(message) = replay.queue.pop_front() {
                 replay.delivered_to = replay.delivered_to.max(message.offset);
+                // The row keeps no offset, so remember where it arrived. The
+                // list is capped the same as the rows it describes.
+                replay
+                    .drawn
+                    .push_back((message.message.id.clone(), message.offset));
+                while replay.drawn.len() > CHAT_LIMIT {
+                    replay.drawn.pop_front();
+                }
                 delivered.push(message);
             }
         }
@@ -15421,16 +15434,16 @@ impl SpectateApp {
 
         let pushed = !delivered.is_empty();
         if reset {
-            // The rows on screen belong to the old position, so they leave
-            // with the queue. Releasing their fragments leaves the drawn id
-            // set in step, so a page that arrives twice is still drawn once.
+            // The rows past the new position belong to the old place, so they
+            // leave with the queue. Releasing their fragments leaves the drawn
+            // id set in step, so a page that arrives twice is still drawn once.
             for row in &dropped {
                 if let Some(message) = row.message() {
                     self.release_chat_message(message);
                 }
             }
             self.chat_focused = None;
-            self.chat_list.reset(0);
+            self.chat_list.reset(self.chat_rows.len());
             self.reset_chat_follow();
             if self.chat_search_open {
                 self.rebuild_chat_search(cx);
@@ -15441,7 +15454,7 @@ impl SpectateApp {
         }
         if end_row {
             self.push_chat_system(
-                replay_notice("replay-end", "End of replay chat.".to_string()),
+                replay_notice(REPLAY_END_NOTICE, "End of replay chat.".to_string()),
                 cx,
             );
         }
@@ -15582,7 +15595,10 @@ impl SpectateApp {
         }
 
         if let Some(minutes) = gap_minutes {
-            self.push_chat_system(replay_notice("replay-gap", replay_gap_text(minutes)), cx);
+            self.push_chat_system(
+                replay_notice(REPLAY_GAP_NOTICE, replay_gap_text(minutes)),
+                cx,
+            );
         }
 
         if let Some(channel_id) = page_channel_id {
@@ -25387,10 +25403,10 @@ fn replay_needs_reset(started: bool, position: f64, last_position: f64) -> bool 
 }
 
 /// A seek puts the playhead at another place in the video. The queued page,
-/// the offsets, the ids that drop page overlap and the rows already drawn all
-/// describe the old place, so a reset drops them together. A replay keeps no
-/// rows above the playhead, the same as a replay start; the returned rows are
-/// the ones the caller still has to release.
+/// the offsets and the ids that drop page overlap all describe the old place,
+/// so a reset drops them together. The drawn rows follow the same rule as the
+/// playhead: one behind the new place stays and one past it leaves. The rows
+/// that leave come back for the caller to release.
 fn replay_seek_reset(
     replay: &mut VodReplay,
     rows: &mut VecDeque<ChatRow>,
@@ -25410,7 +25426,47 @@ fn replay_seek_reset(
     replay.fetching = false;
     replay.delivered_to = position;
     replay.ended_row = false;
-    rows.drain(..).collect()
+
+    let mut dropped = Vec::new();
+    let mut kept = VecDeque::with_capacity(rows.len());
+    for row in rows.drain(..) {
+        if replay_row_survives_seek(&row, &replay.drawn, position) {
+            kept.push_back(row);
+        } else {
+            dropped.push(row);
+        }
+    }
+    *rows = kept;
+    // The offsets of the rows that left go with them, so the record stays the
+    // size of the transcript.
+    replay.drawn.retain(|(id, _)| {
+        rows.iter()
+            .any(|row| row.message().is_some_and(|message| message.id == *id))
+    });
+    dropped
+}
+
+/// Whether one row still fits the replay after a seek to `position`. A replay
+/// row keeps the offset it arrived at, so a row at or before the new playhead
+/// still describes it and a newer one does not. The viewer's own echo stays,
+/// and so does a notice that names no replay place. A message with no recorded
+/// offset has no place to keep, so it leaves the same as a cleared list.
+fn replay_row_survives_seek(row: &ChatRow, drawn: &VecDeque<(String, f64)>, position: f64) -> bool {
+    match row {
+        ChatRow::Message(message) => {
+            if message.id.starts_with("local:") {
+                return true;
+            }
+            drawn
+                .iter()
+                .rev()
+                .find(|(id, _)| id == &message.id)
+                .is_some_and(|(_, at)| *at <= position)
+        }
+        // A raid is a chat event, not a place in the replay.
+        ChatRow::Raid(_) => true,
+        ChatRow::System(notice) => !replay_notice_row(&notice.message_id),
+    }
 }
 
 /// The end row marks where replay chat runs out. Exhaustion alone is not
@@ -25440,6 +25496,16 @@ fn replay_gap_text(minutes: u64) -> String {
         1 => "1 minute of chat skipped".to_string(),
         _ => format!("{minutes} minutes of chat skipped"),
     }
+}
+
+/// The ids of the rows the replay adds about its own place in the video.
+const REPLAY_END_NOTICE: &str = "replay-end";
+const REPLAY_GAP_NOTICE: &str = "replay-gap";
+
+/// True for the notice a seek drops: it names a place in the replay, not a
+/// chat event.
+fn replay_notice_row(id: &str) -> bool {
+    id == REPLAY_END_NOTICE || id == REPLAY_GAP_NOTICE
 }
 
 /// A replay notice is a system row with no user behind it.
@@ -27565,6 +27631,7 @@ fn mpv_path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::time::{Duration, Instant};
 
     use crate::chat_style::{MIN_CONTRAST, contrast, unpack};
@@ -28643,9 +28710,7 @@ mod tests {
     }
 
     #[test]
-    fn a_seek_drops_the_rows_and_the_ids_from_the_old_position() {
-        use std::collections::VecDeque;
-
+    fn a_seek_keeps_the_rows_behind_the_new_position_and_drops_the_rest() {
         use spectate_chat::Author;
 
         let row = |id: &str| {
@@ -28691,24 +28756,122 @@ mod tests {
             empty_probes: 3,
             retry_at: Some(Instant::now()),
             delivered_to: 240.0,
+            drawn: VecDeque::from([("first".to_string(), 200.0), ("second".to_string(), 300.0)]),
             ended_row: true,
             generation: 7,
         };
         let mut rows = VecDeque::from([row("first"), row("second")]);
 
-        let dropped = super::replay_seek_reset(&mut replay, &mut rows, 900.0);
+        let dropped = super::replay_seek_reset(&mut replay, &mut rows, 250.0);
 
-        assert!(rows.is_empty());
-        assert_eq!(dropped.len(), 2);
+        // The row behind the new playhead stays, and the one past it leaves.
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].message().map(|message| message.id.as_str()),
+            Some("first")
+        );
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(
+            dropped[0].message().map(|message| message.id.as_str()),
+            Some("second")
+        );
+        // The offset of the row that left goes with it.
+        assert_eq!(replay.drawn.len(), 1);
         assert!(replay.queue.is_empty());
         assert!(replay.previous_ids.is_empty());
-        assert_eq!(replay.position, 900.0);
-        assert_eq!(replay.start_offset, 900.0);
-        assert_eq!(replay.last_offset, 900.0);
+        assert_eq!(replay.position, 250.0);
+        assert_eq!(replay.start_offset, 250.0);
+        assert_eq!(replay.last_offset, 250.0);
         assert_eq!(replay.generation, 8);
         assert!(!replay.fetching);
         assert!(!replay.exhausted);
         assert!(replay.retry_at.is_none());
+    }
+
+    fn seek_row(id: &str) -> super::ChatRow {
+        super::ChatRow::Message(super::ChatMessage {
+            id: id.to_string(),
+            author: spectate_chat::Author {
+                name: "viewer".to_string(),
+                login: "viewer".to_string(),
+                color: None,
+                badges: Vec::new(),
+            },
+            text: "hello".to_string(),
+            emotes: Vec::new(),
+            sent_at: None,
+        })
+    }
+
+    fn seek_drawn(entries: &[(&str, f64)]) -> VecDeque<(String, f64)> {
+        entries
+            .iter()
+            .map(|(id, at)| (id.to_string(), *at))
+            .collect()
+    }
+
+    /// A seek forward keeps the rows the playhead already passed, so the chat
+    /// still reads as one transcript after the jump.
+    #[test]
+    fn a_row_behind_the_seek_stays() {
+        let drawn = seek_drawn(&[("before", 30.0)]);
+        assert!(super::replay_row_survives_seek(
+            &seek_row("before"),
+            &drawn,
+            100.0
+        ));
+        // A row exactly at the new playhead is behind it, not past it.
+        assert!(super::replay_row_survives_seek(
+            &seek_row("before"),
+            &drawn,
+            30.0
+        ));
+    }
+
+    /// A seek back drops the rows past the new playhead, so the old chat does
+    /// not mix with the page fetched from the earlier place.
+    #[test]
+    fn a_row_past_the_seek_goes() {
+        let drawn = seek_drawn(&[("after", 130.0)]);
+        assert!(!super::replay_row_survives_seek(
+            &seek_row("after"),
+            &drawn,
+            100.0
+        ));
+    }
+
+    /// A row the replay never placed has no time to keep it, so it follows the
+    /// clear rule and leaves.
+    #[test]
+    fn a_row_without_a_time_follows_the_clear_rule() {
+        let drawn = seek_drawn(&[("known", 30.0)]);
+        assert!(!super::replay_row_survives_seek(
+            &seek_row("unknown"),
+            &drawn,
+            100.0
+        ));
+    }
+
+    /// The viewer's own echo and a notice that names no replay place survive a
+    /// seek. The end row and the gap row name a place, so they do not.
+    #[test]
+    fn the_viewers_own_echo_and_a_plain_notice_stay() {
+        let drawn = seek_drawn(&[]);
+        assert!(super::replay_row_survives_seek(
+            &seek_row("local:7"),
+            &drawn,
+            100.0
+        ));
+        let sub = super::ChatRow::System(spectate_chat::UserNotice {
+            message_id: "sub-1".to_string(),
+            login: "watcher".to_string(),
+            text: "watcher subscribed with Prime.".to_string(),
+        });
+        assert!(super::replay_row_survives_seek(&sub, &drawn, 100.0));
+        for id in [super::REPLAY_END_NOTICE, super::REPLAY_GAP_NOTICE] {
+            let notice = super::ChatRow::System(super::replay_notice(id, "notice".to_string()));
+            assert!(!super::replay_row_survives_seek(&notice, &drawn, 100.0));
+        }
     }
 
     #[test]
