@@ -8737,8 +8737,8 @@ impl SpectateApp {
                     }
                 };
 
-                let replaced = replaced_settings(&this.settings, &imported);
-                if replaced.is_empty() {
+                let changes = replaced_settings(&this.settings, &imported);
+                if changes.is_empty() {
                     this.status = SharedString::from(format!(
                         "{} matches the current settings.",
                         path.display()
@@ -8751,7 +8751,7 @@ impl SpectateApp {
                 this.confirm = Some(Confirmation::Import {
                     path,
                     settings: Box::new(imported),
-                    replaced,
+                    replaced: changes.summary(),
                 });
                 cx.notify();
             })
@@ -25032,56 +25032,140 @@ fn proxy_pane_rows(
     ]
 }
 
+/// What an import changes, split by when the running app takes it on.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ImportedChanges {
+    /// Settings the app reads as soon as the import lands.
+    now: Vec<String>,
+    /// Settings a running player owns, so the next stream picks them up.
+    later: Vec<String>,
+}
+
+impl ImportedChanges {
+    fn is_empty(&self) -> bool {
+        self.now.is_empty() && self.later.is_empty()
+    }
+
+    /// The phrase the confirm dialog puts after "replaces: ".
+    fn summary(&self) -> String {
+        let mut text = if self.now.is_empty() {
+            "nothing now".to_string()
+        } else {
+            self.now.join(", ")
+        };
+        if !self.later.is_empty() {
+            if !self.now.is_empty() {
+                text.push_str(" now");
+            }
+            text.push_str(". ");
+            text.push_str(&self.later.join(", "));
+            text.push_str(" after the next stream");
+        } else if !self.now.is_empty() {
+            text.push_str(" now");
+        }
+        text
+    }
+}
+
+/// When an imported setting takes effect in the running app.
+#[derive(Clone, Copy)]
+enum ImportEffect {
+    Now,
+    /// The proxy, the DVR window, the audio-only switch, the saved renditions,
+    /// and the remembered quality belong to the player of the current stream.
+    NextStream,
+}
+
+/// The name a field's change uses in the dialog: the settings sheet's own
+/// label where it has one, and the field name otherwise.
+fn import_label(key: &str, value: &serde_json::Value) -> String {
+    let count = value
+        .as_array()
+        .map(|items| items.len())
+        .or_else(|| value.as_object().map(|map| map.len()))
+        .unwrap_or(0);
+    match key {
+        "channel" => "channel".to_string(),
+        "volume" => "volume".to_string(),
+        "muted" => "mute".to_string(),
+        "window" => "window size".to_string(),
+        "hardware_decode" => "Hardware decode".to_string(),
+        "hls_proxy" => "Local proxy".to_string(),
+        "dvr_window" => "DVR window".to_string(),
+        "audio_only" => "Audio only".to_string(),
+        "twitch_client_id" => "app client id".to_string(),
+        "last_identity" => "last account".to_string(),
+        "sidebar_collapsed" => "sidebar".to_string(),
+        "space_pause_hint_seen" => "pause hint".to_string(),
+        "vod_positions" => counted(count, "saved position"),
+        "vod_position_used" => counted(count, "saved position stamp"),
+        "vod_history" => counted(count, "history entry"),
+        "vod_resume" => "Resume VODs".to_string(),
+        "vod_skip_muted" => "Skip muted".to_string(),
+        "vod_chat" => "VOD chat".to_string(),
+        "chat_density" => "Chat text size".to_string(),
+        "chat_width" => "Chat panel width".to_string(),
+        "chat_timestamps" => "Timestamps".to_string(),
+        "chat_filters" => "chat filters".to_string(),
+        "time_remaining" => "time display".to_string(),
+        "resume_last_channel" => "Reopen the last channel".to_string(),
+        "flash_live_follows" => "taskbar flash".to_string(),
+        "notify_live_toasts" => "live notification".to_string(),
+        "channel_prefs" => counted(count, "channel override"),
+        "channel_clock" => "channel clock".to_string(),
+        "remember_quality" => "Remember channel quality".to_string(),
+        "auto_next" => "auto next".to_string(),
+        "record_history" => "Record watch history".to_string(),
+        "watch_history" => counted(count, "sidebar history entry"),
+        "favorite_channels" => counted(count, "favourite"),
+        "keys" => "shortcuts".to_string(),
+        // A field a later version adds still gets named, so it cannot change
+        // without a line in the dialog.
+        other => other.replace('_', " "),
+    }
+}
+
+fn import_effect(key: &str) -> ImportEffect {
+    match key {
+        "hls_proxy" | "dvr_window" | "audio_only" | "channel_prefs" | "remember_quality" => {
+            ImportEffect::NextStream
+        }
+        _ => ImportEffect::Now,
+    }
+}
+
 /// The settings an import changes, named for the confirm step. Empty when the
-/// file matches the store.
-fn replaced_settings(current: &Settings, imported: &Settings) -> String {
-    let mut changed: Vec<String> = Vec::new();
-    if current.channel != imported.channel {
-        changed.push("channel".to_string());
+/// file matches the store. The comparison walks the serialized settings, so
+/// every stored field is covered, including ones added later.
+fn replaced_settings(current: &Settings, imported: &Settings) -> ImportedChanges {
+    let mut changes = ImportedChanges::default();
+    if current == imported {
+        return changes;
     }
-    if current.volume != imported.volume || current.muted != imported.muted {
-        changed.push("volume".to_string());
+    let (Ok(current), Ok(imported)) = (
+        serde_json::to_value(current),
+        serde_json::to_value(imported),
+    ) else {
+        // Settings sanitize every number on load, so this is unreachable; if
+        // it ever happens, the dialog still says that something changes.
+        changes.now.push("settings file".to_string());
+        return changes;
+    };
+    let (Some(current), Some(imported)) = (current.as_object(), imported.as_object()) else {
+        changes.now.push("settings file".to_string());
+        return changes;
+    };
+    for (key, imported_value) in imported {
+        if current.get(key) == Some(imported_value) {
+            continue;
+        }
+        let label = import_label(key, imported_value);
+        match import_effect(key) {
+            ImportEffect::Now => changes.now.push(label),
+            ImportEffect::NextStream => changes.later.push(label),
+        }
     }
-    if current.window != imported.window {
-        changed.push("window size".to_string());
-    }
-    if current.hardware_decode != imported.hardware_decode {
-        changed.push("hardware decode".to_string());
-    }
-    if current.twitch_client_id != imported.twitch_client_id {
-        changed.push("app client id".to_string());
-    }
-    if current.sidebar_collapsed != imported.sidebar_collapsed {
-        changed.push("sidebar".to_string());
-    }
-    if current.vod_positions != imported.vod_positions {
-        changed.push(counted(imported.vod_positions.len(), "saved position"));
-    }
-    if current.vod_history != imported.vod_history {
-        changed.push(counted(imported.vod_history.len(), "history entry"));
-    }
-    if current.vod_resume != imported.vod_resume {
-        changed.push("VOD resume".to_string());
-    }
-    if current.vod_skip_muted != imported.vod_skip_muted {
-        changed.push("skip muted".to_string());
-    }
-    if current.vod_chat != imported.vod_chat {
-        changed.push("VOD chat".to_string());
-    }
-    if current.chat_density != imported.chat_density {
-        changed.push("chat text size".to_string());
-    }
-    if current.time_remaining != imported.time_remaining {
-        changed.push("time display".to_string());
-    }
-    if current.channel_prefs != imported.channel_prefs {
-        changed.push(counted(imported.channel_prefs.len(), "channel override"));
-    }
-    if current.favorite_channels != imported.favorite_channels {
-        changed.push(counted(imported.favorite_channels.len(), "favourite"));
-    }
-    changed.join(", ")
+    changes
 }
 
 fn counted(count: usize, noun: &str) -> String {
@@ -27769,7 +27853,7 @@ mod tests {
     fn an_import_names_what_it_replaces() {
         let current = spectate_store::Settings::default();
         let mut imported = current.clone();
-        assert_eq!(super::replaced_settings(&current, &imported), "");
+        assert!(super::replaced_settings(&current, &imported).is_empty());
 
         imported.channel_prefs.insert(
             "tarik".to_string(),
@@ -27779,16 +27863,42 @@ mod tests {
             },
         );
         assert_eq!(
-            super::replaced_settings(&current, &imported),
-            "1 channel override"
+            super::replaced_settings(&current, &imported).summary(),
+            "nothing now. 1 channel override after the next stream"
         );
 
         imported.muted = true;
         imported.favorite_channels.insert("tarik".to_string());
         assert_eq!(
-            super::replaced_settings(&current, &imported),
-            "volume, 1 channel override, 1 favourite"
+            super::replaced_settings(&current, &imported).summary(),
+            "mute, 1 favourite now. 1 channel override after the next stream"
         );
+    }
+
+    #[test]
+    fn an_import_names_the_chat_and_proxy_fields_it_used_to_miss() {
+        let current = spectate_store::Settings::default();
+        let mut imported = current.clone();
+        imported.chat_width = current.chat_width + 40.0;
+        imported.chat_timestamps = !current.chat_timestamps;
+        imported.hls_proxy = !current.hls_proxy;
+        imported.audio_only = !current.audio_only;
+
+        let changes = super::replaced_settings(&current, &imported);
+        assert_eq!(changes.now, ["Chat panel width", "Timestamps"]);
+        assert_eq!(changes.later, ["Local proxy", "Audio only"]);
+    }
+
+    #[test]
+    fn a_player_owned_change_waits_for_the_next_stream() {
+        let current = spectate_store::Settings::default();
+        let mut imported = current.clone();
+        imported.dvr_window = current.dvr_window + 120;
+        imported.channel = "tarik".to_string();
+
+        let changes = super::replaced_settings(&current, &imported);
+        assert_eq!(changes.now, ["channel"]);
+        assert_eq!(changes.later, ["DVR window"]);
     }
 
     #[test]
