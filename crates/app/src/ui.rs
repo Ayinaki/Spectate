@@ -213,6 +213,10 @@ const SCRUB_PREVIEW_IMAGE_HEIGHT: f32 = 124.0;
 const SCRUB_PREVIEW_LABEL_HEIGHT: f32 = 32.0;
 const SCRUB_PREVIEW_HEIGHT: f32 = SCRUB_PREVIEW_IMAGE_HEIGHT + SCRUB_PREVIEW_LABEL_HEIGHT;
 const CHAT_LIMIT: usize = 200;
+/// Rows the chat keeps while the viewer reads: scrolled up, or a live stream
+/// paused. The list draws only the viewport plus its overdraw, so these rows
+/// cost memory and nothing else.
+const CHAT_SCROLLBACK_LIMIT: usize = 2_000;
 /// The window the chat header's hidden count covers.
 const CHAT_HIDDEN_WINDOW: Duration = Duration::from_secs(60);
 /// The login list matches the cap the settings file enforces.
@@ -14535,6 +14539,16 @@ impl SpectateApp {
                 self.reset_chat_follow();
                 notify = true;
             }
+            // The keep limit goes back to the small one once the viewer is at
+            // the bottom again, so the scrollback leaves on the same scroll
+            // that resumes the follow.
+            if self.chat_rows.len() > self.chat_keep() {
+                self.trim_chat(cx);
+                if self.chat_search_open {
+                    self.rebuild_chat_search(cx);
+                }
+                notify = true;
+            }
         } else if self.emote_hover.is_some() || self.emote_card.is_some() {
             self.close_emote_card(cx);
             self.emote_hover = None;
@@ -15807,6 +15821,8 @@ impl SpectateApp {
         if !position.is_finite() {
             return false;
         }
+        // The offsets follow the rows, so the same limit caps them.
+        let keep = self.chat_keep();
         let Some(replay) = self.vod_replay.as_mut() else {
             return false;
         };
@@ -15832,7 +15848,7 @@ impl SpectateApp {
                 replay
                     .drawn
                     .push_back((message.message.id.clone(), message.offset));
-                while replay.drawn.len() > CHAT_LIMIT {
+                while replay.drawn.len() > keep {
                     replay.drawn.pop_front();
                 }
                 delivered.push(message);
@@ -16589,7 +16605,8 @@ impl SpectateApp {
         self.chat_sequence = self.chat_sequence.wrapping_add(1);
         // Leave room before the append so the list splice removes the front
         // rows it actually no longer has.
-        self.trim_chat_to(CHAT_LIMIT.saturating_sub(1), cx);
+        let keep = self.chat_keep();
+        self.trim_chat_to(keep.saturating_sub(1), cx);
         self.chat_rows.push_back(row);
         let count = self.chat_list.item_count();
         self.chat_list.splice(count..count, 1);
@@ -16645,10 +16662,20 @@ impl SpectateApp {
         )
     }
 
-    /// Drops the oldest chat rows beyond `CHAT_LIMIT` and moves the list
-    /// state's front with them, so the scroll offset stays on the same rows.
+    /// The rows to keep for the state the chat is in now. A scrolled up viewer
+    /// is reading, and so is a viewer who paused a live stream while the chat
+    /// keeps arriving; both get the scrollback limit.
+    fn chat_keep(&self) -> usize {
+        let paused = self.focused_stats().paused.unwrap_or(false);
+        chat_keep_limit(!self.chat_at_bottom(), paused)
+    }
+
+    /// Drops the oldest chat rows beyond the keep limit for the current state,
+    /// and moves the list state's front with them, so the scroll offset stays
+    /// on the same rows.
     fn trim_chat(&mut self, cx: &mut Context<Self>) {
-        self.trim_chat_to(CHAT_LIMIT, cx);
+        let keep = self.chat_keep();
+        self.trim_chat_to(keep, cx);
     }
 
     fn trim_chat_to(&mut self, limit: usize, _cx: &mut Context<Self>) {
@@ -27250,6 +27277,18 @@ fn chat_is_at_bottom(top_item: usize, item_count: usize) -> bool {
     item_count == 0 || top_item >= item_count
 }
 
+/// Rows the chat keeps. A viewer at the bottom of a playing stream gets the
+/// small limit, so a busy channel does not grow the buffer for nobody. A
+/// viewer reading scrollback, or one who paused a live stream, gets the
+/// scrollback limit until they return to the bottom.
+fn chat_keep_limit(scrolled_up: bool, paused: bool) -> usize {
+    if scrolled_up || paused {
+        CHAT_SCROLLBACK_LIMIT
+    } else {
+        CHAT_LIMIT
+    }
+}
+
 /// Pick the frame for one animated emote from the app's single clock. Every
 /// copy of the emote sees the same phase, and a slow paint skips frames
 /// instead of accumulating a per-element delay.
@@ -32050,6 +32089,24 @@ mod tests {
         assert!(super::chat_is_at_bottom(10, 10));
         assert!(!super::chat_is_at_bottom(9, 10));
         assert!(super::chat_is_at_bottom(0, 0));
+    }
+
+    #[test]
+    fn a_reading_viewer_keeps_more_chat_rows() {
+        assert!(super::chat_keep_limit(true, false) > super::chat_keep_limit(false, false));
+        assert_eq!(super::chat_keep_limit(false, false), super::CHAT_LIMIT);
+        assert_eq!(
+            super::chat_keep_limit(true, false),
+            super::CHAT_SCROLLBACK_LIMIT
+        );
+        assert_eq!(
+            super::chat_keep_limit(false, true),
+            super::CHAT_SCROLLBACK_LIMIT
+        );
+        assert_eq!(
+            super::chat_keep_limit(true, true),
+            super::CHAT_SCROLLBACK_LIMIT
+        );
     }
 
     #[test]
