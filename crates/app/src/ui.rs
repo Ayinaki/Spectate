@@ -952,6 +952,27 @@ fn primary_play_lifts(reason: Option<PanePause>) -> bool {
     reason == Some(PanePause::PrimaryStop)
 }
 
+/// The hold belongs to the primary pane. The second pane has its own player and
+/// holds no window, so a pause or resume there must not touch the primary's
+/// hold.
+fn owns_live_pause(focus: Pane) -> bool {
+    focus == Pane::Primary
+}
+
+/// The pause a proxy retry reloads with. A viewer who paused the direct stream
+/// stays paused when a break hands playback back to the proxy; a player with no
+/// reported state counts as playing.
+fn retry_start_paused(paused: Option<bool>) -> bool {
+    paused.unwrap_or(false)
+}
+
+/// The pause a stream starts with. The proxy that held the window goes with
+/// the old stream, so nothing carries over and a later end event cannot report
+/// a pause this stream never had.
+fn pause_after_stream_start() -> Option<pause_hold::LivePause> {
+    None
+}
+
 /// The second player of a split view. It runs its own local HLS proxy, so a
 /// break in this pane is spliced the same way the primary's is and the DVR
 /// window setting applies here too. Each proxy binds its own port.
@@ -11359,7 +11380,7 @@ impl SpectateApp {
         {
             pane.pause_reason = next.then_some(PanePause::Viewer);
         }
-        if applied {
+        if applied && owns_live_pause(self.focus) {
             self.note_live_pause(next, cx);
         }
         cx.notify();
@@ -12277,10 +12298,11 @@ impl SpectateApp {
         }
         tracing::info!(channel = %channel, "local HLS proxy retried during an ad break");
         if self.mpv.is_some() {
+            let paused = retry_start_paused(self.mpv.as_ref().and_then(|mpv| mpv.stats().paused));
             if !self.load_url(
                 &url,
                 "Ad break. DVR restored through the local proxy.",
-                false,
+                paused,
                 cx,
             ) {
                 self.proxy_retry.failed();
@@ -14150,6 +14172,19 @@ impl SpectateApp {
             .as_ref()
             .and_then(|mpv| mpv.stats().paused)
             .unwrap_or(false);
+
+        // A pause left alone must not hold the window open for hours. Once the
+        // pause reaches the window the segment under the playhead is gone, so
+        // the hold ends and playback returns to the live edge the same way an
+        // unpause past the window does.
+        if paused
+            && let Some(pause) = self.live_pause
+            && pause.expired(Instant::now())
+        {
+            self.note_live_pause(false, cx);
+            notify = true;
+        }
+
         if let Some(pause_now) =
             sleep_timer::pause_due(&mut self.sleep_timer, Instant::now(), paused)
         {
@@ -17422,6 +17457,9 @@ impl SpectateApp {
         self.proxy_shown = None;
         self.proxy_seekable = false;
         self.proxy_window_seconds = 0.0;
+        // The hold lived on that proxy, so the pause ends with it. A new
+        // stream must not inherit the old pause.
+        self.live_pause = pause_after_stream_start();
     }
 
     fn watch_ads(&mut self, cx: &mut Context<Self>) {
@@ -27734,6 +27772,31 @@ mod tests {
             super::stop_pause_reason(false, Some(super::PanePause::Viewer)),
             None
         );
+    }
+
+    /// A proxy retry during a break must keep a paused viewer paused. The
+    /// reload replaces the file, not the pause.
+    #[test]
+    fn a_proxy_retry_keeps_a_paused_viewer_paused() {
+        assert!(super::retry_start_paused(Some(true)));
+        assert!(!super::retry_start_paused(Some(false)));
+        assert!(!super::retry_start_paused(None));
+    }
+
+    /// A new stream starts with no pause bookkeeping. Without the clear, a
+    /// later end event reports a pause this stream never had and skips the
+    /// retry ladder.
+    #[test]
+    fn a_new_stream_starts_without_a_live_pause() {
+        assert!(super::pause_after_stream_start().is_none());
+    }
+
+    /// The hold belongs to the primary pane, so a pause or resume in the second
+    /// pane leaves it alone.
+    #[test]
+    fn only_the_primary_pane_owns_the_live_pause_hold() {
+        assert!(super::owns_live_pause(super::Pane::Primary));
+        assert!(!super::owns_live_pause(super::Pane::Second));
     }
 
     /// Only the shell's own stop pause is lifted. A viewer pause carries no
