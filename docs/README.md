@@ -6,6 +6,7 @@ The dated records below describe the state on their own date and may not match `
 
 - [README.md](../README.md): the live front page, with install steps, a quick start, the keyboard shortcut and settings tables, the files and data paths, troubleshooting, the performance numbers and the build steps.
 - [CHANGELOG.md](../CHANGELOG.md): the live release record, newest first, from 0.1.17 to 0.1.19, with an open Unreleased section.
+- [TROUBLESHOOTING.md](TROUBLESHOOTING.md): the live guide to the failures a viewer can meet, from a frozen picture and missing emotes to a 502 from the local proxy and a window that does not open, with what each one means and what to do next.
 
 ## Design
 
