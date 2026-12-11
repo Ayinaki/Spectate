@@ -75,6 +75,10 @@ pub(super) fn controls(shape: PlayerBarShape) -> Vec<PlayerBarControl> {
         if shape.dvr_seekable || shape.dvr_pending {
             order.push(PlayerBarControl::BackToLive);
         }
+        // Only a window that can seek back can also step forward again.
+        if shape.dvr_seekable {
+            order.push(PlayerBarControl::SeekForward);
+        }
     }
 
     order.push(PlayerBarControl::Mute);
@@ -133,7 +137,16 @@ mod tests {
     fn a_live_bar_offers_pause_live_dvr_mute_fullscreen_and_fill() {
         assert_eq!(
             controls(live()),
-            vec![Pause, GoLive, BackToLive, Mute, Sleep, Fullscreen, Fill]
+            vec![
+                Pause,
+                GoLive,
+                BackToLive,
+                SeekForward,
+                Mute,
+                Sleep,
+                Fullscreen,
+                Fill
+            ]
         );
     }
 
@@ -173,6 +186,7 @@ mod tests {
             ..live()
         };
         assert!(controls(filling).contains(&BackToLive));
+        assert!(!controls(filling).contains(&SeekForward));
     }
 
     #[test]
