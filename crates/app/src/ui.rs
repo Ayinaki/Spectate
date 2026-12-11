@@ -5336,7 +5336,9 @@ impl SpectateApp {
                 // A stream ended while this list was on its way; now the app
                 // can pick from fresh rows.
                 if let Some(ended) = self.auto_next_pending.take() {
-                    self.move_to_next_live(&ended, cx);
+                    // The viewer may have picked a channel or touched playback
+                    // while this list was on its way, so the guard runs again.
+                    self.auto_next_after_end(&ended, cx);
                 }
             }
             Err(spectate_twitch::Error::Unauthorized) => {
@@ -7858,6 +7860,12 @@ impl SpectateApp {
             cx.notify();
             return;
         }
+        self.watch_primary(channel, cx);
+    }
+
+    /// Fill the primary pane. Auto-next comes here instead of `watch_channel`,
+    /// so a move the app makes never lands in the pane the viewer is on.
+    fn watch_primary(&mut self, channel: String, cx: &mut Context<Self>) {
         self.set_channel_input(channel.clone());
         self.close_channel_search(cx);
         self.settings.channel = channel.clone();
@@ -13241,6 +13249,19 @@ impl SpectateApp {
     /// channel that just ended is never the pick, and with no other live
     /// channel the app stays put and says so.
     fn move_to_next_live(&mut self, ended: &str, cx: &mut Context<Self>) {
+        // A move the app makes fills only an idle primary pane. A channel the
+        // viewer picked, a channel he switched to after the end, and a
+        // playback action just before it all leave the pane as it is.
+        let touched = playback_touch_blocks(Instant::now(), self.playback_touched_at);
+        if !auto_next_fills(
+            self.playing_channel.as_deref(),
+            &self.settings.channel,
+            ended,
+            touched,
+        ) {
+            tracing::info!(channel = %ended, "auto next skipped: the pane is not idle");
+            return;
+        }
         let live: Vec<String> = self
             .followed
             .iter()
@@ -13261,7 +13282,16 @@ impl SpectateApp {
 
         tracing::info!(from = %ended, to = %next, "moving to the next live followed channel");
         self.failure = None;
-        self.play_followed(next.clone(), cx);
+        self.follow_hover = None;
+        self.close_follow_card(cx);
+        self.watch_primary(next.clone(), cx);
+        // The channel field follows the focused pane, so a background move puts
+        // the pane the viewer is on back in the field.
+        if self.focus == Pane::Second
+            && let Some(pane) = self.split.as_ref()
+        {
+            self.set_channel_input(pane.channel.clone());
+        }
         // The bar carries the move until the next stream's first frame.
         self.move_notice = Some(format!("{ended} is not live. Moved to {next}."));
         // This switch is the app's own, not the viewer's, so a second end can
@@ -26353,6 +26383,16 @@ fn playback_touch_blocks(now: Instant, touched: Option<Instant>) -> bool {
     touched.is_some_and(|at| now.saturating_duration_since(at) < TOUCH_GUARD)
 }
 
+/// Whether auto-next may fill the primary pane. Only an idle pane is filled:
+/// empty, or still on the channel whose stream just ended. The viewer's own
+/// pick, a channel switched to after the end, and a playback action just
+/// before it all leave the pane alone.
+fn auto_next_fills(current: Option<&str>, picked: &str, ended: &str, touched: bool) -> bool {
+    !touched
+        && picked.eq_ignore_ascii_case(ended)
+        && current.is_none_or(|channel| channel.eq_ignore_ascii_case(ended))
+}
+
 /// Count one live end. False means the allowance is spent and the caller
 /// shows the error state instead of reconnecting again.
 fn next_live_end_attempt(attempts: &mut u8) -> bool {
@@ -29830,6 +29870,45 @@ mod tests {
             503,
             String::new()
         )));
+    }
+
+    #[test]
+    fn auto_next_fills_only_an_idle_pane_the_viewer_did_not_pick() {
+        // The pane still holds the channel that ended, or the stop emptied it.
+        assert!(super::auto_next_fills(
+            Some("alpha"),
+            "alpha",
+            "alpha",
+            false
+        ));
+        assert!(super::auto_next_fills(None, "alpha", "alpha", false));
+        // The viewer picked another channel while the list refreshed.
+        assert!(!super::auto_next_fills(
+            Some("alpha"),
+            "beta",
+            "alpha",
+            false
+        ));
+        assert!(!super::auto_next_fills(
+            Some("beta"),
+            "beta",
+            "alpha",
+            false
+        ));
+        // A playback action just before the end wins over the move.
+        assert!(!super::auto_next_fills(
+            Some("alpha"),
+            "alpha",
+            "alpha",
+            true
+        ));
+        // Logins compare without case, the way the followed rows hold them.
+        assert!(super::auto_next_fills(
+            Some("Alpha"),
+            "ALPHA",
+            "alpha",
+            false
+        ));
     }
 
     #[test]
