@@ -798,6 +798,13 @@ fn metadata_refresh_due(live: bool, minimized: bool, refreshing: bool) -> bool {
     live && !minimized && !refreshing
 }
 
+/// The split pane joins the same minute tick on the same gate. An open pane is
+/// always a live session: the split view has no VOD, and it closes when one
+/// starts.
+fn second_metadata_refresh_due(open: bool, minimized: bool, refreshing: bool) -> bool {
+    open && metadata_refresh_due(true, minimized, refreshing)
+}
+
 /// A live stream that never reaches `FileLoaded` is a failed attempt like any
 /// other, so it waits on the ladder. A VOD has no ladder; it just reports the
 /// failure.
@@ -945,6 +952,11 @@ struct SecondPane {
     /// this pane while it has the focus.
     info: Option<StreamMetadata>,
     profile: Option<ChannelProfile>,
+    /// Guards the pane's minute refresh the way the primary's pair does: a
+    /// newer request or a new join drops an older reply.
+    info_generation: u64,
+    /// A refresh request is out, so the next tick waits for it.
+    info_refreshing: bool,
     /// The same ladder the primary uses, so a dead pane does not hammer Twitch.
     recovery: RecoveryBackoff,
     /// When the current load started, for the watchdog.
@@ -5371,6 +5383,8 @@ impl SpectateApp {
         let live =
             self.session.as_ref().is_some_and(|session| !session.vod) && self.current_vod.is_none();
         let minimized = self.hwnd.is_some_and(win32::is_window_minimized);
+        // The split pane's bar goes stale on the same minute.
+        self.refresh_second_metadata(minimized, cx);
         if !metadata_refresh_due(live, minimized, self.metadata_refreshing) {
             return;
         }
@@ -5413,6 +5427,68 @@ impl SpectateApp {
                     // A failed refresh keeps the last title and count.
                     Err(err) => {
                         tracing::debug!(error = %err, "could not refresh stream metadata");
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Ask for the split pane's metadata again on the same tick. It keeps the
+    /// pane's last title and count on a failure and skips the profile request
+    /// the join makes.
+    fn refresh_second_metadata(&mut self, minimized: bool, cx: &mut Context<Self>) {
+        let Some(pane) = self.split.as_mut() else {
+            return;
+        };
+        if !second_metadata_refresh_due(true, minimized, pane.info_refreshing) {
+            return;
+        }
+        let metadata_channel = pane.channel.clone();
+        // A new channel starts a new join, which bumps this and drops the
+        // refresh in flight.
+        let guard = pane.channel.clone();
+        pane.info_generation = pane.info_generation.wrapping_add(1);
+        let refresh = pane.info_generation;
+        pane.info_refreshing = true;
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { Client::for_metadata().stream_metadata(&metadata_channel) })
+                .await;
+
+            this.update(cx, |this, cx| {
+                let Some(pane) = this.split.as_mut() else {
+                    return;
+                };
+                if pane.info_generation != refresh {
+                    return;
+                }
+                pane.info_refreshing = false;
+                if pane.channel != guard {
+                    return;
+                }
+
+                match result {
+                    Ok(info) => {
+                        tracing::debug!(
+                            channel = %info.channel,
+                            viewers = ?info.viewers,
+                            pane = 2,
+                            "second pane metadata refreshed"
+                        );
+                        pane.info = Some(info);
+                        cx.notify();
+                    }
+                    // A failed refresh keeps the title and count on screen.
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            pane = 2,
+                            "could not refresh the second pane metadata"
+                        );
                     }
                 }
             })
@@ -12320,6 +12396,8 @@ impl SpectateApp {
             muted: self.muted,
             info: None,
             profile: None,
+            info_generation: 0,
+            info_refreshing: false,
             recovery,
             load_since: Some(Instant::now()),
             master_text: String::new(),
@@ -12485,6 +12563,12 @@ impl SpectateApp {
     /// put the wrong facts on the bar.
     fn start_second_metadata(&mut self, channel: String, cx: &mut Context<Self>) {
         tracing::debug!(channel = %channel, pane = 2, "second pane metadata requested");
+        // The join answers this bar itself, so a refresh from the old channel
+        // is dropped and the next tick is free to ask again.
+        if let Some(pane) = self.split.as_mut() {
+            pane.info_generation = pane.info_generation.wrapping_add(1);
+            pane.info_refreshing = false;
+        }
         let metadata_channel = channel.clone();
         let metadata_guard = channel.clone();
         cx.spawn(async move |this, cx| {
@@ -27463,6 +27547,13 @@ mod tests {
         assert!(!super::metadata_refresh_due(false, false, false));
         assert!(!super::metadata_refresh_due(true, true, false));
         assert!(!super::metadata_refresh_due(true, false, true));
+
+        // The split pane takes the same tick: an open pane refreshes, and a
+        // closed split, a minimised window, and a request already out do not.
+        assert!(super::second_metadata_refresh_due(true, false, false));
+        assert!(!super::second_metadata_refresh_due(false, false, false));
+        assert!(!super::second_metadata_refresh_due(true, true, false));
+        assert!(!super::second_metadata_refresh_due(true, false, true));
     }
 
     #[test]
