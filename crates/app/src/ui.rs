@@ -3286,7 +3286,7 @@ impl SpectateApp {
         };
 
         app.restore_auth(cx);
-        app.start_follow_refresh(cx);
+        app.start_follow_refresh(window, cx);
         app.start_metadata_refresh(cx);
         app.start_update_check(cx, false);
 
@@ -3609,6 +3609,13 @@ impl SpectateApp {
 
     fn sidebar_width(&self) -> f32 {
         self.sidebar_width_for(f32::from(self.window_bounds.size.width))
+    }
+
+    /// The sidebar is drawn at the animated width cut by the fill transition,
+    /// the same two values the shell uses. A hidden rail or a filled window
+    /// stops the follow poll with it.
+    fn sidebar_shown(&self) -> bool {
+        self.sidebar_width() * (1.0 - self.fill_progress()) > 0.5
     }
 
     fn chat_width_for(&self, width: f32) -> f32 {
@@ -5336,16 +5343,24 @@ impl SpectateApp {
         }
     }
 
-    fn start_follow_refresh(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
+    fn start_follow_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_secs(60))
                     .await;
 
+                // A sidebar nobody can see, or a window in the background, is
+                // not worth ten Helix requests for a list that rarely moves.
+                let focused = cx
+                    .update(|window, _| window.is_window_active())
+                    .unwrap_or(false);
                 let alive = this
                     .update(cx, |this, cx| {
-                        if this.auth.as_ref().is_some_and(|auth| auth.can_follow) {
+                        if focused
+                            && this.sidebar_shown()
+                            && this.auth.as_ref().is_some_and(|auth| auth.can_follow)
+                        {
                             this.refresh_follows(cx);
                         }
                         true
@@ -5554,13 +5569,25 @@ impl SpectateApp {
 
         match result {
             Ok(followed) => {
-                self.follow_hover = None;
-                self.close_follow_card(cx);
+                // A card the viewer is reading stays up while its channel is
+                // still followed with the same live state. Only a real change
+                // takes it away; a viewer count is not one.
+                let keep_hover = self
+                    .follow_hover
+                    .as_ref()
+                    .is_some_and(|hover| follow_hover_survives(hover, &self.followed, &followed));
+                if !keep_hover {
+                    self.follow_hover = None;
+                    self.close_follow_card(cx);
+                }
+                let avatars_changed = follow_avatars_changed(&self.followed, &followed);
                 self.followed = followed;
                 self.sort_followed();
                 self.followed_error = None;
                 self.followed_at = Some(Instant::now());
-                self.queue_avatar_images(cx);
+                if avatars_changed {
+                    self.queue_avatar_images(cx);
+                }
 
                 // Only a channel that crosses offline to live while the app
                 // runs gets a notice. The first good refresh after launch
@@ -26316,6 +26343,128 @@ fn live_logins(followed: &[FollowedChannel]) -> BTreeSet<String> {
         .filter(|channel| channel.live)
         .map(|channel| channel.login.clone())
         .collect()
+}
+
+/// What a followed row and its hover card show. The viewer count is left out
+/// because it moves on every poll, and the thumbnail URL is left out because
+/// Twitch reloads it under a new cache key; neither means the card is stale.
+fn follow_payload_same(a: &FollowedChannel, b: &FollowedChannel) -> bool {
+    a.id == b.id
+        && a.login == b.login
+        && a.name == b.name
+        && a.avatar_url == b.avatar_url
+        && a.live == b.live
+        && a.title == b.title
+        && a.game == b.game
+}
+
+/// An open hover card survives a refresh while its channel is still followed
+/// with the same payload. A live edge, a rename, or a row that left the list
+/// is a real change and closes it.
+fn follow_hover_survives(
+    hover: &FollowHover,
+    previous: &[FollowedChannel],
+    next: &[FollowedChannel],
+) -> bool {
+    let Some(shown) = previous.iter().find(|channel| channel.login == hover.login) else {
+        return false;
+    };
+    next.iter()
+        .find(|channel| channel.login == hover.login)
+        .is_some_and(|now| follow_payload_same(shown, now))
+}
+
+/// Avatars are keyed by URL and cached, so a refresh only queues them when a
+/// row or its picture changed. A poll that moved viewer counts leaves the
+/// cache alone.
+fn follow_avatars_changed(previous: &[FollowedChannel], next: &[FollowedChannel]) -> bool {
+    if previous.len() != next.len() {
+        return true;
+    }
+    let previous: BTreeSet<(&str, &str)> = previous
+        .iter()
+        .map(|channel| (channel.login.as_str(), channel.avatar_url.as_str()))
+        .collect();
+    next.iter()
+        .any(|channel| !previous.contains(&(channel.login.as_str(), channel.avatar_url.as_str())))
+}
+
+#[cfg(test)]
+mod follow_poll_tests {
+    use std::time::Instant;
+
+    use super::{FollowHover, FollowedChannel, follow_avatars_changed, follow_hover_survives};
+
+    fn channel(login: &str, live: bool, viewers: u64) -> FollowedChannel {
+        FollowedChannel {
+            id: login.to_string(),
+            login: login.to_string(),
+            name: login.to_string(),
+            avatar_url: format!("https://example.invalid/{login}.png"),
+            live,
+            title: live.then(|| "a title".to_string()),
+            game: live.then(|| "a game".to_string()),
+            viewers,
+            thumbnail_url: None,
+        }
+    }
+
+    fn hover(login: &str) -> FollowHover {
+        FollowHover {
+            login: login.to_string(),
+            y: 10.0,
+            since: Instant::now(),
+            shown: true,
+        }
+    }
+
+    /// The card must outlive a poll that only moved the viewer count, and the
+    /// cached avatars must not be queued again for it.
+    #[test]
+    fn a_viewer_only_refresh_keeps_the_card_and_the_avatars() {
+        let shown = channel("pge4", true, 900);
+        let next = channel("pge4", true, 1250);
+
+        assert!(follow_hover_survives(
+            &hover("pge4"),
+            std::slice::from_ref(&shown),
+            std::slice::from_ref(&next)
+        ));
+        assert!(!follow_avatars_changed(&[shown], &[next]));
+    }
+
+    /// A channel that goes live or offline changes what the card says, so the
+    /// card closes and the next hover draws the new state.
+    #[test]
+    fn a_live_edge_closes_the_card() {
+        let shown = channel("pge4", true, 900);
+        assert!(!follow_hover_survives(
+            &hover("pge4"),
+            std::slice::from_ref(&shown),
+            &[channel("pge4", false, 0)]
+        ));
+        assert!(!follow_hover_survives(
+            &hover("pge4"),
+            &[channel("pge4", false, 0)],
+            &[shown]
+        ));
+    }
+
+    /// A row that left the list cannot keep its card, and a new follow queues
+    /// its avatar.
+    #[test]
+    fn a_row_that_leaves_the_list_closes_the_card() {
+        let shown = channel("pge4", true, 900);
+        assert!(!follow_hover_survives(
+            &hover("pge4"),
+            &[shown],
+            &[channel("zackrawrr", true, 10)]
+        ));
+        assert!(follow_avatars_changed(
+            &[channel("pge4", true, 900)],
+            &[channel("pge4", true, 900), channel("zackrawrr", true, 10)]
+        ));
+    }
 }
 
 /// One row of the followed list. The uniform list renders only the visible rows,
