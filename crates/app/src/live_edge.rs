@@ -1,8 +1,12 @@
-//! The delay behind the live edge, and the seek that closes it.
+//! The window behind the live edge, and the seeks that move inside it.
 //!
-//! mpv reports `duration` as the end of the seekable range on a live playlist
-//! and `time-pos` as the playhead, so the gap between them is the delay to the
-//! edge. Both are optional: a stream that is still tuning has neither.
+//! mpv reports a live playlist's seekable range through `seekable-ranges` once
+//! the playlist clock gives the demuxer a timeline. `time-pos` is the playhead
+//! inside that range, so the gap to its end is the real delay. A player that
+//! reports no range falls back to `duration` as the end, and to the relative
+//! step the bar counted before.
+
+use spectate_player::SeekableRange;
 
 /// Under this many seconds the viewer counts as at the live edge. A fresh live
 /// load starts inside its newest segment, so the gap never reaches zero.
@@ -12,84 +16,268 @@ pub const EDGE_TOLERANCE_SECONDS: f64 = 3.0;
 /// instead of landing on the last frame of the playlist.
 pub const EDGE_MARGIN_SECONDS: f64 = 1.0;
 
-/// Whole seconds behind the live edge, or None when the viewer is at the edge
-/// or mpv cannot report both ends.
-pub fn delay(duration: Option<f64>, time_pos: Option<f64>) -> Option<u32> {
-    let duration = duration.filter(|value| value.is_finite() && *value > 0.0)?;
+/// One step of the live seek buttons, in seconds.
+pub const STEP_SECONDS: f64 = 10.0;
+
+/// Where one step lands. A forward step that reaches the edge is its own case,
+/// because the live edge has a different path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Step {
+    Target(f64),
+    Edge,
+}
+
+/// The range a live seek may move inside, when it is sane and holds the
+/// playhead. A range from another timeline, or one the playhead has left, is
+/// no range, and the caller keeps its old behaviour.
+pub fn window(range: Option<SeekableRange>, time_pos: Option<f64>) -> Option<SeekableRange> {
+    let range = sane_range(range)?;
     let time_pos = time_pos.filter(|value| value.is_finite() && *value >= 0.0)?;
-    let gap = duration - time_pos;
+    let holds = time_pos >= range.start - EDGE_TOLERANCE_SECONDS
+        && time_pos <= range.end + EDGE_TOLERANCE_SECONDS;
+    holds.then_some(range)
+}
+
+fn sane_range(range: Option<SeekableRange>) -> Option<SeekableRange> {
+    let range = range?;
+    (range.start.is_finite() && range.end.is_finite() && range.end > range.start).then_some(range)
+}
+
+/// The furthest position a seek may land inside the range. One margin stays
+/// before the end so playback has a frame to play.
+pub fn edge(range: SeekableRange) -> f64 {
+    (range.end - EDGE_MARGIN_SECONDS).max(range.start)
+}
+
+/// Where one step of `delta` seconds lands, clamped to the range.
+pub fn step(range: SeekableRange, position: f64, delta: f64) -> Step {
+    let position = position.clamp(range.start, range.end);
+    if delta > 0.0 {
+        let target = position + delta;
+        return if target >= edge(range) {
+            Step::Edge
+        } else {
+            Step::Target(target)
+        };
+    }
+    Step::Target((position + delta).max(range.start))
+}
+
+/// The position a click at `fraction` of the rail lands on, kept inside the
+/// range and one margin before the edge.
+pub fn position_at(range: SeekableRange, fraction: f32) -> f64 {
+    let fraction = f64::from(fraction.clamp(0.0, 1.0));
+    (range.start + (range.end - range.start) * fraction).clamp(range.start, edge(range))
+}
+
+/// Where the playhead sits in the range, from 0 at the oldest point to 1 at
+/// the edge.
+pub fn fraction(range: SeekableRange, position: f64) -> f32 {
+    let span = range.end - range.start;
+    if span <= 0.0 {
+        return 1.0;
+    }
+    (((position - range.start) / span) as f32).clamp(0.0, 1.0)
+}
+
+/// Whole seconds behind the live edge, or None when the viewer is at the edge
+/// or mpv cannot report the position. A reported range wins; `duration` is the
+/// fallback for a player that has only that.
+pub fn delay(
+    range: Option<SeekableRange>,
+    duration: Option<f64>,
+    time_pos: Option<f64>,
+) -> Option<u32> {
+    let time_pos = time_pos.filter(|value| value.is_finite() && *value >= 0.0)?;
+    let end = match window(range, Some(time_pos)) {
+        Some(range) => range.end,
+        None => duration.filter(|value| value.is_finite() && *value > 0.0)?,
+    };
+    let gap = end - time_pos;
     (gap >= EDGE_TOLERANCE_SECONDS).then_some(gap as u32)
 }
 
-/// The position a jump to the live edge seeks to, or None when the range is
-/// too short to hold a margin.
-pub fn target(duration: Option<f64>) -> Option<f64> {
-    let duration = duration.filter(|value| value.is_finite())?;
-    (duration > EDGE_MARGIN_SECONDS).then_some(duration - EDGE_MARGIN_SECONDS)
+/// The position a jump to the live edge seeks to, or None when there is no
+/// range to land inside.
+pub fn target(range: Option<SeekableRange>, duration: Option<f64>) -> Option<f64> {
+    match sane_range(range) {
+        Some(range) => Some(edge(range)),
+        None => duration
+            .filter(|value| value.is_finite())
+            .and_then(|duration| {
+                (duration > EDGE_MARGIN_SECONDS).then_some(duration - EDGE_MARGIN_SECONDS)
+            }),
+    }
+}
+
+/// The player bar's live control: the measured gap, or its label at the edge.
+pub fn control_label(delay: Option<u32>) -> String {
+    match delay {
+        Some(seconds) => format!("Live {seconds}s"),
+        None => "Live".to_string(),
+    }
+}
+
+/// The live time label at the end of the bar.
+pub fn time_label(delay: Option<u32>) -> String {
+    match delay {
+        Some(seconds) => format!("LIVE -{seconds}s"),
+        None => "LIVE".to_string(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{EDGE_MARGIN_SECONDS, delay, target};
+    use super::{
+        EDGE_MARGIN_SECONDS,
+        Step::{self, Edge, Target},
+        control_label, delay, fraction, position_at, step, target, time_label, window,
+    };
+    use spectate_player::SeekableRange;
+
+    fn range(start: f64, end: f64) -> Option<SeekableRange> {
+        Some(SeekableRange { start, end })
+    }
 
     #[test]
     fn a_missing_range_has_no_delay() {
-        assert_eq!(delay(None, Some(10.0)), None);
-        assert_eq!(delay(Some(30.0), None), None);
-        assert_eq!(delay(None, None), None);
-        assert_eq!(delay(Some(0.0), Some(0.0)), None);
-        assert_eq!(delay(Some(-5.0), Some(1.0)), None);
+        assert_eq!(delay(None, None, Some(10.0)), None);
+        assert_eq!(delay(None, Some(30.0), None), None);
+        assert_eq!(delay(None, None, None), None);
+        assert_eq!(delay(None, Some(0.0), Some(0.0)), None);
+        assert_eq!(delay(None, Some(-5.0), Some(1.0)), None);
     }
 
     #[test]
     fn a_short_gap_reads_as_the_edge() {
-        assert_eq!(delay(Some(30.0), Some(30.0)), None);
-        assert_eq!(delay(Some(30.0), Some(27.1)), None);
-        assert_eq!(delay(Some(30.0), Some(27.0)), Some(3));
-        assert_eq!(delay(Some(30.0), Some(26.0)), Some(4));
+        assert_eq!(delay(None, Some(30.0), Some(30.0)), None);
+        assert_eq!(delay(None, Some(30.0), Some(27.1)), None);
+        assert_eq!(delay(None, Some(30.0), Some(27.0)), Some(3));
+        assert_eq!(delay(None, Some(30.0), Some(26.0)), Some(4));
     }
 
     #[test]
     fn a_fractional_gap_floors() {
-        assert_eq!(delay(Some(30.0), Some(20.3)), Some(9));
-        assert_eq!(delay(Some(30.0), Some(20.0)), Some(10));
+        assert_eq!(delay(None, Some(30.0), Some(20.3)), Some(9));
+        assert_eq!(delay(None, Some(30.0), Some(20.0)), Some(10));
     }
 
     #[test]
     fn a_playhead_past_the_end_reads_as_the_edge() {
-        assert_eq!(delay(Some(30.0), Some(31.0)), None);
+        assert_eq!(delay(None, Some(30.0), Some(31.0)), None);
     }
 
     #[test]
     fn a_value_that_is_not_a_number_has_no_delay() {
-        assert_eq!(delay(Some(f64::NAN), Some(1.0)), None);
-        assert_eq!(delay(Some(30.0), Some(f64::NAN)), None);
-        assert_eq!(delay(Some(f64::INFINITY), Some(1.0)), None);
-        assert_eq!(delay(Some(30.0), Some(f64::INFINITY)), None);
+        assert_eq!(delay(None, Some(f64::NAN), Some(1.0)), None);
+        assert_eq!(delay(None, Some(30.0), Some(f64::NAN)), None);
+        assert_eq!(delay(None, Some(f64::INFINITY), Some(1.0)), None);
+        assert_eq!(delay(None, Some(30.0), Some(f64::INFINITY)), None);
     }
 
     #[test]
     fn a_range_without_room_has_no_target() {
-        assert_eq!(target(None), None);
-        assert_eq!(target(Some(EDGE_MARGIN_SECONDS)), None);
-        assert_eq!(target(Some(0.5)), None);
-        assert_eq!(target(Some(f64::NAN)), None);
-        assert_eq!(target(Some(f64::INFINITY)), None);
+        assert_eq!(target(None, None), None);
+        assert_eq!(target(None, Some(EDGE_MARGIN_SECONDS)), None);
+        assert_eq!(target(None, Some(0.5)), None);
+        assert_eq!(target(None, Some(f64::NAN)), None);
+        assert_eq!(target(None, Some(f64::INFINITY)), None);
+        assert_eq!(target(range(10.0, 10.0), None), None);
     }
 
     #[test]
     fn the_target_sits_one_margin_before_the_end() {
-        assert_eq!(target(Some(120.0)), Some(119.0));
-        assert!(target(Some(120.0)).is_some_and(f64::is_finite));
+        assert_eq!(target(None, Some(120.0)), Some(119.0));
+        assert_eq!(target(range(40.0, 220.0), None), Some(219.0));
+        assert!(target(None, Some(120.0)).is_some_and(f64::is_finite));
     }
 
     #[test]
     fn a_pause_moves_a_fresh_edge_load_behind() {
         // A load lands inside the newest segment, so the gap is under the
         // tolerance and the control reads as at the edge.
-        assert_eq!(delay(Some(30.0), Some(28.0)), None);
+        assert_eq!(delay(None, Some(30.0), Some(28.0)), None);
         // The same load after a 20 second pause: the playhead held still while
         // the seekable end grew.
-        assert_eq!(delay(Some(30.0), Some(8.0)), Some(22));
+        assert_eq!(delay(None, Some(30.0), Some(8.0)), Some(22));
+    }
+
+    #[test]
+    fn a_reported_range_measures_the_delay() {
+        // The range wins over duration, which on live only names its end.
+        assert_eq!(delay(range(40.0, 220.0), Some(15.0), Some(200.0)), Some(20));
+        assert_eq!(delay(range(0.0, 30.0), None, Some(10.0)), Some(20));
+        // A range the playhead has left is stale, so duration takes over.
+        assert_eq!(delay(range(40.0, 220.0), Some(50.0), Some(10.0)), Some(40));
+    }
+
+    #[test]
+    fn a_window_has_to_be_sane_and_hold_the_playhead() {
+        assert_eq!(window(None, Some(10.0)), None);
+        assert_eq!(window(range(40.0, 220.0), None), None);
+        assert_eq!(window(range(40.0, 220.0), Some(100.0)), range(40.0, 220.0));
+        assert_eq!(window(range(40.0, 220.0), Some(30.0)), None);
+        assert_eq!(window(range(40.0, 220.0), Some(500.0)), None);
+        assert_eq!(window(range(220.0, 40.0), Some(100.0)), None);
+        assert_eq!(window(range(40.0, f64::NAN), Some(100.0)), None);
+    }
+
+    #[test]
+    fn a_step_past_the_window_clamps() {
+        let window = range(40.0, 220.0).expect("a range");
+        assert_eq!(step(window, 45.0, -10.0), Target(40.0));
+        assert_eq!(step(window, 0.0, -10.0), Target(40.0));
+    }
+
+    #[test]
+    fn a_step_to_the_edge_reads_zero() {
+        let window = range(0.0, 30.0).expect("a range");
+        assert_eq!(step(window, 25.0, 10.0), Edge);
+        assert_eq!(delay(range(0.0, 30.0), None, Some(29.0)), None);
+        assert_eq!(control_label(None), "Live");
+        assert_eq!(time_label(None), "LIVE");
+    }
+
+    #[test]
+    fn a_forward_step_stops_at_the_edge() {
+        let window = range(0.0, 30.0).expect("a range");
+        assert_eq!(step(window, 5.0, 10.0), Target(15.0));
+        assert_eq!(step(window, 20.0, 10.0), Edge);
+        assert_eq!(step(window, 29.0, 10.0), Edge);
+    }
+
+    #[test]
+    fn the_rail_maps_a_click_into_the_window() {
+        let window = range(40.0, 220.0).expect("a range");
+        assert_eq!(position_at(window, 0.0), 40.0);
+        assert_eq!(position_at(window, 0.5), 130.0);
+        assert_eq!(position_at(window, 1.0), 219.0);
+        assert_eq!(position_at(window, 2.0), 219.0);
+        assert_eq!(fraction(window, 130.0), 0.5);
+        assert_eq!(fraction(window, 40.0), 0.0);
+        assert_eq!(fraction(window, 400.0), 1.0);
+    }
+
+    #[test]
+    fn the_labels_carry_the_measured_gap() {
+        assert_eq!(control_label(Some(12)), "Live 12s");
+        assert_eq!(time_label(Some(12)), "LIVE -12s");
+        // A player with no range keeps the label the press count gives it.
+        assert_eq!(time_label(Some(30)), "LIVE -30s");
+    }
+
+    #[test]
+    fn a_missing_range_keeps_the_old_relative_step() {
+        // No window means no measured position, so the caller falls back to
+        // the press count in live_seek_target.
+        assert_eq!(window(None, Some(20.0)), None);
+        assert_eq!(delay(None, Some(30.0), Some(20.0)), Some(10));
+    }
+
+    #[test]
+    fn every_step_variant_is_covered() {
+        let window = range(0.0, 30.0).expect("a range");
+        assert!(matches!(step(window, 0.0, -10.0), Step::Target(_)));
+        assert!(matches!(step(window, 25.0, 10.0), Step::Edge));
     }
 }
