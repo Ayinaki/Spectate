@@ -15,7 +15,7 @@ Every claim in this area matched the code and the packaging scripts.
 - The per-user install, `%LOCALAPPDATA%\Programs\Spectate`, the included mpv, the unchecked desktop shortcut and Windows 10 as the minimum match `installer/spectate.iss`.
 - `spectate-v0.1.19-windows-x86_64.zip`, `portable.txt` and the `config` folder match `.github/workflows/release.yml` and `resolve_config_dir` / `PORTABLE_DIR` in `crates/store/src/lib.rs:653-669`.
 - The Files and data table matches `config_dir`, `settings_path`, the sealed `auth.bin` path in `crates/app/src/auth.rs:62`, the DPAPI calls in `crates/app/src/win32.rs:1809-1864`, the 4 MiB rotation and `spectate.log.1` in `crates/app/src/logging.rs`, and the 256 MiB emote cache cap in `crates/app/src/emote_cache.rs`.
-- The update flow matches `crates/app/src/update.rs`: release builds check on launch, the installer is fetched over HTTPS and checked against a SHA-256 digest or the published `.sha256` file, and `install_update` stops playback before it runs the installer.
+- The update flow matches `crates/app/src/update.rs`: release builds check on launch, the installer is fetched over HTTPS and checked against a SHA-256 digest or the published `.sha256` file, and `install_update` (`crates/app/src/ui.rs:3609`) stops playback before it runs the installer.
 - The build section matches `scripts/fetch-mpv.sh`, the `SEVEN_ZIP` and `SPECTATE_MPV` overrides, the seven workspace members in `Cargo.toml:3`, and the CI commands in `.github/workflows/ci.yml`.
 
 One limit: I did not call the GitHub API to confirm that the live release page still carries the two assets. The names are supported by the packaging script and the release workflow, not by a live release check.
@@ -98,7 +98,7 @@ Claim: "With it off, Spectate moves to a clean full-quality session for the brea
 
 Code: with the proxy off, the app tries `popout`, `mobile_web` and `embed` first. If every full-quality session carries the same channel-wide break, it resolves and plays the clean `picture-by-picture` 360p preview instead, labels the lower quality, and keeps retrying the full-quality lists. It does not always move to a full-quality session.
 
-Proof: `resolve_clean_with_preview` in `crates/app/src/ui.rs:18090-18160`, including the `clean preview session found` line at `18134`; `needs_clean_backup` and `break_return_url` at `crates/app/src/ui.rs:168-176`.
+Proof: `start_clean` in `crates/app/src/ui.rs:18015` and `handle_clean_resolve` in `crates/app/src/ui.rs:18172`, including the `clean preview session found` line at `18134`; `needs_clean_backup` and `break_return_url` at `crates/app/src/ui.rs:168-176`.
 
 ### 8. Line 197: the proxy retry has a three-failure cap
 
