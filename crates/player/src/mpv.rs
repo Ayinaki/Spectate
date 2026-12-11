@@ -90,6 +90,9 @@ pub struct MpvOptions {
     pub audio: bool,
     pub video: bool,
     pub hardware_decode: bool,
+    /// The HLS segment a live load starts on, counted back from the newest
+    /// one. The app maps its live delay choice to this number.
+    pub live_start_index: i32,
     /// Forward buffer for the demuxer. The local proxy probe shrinks it so a
     /// seek back has to come from the proxy's window, not mpv's cache.
     pub demuxer_max_bytes: u64,
@@ -116,6 +119,7 @@ impl MpvOptions {
             audio: true,
             video: true,
             hardware_decode: true,
+            live_start_index: -2,
             demuxer_max_bytes: 64 * 1024 * 1024,
             msg_level: msg_level_from_env(),
             log_request: log_request_from_env(),
@@ -146,13 +150,15 @@ impl MpvOptions {
             // One dropped connection from the local proxy must not end the
             // session, so libavformat retries it instead of failing the open.
             "--stream-lavf-o=reconnect=1,reconnect_streamed=1".to_string(),
-            // An HLS load starts three segments behind the live edge by
-            // default and plays forward, so it never catches up. Start every
-            // unfinished playlist two segments in instead: that leaves about
-            // four seconds of runway, so the next segment arrives before
-            // playback reaches the end of the playlist. A finished playlist
-            // ignores this option.
-            "--demuxer-lavf-o=live_start_index=-2".to_string(),
+            // An HLS load starts at the segment the app picks and plays
+            // forward. The default two segments in leaves about four seconds
+            // of runway at Twitch's segment length, so the next segment
+            // arrives before playback reaches the end of the playlist. A
+            // finished playlist ignores this option.
+            format!(
+                "--demuxer-lavf-o=live_start_index={}",
+                self.live_start_index
+            ),
             format!("--msg-level={}", self.msg_level),
             "--osd-level=1".to_string(),
             "--osd-align-x=right".to_string(),
@@ -1055,6 +1061,18 @@ mod tests {
         // The stream layer keeps its reconnect options; this is a demuxer
         // option, so it must not replace that argument.
         assert!(args.contains(&"--stream-lavf-o=reconnect=1,reconnect_streamed=1".to_string()));
+    }
+
+    #[test]
+    fn the_live_start_index_comes_from_the_option() {
+        let mut options = MpvOptions::new("mpv.exe");
+        options.live_start_index = -4;
+
+        assert!(
+            options
+                .args()
+                .contains(&"--demuxer-lavf-o=live_start_index=-4".to_string())
+        );
     }
 
     #[test]
