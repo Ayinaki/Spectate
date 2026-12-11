@@ -59,8 +59,9 @@ pub fn hold_outcome(paused_for: Duration, window: Duration) -> HoldOutcome {
     }
 }
 
-/// The window to hold, from the seconds the proxy reported. A proxy that has
-/// not reported yet, or a nonsense value, falls back to the default window.
+/// The window to hold, from a length the app already knows: the configured DVR
+/// setting, or the window the proxy reported. A nonsense value falls back to
+/// the default window.
 pub fn window_from_seconds(seconds: f64) -> Duration {
     if seconds.is_finite() && seconds > 0.0 {
         Duration::from_secs_f64(seconds)
@@ -124,5 +125,19 @@ mod tests {
         assert_eq!(window_from_seconds(0.0), FALLBACK_WINDOW);
         assert_eq!(window_from_seconds(-5.0), FALLBACK_WINDOW);
         assert_eq!(window_from_seconds(f64::NAN), FALLBACK_WINDOW);
+    }
+
+    /// The hold takes its length from the configured setting, so a Short
+    /// window holds for 60 s even before the proxy reports its own window.
+    #[test]
+    fn a_configured_dvr_window_sizes_the_hold() {
+        assert_eq!(
+            window_from_seconds(f64::from(60u32)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            window_from_seconds(f64::from(300u32)),
+            Duration::from_secs(300)
+        );
     }
 }
