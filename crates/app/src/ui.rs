@@ -796,19 +796,38 @@ fn recovery_step(resolving: bool, live: bool, vod: bool, channel_known: bool) ->
     }
 }
 
+/// How many minute ticks a window can sit out of focus before the channel bar
+/// stops asking for a title nobody is looking at.
+const METADATA_IDLE_TICKS: u8 = 5;
+
+/// One more minute tick out of focus. A focused tick clears the count, so the
+/// refresh resumes the moment the viewer is back.
+fn next_idle_ticks(idle_ticks: u8, active: bool) -> u8 {
+    if active {
+        0
+    } else {
+        idle_ticks.saturating_add(1)
+    }
+}
+
 /// The channel bar shows the stream title, game and viewer count from the
 /// moment the session started, so a live session asks again on the minute
-/// tick. A VOD, a stopped player, a minimised window, and a request already in
-/// flight all keep the last answer.
-fn metadata_refresh_due(live: bool, minimized: bool, refreshing: bool) -> bool {
-    live && !minimized && !refreshing
+/// tick. A VOD, a stopped player, a minimised window, the idle count running
+/// out, and a request already in flight all keep the last answer.
+fn metadata_refresh_due(live: bool, minimized: bool, idle_ticks: u8, refreshing: bool) -> bool {
+    live && !minimized && idle_ticks < METADATA_IDLE_TICKS && !refreshing
 }
 
 /// The split pane joins the same minute tick on the same gate. An open pane is
 /// always a live session: the split view has no VOD, and it closes when one
 /// starts.
-fn second_metadata_refresh_due(open: bool, minimized: bool, refreshing: bool) -> bool {
-    open && metadata_refresh_due(true, minimized, refreshing)
+fn second_metadata_refresh_due(
+    open: bool,
+    minimized: bool,
+    idle_ticks: u8,
+    refreshing: bool,
+) -> bool {
+    open && metadata_refresh_due(true, minimized, idle_ticks, refreshing)
 }
 
 /// A live stream that never reaches `FileLoaded` is a failed attempt like any
@@ -1318,6 +1337,9 @@ struct SpectateApp {
     metadata_refresh_generation: u64,
     /// A refresh request is out, so the next tick waits for it.
     metadata_refreshing: bool,
+    /// Consecutive minute ticks the window spent out of focus. Past
+    /// `METADATA_IDLE_TICKS` the bar stops asking until the viewer is back.
+    metadata_idle_ticks: u8,
     metadata_cancel: Option<Arc<AtomicBool>>,
     resolve_cancel: Option<Arc<AtomicBool>>,
     seven_tv_cancel: Option<Arc<AtomicBool>>,
@@ -3032,6 +3054,7 @@ impl SpectateApp {
             stream_info_generation: 0,
             metadata_refresh_generation: 0,
             metadata_refreshing: false,
+            metadata_idle_ticks: 0,
             metadata_cancel: None,
             resolve_cancel: None,
             seven_tv_cancel: None,
@@ -3301,7 +3324,7 @@ impl SpectateApp {
 
         app.restore_auth(cx);
         app.start_follow_refresh(window, cx);
-        app.start_metadata_refresh(cx);
+        app.start_metadata_refresh(window, cx);
         app.start_update_check(cx, false);
 
         app.bounds_subscription =
@@ -5389,17 +5412,21 @@ impl SpectateApp {
     }
 
     /// The join metadata goes stale while the channel plays, so the same
-    /// minute cadence the followed list uses asks for it again.
-    fn start_metadata_refresh(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
+    /// minute cadence the followed list uses asks for it again. A window the
+    /// viewer left keeps its last answer once the idle count runs out.
+    fn start_metadata_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_secs(60))
                     .await;
 
+                let active = cx
+                    .update(|window, _| window.is_window_active())
+                    .unwrap_or(false);
                 let alive = this
                     .update(cx, |this, cx| {
-                        this.refresh_live_metadata(cx);
+                        this.refresh_live_metadata(active, cx);
                         true
                     })
                     .unwrap_or(false);
@@ -5414,13 +5441,19 @@ impl SpectateApp {
     /// Ask for the playing channel's metadata again. Unlike `start_metadata`,
     /// this keeps the last title and viewer count on screen, skips the profile
     /// request, and never runs for a VOD or a stopped player.
-    fn refresh_live_metadata(&mut self, cx: &mut Context<Self>) {
+    fn refresh_live_metadata(&mut self, active: bool, cx: &mut Context<Self>) {
         let live =
             self.session.as_ref().is_some_and(|session| !session.vod) && self.current_vod.is_none();
         let minimized = self.hwnd.is_some_and(win32::is_window_minimized);
+        self.metadata_idle_ticks = next_idle_ticks(self.metadata_idle_ticks, active);
         // The split pane's bar goes stale on the same minute.
-        self.refresh_second_metadata(minimized, cx);
-        if !metadata_refresh_due(live, minimized, self.metadata_refreshing) {
+        self.refresh_second_metadata(minimized, self.metadata_idle_ticks, cx);
+        if !metadata_refresh_due(
+            live,
+            minimized,
+            self.metadata_idle_ticks,
+            self.metadata_refreshing,
+        ) {
             return;
         }
         let Some(channel) = self.playing_channel.clone() else {
@@ -5473,11 +5506,11 @@ impl SpectateApp {
     /// Ask for the split pane's metadata again on the same tick. It keeps the
     /// pane's last title and count on a failure and skips the profile request
     /// the join makes.
-    fn refresh_second_metadata(&mut self, minimized: bool, cx: &mut Context<Self>) {
+    fn refresh_second_metadata(&mut self, minimized: bool, idle_ticks: u8, cx: &mut Context<Self>) {
         let Some(pane) = self.split.as_mut() else {
             return;
         };
-        if !second_metadata_refresh_due(true, minimized, pane.info_refreshing) {
+        if !second_metadata_refresh_due(true, minimized, idle_ticks, pane.info_refreshing) {
             return;
         }
         let metadata_channel = pane.channel.clone();
@@ -28105,19 +28138,30 @@ mod tests {
 
     #[test]
     fn metadata_refresh_runs_only_for_a_visible_live_session() {
-        assert!(super::metadata_refresh_due(true, false, false));
+        assert!(super::metadata_refresh_due(true, false, 0, false));
         // A VOD or a stopped player, a minimised window, and a request
         // already out all keep the last title and count.
-        assert!(!super::metadata_refresh_due(false, false, false));
-        assert!(!super::metadata_refresh_due(true, true, false));
-        assert!(!super::metadata_refresh_due(true, false, true));
+        assert!(!super::metadata_refresh_due(false, false, 0, false));
+        assert!(!super::metadata_refresh_due(true, true, 0, false));
+        assert!(!super::metadata_refresh_due(true, false, 0, true));
+
+        // A window left out of focus for the long spell stops asking, and a
+        // focused tick clears the count again.
+        let idle = super::METADATA_IDLE_TICKS;
+        assert!(super::metadata_refresh_due(true, false, idle - 1, false));
+        assert!(!super::metadata_refresh_due(true, false, idle, false));
+        assert_eq!(super::next_idle_ticks(idle - 1, false), idle);
+        assert_eq!(super::next_idle_ticks(idle, true), 0);
 
         // The split pane takes the same tick: an open pane refreshes, and a
         // closed split, a minimised window, and a request already out do not.
-        assert!(super::second_metadata_refresh_due(true, false, false));
-        assert!(!super::second_metadata_refresh_due(false, false, false));
-        assert!(!super::second_metadata_refresh_due(true, true, false));
-        assert!(!super::second_metadata_refresh_due(true, false, true));
+        assert!(super::second_metadata_refresh_due(true, false, 0, false));
+        assert!(!super::second_metadata_refresh_due(false, false, 0, false));
+        assert!(!super::second_metadata_refresh_due(true, true, 0, false));
+        assert!(!super::second_metadata_refresh_due(true, false, 0, true));
+        assert!(!super::second_metadata_refresh_due(
+            true, false, idle, false
+        ));
     }
 
     #[test]
