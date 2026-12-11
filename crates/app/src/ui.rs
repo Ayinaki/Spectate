@@ -47,7 +47,10 @@ use crate::chat_style::{AuthorColors, ChatDensity, is_own_author, mention_ranges
 use crate::failure;
 use crate::icons;
 use crate::image_cache::{FrameTiming, ImageCache};
-use crate::layout::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, TOP_BAR_HEIGHT, shell_layout};
+use crate::layout::{
+    CHAT_COMPACT_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, StatsPlacement, TOP_BAR_HEIGHT,
+    shell_layout, stats_placement,
+};
 use crate::live_edge;
 use crate::live_notice::newly_live;
 use crate::login_warning::{self, TokenConsent};
@@ -3280,7 +3283,7 @@ impl SpectateApp {
         };
 
         app.restore_auth(cx);
-        app.start_follow_refresh(cx);
+        app.start_follow_refresh(window, cx);
         app.start_metadata_refresh(cx);
         app.start_update_check(cx, false);
 
@@ -3603,6 +3606,13 @@ impl SpectateApp {
 
     fn sidebar_width(&self) -> f32 {
         self.sidebar_width_for(f32::from(self.window_bounds.size.width))
+    }
+
+    /// The sidebar is drawn at the animated width cut by the fill transition,
+    /// the same two values the shell uses. A hidden rail or a filled window
+    /// stops the follow poll with it.
+    fn sidebar_shown(&self) -> bool {
+        self.sidebar_width() * (1.0 - self.fill_progress()) > 0.5
     }
 
     fn chat_width_for(&self, width: f32) -> f32 {
@@ -5330,16 +5340,24 @@ impl SpectateApp {
         }
     }
 
-    fn start_follow_refresh(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
+    fn start_follow_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_secs(60))
                     .await;
 
+                // A sidebar nobody can see, or a window in the background, is
+                // not worth ten Helix requests for a list that rarely moves.
+                let focused = cx
+                    .update(|window, _| window.is_window_active())
+                    .unwrap_or(false);
                 let alive = this
                     .update(cx, |this, cx| {
-                        if this.auth.as_ref().is_some_and(|auth| auth.can_follow) {
+                        if focused
+                            && this.sidebar_shown()
+                            && this.auth.as_ref().is_some_and(|auth| auth.can_follow)
+                        {
                             this.refresh_follows(cx);
                         }
                         true
@@ -5548,13 +5566,25 @@ impl SpectateApp {
 
         match result {
             Ok(followed) => {
-                self.follow_hover = None;
-                self.close_follow_card(cx);
+                // A card the viewer is reading stays up while its channel is
+                // still followed with the same live state. Only a real change
+                // takes it away; a viewer count is not one.
+                let keep_hover = self
+                    .follow_hover
+                    .as_ref()
+                    .is_some_and(|hover| follow_hover_survives(hover, &self.followed, &followed));
+                if !keep_hover {
+                    self.follow_hover = None;
+                    self.close_follow_card(cx);
+                }
+                let avatars_changed = follow_avatars_changed(&self.followed, &followed);
                 self.followed = followed;
                 self.sort_followed();
                 self.followed_error = None;
                 self.followed_at = Some(Instant::now());
-                self.queue_avatar_images(cx);
+                if avatars_changed {
+                    self.queue_avatar_images(cx);
+                }
 
                 // Only a channel that crosses offline to live while the app
                 // runs gets a notice. The first good refresh after launch
@@ -21698,11 +21728,13 @@ impl Render for SpectateApp {
                     .text_color(rgb(MUTED))
                     .child(placeholder_sub),
             );
-        let video_area = div()
+        let mut video_area = div()
             .id("video-area")
             .flex_1()
             .min_w(px(0.0))
             .min_h(px(0.0))
+            .relative()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(rgb(0x000000))
@@ -22371,6 +22403,24 @@ impl Render for SpectateApp {
             }
             stats_panel
         };
+        // One open state for every layout. Its home follows what the shell
+        // draws: the chat column, the archive column that replaces it, or the
+        // video when neither column has any width.
+        let mut stats_panel = self.stats_open.then_some(stats_panel);
+        let archive_open = self.vods_open || self.vods_anim.is_some();
+        let right_width = self.right_panel_width_for(window_width);
+        let right_clip = if self.fullscreen_chat_column() {
+            1.0
+        } else {
+            visible
+        };
+        let right_visible_width = right_width * right_clip;
+        let stats_home = stats_placement(
+            !archive_open
+                && (chat_visible || self.chat_amount > 0.001)
+                && right_visible_width > 0.5,
+            right_visible_width,
+        );
 
         let chat_list: AnyElement = if self.chat_rows.is_empty() {
             div()
@@ -22535,8 +22585,10 @@ impl Render for SpectateApp {
             .overflow_hidden()
             .flex()
             .flex_col();
-        if self.stats_open {
-            chat_body = chat_body.child(stats_panel);
+        if stats_home == StatsPlacement::Chat
+            && let Some(stats) = stats_panel.take()
+        {
+            chat_body = chat_body.child(stats);
         }
 
         let mut chat_area = div()
@@ -22624,20 +22676,27 @@ impl Render for SpectateApp {
             .children(search_panel)
             .child(chat_body);
 
-        let right_width = self.right_panel_width_for(window_width);
-        let right_panel = if self.vods_open || self.vods_anim.is_some() {
-            Some(self.render_vods(cx))
+        let right_panel = if archive_open {
+            let vods = self.render_vods(cx);
+            let stats = if stats_home == StatsPlacement::RightColumn {
+                stats_panel.take()
+            } else {
+                None
+            };
+            Some(match stats {
+                Some(stats) => div()
+                    .flex()
+                    .flex_col()
+                    .h_full()
+                    .child(stats)
+                    .child(vods.flex_1().min_h(px(0.0))),
+                None => vods,
+            })
         } else if chat_visible || self.chat_amount > 0.001 {
             Some(chat)
         } else {
             None
         };
-        let right_clip = if self.fullscreen_chat_column() {
-            1.0
-        } else {
-            visible
-        };
-        let right_visible_width = right_width * right_clip;
         let right_panel = right_panel.map(|panel| {
             div()
                 .w(px(right_visible_width))
@@ -22646,6 +22705,26 @@ impl Render for SpectateApp {
                 .overflow_hidden()
                 .child(panel.w(px(chat_width)).h_full())
         });
+
+        // No drawn column: the card sits over the video, sized like the compact
+        // chat column so the rows keep their line lengths.
+        if let Some(stats) = stats_panel.take() {
+            video_area = video_area.child(
+                div()
+                    .id("stats-overlay")
+                    .absolute()
+                    .top(px(8.0))
+                    .right(px(8.0))
+                    .w(px(CHAT_COMPACT_WIDTH))
+                    .max_h_full()
+                    .overflow_y_scroll()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(PANEL))
+                    .child(stats),
+            );
+        }
 
         let amount = self.controls_amount.clamp(0.0, 1.0);
         let chrome_height = self.fill_chrome_height();
@@ -26224,6 +26303,128 @@ fn live_logins(followed: &[FollowedChannel]) -> BTreeSet<String> {
         .filter(|channel| channel.live)
         .map(|channel| channel.login.clone())
         .collect()
+}
+
+/// What a followed row and its hover card show. The viewer count is left out
+/// because it moves on every poll, and the thumbnail URL is left out because
+/// Twitch reloads it under a new cache key; neither means the card is stale.
+fn follow_payload_same(a: &FollowedChannel, b: &FollowedChannel) -> bool {
+    a.id == b.id
+        && a.login == b.login
+        && a.name == b.name
+        && a.avatar_url == b.avatar_url
+        && a.live == b.live
+        && a.title == b.title
+        && a.game == b.game
+}
+
+/// An open hover card survives a refresh while its channel is still followed
+/// with the same payload. A live edge, a rename, or a row that left the list
+/// is a real change and closes it.
+fn follow_hover_survives(
+    hover: &FollowHover,
+    previous: &[FollowedChannel],
+    next: &[FollowedChannel],
+) -> bool {
+    let Some(shown) = previous.iter().find(|channel| channel.login == hover.login) else {
+        return false;
+    };
+    next.iter()
+        .find(|channel| channel.login == hover.login)
+        .is_some_and(|now| follow_payload_same(shown, now))
+}
+
+/// Avatars are keyed by URL and cached, so a refresh only queues them when a
+/// row or its picture changed. A poll that moved viewer counts leaves the
+/// cache alone.
+fn follow_avatars_changed(previous: &[FollowedChannel], next: &[FollowedChannel]) -> bool {
+    if previous.len() != next.len() {
+        return true;
+    }
+    let previous: BTreeSet<(&str, &str)> = previous
+        .iter()
+        .map(|channel| (channel.login.as_str(), channel.avatar_url.as_str()))
+        .collect();
+    next.iter()
+        .any(|channel| !previous.contains(&(channel.login.as_str(), channel.avatar_url.as_str())))
+}
+
+#[cfg(test)]
+mod follow_poll_tests {
+    use std::time::Instant;
+
+    use super::{FollowHover, FollowedChannel, follow_avatars_changed, follow_hover_survives};
+
+    fn channel(login: &str, live: bool, viewers: u64) -> FollowedChannel {
+        FollowedChannel {
+            id: login.to_string(),
+            login: login.to_string(),
+            name: login.to_string(),
+            avatar_url: format!("https://example.invalid/{login}.png"),
+            live,
+            title: live.then(|| "a title".to_string()),
+            game: live.then(|| "a game".to_string()),
+            viewers,
+            thumbnail_url: None,
+        }
+    }
+
+    fn hover(login: &str) -> FollowHover {
+        FollowHover {
+            login: login.to_string(),
+            y: 10.0,
+            since: Instant::now(),
+            shown: true,
+        }
+    }
+
+    /// The card must outlive a poll that only moved the viewer count, and the
+    /// cached avatars must not be queued again for it.
+    #[test]
+    fn a_viewer_only_refresh_keeps_the_card_and_the_avatars() {
+        let shown = channel("pge4", true, 900);
+        let next = channel("pge4", true, 1250);
+
+        assert!(follow_hover_survives(
+            &hover("pge4"),
+            std::slice::from_ref(&shown),
+            std::slice::from_ref(&next)
+        ));
+        assert!(!follow_avatars_changed(&[shown], &[next]));
+    }
+
+    /// A channel that goes live or offline changes what the card says, so the
+    /// card closes and the next hover draws the new state.
+    #[test]
+    fn a_live_edge_closes_the_card() {
+        let shown = channel("pge4", true, 900);
+        assert!(!follow_hover_survives(
+            &hover("pge4"),
+            std::slice::from_ref(&shown),
+            &[channel("pge4", false, 0)]
+        ));
+        assert!(!follow_hover_survives(
+            &hover("pge4"),
+            &[channel("pge4", false, 0)],
+            &[shown]
+        ));
+    }
+
+    /// A row that left the list cannot keep its card, and a new follow queues
+    /// its avatar.
+    #[test]
+    fn a_row_that_leaves_the_list_closes_the_card() {
+        let shown = channel("pge4", true, 900);
+        assert!(!follow_hover_survives(
+            &hover("pge4"),
+            &[shown],
+            &[channel("zackrawrr", true, 10)]
+        ));
+        assert!(follow_avatars_changed(
+            &[channel("pge4", true, 900)],
+            &[channel("pge4", true, 900), channel("zackrawrr", true, 10)]
+        ));
+    }
 }
 
 /// One row of the followed list. The uniform list renders only the visible rows,
