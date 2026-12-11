@@ -27,6 +27,7 @@ mod live_notice;
 mod logging;
 mod login_warning;
 mod notify;
+mod pause_hold;
 mod person_actions;
 mod person_avatar;
 mod person_card;
