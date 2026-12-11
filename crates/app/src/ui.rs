@@ -14759,8 +14759,19 @@ impl SpectateApp {
                 }
                 ChatEvent::Notice { message_id, text } => {
                     let rejected = message_id.as_deref().is_some_and(rejected_send_notice);
-                    if rejected && let Some(id) = take_rejected_echo(&mut self.chat_pending) {
-                        self.remove_chat_message(&id, cx);
+                    if rejected {
+                        let last_sent = self.chat_pending.back().cloned();
+                        if let Some(id) = take_rejected_echo(&mut self.chat_pending) {
+                            // The slot and the slow hold are taken when the
+                            // message leaves, before Twitch can answer. A
+                            // refused send gives both back, but only when it
+                            // is the send this notice refuses.
+                            if refunds_refused_send(last_sent.as_deref(), Some(&id)) {
+                                self.chat_budget.refund();
+                                self.chat_slow_at = None;
+                            }
+                            self.remove_chat_message(&id, cx);
+                        }
                     }
                     self.chat_status = SharedString::from(format!("Twitch: {text}"));
                     notify = true;
@@ -25468,6 +25479,14 @@ fn take_rejected_echo(pending: &mut VecDeque<String>) -> Option<String> {
     pending.pop_front()
 }
 
+/// Whether a refusal gives back the send budget slot and the slow hold. Only
+/// the last message sent still owes them: the tail of the pending echoes is
+/// that send, so an older echo means an older send was refused, and a missing
+/// one names nothing to refund.
+fn refunds_refused_send(last_sent: Option<&str>, refused: Option<&str>) -> bool {
+    last_sent.is_some() && last_sent == refused
+}
+
 /// Twitch sends a `NOTICE` for room state as well as for a refused message.
 /// Only these ids mean the local echo must come off the screen. The list is
 /// Twitch's NOTICE reference: the `msg_` ids that refuse a send.
@@ -28252,6 +28271,37 @@ mod tests {
             Some("b".to_string())
         );
         assert_eq!(super::take_rejected_echo(&mut super::VecDeque::new()), None);
+    }
+
+    #[test]
+    fn a_refused_last_send_gives_the_budget_slot_back() {
+        let start = Instant::now();
+        let mut budget = super::SendBudget::new(1, Duration::from_secs(30));
+        budget.mark(start);
+        assert!(!budget.ready(start));
+
+        assert!(super::refunds_refused_send(
+            Some("local:7"),
+            Some("local:7")
+        ));
+        budget.refund();
+        assert!(budget.ready(start));
+    }
+
+    #[test]
+    fn a_refusal_for_an_older_or_unknown_send_gives_nothing_back() {
+        let start = Instant::now();
+        let mut budget = super::SendBudget::new(1, Duration::from_secs(30));
+        budget.mark(start);
+
+        // The refused echo is older than the last send.
+        assert!(!super::refunds_refused_send(
+            Some("local:7"),
+            Some("local:6")
+        ));
+        // No pending echo names the refused message at all.
+        assert!(!super::refunds_refused_send(None, Some("local:6")));
+        assert!(!budget.ready(start));
     }
 
     #[test]
