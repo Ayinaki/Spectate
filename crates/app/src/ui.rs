@@ -970,6 +970,14 @@ fn retry_start_paused(paused: Option<bool>) -> bool {
     paused.unwrap_or(false)
 }
 
+/// The pause a live-end reload starts with, and whether the hold ends there.
+/// The reload replaces the file, not a pause the viewer set; a player that is
+/// not paused has nothing left to hold.
+fn reload_pause(paused: Option<bool>) -> (bool, bool) {
+    let paused = retry_start_paused(paused);
+    (paused, !paused)
+}
+
 /// The pause a stream starts with. The proxy that held the window goes with
 /// the old stream, so nothing carries over and a later end event cannot report
 /// a pause this stream never had.
@@ -11422,9 +11430,11 @@ impl SpectateApp {
             return;
         };
         proxy.hold(true);
+        // The mirrored window is 0 until the proxy's first playlist and grows
+        // while held, so the hold takes the configured setting instead.
         self.live_pause = Some(pause_hold::LivePause::start(
             Instant::now(),
-            pause_hold::window_from_seconds(self.proxy_window_seconds),
+            pause_hold::window_from_seconds(f64::from(self.settings.dvr_window)),
         ));
     }
 
@@ -11460,7 +11470,8 @@ impl SpectateApp {
         self.sleep_timer.cycle(Instant::now());
         self.status = match self.sleep_timer.minutes_left(Instant::now()) {
             Some(minutes) => SharedString::from(format!(
-                "Sleep timer set for {minutes} minutes. Playback then pauses and the stream stays connected."
+                "Sleep timer set for {minutes} minutes. Playback then pauses. {}",
+                sleep_timer::WINDOW_NOTE
             )),
             None => SharedString::from("Sleep timer off."),
         };
@@ -13831,7 +13842,7 @@ impl SpectateApp {
     /// so asking it again is cheaper than resolving the channel and starting a
     /// new proxy. The full recovery is the fallback after two failures in
     /// thirty seconds, which also covers a proxy session that really is dead.
-    fn reload_in_place(&mut self) -> bool {
+    fn reload_in_place(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(proxy) = self.proxy.as_ref() else {
             return false;
         };
@@ -13844,10 +13855,12 @@ impl SpectateApp {
         };
 
         let url = proxy.playlist_url().clone();
+        let (paused, release_hold) =
+            reload_pause(self.mpv.as_ref().and_then(|mpv| mpv.stats().paused));
         let Some(mpv) = self.mpv.as_mut() else {
             return false;
         };
-        if let Err(err) = mpv.load(&url, false) {
+        if let Err(err) = mpv.load(&url, paused) {
             tracing::warn!(error = %err, "could not reload the proxy playlist");
             return false;
         }
@@ -13858,6 +13871,9 @@ impl SpectateApp {
         self.show_video(false);
         self.arm_load_watchdog();
         self.reload_window = Some(next);
+        if release_hold {
+            self.note_live_pause(false, cx);
+        }
         tracing::info!(attempt = next.1, "reloading the same proxy playlist");
         true
     }
@@ -14008,7 +14024,7 @@ impl SpectateApp {
         }
         self.video_ready = false;
         self.capture_hold_frame();
-        if self.reload_in_place() {
+        if self.reload_in_place(cx) {
             self.status = SharedString::from("Reloading...");
             self.status_is_error = false;
             return;
@@ -14286,9 +14302,10 @@ impl SpectateApp {
             {
                 tracing::warn!(error = %err, "could not pause for the sleep timer");
             }
-            self.status = SharedString::from(
-                "Sleep timer ended. Playback is paused and the stream stays connected.",
-            );
+            self.status = SharedString::from(format!(
+                "Sleep timer ended. Playback is paused. {}",
+                sleep_timer::WINDOW_NOTE
+            ));
             self.status_is_error = false;
             notify = true;
         }
@@ -28064,6 +28081,15 @@ mod tests {
         assert!(super::retry_start_paused(Some(true)));
         assert!(!super::retry_start_paused(Some(false)));
         assert!(!super::retry_start_paused(None));
+    }
+
+    /// A live-end reload must keep a paused viewer paused and drop a hold that
+    /// no longer matches a playing player.
+    #[test]
+    fn a_live_end_reload_keeps_a_pause_and_drops_a_dead_hold() {
+        assert_eq!(super::reload_pause(Some(true)), (true, false));
+        assert_eq!(super::reload_pause(Some(false)), (false, true));
+        assert_eq!(super::reload_pause(None), (false, true));
     }
 
     /// A new stream starts with no pause bookkeeping. Without the clear, a
