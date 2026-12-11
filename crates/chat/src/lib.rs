@@ -31,7 +31,7 @@ pub use ffz::Ffz;
 pub use highlight::LocalHighlight;
 pub use irc::{
     Author, Badge, ChatMessage, NativeEmote, ParsedLine, RaidNotice, RoomModes, RoomStateUpdate,
-    parse_line,
+    UserNotice, parse_line,
 };
 pub use limit::SendBudget;
 /// Http and https runs in a message, split out so the chat row can paint a

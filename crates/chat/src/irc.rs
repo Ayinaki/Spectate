@@ -99,6 +99,21 @@ impl RaidNotice {
     }
 }
 
+/// A sub, resub, gift, or announcement from `USERNOTICE`, shown as one system
+/// row. Raids take `RaidNotice` instead, because their row can open the
+/// raider's channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserNotice {
+    /// Twitch's `id` tag, or an id derived from the line when it carries none.
+    pub message_id: String,
+    /// The user's login, for a mention or a channel open. Empty when the line
+    /// carried neither `login` nor `display-name`.
+    pub login: String,
+    /// The sentence Twitch wrote in `system-msg`, or the trailing text when the
+    /// line had no `system-msg`.
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedLine {
     Message {
@@ -119,8 +134,10 @@ pub enum ParsedLine {
     ClearChat {
         target: Option<String>,
     },
-    /// A raid, the only `USERNOTICE` this client shows.
+    /// A raid, which keeps its own row so it can open the raider's channel.
     Raid(RaidNotice),
+    /// A sub, resub, gift, or announcement.
+    UserNotice(UserNotice),
     Ping(String),
     Reconnect,
     Ignore,
@@ -183,7 +200,14 @@ pub fn parse_line(line: &str) -> ParsedLine {
                 target: trailing.filter(|target| !target.is_empty()),
             }
         }
-        "USERNOTICE" => raid_from_tags(&tags).map_or(ParsedLine::Ignore, ParsedLine::Raid),
+        "USERNOTICE" => match raid_from_tags(&tags) {
+            Some(raid) => ParsedLine::Raid(raid),
+            None => {
+                let (_, trailing) = split_trailing(tail);
+                user_notice_from_tags(&tags, trailing)
+                    .map_or(ParsedLine::Ignore, ParsedLine::UserNotice)
+            }
+        },
         "PRIVMSG" => {
             if tags.is_empty() {
                 return ParsedLine::Ignore;
@@ -209,8 +233,47 @@ pub fn parse_line(line: &str) -> ParsedLine {
     }
 }
 
-/// Only a raid becomes a row. Subscriptions, resubs, gifts, and announcements
-/// keep reaching the window as nothing at all, as they did before.
+/// The `USERNOTICE` ids that become one system row. A raid is parsed before
+/// this, and every other id is ignored, so a new kind of notice cannot appear
+/// as an unexplained line.
+const SYSTEM_MSG_IDS: [&str; 5] = [
+    "subscription",
+    "resub",
+    "subgift",
+    "submysterygift",
+    "announcement",
+];
+
+fn user_notice_from_tags(
+    tags: &HashMap<String, String>,
+    trailing: Option<String>,
+) -> Option<UserNotice> {
+    let msg_id = tags.get("msg-id").filter(|id| !id.is_empty())?;
+    if !SYSTEM_MSG_IDS.contains(&msg_id.as_str()) {
+        return None;
+    }
+    // `system-msg` carries the sentence with the tier and the month count. The
+    // trailing text is the user's own message, which some notices omit.
+    let text = tags
+        .get("system-msg")
+        .filter(|text| !text.is_empty())
+        .cloned()
+        .or(trailing)
+        .filter(|text| !text.is_empty())?;
+    let login = tags
+        .get("login")
+        .filter(|login| !login.is_empty())
+        .or_else(|| tags.get("display-name").filter(|name| !name.is_empty()))
+        .cloned()
+        .unwrap_or_default();
+
+    Some(UserNotice {
+        message_id: message_id(tags, &login, &text),
+        login,
+        text,
+    })
+}
+
 fn raid_from_tags(tags: &HashMap<String, String>) -> Option<RaidNotice> {
     if tags.get("msg-id").map(String::as_str) != Some("raid") {
         return None;
@@ -643,15 +706,110 @@ msg-param-viewerCount=many :tmi.twitch.tv USERNOTICE #c :",
         );
     }
 
+    /// Captured from a resub: the tier, the month count, and the user's own
+    /// message all ride on one line.
+    const RESUB: &str = "@badge-info=subscriber/9;badges=subscriber/9;color=#1E90FF;\
+display-name=NightOwl;emotes=;flags=;id=1f0f7a52-2a0e-4b6b-9a2c-5a48b1d0c9e3;\
+login=nightowl;mod=0;msg-id=resub;msg-param-cumulative-months=9;\
+msg-param-months=0;msg-param-should-share-streak=0;msg-param-streak-months=0;\
+msg-param-sub-plan=1000;msg-param-sub-plan-name=Channel\\sSubscription;\
+room-id=641972806;subscriber=1;\
+system-msg=NightOwl\\ssubscribed\\sat\\sTier\\s1.\\sThey've\\ssubscribed\\sfor\\s9\\smonths!;\
+tmi-sent-ts=1796881610000;user-id=117778944;user-type= :tmi.twitch.tv USERNOTICE #kaicenat :night owl hours";
+
+    #[test]
+    fn parses_a_resub_notice() {
+        let ParsedLine::UserNotice(notice) = parse_line(RESUB) else {
+            panic!("expected a resub");
+        };
+        assert_eq!(notice.message_id, "1f0f7a52-2a0e-4b6b-9a2c-5a48b1d0c9e3");
+        assert_eq!(notice.login, "nightowl");
+        assert_eq!(
+            notice.text,
+            "NightOwl subscribed at Tier 1. They've subscribed for 9 months!"
+        );
+    }
+
+    /// An announcement carries no trailing text: the whole row is the tag.
+    #[test]
+    fn parses_an_announcement_with_no_trailing_text() {
+        let line = "@badge-info=;badges=broadcaster/1;color=#00FF7F;\
+display-name=SomeChannel;emotes=;flags=;id=ann-1;login=somechannel;mod=1;\
+msg-id=announcement;room-id=641972806;subscriber=0;\
+system-msg=SomeChannel\\sannounces:\\sGlad\\syou\\sare\\shere!;\
+tmi-sent-ts=1796881620000;user-id=1;user-type= :tmi.twitch.tv USERNOTICE #somechannel";
+        let ParsedLine::UserNotice(notice) = parse_line(line) else {
+            panic!("expected an announcement");
+        };
+        assert_eq!(notice.login, "somechannel");
+        assert_eq!(notice.text, "SomeChannel announces: Glad you are here!");
+    }
+
+    #[test]
+    fn parses_gift_subscription_notices() {
+        for msg_id in ["subgift", "submysterygift"] {
+            let line = format!(
+                "@login=gifter;msg-id={msg_id};msg-param-recipient-user-name=lucky;\
+system-msg=gifter\\sgifted\\sa\\ssub\\sto\\slucky;id={msg_id}-1 \
+:tmi.twitch.tv USERNOTICE #c :"
+            );
+            let ParsedLine::UserNotice(notice) = parse_line(&line) else {
+                panic!("expected a gift for msg-id={msg_id}");
+            };
+            assert_eq!(notice.login, "gifter");
+            assert_eq!(notice.text, "gifter gifted a sub to lucky");
+        }
+    }
+
+    /// A new sub with no `system-msg` still shows the user's own words.
+    #[test]
+    fn a_notice_without_a_system_msg_uses_the_trailing_text() {
+        let ParsedLine::UserNotice(notice) = parse_line(
+            "@login=viewer;msg-id=subscription;id=sub-1 \
+:tmi.twitch.tv USERNOTICE #c :first month!",
+        ) else {
+            panic!("expected a sub");
+        };
+        assert_eq!(notice.text, "first month!");
+        assert_eq!(notice.login, "viewer");
+
+        // Neither a tag nor a body leaves nothing to draw.
+        assert_eq!(
+            parse_line("@login=viewer;msg-id=subscription;id=sub-2 :tmi.twitch.tv USERNOTICE #c :"),
+            ParsedLine::Ignore
+        );
+    }
+
+    #[test]
+    fn a_usernotice_without_an_id_gets_a_local_id() {
+        let ParsedLine::UserNotice(notice) = parse_line(
+            "@login=viewer;msg-id=resub;system-msg=two\\smonths \
+:tmi.twitch.tv USERNOTICE #c :",
+        ) else {
+            panic!("expected a resub");
+        };
+        assert!(notice.message_id.starts_with("local-"));
+    }
+
     #[test]
     fn other_usernotices_are_ignored() {
-        for msg_id in ["sub", "resub", "subgift", "announcement"] {
+        for msg_id in [
+            "raid_cancel",
+            "subgift_upgrade",
+            "charity_donation",
+            "viewermilestone",
+        ] {
             let line = format!(
-                "@display-name=Viewer;login=viewer;msg-id={msg_id};\
-msg-param-cumulative-months=6 :tmi.twitch.tv USERNOTICE #c :a sub line"
+                "@login=viewer;msg-id={msg_id};system-msg=something\\shappened \
+:tmi.twitch.tv USERNOTICE #c :"
             );
             assert_eq!(parse_line(&line), ParsedLine::Ignore, "msg-id={msg_id}");
         }
+        // A line with no tag block has no id to read.
+        assert_eq!(
+            parse_line(":tmi.twitch.tv USERNOTICE #c :a sub happened"),
+            ParsedLine::Ignore
+        );
     }
 
     #[test]
