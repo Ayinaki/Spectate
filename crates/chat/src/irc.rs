@@ -8,8 +8,9 @@ pub struct ChatMessage {
     pub author: Author,
     pub text: String,
     pub emotes: Vec<NativeEmote>,
-    /// Twitch's `tmi-sent-ts`, in Unix epoch milliseconds. Replay comments and
-    /// local echoes carry no server time, so they leave it empty.
+    /// Twitch's `tmi-sent-ts`, in Unix epoch milliseconds. A replay comment
+    /// takes the comment's `createdAt` in the same milliseconds, and a local
+    /// echo carries no server time, so it leaves this empty.
     pub sent_at: Option<u64>,
 }
 
