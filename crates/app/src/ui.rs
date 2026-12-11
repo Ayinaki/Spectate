@@ -29,8 +29,8 @@ use spectate_player::{
 use spectate_proxy::{Proxy, ProxyConfig, ProxyMetrics};
 use spectate_store::{
     DEFAULT_CHAT_SCALE, DEFAULT_CHAT_TIMESTAMPS, DEFAULT_CHAT_WIDTH, DEFAULT_HARDWARE_DECODE,
-    LastIdentity, MAX_CHAT_SCALE, MAX_CHAT_WIDTH, MAX_VOLUME, MIN_CHAT_SCALE, MIN_CHAT_WIDTH,
-    Settings, VodHistoryEntry,
+    LastIdentity, LiveDelay, MAX_CHAT_SCALE, MAX_CHAT_WIDTH, MAX_VOLUME, MIN_CHAT_SCALE,
+    MIN_CHAT_WIDTH, Settings, VodHistoryEntry,
 };
 use spectate_twitch::{
     AccessToken, ChannelHit, ChannelProfile, Client, Credentials, DevicePoll, FollowedChannel,
@@ -1175,11 +1175,11 @@ fn settings_control_slots(
         },
         SettingsSection::Playback => {
             // Painted top to bottom: the quality memory row, then hardware
-            // decode with its reset, then the proxy, the DVR window, the
-            // startup switch, the VOD resume switch, the taskbar switch, the
-            // live notification switch, the stream end move, and the watch
-            // history switch. A reset that would change nothing is inert and
-            // so not a tab stop.
+            // decode with its reset, then the proxy, the DVR window, the live
+            // delay, the startup switch, the VOD resume switch, the taskbar
+            // switch, the live notification switch, the stream end move, and
+            // the watch history switch. A reset that would change nothing is
+            // inert and so not a tab stop.
             let mut slots = vec![0, 1];
             if SettingReset::HardwareDecode.changes(settings) {
                 slots.push(2);
@@ -1192,6 +1192,7 @@ fn settings_control_slots(
             slots.push(8);
             slots.push(9);
             slots.push(10);
+            slots.push(11);
             slots
         }
         SettingsSection::Chat => {
@@ -8945,6 +8946,7 @@ impl SpectateApp {
         let was_audio_only = self.settings.audio_only;
         let proxy_was = self.settings.hls_proxy;
         let dvr_was = self.settings.dvr_window;
+        let live_delay_was = self.settings.live_delay;
         self.settings = next;
         self.adopt_imported_settings();
         if self.playing_channel.is_none() {
@@ -8956,15 +8958,17 @@ impl SpectateApp {
             self.apply_audio_only(false);
             self.fit_video();
         }
-        // The proxy restarts live playback the way its switch does, so the new
-        // choice is in force now rather than at the next tune. The second pane
-        // reads the same settings, so it restarts with the primary.
-        let proxy_or_dvr_changed =
-            self.settings.hls_proxy != proxy_was || self.settings.dvr_window != dvr_was;
-        if proxy_or_dvr_changed && self.session.is_some() && self.current_vod.is_none() {
+        // The proxy, the DVR window, and the live delay restart live playback
+        // the way their rows do, so the new choice is in force now rather than
+        // at the next tune. The second pane reads the same settings, so it
+        // restarts with the primary.
+        let player_restart_changed = self.settings.hls_proxy != proxy_was
+            || self.settings.dvr_window != dvr_was
+            || self.settings.live_delay != live_delay_was;
+        if player_restart_changed && self.session.is_some() && self.current_vod.is_none() {
             self.go_live_primary(cx);
         }
-        if proxy_or_dvr_changed && self.split.as_ref().is_some_and(|pane| pane.mpv.is_some()) {
+        if player_restart_changed && self.split.as_ref().is_some_and(|pane| pane.mpv.is_some()) {
             self.reload_second_pane(cx);
         }
         self.persist_settings("reset");
@@ -11567,8 +11571,9 @@ impl SpectateApp {
         } else {
             None
         };
-        let range = live_edge::window(stats.seekable, stats.time_pos);
-        if live_edge::delay(stats.seekable, stats.duration, stats.time_pos).is_none()
+        let margin = self.settings.live_delay.edge_margin_seconds();
+        let range = live_edge::window(stats.seekable, stats.time_pos, margin);
+        if live_edge::delay(stats.seekable, stats.duration, stats.time_pos, margin).is_none()
             && behind.is_none()
         {
             if range.is_some() || (stats.duration.is_some() && stats.time_pos.is_some()) {
@@ -11581,7 +11586,7 @@ impl SpectateApp {
             return;
         }
         let result = match self.focused_mpv_mut() {
-            Some(mpv) => match (live_edge::target(range, stats.duration), behind) {
+            Some(mpv) => match (live_edge::target(range, stats.duration, margin), behind) {
                 (Some(target), _) => Some(mpv.seek(target)),
                 (None, Some(behind)) => Some(mpv.seek_relative(behind)),
                 (None, None) => None,
@@ -11640,12 +11645,13 @@ impl SpectateApp {
             None
         };
         let stats = self.focused_stats();
-        if let Some(range) = live_edge::window(stats.seekable, stats.time_pos) {
+        let margin = self.settings.live_delay.edge_margin_seconds();
+        if let Some(range) = live_edge::window(stats.seekable, stats.time_pos, margin) {
             let position = stats
                 .time_pos
                 .filter(|value| value.is_finite())
                 .unwrap_or(range.end);
-            match live_edge::step(range, position, -live_edge::STEP_SECONDS) {
+            match live_edge::step(range, position, -live_edge::STEP_SECONDS, margin) {
                 live_edge::Step::Target(target) if target < position => {
                     self.live_seek_to(target, cx);
                 }
@@ -11701,7 +11707,8 @@ impl SpectateApp {
             return;
         }
         let stats = self.focused_stats();
-        let Some(range) = live_edge::window(stats.seekable, stats.time_pos) else {
+        let margin = self.settings.live_delay.edge_margin_seconds();
+        let Some(range) = live_edge::window(stats.seekable, stats.time_pos, margin) else {
             // No range means no timeline to step inside.
             self.status = SharedString::from("The DVR window is still filling.");
             self.status_is_error = false;
@@ -11712,7 +11719,7 @@ impl SpectateApp {
             .time_pos
             .filter(|value| value.is_finite())
             .unwrap_or(range.end);
-        match live_edge::step(range, position, live_edge::STEP_SECONDS) {
+        match live_edge::step(range, position, live_edge::STEP_SECONDS, margin) {
             live_edge::Step::Edge => self.jump_to_live(cx),
             live_edge::Step::Target(target) => self.live_seek_to(target, cx),
         }
@@ -11721,10 +11728,11 @@ impl SpectateApp {
     /// Seek the focused pane to a position inside the window mpv reports.
     fn live_seek_to(&mut self, target: f64, cx: &mut Context<Self>) {
         let stats = self.focused_stats();
-        let Some(range) = live_edge::window(stats.seekable, stats.time_pos) else {
+        let margin = self.settings.live_delay.edge_margin_seconds();
+        let Some(range) = live_edge::window(stats.seekable, stats.time_pos, margin) else {
             return;
         };
-        let target = target.clamp(range.start, live_edge::edge(range));
+        let target = target.clamp(range.start, live_edge::edge(range, margin));
         let result = self.focused_mpv_mut().map(|mpv| mpv.seek(target));
         match result {
             Some(Ok(())) => {
@@ -18477,7 +18485,9 @@ impl SpectateApp {
             // here and put back inside the new window once the player reports
             // it. At the edge there is nothing to restore.
             let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
-            self.live_resume = live_edge::behind(stats.seekable, stats.duration, stats.time_pos);
+            let margin = self.settings.live_delay.edge_margin_seconds();
+            self.live_resume =
+                live_edge::behind(stats.seekable, stats.duration, stats.time_pos, margin);
             if self.live_resume.is_none() {
                 self.live_behind = None;
             }
@@ -18560,9 +18570,12 @@ impl SpectateApp {
             return false;
         }
         let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
-        let Some(resume) =
-            live_edge::resume(live_edge::window(stats.seekable, stats.time_pos), behind)
-        else {
+        let margin = self.settings.live_delay.edge_margin_seconds();
+        let Some(resume) = live_edge::resume(
+            live_edge::window(stats.seekable, stats.time_pos, margin),
+            behind,
+            margin,
+        ) else {
             // A player that loaded and never reports a window has nothing to
             // seek inside, so playback stays at the new edge.
             if self
@@ -18925,6 +18938,23 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// The start index is an mpv argument, so a live session restarts to pick
+    /// the new one, the way the proxy and DVR window do.
+    fn set_live_delay(&mut self, delay: LiveDelay, cx: &mut Context<Self>) {
+        if self.settings.live_delay == delay {
+            return;
+        }
+        self.settings.live_delay = delay;
+        self.persist_settings("live delay");
+        if self.session.is_some() && self.current_vod.is_none() {
+            self.go_live_primary(cx);
+        }
+        if self.split.as_ref().is_some_and(|pane| pane.mpv.is_some()) {
+            self.reload_second_pane(cx);
+        }
+        cx.notify();
+    }
+
     /// Restore one setting to its documented default through the same setter
     /// its row uses, so the live state, the stored file, and playback stay in
     /// step. The default itself comes from the store, not from this call site.
@@ -19092,8 +19122,9 @@ impl SpectateApp {
         // Live: a click inside the range mpv reports seeks there. Without a
         // range there is no timeline to land on, so the rail stays inert.
         let stats = self.focused_stats();
-        let range = live_edge::window(stats.seekable, stats.time_pos)?;
-        Some(live_edge::position_at(range, fraction))
+        let margin = self.settings.live_delay.edge_margin_seconds();
+        let range = live_edge::window(stats.seekable, stats.time_pos, margin)?;
+        Some(live_edge::position_at(range, fraction, margin))
     }
 
     fn commit_seek(&mut self, target: f64, cx: &mut Context<Self>) {
@@ -19197,10 +19228,11 @@ impl SpectateApp {
         let tiny = layout == PlayerBarLayout::Tiny;
         let duration = self.duration_seconds();
         // The window mpv reports on live, when there is one to seek inside.
+        let live_margin = self.settings.live_delay.edge_margin_seconds();
         let live_range = if is_vod {
             None
         } else {
-            live_edge::window(stats.seekable, stats.time_pos)
+            live_edge::window(stats.seekable, stats.time_pos, live_margin)
         };
         let position_limit = match live_range {
             Some(range) => range.end,
@@ -19222,7 +19254,8 @@ impl SpectateApp {
             0.0
         };
         // Seconds behind the edge mpv reports, or None at the edge.
-        let measured_delay = live_edge::delay(stats.seekable, stats.duration, stats.time_pos);
+        let measured_delay =
+            live_edge::delay(stats.seekable, stats.duration, stats.time_pos, live_margin);
         let resolution = if full {
             decoded_resolution(&stats).map(SharedString::from)
         } else {
@@ -19395,7 +19428,8 @@ impl SpectateApp {
             };
             // With no range to measure the control cannot tell the edge from
             // the gap, so it stays clickable and reloads, as it used to.
-            let range_known = live_edge::window(stats.seekable, stats.time_pos).is_some()
+            let range_known = live_edge::window(stats.seekable, stats.time_pos, live_margin)
+                .is_some()
                 || (stats.duration.is_some() && stats.time_pos.is_some());
             let can_jump = measured
                 && (measured_delay.is_some()
@@ -20249,6 +20283,7 @@ impl SpectateApp {
         let vod_resume = self.settings.vod_resume;
         let flash_live = self.settings.flash_live_follows;
         let dvr = self.settings.dvr_window;
+        let live_delay = self.settings.live_delay;
         let notify_live = self.settings.notify_live_toasts;
         let auto_next = self.settings.auto_next;
         let record_history = self.settings.record_history;
@@ -20257,12 +20292,13 @@ impl SpectateApp {
         let hardware_reset_focus = self.settings_body_focus[2].clone();
         let proxy_focus = self.settings_body_focus[3].clone();
         let dvr_focus = self.settings_body_focus[4].clone();
-        let resume_focus = self.settings_body_focus[5].clone();
-        let vod_resume_focus = self.settings_body_focus[6].clone();
-        let flash_focus = self.settings_body_focus[7].clone();
-        let notify_focus = self.settings_body_focus[8].clone();
-        let auto_next_focus = self.settings_body_focus[9].clone();
-        let record_history_focus = self.settings_body_focus[10].clone();
+        let live_delay_focus = self.settings_body_focus[5].clone();
+        let resume_focus = self.settings_body_focus[6].clone();
+        let vod_resume_focus = self.settings_body_focus[7].clone();
+        let flash_focus = self.settings_body_focus[8].clone();
+        let notify_focus = self.settings_body_focus[9].clone();
+        let auto_next_focus = self.settings_body_focus[10].clone();
+        let record_history_focus = self.settings_body_focus[11].clone();
 
         let hardware_reset = settings_reset(
             SettingReset::HardwareDecode,
@@ -20353,6 +20389,51 @@ impl SpectateApp {
                     )),
             );
 
+        let live_delay_row = div()
+            .w_full()
+            .px(px(8.0))
+            .py(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .border_1()
+            .border_color(rgba(0x00000000))
+            .child(setting_label(
+                "Live delay",
+                Some(
+                    "Where a live load starts behind the newest part of the stream. Small starts on the newest segment and sits closest to live. Normal starts two segments in, with more runway. Large starts four segments in. Each choice sets the jump-to-live margin too. Changing this restarts live playback.",
+                ),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.0))
+                    .child(settings_live_delay_choice(
+                        LiveDelay::Small,
+                        "Small",
+                        "About 2 s",
+                        "Newest segment",
+                        live_delay == LiveDelay::Small,
+                        cx,
+                    ))
+                    .child(settings_live_delay_choice(
+                        LiveDelay::Normal,
+                        "Normal",
+                        "About 4 s",
+                        "Two segments in",
+                        live_delay == LiveDelay::Normal,
+                        cx,
+                    ))
+                    .child(settings_live_delay_choice(
+                        LiveDelay::Large,
+                        "Large",
+                        "About 8 s",
+                        "Four segments in",
+                        live_delay == LiveDelay::Large,
+                        cx,
+                    )),
+            );
+
         let remember_row = settings_focusable(
             setting_row(
                 "Remember channel quality",
@@ -20422,6 +20503,8 @@ impl SpectateApp {
                     )
                     .into_any_element(),
                     settings_focusable(dvr_row.id("settings-dvr-window"), &dvr_focus)
+                        .into_any_element(),
+                    settings_focusable(live_delay_row.id("settings-live-delay"), &live_delay_focus)
                         .into_any_element(),
                 ],
             ))
@@ -23138,6 +23221,7 @@ impl Render for SpectateApp {
                     primary_stats.seekable,
                     primary_stats.duration,
                     primary_stats.time_pos,
+                    self.settings.live_delay.edge_margin_seconds(),
                 ),
             );
             if let Some(pane) = self.split.as_ref() {
@@ -23151,6 +23235,7 @@ impl Render for SpectateApp {
                         second_stats.seekable,
                         second_stats.duration,
                         second_stats.time_pos,
+                        self.settings.live_delay.edge_margin_seconds(),
                     ),
                 ));
             }
@@ -25634,6 +25719,46 @@ fn settings_dvr_choice(
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_dvr_window(seconds, cx)))
 }
 
+fn settings_live_delay_choice(
+    delay: LiveDelay,
+    label: &'static str,
+    lag: &'static str,
+    detail: &'static str,
+    selected: bool,
+    cx: &mut Context<SpectateApp>,
+) -> Stateful<Div> {
+    div()
+        .id(ElementId::Name(
+            format!("settings-live-delay-{}", delay.start_index()).into(),
+        ))
+        .flex_1()
+        .min_w(px(0.0))
+        .px(px(8.0))
+        .py(px(6.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(if selected {
+            rgb(ACCENT_MUTED)
+        } else {
+            rgb(EDGE)
+        })
+        .bg(rgb(if selected { SELECTED } else { PANEL }))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(RAISED)))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(if selected { TEXT } else { MUTED }))
+                .child(label),
+        )
+        .child(div().text_size(px(9.5)).text_color(rgb(MUTED)).child(lag))
+        .child(div().text_size(px(8.5)).text_color(rgb(DIM)).child(detail))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.set_live_delay(delay, cx);
+        }))
+}
+
 fn settings_switch(on: bool) -> Div {
     div()
         .flex_none()
@@ -25858,8 +25983,9 @@ impl ImportedChanges {
 #[derive(Clone, Copy)]
 enum ImportEffect {
     Now,
-    /// The proxy, the DVR window, the audio-only switch, the saved renditions,
-    /// and the remembered quality belong to the player of the current stream.
+    /// The proxy, the DVR window, the live delay, the audio-only switch, the
+    /// saved renditions, and the remembered quality belong to the player of the
+    /// current stream.
     NextStream,
 }
 
@@ -25879,6 +26005,7 @@ fn import_label(key: &str, value: &serde_json::Value) -> String {
         "hardware_decode" => "Hardware decode".to_string(),
         "hls_proxy" => "Local proxy".to_string(),
         "dvr_window" => "DVR window".to_string(),
+        "live_delay" => "Live delay".to_string(),
         "audio_only" => "Audio only".to_string(),
         "twitch_client_id" => "app client id".to_string(),
         "last_identity" => "last account".to_string(),
@@ -25914,9 +26041,8 @@ fn import_label(key: &str, value: &serde_json::Value) -> String {
 
 fn import_effect(key: &str) -> ImportEffect {
     match key {
-        "hls_proxy" | "dvr_window" | "audio_only" | "channel_prefs" | "remember_quality" => {
-            ImportEffect::NextStream
-        }
+        "hls_proxy" | "dvr_window" | "live_delay" | "audio_only" | "channel_prefs"
+        | "remember_quality" => ImportEffect::NextStream,
         _ => ImportEffect::Now,
     }
 }
@@ -28354,6 +28480,7 @@ fn playback_options(path: PathBuf, wid: u64, settings: &Settings) -> MpvOptions 
     let mut options = MpvOptions::new(path);
     options.wid = Some(wid);
     options.hardware_decode = settings.hardware_decode;
+    options.live_start_index = settings.live_delay.start_index();
     options
 }
 
@@ -28837,11 +28964,12 @@ mod tests {
         let current = spectate_store::Settings::default();
         let mut imported = current.clone();
         imported.dvr_window = current.dvr_window + 120;
+        imported.live_delay = spectate_store::LiveDelay::Large;
         imported.channel = "tarik".to_string();
 
         let changes = super::replaced_settings(&current, &imported);
         assert_eq!(changes.now, ["channel"]);
-        assert_eq!(changes.later, ["DVR window"]);
+        assert_eq!(changes.later, ["DVR window", "Live delay"]);
     }
 
     #[test]
@@ -30588,9 +30716,9 @@ mod tests {
             [0, 2, 3, 4]
         );
 
-        // The quality memory row sits above decode and delivery, the DVR row
-        // follows the proxy, and the startup, VOD, taskbar, live notification,
-        // stream end, and history switches come last.
+        // The quality memory row sits above decode and delivery, the DVR and
+        // live delay rows follow the proxy, and the startup, VOD, taskbar, live
+        // notification, stream end, and history switches come last.
         assert_painted_in_order(
             SettingsSection::Playback,
             &[
@@ -30598,6 +30726,7 @@ mod tests {
                 "settings-hardware-decode",
                 "settings-hls-proxy",
                 "settings-dvr-window",
+                "settings-live-delay",
                 "settings-resume-channel",
                 "settings-vod-resume",
                 "settings-flash-live",
@@ -30611,6 +30740,7 @@ mod tests {
             "settings-hardware-decode",
             "settings-hls-proxy",
             "settings-dvr-window",
+            "settings-live-delay",
             "settings-resume-channel",
             "settings-vod-resume",
             "settings-flash-live",
@@ -30626,13 +30756,13 @@ mod tests {
         );
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &settings, signed_in),
-            [0, 1, 3, 4, 5, 6, 7, 8, 9, 10]
+            [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         );
         let mut hardware_off = settings.clone();
         hardware_off.hardware_decode = !spectate_store::DEFAULT_HARDWARE_DECODE;
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &hardware_off, signed_in),
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         );
         assert_tab_order_matches_paint(
             SettingsSection::Playback,

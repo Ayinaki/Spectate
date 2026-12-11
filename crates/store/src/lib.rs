@@ -38,6 +38,55 @@ pub const DEFAULT_CHAT_HIDE_COMMANDS: bool = true;
 /// The live DVR choices, in seconds from the live edge.
 pub const DVR_WINDOW_SECONDS: [u32; 3] = [60, 180, 300];
 pub const DEFAULT_DVR_WINDOW: u32 = 180;
+
+/// How far behind the newest live segment playback starts, and how far before
+/// the live edge a jump to live lands. The two numbers move together, so a
+/// load and a later jump agree on the same margin.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LiveDelay {
+    /// The newest segment, with 2 s of runway.
+    Small,
+    /// Two segments in, with 4 s of runway. This is the default.
+    #[default]
+    Normal,
+    /// Four segments in, with 8 s of runway.
+    Large,
+}
+
+impl LiveDelay {
+    /// The demuxer start index, counted back from the newest segment.
+    pub fn start_index(self) -> i32 {
+        match self {
+            Self::Small => -1,
+            Self::Normal => -2,
+            Self::Large => -4,
+        }
+    }
+
+    /// The gap in seconds between the playhead and the live edge.
+    pub fn edge_margin_seconds(self) -> f64 {
+        match self {
+            Self::Small => 2.0,
+            Self::Normal => 4.0,
+            Self::Large => 8.0,
+        }
+    }
+}
+
+/// A hand-edited or newer choice this build does not know loads as Normal,
+/// so one bad value cannot lose the whole settings file.
+fn deserialize_live_delay<'de, D>(deserializer: D) -> Result<LiveDelay, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    Ok(match value.to_ascii_lowercase().as_str() {
+        "small" => LiveDelay::Small,
+        "large" => LiveDelay::Large,
+        _ => LiveDelay::Normal,
+    })
+}
 /// A followed channel that goes live flashes the taskbar button, because the
 /// window is often behind something else while the viewer waits.
 pub const DEFAULT_FLASH_LIVE_FOLLOWS: bool = true;
@@ -175,6 +224,10 @@ pub struct Settings {
     /// How far back the local proxy keeps live video, in seconds.
     #[serde(default = "default_dvr_window")]
     pub dvr_window: u32,
+    /// How far behind the newest live segment playback starts. Older files
+    /// without the key get Normal, which keeps the old 4 s.
+    #[serde(default, deserialize_with = "deserialize_live_delay")]
+    pub live_delay: LiveDelay,
     /// Hide the video window and decode audio only, keeping chat visible.
     pub audio_only: bool,
     /// The public client id of the viewer's Twitch app. Not a secret.
@@ -325,6 +378,7 @@ impl Default for Settings {
             hardware_decode: DEFAULT_HARDWARE_DECODE,
             hls_proxy: !cfg!(debug_assertions),
             dvr_window: DEFAULT_DVR_WINDOW,
+            live_delay: LiveDelay::Normal,
             audio_only: false,
             twitch_client_id: String::new(),
             last_identity: None,
@@ -740,6 +794,7 @@ mod tests {
             hardware_decode: false,
             hls_proxy: false,
             dvr_window: 300,
+            live_delay: LiveDelay::Large,
             audio_only: true,
             twitch_client_id: "abc123".to_string(),
             last_identity: Some(LastIdentity {
@@ -872,6 +927,48 @@ mod tests {
         assert!(settings.channel_prefs.is_empty());
         assert!(settings.remember_quality);
         assert!(settings.favorite_channels.is_empty());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Each live delay choice sets the demuxer start index and the edge margin
+    /// together, so a load and a later jump to live agree.
+    #[test]
+    fn live_delay_choices_move_the_start_and_the_margin_together() {
+        assert_eq!(LiveDelay::Small.start_index(), -1);
+        assert_eq!(LiveDelay::Small.edge_margin_seconds(), 2.0);
+        assert_eq!(LiveDelay::Normal.start_index(), -2);
+        assert_eq!(LiveDelay::Normal.edge_margin_seconds(), 4.0);
+        assert_eq!(LiveDelay::Large.start_index(), -4);
+        assert_eq!(LiveDelay::Large.edge_margin_seconds(), 8.0);
+    }
+
+    /// A settings file written before the choice existed keeps today's 4 s.
+    #[test]
+    fn a_settings_file_without_a_live_delay_loads_as_normal() {
+        let dir = temp_dir("live-delay-missing");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"channel":"tarik"}"#).unwrap();
+
+        let settings = load(&path).unwrap();
+        assert_eq!(settings.live_delay, LiveDelay::Normal);
+        assert_eq!(settings.live_delay.edge_margin_seconds(), 4.0);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A name this build does not know falls back instead of failing the whole
+    /// settings load.
+    #[test]
+    fn an_unknown_live_delay_loads_as_normal() {
+        let dir = temp_dir("live-delay-unknown");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"channel":"tarik","live_delay":"huge"}"#).unwrap();
+
+        let settings = load(&path).unwrap();
+        assert_eq!(settings.live_delay, LiveDelay::Normal);
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1693,6 +1790,7 @@ mod tests {
             hardware_decode: false,
             hls_proxy: false,
             dvr_window: 300,
+            live_delay: LiveDelay::Large,
             audio_only: true,
             twitch_client_id: "abc123".to_string(),
             last_identity: Some(LastIdentity {
