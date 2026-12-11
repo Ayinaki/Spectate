@@ -20,8 +20,8 @@ use gpui::{
 use spectate_chat::{
     Bttv, ChatConnection, ChatCredentials, ChatEvent, ChatMessage, ChatReplay, Composer, Emote,
     EmoteSet, Ffz, Fragment, LinkRun, LocalHighlight, RaidNotice, ReplayMessage, RoomModes,
-    SendBudget, SevenTv, SevenTvEvents, UserNotice, emotes_only, next_page_offset,
-    probe_page_offset, resolve, split_links,
+    SendBudget, SevenTv, SevenTvEvents, UserNotice, next_page_offset, probe_page_offset, resolve,
+    split_links,
 };
 use spectate_player::{
     BackendStats, Event, Mpv, MpvOptions, Url, VideoBackend, compact_label, next_speed,
@@ -14838,13 +14838,10 @@ impl SpectateApp {
         if text.is_empty() {
             return;
         }
-        if self.chat_modes.emote_only
-            && !emotes_only(&text, &self.seven_tv_channel, &self.seven_tv_global)
-        {
-            self.chat_status = SharedString::from("Emote-only room. Send emotes only.");
-            cx.notify();
-            return;
-        }
+        // Twitch judges an emote-only room. The local sets carry only 7TV,
+        // BTTV and FFZ codes, so a native emote like `Kappa` reads as text
+        // here, and a local refusal dropped sends Twitch accepts. A real text
+        // message comes back as the `msg_emoteonly` notice on `chat_status`.
         let now = Instant::now();
         if let Some(wait) = self.chat_send_wait(now) {
             self.chat_status = SharedString::from(format!(

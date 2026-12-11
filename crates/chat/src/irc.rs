@@ -618,6 +618,20 @@ tmi-sent-ts=1760000000000 :theuser!theuser@theuser.tmi.twitch.tv PRIVMSG #monste
     }
 
     #[test]
+    fn an_emote_only_refusal_arrives_as_a_notice() {
+        assert_eq!(
+            parse_line(
+                "@msg-id=msg_emoteonly;room-id=1 :tmi.twitch.tv NOTICE #monstercat :This room is in emote only mode."
+            ),
+            ParsedLine::Notice {
+                message_id: Some("msg_emoteonly".to_string()),
+                channel: Some("monstercat".to_string()),
+                text: "This room is in emote only mode.".to_string(),
+            }
+        );
+    }
+
+    #[test]
     fn parses_clear_message_and_clear_chat() {
         assert_eq!(
             parse_line(
