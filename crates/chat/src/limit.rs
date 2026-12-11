@@ -41,6 +41,13 @@ impl SendBudget {
         self.sent.push_back(now);
     }
 
+    /// Give back the most recent slot. A send Twitch refuses never counted
+    /// against the window, and the caller only refunds the send that was
+    /// refused.
+    pub fn refund(&mut self) {
+        self.sent.pop_back();
+    }
+
     pub fn reset(&mut self) {
         self.sent.clear();
     }
@@ -110,6 +117,28 @@ mod tests {
             budget.remaining(start + Duration::from_secs(15)),
             Some(Duration::from_secs(15))
         );
+    }
+
+    #[test]
+    fn a_refund_frees_the_last_slot() {
+        let start = Instant::now();
+        let mut budget = SendBudget::new(1, Duration::from_secs(30));
+
+        budget.mark(start);
+        assert!(!budget.ready(start));
+        budget.refund();
+        assert!(budget.ready(start));
+    }
+
+    #[test]
+    fn a_refund_with_no_sends_is_harmless() {
+        let start = Instant::now();
+        let mut budget = SendBudget::new(1, Duration::from_secs(30));
+
+        budget.refund();
+        assert!(budget.ready(start));
+        budget.mark(start);
+        assert!(!budget.ready(start));
     }
 
     #[test]
