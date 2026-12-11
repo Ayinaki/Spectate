@@ -4,7 +4,7 @@
   <img src="assets/LOGO@2x.png" alt="Spectate" width="96"><br>
   Spectate is a native Windows Twitch viewer: live channels and VODs, chat, and the channels you follow in one window, with no browser.<br>
   <a href="https://github.com/Ayinaki/Spectate/releases/latest">Download</a> | <a href="https://github.com/Ayinaki/Spectate/releases/tag/v0.1.19">Latest release</a> | <a href="docs/PLAN.md">Documentation</a><br>
-  Contents: <a href="#download-and-install">Download</a> | <a href="#quick-start">Quick start</a> | <a href="#what-it-does">Features</a> | <a href="#keyboard-shortcuts">Keys</a> | <a href="#settings-reference">Settings</a> | <a href="#files-and-data">Files</a> | <a href="#troubleshooting">Troubleshooting</a> | <a href="#build-from-source">Build</a> | <a href="#documentation">Docs</a>
+  Contents: <a href="#download-and-install">Download</a> | <a href="#quick-start">Quick start</a> | <a href="#what-it-does">Features</a> | <a href="#keyboard-shortcuts">Keys</a> | <a href="#settings-reference">Settings</a> | <a href="#files-and-data">Files</a> | <a href="#troubleshooting">Troubleshooting</a> | <a href="#performance">Performance</a> | <a href="#build-from-source">Build</a> | <a href="#documentation">Docs</a>
 </p>
 
 ## Screenshots
@@ -198,6 +198,27 @@ A change to the local proxy, DVR window, or live delay restarts live playback.
 | No 2K (1440p) | Twitch lists 2K only to a website session. Paste a session token under Session token. A pairing login stops at 1080p. |
 | SmartScreen blocks the installer | The build is unsigned. Choose More info, then Run anyway. |
 | Twitch login expired | If Twitch rejects the refresh, sign in again with a pairing code. A network or server failure keeps the saved login and retries. A pasted session token cannot refresh; paste a new one. |
+
+## Performance
+
+These numbers come from one machine on 10 December 2026: the same live channel, the same 1080p60 rendition, the same 1280x720 window, five minutes per run, medians of three runs each side, on a Ryzen 7 7800X3D with an RTX 5070.
+
+| | Spectate | Vivaldi |
+| --- | --- | --- |
+| CPU, percent of one core | 11.8 [11.7 - 14.0] | 36.0 [29.4 - 37.3] |
+| CPU, percent of all 16 cores | 0.74 [0.73 - 0.88] | 2.25 [1.84 - 2.33] |
+| Memory, working set | 358 MB [357 - 364] | 1469 MB [1427 - 1473] |
+| GPU, engine use summed | 4.23% [4.19 - 4.23] | 4.32% [4.24 - 4.33] |
+| GPU, dedicated memory | 204 MB [201 - 218] | 134 MB [134 - 136] |
+| Dropped frames per 5 min | not reported by Spectate | 1 [0 - 87] of 18,149 frames |
+
+- Picture areas differ because the two windows show different crops of the same source.
+- Spectate is 2 processes and the browser is 10.
+- Spectate strips ads and the browser plays them, and no ad appeared in these runs.
+- The browser GPU and dropped frame numbers come from its own counters.
+- GPU percent is engine use summed, not a share of the card.
+- Content differs between runs because the channel is live.
+- Background load was equal, with OBS and Discord running.
 
 ## Build from source
 You need Windows, Git, Rust 1.89 from https://rustup.rs, and 7-Zip. `scripts/fetch-mpv.sh` downloads the pinned mpv build into `tools/mpv` and checks its SHA-256.
