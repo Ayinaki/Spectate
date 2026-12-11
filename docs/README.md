@@ -1,0 +1,43 @@
+# Spectate documentation
+
+The dated records below describe the state on their own date and may not match `main` today.
+
+## Getting started
+
+- [README.md](../README.md): the live front page, with install steps, a quick start, the keyboard shortcut and settings tables, the files and data paths, troubleshooting, the performance numbers and the build steps.
+- [CHANGELOG.md](../CHANGELOG.md): the live release record, newest first, from 0.1.17 to 0.1.19, with an open Unreleased section.
+
+## Design
+
+- [PLAN.md](PLAN.md): the live project plan, with the product scope, the nine design decisions, the crate layout and the M0 to M4 milestones.
+- [PROTOCOL.md](PROTOCOL.md): the live wire reference for Twitch playback, covering the playback access token, the usher, the media playlist, the ad break, VOD playback and the local proxy, as observed from the browser clients on 29 November 2026.
+- [RESEARCH.md](RESEARCH.md): the research notes from 29 November 2026 behind the player, recording what the two browser extensions do, what each video route costs, and what to test before a change; they are a dated record, and the decisions that followed live in `PLAN.md`.
+- [session-extraction.md](session-extraction.md): a design proposal to move one channel's playback lifecycle out of `ui.rs` into a `session.rs` module, with the boundary, the shapes and the move order written out; no code has started, so read it as a proposal.
+
+## Features
+
+- [BRAINSTORM.md](../BRAINSTORM.md): a dated record from 5 December 2026, a menu of 17 ranked follow-ups and two moonshots after release 0.1.3, each with its effort, impact and first slice; many have shipped since.
+- [FEATURE_IDEAS_2026-12.md](FEATURE_IDEAS_2026-12.md): a dated record from 11 December 2026, a menu of 17 ideas in six workstreams, each with its effort, impact, code location and a status line checked against 0.1.19.
+
+## Plans
+
+- [PLANS_2026-12-11.md](PLANS_2026-12-11.md): a dated record from 11 December 2026, a plan for six backlog items with the cause and the proof for each, read from `origin/main` at `3871028`; nothing in it is built.
+- [PLAN_GRAY_SCREEN_2026-12-12.md](PLAN_GRAY_SCREEN_2026-12-12.md): a dated record from 12 December 2026, a plan for the six places the picture can go flat during a restart, a failed proxy path or a quality switch, with the smallest fix and a named test for each; nothing in it is built.
+
+## Records
+
+- [DOCS_TRUTH_2026-12-11.md](DOCS_TRUTH_2026-12-11.md): a dated check from 11 December 2026 of `PLAN.md`, `PROTOCOL.md` and `RESEARCH.md` against the code at release 0.1.19, with 55 findings and their proof.
+- [README_TRUTH_2026-12-11.md](README_TRUTH_2026-12-11.md): a dated check from 11 December 2026 of the root README against the code and the changelog, with 11 corrections and their proof.
+- [manual-check-2026-12-09.md](manual-check-2026-12-09.md): a dated checklist from 9 December 2026, 20 steps in five groups for login, keys and focus, sleep and network, launch, and quality and chat, written against that day's build.
+- [a11y/gpui-path.md](a11y/gpui-path.md): a dated study from 9 December 2026 on giving Spectate a screen reader, comparing a gpui upgrade that carries accesskit with a Windows provider on the existing window, with line numbers tied to `d9c0808`.
+
+## Evidence
+
+- [evidence/dual-pane-2026-12-10/](../evidence/dual-pane-2026-12-10/): a dated record from 10 December 2026, screenshots and notes from the first two-pane live run, showing pane focus, the per-pane quality drawer and mute.
+- [evidence/dual-pane-ad-skip-2026-12-10/](../evidence/dual-pane-ad-skip-2026-12-10/): a dated record from 10 December 2026, screenshots and a request log that show an ad break skipped in both panes and in one pane on the fixture.
+- [evidence/dual-pane-followup-2026-12-10/](../evidence/dual-pane-followup-2026-12-10/): a dated record from 10 December 2026, screenshots and a ten-minute sample table for the channel bar, the split close control and pane 2 recovery.
+- [evidence/dual-pane-proxy-2026-12-10/](../evidence/dual-pane-proxy-2026-12-10/): a dated record from 10 December 2026, screenshots, notes and a sample table for one proxy per pane during an ad break and a ten-minute live run.
+- [evidence/dvr-cache-2026-12-10/](../evidence/dvr-cache-2026-12-10/): a dated record from 10 December 2026, five-minute measurements for the three DVR windows, with the cache size each one needs.
+- [evidence/dvr-cap-guard-2026-12-10/](../evidence/dvr-cap-guard-2026-12-10/): a dated record from 10 December 2026, a passing cap test and a signed-out screenshot run for the DVR window choice.
+- [evidence/soak-2026-12-09/](../evidence/soak-2026-12-09/): a dated record from 9 December 2026, a 101-minute driven soak with its sample table and the verdict that memory does not leak.
+- [images/](images/): the two live screenshots, the home view and a stream, that the root README shows.
