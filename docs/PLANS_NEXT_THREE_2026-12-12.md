@@ -5,8 +5,8 @@ stalled-window trigger, and the installer smoke read-back.
 
 ## Where this was read
 
-The code below is from `origin/main` at `70386f6`. No file this plan cites changed between `70386f6`
-and `f4b0b7b`, the latest `origin/main`, so every line number still holds. The status lines are from
+The code below is from `origin/main` at `70386f6`. No file this plan cites changed on `origin/main`
+after `70386f6`, so every line number still holds. The status lines are from
 `87d770e` on `docs/feature-ideas-2026-12-11`; the copy of `docs/FEATURE_IDEAS_2026-12.md` on
 `origin/main` has the "Next three" section but no status lines. No cargo command ran, no test ran, no
 app or installer started.
