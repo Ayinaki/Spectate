@@ -34,7 +34,7 @@ The protocol is the same. The engineering around it is not.
 - **Tests.** `node --test` plus `tsc -b`, with contract, settings, migration, URL and syntax tests. Small, but more than most extensions have.
 - **Split streams.** A design doc for two streams in a grid, implemented with iframes and hash routing (`#chan1,chan2`). Phases 3 and 4 are still open. The iframe approach exists because refactoring the 6,300-line player for two video elements was worse.
 
-The split-stream doc is useful as a warning: multi-stream is a layout problem, not a second decoder. A native app gets it for free by creating a second mpv instance.
+The split-stream doc is useful as a warning: multi-stream is a layout problem, not a second decoder. A native app gets it for free by creating a second mpv instance; the two-pane split shipped in 0.1.19 with its own channel, quality, volume and proxy for the second pane.
 
 ## GPUI today
 
@@ -42,7 +42,7 @@ GPUI is the UI framework behind Zed. It is published as `gpui` 0.2.2, last updat
 
 On Windows it renders through DirectX 11. A GPUI `Window` implements `raw-window-handle::HasWindowHandle`, so the HWND is reachable for embedding. That is the hook the mpv route depends on.
 
-`Window::toggle_fullscreen()` exists and is expected to give a borderless window on Windows, which is what the plan wants; confirm the platform behavior in the M1 spike. The video is a separate owned window because GPUI's DirectComposition surface does not composite a child HWND. It is created with `WS_EX_NOACTIVATE` and `WS_EX_TRANSPARENT`, so it cannot take keyboard focus or intercept clicks. Every command still goes through IPC.
+`Window::toggle_fullscreen()` gives a borderless window on Windows, which is what the plan wanted; F11 and Esc shipped and were checked in a live run. The video is a separate owned window because GPUI's DirectComposition surface does not composite a child HWND. It is created with `WS_EX_NOACTIVATE` and `WS_EX_TRANSPARENT`, so it cannot take keyboard focus or intercept clicks. Every command still goes through IPC.
 
 The limitation that shapes the design: GPUI has no way to import an external GPU texture. Its surface path (`paint_surface`) takes 8-bit BGRA pixel buffers, is macOS-oriented, and draws with a fixed BT.601 matrix. On the wgpu backends there is no zero-copy video path. A video frame therefore has to be converted and uploaded through the CPU, at roughly 8.3 MB per 1080p frame, or 500 MB/s at 60 fps.
 
@@ -60,7 +60,7 @@ The backend and the embedding were tested on 2026-11-29 against a live channel.
 
 **Headless probe.** `cargo run -p spectate-player --example probe -- ohnepixel` resolved 1080p60 at 8042 kbps and played live HLS with `--vo=null --ao=null`. mpv reported 1920x1080, H.264, 59.94 fps, a 4.9 second demuxer cache, and volume 100. This proves the pipe protocol, load, and stats without a window.
 
-**Embedded run.** The app resolved the same channel, created an owned video window, and spawned mpv with `--wid` against it. The video window is `WS_EX_NOACTIVATE` and `WS_EX_TRANSPARENT`, sits above the GPUI window inside the 180px sidebar, 56px top bar, 280px chat, and 64px info strip shell, and mpv's `mpv` child fills it. It stays visible while Spectate is in the background, so the app can be watched on a second monitor; it hides only while Spectate is minimized. With a plain child HWND, audio played but the video stayed hidden under GPUI's DirectComposition surface. With the owned window, the window tree shows the video window visible above the GPUI window and the `mpv` child at 1450x952 inside a 1450x1040 client. mpv reported 1920x1080 at 59.94 fps. A graceful window close removed both the app and its mpv process.
+**Embedded run (2026-11-29).** The app resolved the same channel, created an owned video window, and spawned mpv with `--wid` against it. The video window is `WS_EX_NOACTIVATE` and `WS_EX_TRANSPARENT`, sits above the GPUI window inside the 180px sidebar, 56px top bar, 280px chat, and 64px info strip shell recorded on that run, and mpv's `mpv` child fills it. The current shell uses a 220px sidebar, a 300px chat column and a 76px player bar. It stays visible while Spectate is in the background, so the app can be watched on a second monitor; it hides only while Spectate is minimized. With a plain child HWND, audio played but the video stayed hidden under GPUI's DirectComposition surface. With the owned window, the window tree shows the video window visible above the GPUI window and the `mpv` child at 1450x952 inside a 1450x1040 client. mpv reported 1920x1080 at 59.94 fps. A graceful window close removed both the app and its mpv process.
 
 **First-frame paint.** Creating mpv's child under a hidden video window leaves the video black until the host is resized. The host is now shown before mpv spawns, and `FileLoaded` resizes it by two pixels and restores it to force the first frame. A background run with another app in the foreground showed the video window and its `mpv` child visible at 620x840 while mpv decoded 30.1 fps. Screen samples found non-black pixels in the video rectangle; the sampled channel was dark and static, so visible motion was not confirmed.
 
@@ -86,13 +86,15 @@ The layout was checked from the reported rectangle, not from a screenshot. Click
 
 ## Chat and 7TV
 
-Chat is the cheapest part of the app: one WebSocket, IRC line parsing, a bounded message list. The design cost is in rendering, not transport.
+Chat is the cheapest part of the app: one IRC WebSocket, IRC line parsing, a bounded message list. A viewed channel also opens one 7TV EventAPI socket, and the resolver merges 7TV, FFZ and BTTV sets. The design cost is in rendering, not transport.
 
 7TV adds three things:
 
-- **Emote sets.** One request for the channel, one for the global set, cached per channel. The v3 user endpoint can omit the inline set, so the client needs the follow-up fetch. A live run on a busy channel loaded 979 channel emotes and 45 global emotes without the split fetch, so the inline shape is the common one today.
-- **Images.** Static WebP is easy. Animated WebP and GIF need a decoder and a frame clock per visible emote, which is where a busy channel can cost more CPU than the video. GPUI 0.2.2's image element animates a multi-frame `RenderImage` from its own frame delays, so the app decodes GIFs with the `image` crate and hands GPUI the frames. The cost on a busy channel is still unmeasured.
+- **Emote sets.** The channel set is one request, or two when the v3 user endpoint omits the inline set and the client needs the follow-up fetch; the global set is one. FFZ and BTTV add a request each, and the sets are cached per channel. A live run on a busy channel loaded 979 channel emotes and 45 global emotes without the split fetch, so the inline shape is the common one today.
+- **Images.** Static WebP is easy. Animated WebP and GIF need a decoder and a frame clock per visible emote, which is where a busy channel can cost more CPU than the video. GPUI 0.2.2's image element animates a multi-frame `RenderImage` from its own per-element frame delays, which made duplicate emotes drift and a slow paint lose time. Chat therefore decodes GIFs with the `image` crate and paints the selected frame with `Window::paint_image` from one shared epoch. The cost on a busy channel is still unmeasured.
 - **Cosmetics.** Badges, paints, and personal emotes all require a per-user 7TV lookup. On a channel with thousands of chatters that is a cache problem before it is a rendering problem. Keep them out of v1.
+
+For live emote-set changes the app opens one EventAPI socket per viewed channel, marks the set stale on a dispatch and refetches it, so the old question about a second socket is closed.
 
 The live run also delivered one tagged chat message from the anonymous IRC socket, which settles the justinfan question, and the 7TV sets arrived before the UI had to wait for `ROOMSTATE`. Animated and zero-width emote rendering was not seen in that run.
 
@@ -182,7 +184,7 @@ This is a personal-use project. The risks are legal and operational, not technic
 The first login decision came out of two probes.
 
 - `GET https://id.twitch.tv/oauth2/validate` accepts a pasted website token and returns its client id, login, user id, scopes, and expiry. An invalid token returns 401, which the client maps to one `Unauthorized` error used to clear a saved login.
-- Twitch's device code grant is the right way in for a desktop client. `POST https://id.twitch.tv/oauth2/device` with a public app client id and `scopes=user:read:follows` returns a code for `twitch.tv/activate`; polling `/oauth2/token` needs no secret, and the token arrives with the scope already granted. The website `auth-token` route was a stopgap because this project had no registered app. It stays as a fallback, but it inherits whatever scopes that session carries, which is not reliable.
+- Twitch's device code grant is the right way in for a desktop client. `POST https://id.twitch.tv/oauth2/device` with a public app client id and `scopes=user:read:follows chat:edit chat:read` returns a code for `twitch.tv/activate`; polling `/oauth2/token` needs no secret, and the token arrives with the scope already granted. The website `auth-token` route was a stopgap because this project had no registered app. It stays as a fallback, but it inherits whatever scopes that session carries, which is not reliable.
 - Anonymous Helix with the website client id returns 401 even for a public `/helix/users?login=` lookup. Public avatars, join dates, partner state, and tags therefore come from the same GQL endpoint as metadata. The field names are `profileImageURL(width:)`, `roles { isPartner }`, and `stream { tags { localizedName } }`.
 - The login flow uses that same public profile query for the viewer's display name and avatar, so it needs only validate and the follows endpoints. A failed login logs which step failed (token check or viewer profile) with the HTTP status and a capped response body; the token is never logged.
 
@@ -213,7 +215,7 @@ From the MV3 port specifically:
 - The MPEG-TS to fMP4 remuxer. mpv does it.
 - The MediaSource buffer manager. mpv does it.
 - Ad impression and quartile reporting for skipped ads. It is false delivery data.
-- Iframe-based chat and split streams. Native windows and one IRC client are simpler.
+- Iframe-based chat and split streams. Native windows and one IRC client are simpler, and the native two-pane split shipped in 0.1.19.
 - The Russian identifiers in the core. A fresh codebase should be readable.
 
 ## Ideas worth testing
@@ -226,13 +228,13 @@ These are the experiments that change the plan. Run them in order; each one can 
 
 **3. Ad-free playlist without a viewer session.** Take a channel mid-break, request tokens for `popout`, `mobile_web`, and `embed` with no Authorization header, and fetch each media playlist. Pass if at least one full-quality tail is clean. A second pass can check whether `picture-by-picture` returns a clean 360p tail. Fail means ad handling requires a signed-in user.
 
-**4. mpv embedding on Windows.** Spawn mpv with `--wid` against a GPUI HWND. Resize the window, drag it between monitors with different DPI, alt-tab, and enter borderless fullscreen on each monitor. Pass if the video tracks the layout without flicker and keyboard focus can be returned to GPUI after a click on the video. Fail means a separate window or a different backend.
+**4. mpv embedding on Windows.** Spawn mpv with `--wid` against a GPUI HWND. Resize the window, drag it between monitors with different DPI, alt-tab, and enter borderless fullscreen on each monitor. Pass if the video tracks the layout without flicker and keyboard focus can be returned to GPUI after a click on the video. Fail means a separate window or a different backend. The embedding shipped.
 
 **5. alhazen against a real Twitch URL.** Play a 1080p60 H.264 stream for an hour. Measure CPU against mpv, check A/V sync, and check memory growth. Pass if CPU is within 10% of mpv and sync holds. Anything worse makes it a toy, not a backend.
 
 **6. Anonymous IRC.** Connect with a `justinfan` nick, request tags, join a busy channel, and parse 10 minutes of messages. Pass if tags, emotes, and badges arrive and the socket survives a reconnect. Fail means EventSub earlier than planned.
 
-**7. Local playlist splicing.** Serve mpv a synthetic playlist that switches between two source lists with `#EXT-X-DISCONTINUITY` and a moving media sequence. Pass if mpv continues without a reload and audio stays in sync. Fail means the ad transition stays a reload, which is acceptable but not great.
+**7. Local playlist splicing.** Serve mpv a synthetic playlist that switches between two source lists with `#EXT-X-DISCONTINUITY` and a moving media sequence. Pass if mpv continues without a reload and audio stays in sync. Fail means the ad transition stays a reload, which is acceptable but not great. The proxy shipped, and 0.1.18 added a DVR window choice of 60, 180 or 300 seconds. 0.1.19 added a Live delay choice: Small, Normal and Large start 2, 4 or 8 seconds behind the live edge.
 
 **8. 7TV in a busy chat.** Resolve the channel and global sets for a high-traffic channel, render 10 minutes of chat with animated and zero-width emotes, and check name collisions. Pass if the UI stays smooth, memory is bounded, and missing sets fall back to text. Fail means static emotes only, or a simpler resolver. The sets and the static path are verified; the 10 minute animated pass is not.
 
@@ -244,8 +246,7 @@ These are the experiments that change the plan. Run them in order; each one can 
 - What does `#EXT-X-TWITCH-INFO`'s `BROADCAST-ID` change on? It could be a stable session key for the local proxy.
 - Is there a documented EventSub path that delivers chat without a user token, for read-only?
 - How often does the 7TV v3 user endpoint omit the inline emote set?
-- GPUI 0.2.2 animates multi-frame `RenderImage` values with their own delays; the app relies on that. The remaining question is the cost, not the capability.
-- Is the 7TV EventAPI worth a second socket for emote-set changes, or is refetch on join enough?
+- GPUI 0.2.2 can animate multi-frame `RenderImage` values with their own delays; chat paints frames from a shared epoch instead, because the per-element clock drifted. The remaining question is the cost, not the capability.
 - Does a normal website `auth-token` always include `user:read:follows`, or does Twitch vary the scopes by session? Pairing requests the scope explicitly, so only the fallback path depends on this. The code handles both.
 
 ## Sources
