@@ -63,6 +63,14 @@ pub enum StatsPlacement {
     Video,
 }
 
+impl StatsPlacement {
+    /// The chat column's header already carries the Stats toggle. The other
+    /// homes draw that same toggle on the panel, so the panel closes itself.
+    pub fn needs_header(self) -> bool {
+        self != Self::Chat
+    }
+}
+
 pub fn stats_placement(chat_column: bool, right_column_width: f32) -> StatsPlacement {
     if chat_column {
         StatsPlacement::Chat
@@ -141,6 +149,13 @@ mod tests {
             stats_placement(narrow.chat_visible, 0.0),
             StatsPlacement::Video
         );
+    }
+
+    #[test]
+    fn only_the_stats_homes_outside_chat_add_their_own_toggle() {
+        assert!(!StatsPlacement::Chat.needs_header());
+        assert!(StatsPlacement::RightColumn.needs_header());
+        assert!(StatsPlacement::Video.needs_header());
     }
 
     #[test]
