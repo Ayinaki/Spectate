@@ -710,6 +710,21 @@ mod tests {
     }
 
     #[test]
+    fn a_second_failure_waits_for_the_retry_window() {
+        let mut cache: ImageCache<u32> = ImageCache::new(2, Duration::from_secs(300));
+        assert!(cache.begin_load("broken".to_string()));
+        cache.fail_load("broken".to_string());
+
+        // The one immediate retry may reserve the key again.
+        cache.retry_failure("broken");
+        assert!(cache.begin_load("broken".to_string()));
+
+        // A second failure keeps the normal window instead of looping.
+        cache.fail_load("broken".to_string());
+        assert!(!cache.begin_load("broken".to_string()));
+    }
+
+    #[test]
     fn failed_downloads_retry_after_the_window() {
         let mut cache = cache();
         assert!(cache.begin_load("broken".to_string()));
