@@ -2205,6 +2205,17 @@ fn emote_image_key(emote: &Emote) -> String {
     format!("emote:{}", emote.url)
 }
 
+/// The prefetch order: sorted by emote id, then capped. A set is a map, so its
+/// order changes between runs; sorting warms the same emotes every time.
+fn prefetch_order(
+    mut wanted: Vec<(String, String, String)>,
+    limit: usize,
+) -> Vec<(String, String, String)> {
+    wanted.sort_by(|left, right| left.0.cmp(&right.0));
+    wanted.truncate(limit);
+    wanted
+}
+
 /// One painted chat fragment. The image key is built when the row resolves, so
 /// a paint reuses it instead of allocating one per emote per frame.
 enum ChatPart {
@@ -12781,9 +12792,11 @@ impl SpectateApp {
         // A retry waits while the primary has no channel, so a pane that was
         // recovering when the primary stopped cannot bring its sound back
         // under a hidden window.
-        let restart = self.playing_channel.is_some()
-            && pane.mpv.is_none()
-            && pane.retry_at.is_some_and(|at| at <= Instant::now());
+        let restart = second_pane_restart(
+            self.playing_channel.is_some(),
+            pane.mpv.is_none(),
+            pane.retry_at.is_some_and(|at| at <= Instant::now()),
+        );
         let channel = pane.channel.clone();
         self.split = Some(pane);
         if restart {
@@ -13267,10 +13280,7 @@ impl SpectateApp {
         if !self.settings.auto_next {
             return;
         }
-        if playback_touch_blocks(Instant::now(), self.playback_touched_at) {
-            tracing::info!(channel = %ended, "auto next skipped: playback was just touched");
-            return;
-        }
+        let touched = playback_touch_blocks(Instant::now(), self.playback_touched_at);
         // The list refreshes every minute, so the row for the channel that
         // just ended can still say live. Ask for fresh rows and move when they
         // land, unless the rows here are new enough already.
@@ -13279,12 +13289,16 @@ impl SpectateApp {
             .is_none_or(|at| at.elapsed() >= FOLLOWS_MAX_AGE);
         let can_refresh =
             !self.followed_loading && self.auth.as_ref().is_some_and(|auth| auth.can_follow);
-        if stale && can_refresh {
-            self.auto_next_pending = Some(ended.to_string());
-            self.refresh_follows(cx);
-            return;
+        match auto_next_step(touched, stale, can_refresh) {
+            AutoNextStep::Move => self.move_to_next_live(ended, cx),
+            AutoNextStep::Wait => {
+                self.auto_next_pending = Some(ended.to_string());
+                self.refresh_follows(cx);
+            }
+            AutoNextStep::Stay => {
+                tracing::info!(channel = %ended, "auto next skipped: playback was just touched");
+            }
         }
-        self.move_to_next_live(ended, cx);
     }
 
     /// Hand playback to the next live followed channel in sidebar order. The
@@ -16536,7 +16550,7 @@ impl SpectateApp {
     /// the normal path with a disk copy first, so the row that first needs it
     /// usually paints it with the text.
     fn prefetch_emote_images(&mut self, cx: &mut Context<Self>) {
-        let mut wanted: Vec<(String, String, String)> = self
+        let wanted: Vec<(String, String, String)> = self
             .seven_tv_channel
             .iter()
             .filter(|emote| !emote.url.is_empty())
@@ -16544,8 +16558,7 @@ impl SpectateApp {
             .collect();
         // A set is a map, so its order changes between runs. Sorting by id
         // warms the same emotes on every run and keeps the disk cache useful.
-        wanted.sort_by(|left, right| left.0.cmp(&right.0));
-        wanted.truncate(PREFETCH_EMOTES);
+        let wanted = prefetch_order(wanted, PREFETCH_EMOTES);
         for (_, key, url) in wanted {
             if self.images.peek(&key).is_some() || self.image_is_pending(&key) {
                 continue;
@@ -26421,6 +26434,33 @@ fn auto_next_fills(current: Option<&str>, picked: &str, ended: &str, touched: bo
         && current.is_none_or(|channel| channel.eq_ignore_ascii_case(ended))
 }
 
+/// What auto-next does when a stream ends. A fresh playback action stays put, an
+/// old followed list waits for a refresh when one can run, and anything else
+/// moves now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AutoNextStep {
+    Stay,
+    Wait,
+    Move,
+}
+
+fn auto_next_step(touched: bool, stale: bool, can_refresh: bool) -> AutoNextStep {
+    if touched {
+        return AutoNextStep::Stay;
+    }
+    if stale && can_refresh {
+        return AutoNextStep::Wait;
+    }
+    AutoNextStep::Move
+}
+
+/// Whether a stopped second pane starts again. It waits while the primary has
+/// no channel, so its sound cannot come back under a hidden window, and it
+/// needs no player and a due retry.
+fn second_pane_restart(primary_has_channel: bool, has_player: bool, retry_due: bool) -> bool {
+    primary_has_channel && !has_player && retry_due
+}
+
 /// Count one live end. False means the allowance is spent and the caller
 /// shows the error state instead of reconnecting again.
 fn next_live_end_attempt(attempts: &mut u8) -> bool {
@@ -29977,6 +30017,75 @@ mod tests {
             now,
             Some(now - super::TOUCH_GUARD)
         ));
+    }
+
+    #[test]
+    fn an_auto_next_waits_for_a_fresh_list_before_it_moves() {
+        // A playback action just before the end stays put, fresh list or not.
+        assert_eq!(
+            super::auto_next_step(true, true, true),
+            super::AutoNextStep::Stay
+        );
+        assert_eq!(
+            super::auto_next_step(true, false, true),
+            super::AutoNextStep::Stay
+        );
+        // An old list waits for the refresh when a refresh can run.
+        assert_eq!(
+            super::auto_next_step(false, true, true),
+            super::AutoNextStep::Wait
+        );
+        // No login, or a refresh already running: move with the rows at hand.
+        assert_eq!(
+            super::auto_next_step(false, true, false),
+            super::AutoNextStep::Move
+        );
+        // A fresh list needs no refresh.
+        assert_eq!(
+            super::auto_next_step(false, false, true),
+            super::AutoNextStep::Move
+        );
+    }
+
+    #[test]
+    fn a_stopped_second_pane_waits_for_the_primary_to_play() {
+        // The primary stopped, so the pane's retry stays parked.
+        assert!(!super::second_pane_restart(false, false, true));
+        // A player that still runs is not replaced.
+        assert!(!super::second_pane_restart(true, true, true));
+        // A retry that is not due yet waits.
+        assert!(!super::second_pane_restart(true, false, false));
+        assert!(super::second_pane_restart(true, false, true));
+    }
+
+    #[test]
+    fn the_prefetch_takes_the_same_emotes_every_run() {
+        // A set is a map, so the input order changes between runs.
+        let wanted = vec![
+            ("01CCC".to_string(), "c".to_string(), "c".to_string()),
+            ("01AAA".to_string(), "a".to_string(), "a".to_string()),
+            ("01BBB".to_string(), "b".to_string(), "b".to_string()),
+        ];
+        let ordered = super::prefetch_order(wanted, super::PREFETCH_EMOTES);
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|(id, _, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["01AAA", "01BBB", "01CCC"]
+        );
+        // The cap keeps the lowest ids, which are the same on every run.
+        let capped = super::prefetch_order(
+            vec![
+                ("01CCC".to_string(), "c".to_string(), "c".to_string()),
+                ("01AAA".to_string(), "a".to_string(), "a".to_string()),
+                ("01BBB".to_string(), "b".to_string(), "b".to_string()),
+            ],
+            2,
+        );
+        assert_eq!(capped.len(), 2);
+        assert_eq!(capped[0].0, "01AAA");
+        assert_eq!(capped[1].0, "01BBB");
     }
 
     #[test]
