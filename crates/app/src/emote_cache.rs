@@ -41,10 +41,14 @@ pub fn save(id: &str, bytes: &[u8]) -> io::Result<()> {
 }
 
 pub fn remove(id: &str) {
+    remove_from(&dir(), id);
+}
+
+fn remove_from(root: &Path, id: &str) {
     if !valid_id(id) {
         return;
     }
-    let _ = fs::remove_file(file_path(&dir(), id));
+    let _ = fs::remove_file(file_path(root, id));
 }
 
 /// The 7TV emote id in a chat image URL, or None for another source's URL.
@@ -167,7 +171,7 @@ fn prune_at(dir: &Path, cap: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{cache_id, load_from, prune_at, save_to};
+    use super::{cache_id, load_from, prune_at, remove_from, save_to};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -304,6 +308,39 @@ mod tests {
         assert_eq!(prune_at(&dir, 8), 0);
         assert!(dir.join("01AAA.img").exists());
         assert!(dir.join("01BBB.img").exists());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_refused_stored_emote_is_dropped() {
+        let dir = temp_dir("refused");
+        // Bytes the decoder cannot read would fail on every later run.
+        save_to(&dir, "01ABC", b"not an image").unwrap();
+        let bytes = load_from(&dir, "01ABC").unwrap();
+        assert!(crate::image_decode::decode_image_with_dimension(&bytes, 1024).is_err());
+
+        remove_from(&dir, "01ABC");
+
+        assert_eq!(load_from(&dir, "01ABC"), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remove_ignores_a_bad_id_and_a_missing_file() {
+        let dir = temp_dir("remove");
+        save_to(&dir, "01ABC", EMOTE).unwrap();
+
+        remove_from(&dir, "../01ABC");
+        assert!(
+            dir.join("01ABC.img").exists(),
+            "a bad id never reaches a path"
+        );
+
+        remove_from(&dir, "01ABC");
+        assert!(!dir.join("01ABC.img").exists());
+        // A second remove of the same file is not an error.
+        remove_from(&dir, "01ABC");
 
         fs::remove_dir_all(&dir).unwrap();
     }
