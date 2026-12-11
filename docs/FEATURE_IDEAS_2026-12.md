@@ -1,34 +1,34 @@
 # Feature menu, December 2026
 
-A menu, not a plan. Nothing below is started.
+A menu, not a plan. Status checked on 2026-12-11 against 0.1.19. Each idea keeps its original
+text and cost; a status line says what shipped.
 
-Written against the tree as it stands today: 0.1.3 shipped, the post-0.1.3 removals merged, no
-open issues, and no TODO or FIXME markers (the one `shortcut:` comment in `crates/app/src/win32.rs:989`
-is a deliberate OBS fullscreen filter, not a stub). Every idea below cites the code or doc line it
-comes from, and everything a docs audit already marked shipped or stale is left out.
+Written against 0.1.3 and checked against 0.1.19 on 2026-12-11. Every idea below cites the code or
+doc line it came from. The changelog starts at 0.1.17 and does not name every older feature, so
+"by 0.1.17" means the code is present in tag `v0.1.17`. For a shipped or partly shipped idea, the
+Where and Why now describe the tree before the work landed; the status line is the current state.
 
 ## Where the project stands
 
-One window, mpv in its own native window, and four crates doing the work: `spectate-twitch` for tokens,
-playlists, and ad switching, `spectate-chat` for IRC, emote resolution, and the send queue,
-`spectate-app` for the shell, and `spectate-store` for settings. The pieces a viewer touches most are
-in place: playback, quality switching, fullscreen, live and VOD chat, 7TV, ad-session switching, VODs,
-history, followed channels, pairing login, and the updater.
+One window, mpv in its own native window, and seven crates doing the work: `spectate-twitch` for
+tokens, playlists, and ad switching, `spectate-chat` for IRC, emote resolution, and the send queue,
+`spectate-app` for the shell, `spectate-store` for settings, `spectate-proxy` for the local HLS
+proxy, `spectate-player` for the mpv boundary, and `spectate-fixture` for local test streams. The
+pieces a viewer touches most are in place: playback, quality switching, fullscreen, live and VOD
+chat, 7TV, ad-session switching, VODs, history, followed channels, pairing login, and the updater.
 
-Three weak spots carry most of this menu:
+Three weak spots framed the original menu. All three have since been addressed:
 
-- `crates/app/src/ui.rs` is 13,153 lines and owns chat, playback, auth, settings, history, and every
-  popup. Each small feature lands in the same file.
-- The docs describe a few behaviors the code does not yet produce (`docs/PROTOCOL.md:449` says
-  `ROOMSTATE` carries emote-only mode; `crates/chat/src/irc.rs:82-88` reads only the room id).
-- Release support is thin: the log is append-only with no cap (`crates/app/src/logging.rs:11`), the
-  executable has no `--version` (`crates/app/src/main.rs:23` parses no arguments), and an update check
-  only runs at launch (`crates/app/src/ui.rs:1546`).
+- `crates/app/src/ui.rs` is 32,865 lines and owns chat, playback, auth, settings, history, and every
+  popup. Each small feature still lands in the same file.
+- The parser now reads the `ROOMSTATE` modes, and `docs/PROTOCOL.md` matches it.
+- The log rotates at 4 MiB, the executable has `--version`, and Diagnostics has a manual Check for
+  updates.
 
 Stale or settled, so not proposed here: audio-only and FFZ/BTTV shipped; channel search shipped;
 the HLS proxy is on in release by default (`crates/store/src/lib.rs:139`, `!cfg!(debug_assertions)`);
-chat events (`CLEARCHAT`, `CLEARMSG`, `USERNOTICE`) stay unimplemented and are already the subject of
-`BRAINSTORM.md` item 9; the open add-channel box width bug stays a bug rather than an idea.
+chat events (`CLEARCHAT`, `CLEARMSG`, `USERNOTICE`) now ship; the open add-channel box width bug stays
+a bug rather than an idea.
 
 ## Ideas
 
@@ -36,6 +36,11 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 1. Room-mode aware composer
 
+- Status: partly shipped. Room modes, the emote-only hint, and the slow-mode countdown are present by
+  0.1.17, and 0.1.19 let the composer send in an emote-only room. Missing: a note for followers-only
+  and subs-only rooms. Proof: `RoomModes` in `crates/chat/src/irc.rs`, `SpectateApp::chat_send_wait`
+  and the composer hint in `crates/app/src/ui.rs`; the two missing notes have no use of
+  `followers_only` or `subs_only` in the app.
 - What: read emote-only, slow, and followers-only from `ROOMSTATE` and use them in the composer:
   a countdown for slow mode, a note for followers-only and subs-only, and the room's emote-only
   flag on the input hint. Emote-only text stays sendable. Twitch judges that room, and its
@@ -52,6 +57,9 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 2. Slow-mode countdown in the composer
 
+- Status: shipped by 0.1.17. The wait appears as seconds beside Send and gates the send. Proof:
+  `send_wait` and `SpectateApp::chat_send_wait` in `crates/app/src/ui.rs`; 0.1.19 records that a
+  refusal clears the slow-mode hold.
 - What: turn a slow-mode rejection into a countdown on the send control.
 - Where: `crates/chat/src/irc.rs:307` already parses the `msg_slowmode` notice text, and
   `SendBudget::ready` (`crates/chat/src/limit.rs:5-38`) already knows when the next send fits. The
@@ -62,6 +70,8 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 3. 7TV live set changes
 
+- Status: shipped by 0.1.17. Proof: `SevenTvEvents::watch` in `crates/chat/src/seven_tv_events.rs`;
+  the app subscribes at `crates/app/src/ui.rs:16874` and refetches on a dispatch.
 - What: subscribe to the 7TV EventAPI and swap a channel's set when an emote is added or removed
   mid-stream, without a rejoin.
 - Where: `crates/app/src/ui.rs:6132` starts the 7TV fetch once per room id via `start_seven_tv`, and
@@ -73,6 +83,8 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 4. Author colour contrast clamp
 
+- Status: shipped by 0.1.17. Proof: `chat_style::author_color` in `crates/app/src/chat_style.rs`
+  lifts a colour until it clears the contrast floor.
 - What: keep a low-contrast Twitch author colour readable on the chat background.
 - Where: the colour tag is copied straight through in `crates/chat/src/irc.rs` (`message_from_tags`),
   `crates/app/src/chat_style.rs` contains no colour logic, and `crates/app/src/ui.rs:6906`
@@ -83,6 +95,9 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 5. Stream uptime in the top bar
 
+- Status: shipped in 0.1.18, beside the viewers in the channel bar rather than the top bar. Proof:
+  `SpectateApp::focused_uptime_label` in `crates/app/src/ui.rs` and `started_at` in
+  `crates/twitch/src/metadata.rs`.
 - What: show how long the stream has run beside the viewer count.
 - Where: `crates/twitch/src/metadata.rs:12` asks GQL for `viewersCount` only and maps it at
   `metadata.rs:71-72`; the top bar renders that count. Twitch's stream object also carries a start
@@ -93,6 +108,9 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 6. Keyboard access for the followed sidebar
 
+- Status: shipped by 0.1.17. Tab reaches the list, Enter watches, Shift+F10 opens the row menu, and
+  `[` and `]` step live channels. Proof: `SpectateApp::on_follow_key`, `step_keyboard_focus`, and
+  the Tab and Shift+F10 rows in `crates/app/src/ui/shortcuts_panel.rs`.
 - What: focusable followed rows, Enter to watch, and a row menu reachable from the keyboard.
 - Where: the shell tracks only three focus handles (`crates/app/src/ui.rs:8891` channel field, 10074
   chat composer, 11072 global keys), so the sidebar is mouse-only URL. Favourites sit behind a
@@ -103,6 +121,8 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 7. Log rotation with a size cap
 
+- Status: shipped by 0.1.17. The log rotates at 4 MiB to `spectate.log.1`. Proof: `MAX_LOG_BYTES`
+  and `RotatingFile::rotate_when_full` in `crates/app/src/logging.rs`.
 - What: cap `spectate.log` and keep one previous file.
 - Where: `crates/app/src/logging.rs:11` opens the file with `append(true)` and never checks its size.
 - Effort S. Impact Med.
@@ -111,6 +131,10 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 8. `spectate --version` and an installer smoke job
 
+- Status: partly shipped. `spectate --version` ships by 0.1.18, and `.github/workflows/installer.yml`
+  installs over the previous release. The smoke reads `DisplayVersion` from the uninstall registry,
+  not `--version`. Missing: call the executable's version in the smoke. Proof: `crates/app/src/cli.rs`
+  and `.github/workflows/installer.yml`.
 - What: print the build version from the executable, then let CI install over the previous release on
   a `windows-latest` runner and read the version back.
 - Where: `crates/app/src/main.rs:23` parses no arguments, and `scripts/package-windows.sh` plus the
@@ -121,6 +145,8 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 9. Manual "Check for updates" in settings
 
+- Status: shipped by 0.1.17. Settings, Diagnostics has Check for updates, which calls
+  `SpectateApp::check_for_updates` in `crates/app/src/ui.rs`.
 - What: a button that runs the check on demand, so a release viewer does not relaunch to look.
 - Where: `crates/app/src/ui.rs:1546` spawns `update::check` once at launch, and the
   `Available`, `Downloading`, `Failed` states (`ui.rs:320-322`) plus `crates/app/src/update.rs::check`
@@ -131,6 +157,8 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 10. Adaptive quality step-down
 
+- Status: shipped by 0.1.17. `crates/app/src/adaptive.rs` steps down on the measured drop and names
+  the step in Stats; 0.1.19 reset the sample window on every rendition load.
 - What: drop one rendition when frame drops or a stalled window pass a threshold, and note the switch
   in Stats.
 - Where: playback stats already carry `dropped_frames` and `decoder_dropped_frames`
@@ -143,6 +171,9 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 11. A DVR window in the local proxy
 
+- Status: shipped in 0.1.18. The DVR window offers 60, 180 and 300 seconds, and the segment cache
+  follows it. Proof: `DVR_WINDOW_SECONDS` in `crates/store/src/lib.rs`, `SpectateApp::set_dvr_window`,
+  and `segment_cache_entries` in `crates/proxy/src/server.rs`.
 - What: keep a 30 to 60 second window so live can seek back and rewind.
 - Where: `crates/proxy/src/splice.rs` and `crates/proxy/src/server.rs` already splice and serve a
   playlist, and the proxy is the release default (`crates/store/src/lib.rs:139`). `docs/PLAN.md` M4
@@ -154,6 +185,9 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 12. Settings export and import
 
+- Status: shipped by 0.1.17. Account has Export settings and Import settings, the import is
+  validated, and `settings.json.bak` is kept. 0.1.19 added the full import confirm. Proof:
+  `SpectateApp::export_settings` and `apply_import` in `crates/app/src/ui.rs`.
 - What: write `settings.json` to a path the viewer picks, and read it back through the existing
   validation.
 - Where: `crates/store/src/lib.rs:239` and 252 already load, sanitize, and save; there is no export
@@ -164,6 +198,8 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 13. Portable mode
 
+- Status: shipped by 0.1.17. A `portable.txt` beside the executable keeps settings, logs and history
+  in `config`. Proof: `PORTABLE_MARKER` and `resolve_config_dir` in `crates/store/src/lib.rs`.
 - What: keep settings beside the executable when a marker file sits next to it, so the portable zip
   carries its own config.
 - Where: `crates/store/src/lib.rs::config_dir` joins `APPDATA` (falling back to the current
@@ -174,6 +210,9 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 14. Clear all watch history
 
+- Status: shipped by 0.1.17. The VOD history header has Clear all, and the channel History list has
+  Clear. Proof: `SpectateApp::request_clear_history` and `apply_clear_history`, and the
+  `clear-vod-history` control in `crates/app/src/ui.rs`.
 - What: one action that empties the history list.
 - Where: the panel offers `Remove from watch history` per row (`crates/app/src/ui.rs:4266`), opened
   by `toggle_vod_history` (`ui.rs:3936`). There is no clear-all.
@@ -182,6 +221,7 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 15. Recent channel searches
 
+- Status: still open. The app keeps no search history.
 - What: remember the last few channel searches under the field.
 - Where: `crates/twitch/src/search.rs` returns hits and `crates/app/src/ui.rs:2961` sanitizes the
   input, but Esc clears the field and the list is gone.
@@ -190,6 +230,8 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 16. Reset a channel to global settings
 
+- Status: shipped by 0.1.17. The followed row menu has Reset to global settings, which calls
+  `SpectateApp::reset_channel_prefs` in `crates/app/src/ui.rs`.
 - What: drop one channel's saved quality, volume, and mute.
 - Where: `crates/store/src/lib.rs::ChannelPrefs` and `channel_prefs` hold the overrides, and the
   sidebar menu offers favourites and Open VODs only.
@@ -199,6 +241,9 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 17. Shortcuts for the panels
 
+- Status: shipped by 0.1.17. C toggles chat, S opens Stats, P splits, F11 and F12 handle fullscreen
+  and fill, and F1 lists them. 0.1.18 added the F1 panel. Proof: `Action::Chat`, `Action::Stats`,
+  `Action::Fill` and `Action::Split` in `crates/app/src/ui/keymap.rs`.
 - What: keys for the chat column, Stats, and the sidebar, beside the transport keys.
 - Where: `crates/app/src/shortcuts.rs` maps transport keys only, the Chat, Fill, and Stats controls are
   buttons per the README, and the global key handler already exists at `crates/app/src/ui.rs:11076`
@@ -249,12 +294,12 @@ returns to global preferences, and history clears in one action.
 
 ## Starting point
 
-W1, idea 1. It is the smallest change in the menu, it closes a disagreement between
-`docs/PROTOCOL.md:449` and `crates/chat/src/irc.rs:82-88`, and it shows a viewer the room's modes
-before Twitch has to answer a send.
+W1, idea 1. The parser disagreement is closed and the slow countdown ships; the remaining piece is
+the followers-only and subs-only note, which shows the room's rules before Twitch has to answer a
+send.
 
-If support matters more than chat this week, W4 idea 7 is a single-file change in
-`crates/app/src/logging.rs`.
+If support matters more than chat this week, W4 idea 8 is the remaining piece: make the installer
+smoke call `spectate --version`.
 
 ## What this menu leaves out on purpose
 
@@ -263,3 +308,15 @@ library, clips, and moderation tools, all of which `docs/PLAN.md` lists as Never
 multi-stream grid and the alhazen experiment stay in `BRAINSTORM.md` items 18 and 19 as moonshots, and
 the `ui.rs` split stays item 11 there: both are larger than one chat's worth of change and both are
 already recorded.
+
+## Next three
+
+No `plans/spectate-backlog.md` exists in this branch, so this order comes from the code and the
+statuses above.
+
+1. Idea 1: add the followers-only and subs-only notes. The parser already carries both flags, so the
+   missing piece is the composer note that shows the room rule before a rejection.
+2. Idea 8: call `spectate --version` from the installer smoke. The flag ships but no CI step exercises
+   it, and the smoke already installs over the previous release.
+3. Idea 15: remember recent channel searches. It is the only untouched idea, and search is how a
+   viewer finds a new channel.
