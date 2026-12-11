@@ -842,6 +842,10 @@ fn load_timeout_recovers(vod: bool) -> bool {
 /// or a stream that always dies would retry at one second forever.
 const HEALTHY_PLAYBACK: Duration = Duration::from_secs(5);
 
+/// How long a carried rewind offset waits for the new player to report its
+/// window before playback stays at the new edge.
+const LIVE_RESUME_WAIT: Duration = Duration::from_secs(5);
+
 fn playback_is_healthy(played: Duration) -> bool {
     played >= HEALTHY_PLAYBACK
 }
@@ -964,6 +968,14 @@ fn owns_live_pause(focus: Pane) -> bool {
 /// reported state counts as playing.
 fn retry_start_paused(paused: Option<bool>) -> bool {
     paused.unwrap_or(false)
+}
+
+/// The pause a live-end reload starts with, and whether the hold ends there.
+/// The reload replaces the file, not a pause the viewer set; a player that is
+/// not paused has nothing left to hold.
+fn reload_pause(paused: Option<bool>) -> (bool, bool) {
+    let paused = retry_start_paused(paused);
+    (paused, !paused)
 }
 
 /// The pause a stream starts with. The proxy that held the window goes with
@@ -1382,6 +1394,9 @@ struct SpectateApp {
     proxy_retry: proxy_retry::ProxyRetry,
     /// The estimated distance behind live after a relative DVR step.
     live_behind: Option<f64>,
+    /// The gap behind the live edge a quality switch restores once the new
+    /// player reports its window.
+    live_resume: Option<f64>,
     /// Adaptive quality decisions for the current live playback.
     adaptive: adaptive::AdaptiveQuality,
     /// The clock the adaptive sampler reads. It never resets, so a cooldown
@@ -3094,6 +3109,7 @@ impl SpectateApp {
             proxy_note: None,
             proxy_retry: proxy_retry::ProxyRetry::default(),
             live_behind: None,
+            live_resume: None,
             adaptive: adaptive::AdaptiveQuality::default(),
             adaptive_clock: Instant::now(),
             adaptive_note: None,
@@ -11414,9 +11430,11 @@ impl SpectateApp {
             return;
         };
         proxy.hold(true);
+        // The mirrored window is 0 until the proxy's first playlist and grows
+        // while held, so the hold takes the configured setting instead.
         self.live_pause = Some(pause_hold::LivePause::start(
             Instant::now(),
-            pause_hold::window_from_seconds(self.proxy_window_seconds),
+            pause_hold::window_from_seconds(f64::from(self.settings.dvr_window)),
         ));
     }
 
@@ -11452,7 +11470,8 @@ impl SpectateApp {
         self.sleep_timer.cycle(Instant::now());
         self.status = match self.sleep_timer.minutes_left(Instant::now()) {
             Some(minutes) => SharedString::from(format!(
-                "Sleep timer set for {minutes} minutes. Playback then pauses and the stream stays connected."
+                "Sleep timer set for {minutes} minutes. Playback then pauses. {}",
+                sleep_timer::WINDOW_NOTE
             )),
             None => SharedString::from("Sleep timer off."),
         };
@@ -11562,6 +11581,7 @@ impl SpectateApp {
         match result {
             Some(Ok(())) => {
                 self.live_behind = None;
+                self.live_resume = None;
                 self.status = SharedString::from("Back at the live edge.");
                 self.status_is_error = false;
                 cx.notify();
@@ -11702,6 +11722,7 @@ impl SpectateApp {
                 // count must not label it.
                 if self.focus == Pane::Primary {
                     self.live_behind = None;
+                    self.live_resume = None;
                 }
                 self.status = SharedString::from("Playing behind live.");
                 self.status_is_error = false;
@@ -13412,6 +13433,7 @@ impl SpectateApp {
         self.arm_load_watchdog();
         self.muted_skip_at = None;
         self.live_behind = None;
+        self.live_resume = None;
         self.adaptive.reset();
         // A new player for the stream that is already playing keeps the
         // rendition picked by hand, its ceiling, and the last automatic note.
@@ -13820,7 +13842,7 @@ impl SpectateApp {
     /// so asking it again is cheaper than resolving the channel and starting a
     /// new proxy. The full recovery is the fallback after two failures in
     /// thirty seconds, which also covers a proxy session that really is dead.
-    fn reload_in_place(&mut self) -> bool {
+    fn reload_in_place(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(proxy) = self.proxy.as_ref() else {
             return false;
         };
@@ -13833,10 +13855,12 @@ impl SpectateApp {
         };
 
         let url = proxy.playlist_url().clone();
+        let (paused, release_hold) =
+            reload_pause(self.mpv.as_ref().and_then(|mpv| mpv.stats().paused));
         let Some(mpv) = self.mpv.as_mut() else {
             return false;
         };
-        if let Err(err) = mpv.load(&url, false) {
+        if let Err(err) = mpv.load(&url, paused) {
             tracing::warn!(error = %err, "could not reload the proxy playlist");
             return false;
         }
@@ -13847,6 +13871,9 @@ impl SpectateApp {
         self.show_video(false);
         self.arm_load_watchdog();
         self.reload_window = Some(next);
+        if release_hold {
+            self.note_live_pause(false, cx);
+        }
         tracing::info!(attempt = next.1, "reloading the same proxy playlist");
         true
     }
@@ -13997,7 +14024,7 @@ impl SpectateApp {
         }
         self.video_ready = false;
         self.capture_hold_frame();
-        if self.reload_in_place() {
+        if self.reload_in_place(cx) {
             self.status = SharedString::from("Reloading...");
             self.status_is_error = false;
             return;
@@ -14275,9 +14302,10 @@ impl SpectateApp {
             {
                 tracing::warn!(error = %err, "could not pause for the sleep timer");
             }
-            self.status = SharedString::from(
-                "Sleep timer ended. Playback is paused and the stream stays connected.",
-            );
+            self.status = SharedString::from(format!(
+                "Sleep timer ended. Playback is paused. {}",
+                sleep_timer::WINDOW_NOTE
+            ));
             self.status_is_error = false;
             notify = true;
         }
@@ -14428,6 +14456,7 @@ impl SpectateApp {
             self.loaded_at = None;
         }
 
+        notify |= self.apply_live_resume(cx);
         notify |= self.adaptive_quality(cx);
         notify |= self.close_pointer_previews(cx);
         notify |= std::mem::take(&mut self.chat_images_dirty);
@@ -18221,9 +18250,14 @@ impl SpectateApp {
 
         self.pending_seek = if vod { resume_at } else { None };
         if !vod {
-            // A new proxy starts at the live edge, so the old DVR offset no
-            // longer describes this playback.
-            self.live_behind = None;
+            // A new proxy starts at the live edge, so the old gap is measured
+            // here and put back inside the new window once the player reports
+            // it. At the edge there is nothing to restore.
+            let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
+            self.live_resume = live_edge::behind(stats.seekable, stats.duration, stats.time_pos);
+            if self.live_resume.is_none() {
+                self.live_behind = None;
+            }
         }
         // A VOD rendition is not this channel's live preference. Saving it
         // here would silently change the quality the next live join picks.
@@ -18283,6 +18317,77 @@ impl SpectateApp {
             self.watch_ads(cx);
         }
         cx.notify();
+    }
+
+    /// Put a quality switch back where it was. The new proxy starts at the
+    /// live edge, so the gap the viewer had is measured again inside the window
+    /// mpv reports and the seek lands there. A window that cannot reach that
+    /// far back starts at its oldest point.
+    fn apply_live_resume(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(behind) = self.live_resume else {
+            return false;
+        };
+        if self.session.as_ref().is_none_or(|session| session.vod) {
+            self.live_resume = None;
+            return false;
+        }
+        // Only a file that has loaded reports its own window. Before that the
+        // player still carries the range of the file it replaced.
+        if !self.video_ready {
+            return false;
+        }
+        let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
+        let Some(resume) =
+            live_edge::resume(live_edge::window(stats.seekable, stats.time_pos), behind)
+        else {
+            // A player that loaded and never reports a window has nothing to
+            // seek inside, so playback stays at the new edge.
+            if self
+                .loaded_at
+                .is_none_or(|at| at.elapsed() >= LIVE_RESUME_WAIT)
+            {
+                tracing::info!(
+                    behind_seconds = behind,
+                    "quality switch kept no window to seek inside"
+                );
+                self.live_resume = None;
+            }
+            return false;
+        };
+        self.live_resume = None;
+        let (target, clamped) = match resume {
+            live_edge::Resume::Kept(target) => (target, false),
+            live_edge::Resume::Clamped(target) => (target, true),
+        };
+        let result = self.mpv.as_mut().map(|mpv| mpv.seek(target));
+        match result {
+            Some(Ok(())) => {
+                self.live_behind = None;
+                self.status = SharedString::from(if clamped {
+                    "The new quality cannot rewind this far. Started at the oldest point it has."
+                } else {
+                    "Playing behind live."
+                });
+                self.status_is_error = false;
+                tracing::info!(
+                    behind_seconds = behind,
+                    target,
+                    clamped,
+                    "quality switch restored the rewind"
+                );
+                cx.notify();
+                true
+            }
+            Some(Err(err)) => {
+                tracing::warn!(error = %err, "could not keep the rewind after a quality switch");
+                self.status =
+                    SharedString::from("Could not keep the rewind after the quality switch.");
+                self.status_is_error = true;
+                cx.notify();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Live playback with no break session swapping underneath is the only
@@ -27976,6 +28081,15 @@ mod tests {
         assert!(super::retry_start_paused(Some(true)));
         assert!(!super::retry_start_paused(Some(false)));
         assert!(!super::retry_start_paused(None));
+    }
+
+    /// A live-end reload must keep a paused viewer paused and drop a hold that
+    /// no longer matches a playing player.
+    #[test]
+    fn a_live_end_reload_keeps_a_pause_and_drops_a_dead_hold() {
+        assert_eq!(super::reload_pause(Some(true)), (true, false));
+        assert_eq!(super::reload_pause(Some(false)), (false, true));
+        assert_eq!(super::reload_pause(None), (false, true));
     }
 
     /// A new stream starts with no pause bookkeeping. Without the clear, a

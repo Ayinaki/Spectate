@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 /// The durations the player bar offers, in minutes, in cycle order.
 pub(super) const CHOICES: [u64; 4] = [15, 30, 60, 90];
 
+/// The sleep pause does not hold the proxy window, so the bar says the window
+/// can pass instead of promising that the stream stays connected.
+pub(super) const WINDOW_NOTE: &str = "The paused DVR window can pass.";
+
 /// One deadline and the length the viewer picked, which the cycle uses to
 /// choose the next duration.
 #[derive(Debug, Default)]
@@ -136,6 +140,12 @@ mod tests {
         // The next click starts a fresh 15 minutes, not the old deadline.
         timer.cycle(later(start, 3600));
         assert_eq!(timer.minutes_left(later(start, 3600)), Some(15));
+    }
+
+    #[test]
+    fn the_sleep_pause_says_the_window_can_pass() {
+        assert!(WINDOW_NOTE.contains("DVR window can pass"));
+        assert!(!WINDOW_NOTE.contains("stays connected"));
     }
 
     #[test]
