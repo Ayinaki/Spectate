@@ -1,5 +1,5 @@
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -229,6 +229,11 @@ const IMAGE_RETRY_AFTER: Duration = Duration::from_secs(300);
 /// A busy 7TV channel can reference more emote ids than the decoded cache
 /// holds. Keep only the newest missing keys, and reload any that become visible.
 const DEFERRED_IMAGES_LIMIT: usize = 128;
+/// Emote images queued as soon as a channel's set arrives, before a message
+/// uses one. A set can hold hundreds of emotes and the cache holds 400, so the
+/// queue stops at this many. The row that first needs one then paints it with
+/// the text instead of a name that turns into an image a moment later.
+const PREFETCH_EMOTES: usize = 64;
 /// Extra pixels above and below the viewport that the list lays out, so a short
 /// scroll does not need a measurement pass before it paints.
 const CHAT_OVERDRAW: f32 = 320.0;
@@ -1554,6 +1559,9 @@ struct SpectateApp {
     image_requests: RefCell<VecDeque<(String, String)>>,
     /// Images that arrived while the decode slots were full.
     deferred_images: VecDeque<(String, String)>,
+    /// Emote keys that already spent their one immediate retry. A second
+    /// failure waits for the normal retry window instead of looping.
+    image_retried: HashSet<String>,
     /// The shipped titlebar art, decoded once at startup.
     brand_mark: Option<Arc<RenderImage>>,
     brand_wordmark: Option<Arc<RenderImage>>,
@@ -3096,6 +3104,7 @@ impl SpectateApp {
             image_loads: crate::image_cache::DecodeSlots::new(IMAGE_LOADS),
             image_requests: RefCell::new(VecDeque::new()),
             deferred_images: VecDeque::new(),
+            image_retried: HashSet::new(),
             brand_mark,
             brand_wordmark,
             dropped_images: Vec::new(),
@@ -15883,6 +15892,7 @@ impl SpectateApp {
                 this.seven_tv_global = global;
 
                 this.queue_all_emote_images(cx);
+                this.prefetch_emote_images(cx);
                 cx.notify();
             })
             .ok();
@@ -16437,6 +16447,33 @@ impl SpectateApp {
     /// A visible row asks for its image on the next load pass. The row is only
     /// laid out when it is visible or in the list overdraw, so offscreen
     /// history never queues a download and an LRU-evicted row reloads.
+    /// Queue a channel's emote images as soon as its set arrives, instead of
+    /// waiting for the first message that uses one. Each image loads through
+    /// the normal path with a disk copy first, so the row that first needs it
+    /// usually paints it with the text.
+    fn prefetch_emote_images(&mut self, cx: &mut Context<Self>) {
+        let mut wanted: Vec<(String, String, String)> = self
+            .seven_tv_channel
+            .iter()
+            .filter(|emote| !emote.url.is_empty())
+            .map(|emote| (emote.id.clone(), emote_image_key(emote), emote.url.clone()))
+            .collect();
+        // A set is a map, so its order changes between runs. Sorting by id
+        // warms the same emotes on every run and keeps the disk cache useful.
+        wanted.sort_by(|left, right| left.0.cmp(&right.0));
+        wanted.truncate(PREFETCH_EMOTES);
+        for (_, key, url) in wanted {
+            if self.images.peek(&key).is_some() || self.image_is_pending(&key) {
+                continue;
+            }
+            if self.deferred_images.len() >= DEFERRED_IMAGES_LIMIT {
+                break;
+            }
+            self.deferred_images.push_back((key, url));
+        }
+        self.start_deferred_image(cx);
+    }
+
     fn request_chat_image(&self, key: String, url: String) {
         if url.is_empty()
             || !self.images.can_accept_visible()
@@ -16547,16 +16584,43 @@ impl SpectateApp {
             crate::image_decode::MAX_DIMENSION
         };
         let card_id = emote_card_id(&key).map(str::to_owned);
+        // A chat emote keeps its bytes on disk under its 7TV id. The card for
+        // the same emote is a larger image, so it stays out of that cache.
+        let cached_id = if key.starts_with("emote:") && card_id.is_none() {
+            crate::emote_cache::cache_id(&url).map(str::to_owned)
+        } else {
+            None
+        };
+        let retry_url = url.clone();
 
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let result: Result<crate::image_decode::DecodedImage, String> = cx
                 .background_executor()
                 .spawn(async move {
-                    spectate_chat::download_limited(&url, crate::image_decode::MAX_INPUT_BYTES)
-                        .map_err(|err| err.to_string())
-                        .and_then(|bytes| {
-                            crate::image_decode::decode_image_with_dimension(&bytes, max_dimension)
-                        })
+                    let decode =
+                        |bytes: &[u8]| -> Result<crate::image_decode::DecodedImage, String> {
+                            crate::image_decode::decode_image_with_dimension(bytes, max_dimension)
+                        };
+                    if let Some(id) = cached_id.as_deref()
+                        && let Some(bytes) = crate::emote_cache::load(id)
+                    {
+                        match decode(&bytes) {
+                            Ok(decoded) => return Ok(decoded),
+                            // A stored copy the decoder refuses would fail on
+                            // every later run, so drop it and download again.
+                            Err(_) => crate::emote_cache::remove(id),
+                        }
+                    }
+                    let bytes =
+                        spectate_chat::download_limited(&url, crate::image_decode::MAX_INPUT_BYTES)
+                            .map_err(|err| err.to_string())?;
+                    let decoded = decode(&bytes)?;
+                    if let Some(id) = cached_id.as_deref() {
+                        // A refused write only costs the next run a download,
+                        // so it does not fail the image.
+                        let _ = crate::emote_cache::save(id, &bytes);
+                    }
+                    Ok(decoded)
                 })
                 .await;
 
@@ -16579,6 +16643,7 @@ impl SpectateApp {
                             this.images
                                 .finish_load_weighted(key, decoded.image, decoded.bytes);
                         this.release_images(removed);
+                        this.image_retried.remove(&card_key);
                         if let Some(card_id) = card_id.as_ref() {
                             // The cache can still reject the decoded image
                             // when every cached frame is visible. In that
@@ -16596,6 +16661,14 @@ impl SpectateApp {
                         this.images.fail_load(key.clone());
                         if let Some(card_id) = card_id.as_ref() {
                             this.retry_emote_card_fallback(key, card_id, cx);
+                        } else if key.starts_with("emote:")
+                            && this.image_retried.insert(key.clone())
+                        {
+                            // One immediate retry: a dropped connection must
+                            // not cost this emote the full retry window while
+                            // its row is on screen. A second failure waits.
+                            this.images.retry_failure(&key);
+                            this.image_requests.borrow_mut().push_back((key, retry_url));
                         }
                     }
                 }
@@ -16614,6 +16687,8 @@ impl SpectateApp {
                         });
                     }
                 }
+                // A visible row goes before the prefetch queue.
+                this.load_requested_images(cx);
                 this.start_deferred_image(cx);
                 this.mark_boot_ready_when_avatars_settle(cx);
                 if visible_chat {
@@ -16631,6 +16706,11 @@ impl SpectateApp {
     }
 
     fn start_deferred_image(&mut self, cx: &mut Context<Self>) {
+        // The deferred queue holds the set-load prefetch and the overflow
+        // behind it. A row on screen waits for none of that.
+        if !self.image_requests.borrow().is_empty() {
+            return;
+        }
         while !self.image_loads.is_full() {
             let Some((key, url)) = self.deferred_images.pop_front() else {
                 break;

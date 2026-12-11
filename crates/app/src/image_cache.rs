@@ -208,6 +208,12 @@ impl<T> ImageCache<T> {
         }
     }
 
+    /// Clear a failure record so one immediate retry can reserve the key.
+    /// Every failure after that keeps the normal retry window.
+    pub fn retry_failure(&mut self, key: &str) {
+        self.failed.remove(key);
+    }
+
     /// Remember a failed key for its retry window, keeping the map bounded.
     /// The oldest failure leaves first: a key nothing asked for again is the
     /// one least likely to be asked for later.
@@ -688,6 +694,19 @@ mod tests {
         let mut slots = DecodeSlots::new(0);
         assert!(slots.acquire());
         assert!(!slots.acquire());
+    }
+
+    #[test]
+    fn a_failure_can_be_cleared_for_one_immediate_retry() {
+        let mut cache: ImageCache<u32> = ImageCache::new(2, Duration::from_secs(300));
+        assert!(cache.begin_load("broken".to_string()));
+        cache.fail_load("broken".to_string());
+        assert!(!cache.begin_load("broken".to_string()));
+
+        cache.retry_failure("broken");
+
+        assert!(cache.begin_load("broken".to_string()));
+        assert!(!cache.settled("broken"));
     }
 
     #[test]

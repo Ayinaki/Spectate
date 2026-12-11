@@ -8,6 +8,7 @@ mod chat_history;
 mod chat_search;
 mod chat_style;
 mod cli;
+mod emote_cache;
 mod failure;
 #[cfg(debug_assertions)]
 mod fake_followed;
