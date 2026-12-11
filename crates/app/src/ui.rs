@@ -19,9 +19,9 @@ use gpui::{
 };
 use spectate_chat::{
     Bttv, ChatConnection, ChatCredentials, ChatEvent, ChatMessage, ChatReplay, Composer, Emote,
-    EmoteSet, Ffz, Fragment, LinkRun, LocalHighlight, RaidNotice, ReplayMessage, RoomModes,
-    SendBudget, SevenTv, SevenTvEvents, UserNotice, next_page_offset, probe_page_offset, resolve,
-    split_links,
+    EmoteFragment, EmoteSet, Ffz, Fragment, LinkRun, LocalHighlight, RaidNotice, ReplayMessage,
+    RoomModes, SendBudget, SevenTv, SevenTvEvents, UserNotice, emote_fragment, emote_ranked,
+    next_page_offset, probe_page_offset, resolve, split_links,
 };
 use spectate_player::{
     BackendStats, Event, Mpv, MpvOptions, Url, VideoBackend, compact_label, next_speed,
@@ -1506,6 +1506,9 @@ struct SpectateApp {
     /// The composer's horizontal scroll, so a message longer than the field
     /// keeps its newest text and caret in view.
     chat_composer_scroll: ScrollHandle,
+    /// The `:` an Escape closed the emote picker on, so it stays closed for
+    /// that fragment and a new `:` opens it again.
+    emote_picker_dismissed: Option<usize>,
     /// The message the last click landed on, so Ctrl+C and the copy menu know
     /// which row the user meant. Cleared with the rows.
     chat_focused: Option<String>,
@@ -3176,6 +3179,7 @@ impl SpectateApp {
             chat_composer: Composer::default(),
             chat_focus: cx.focus_handle(),
             chat_composer_scroll: ScrollHandle::new(),
+            emote_picker_dismissed: None,
             volume_focus: cx.focus_handle(),
             chat_focused: None,
             chat_menu: false,
@@ -15402,6 +15406,139 @@ impl SpectateApp {
             .set_offset(point(px(-1_000_000.0), px(0.0)));
     }
 
+    /// The `:fragment` at the end of the draft, when the picker shows. The
+    /// field appends and draws its caret at the end, so the caret is the text
+    /// length. Escape closes the row for the `:` it was open on, and the next
+    /// `:` opens it again.
+    fn emote_picker_fragment(&self) -> Option<EmoteFragment<'_>> {
+        let text = self.chat_composer.text();
+        let fragment = emote_fragment(text, text.chars().count())?;
+        (self.emote_picker_dismissed != Some(fragment.start)).then_some(fragment)
+    }
+
+    /// The emotes the open picker offers. The channel set comes first, so its
+    /// emote wins a name the global set repeats, as it does in chat.
+    fn emote_picker_matches(&self, query: &str) -> Vec<Emote> {
+        let sets = [&self.seven_tv_channel, &self.seven_tv_global];
+        emote_ranked(&sets, query).into_iter().cloned().collect()
+    }
+
+    /// Enter while the row is open picks the first result instead of sending.
+    /// Returns whether a pick happened.
+    fn pick_first_emote(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(first) = self
+            .emote_picker_fragment()
+            .and_then(|fragment| self.emote_picker_matches(fragment.query).into_iter().next())
+        else {
+            return false;
+        };
+        self.pick_emote(first, window, cx);
+        true
+    }
+
+    /// Put a picked emote's name where its `:fragment` was. The draft keeps the
+    /// text around it and the caret lands after the space that follows.
+    fn pick_emote(&mut self, emote: Emote, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.chat_composer.text();
+        let caret = text.chars().count();
+        let Some(fragment) = emote_fragment(text, caret) else {
+            return;
+        };
+        let start = fragment.start;
+        if self
+            .chat_composer
+            .insert_emote(start, caret - start, &emote.name)
+        {
+            self.emote_picker_dismissed = None;
+            self.keep_chat_composer_in_view();
+            self.chat_focus.focus(window);
+            cx.notify();
+        }
+    }
+
+    /// Open the picker from the composer's button by typing the `:` that starts
+    /// a fragment, so the field and the row always read the same text.
+    fn open_emote_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (open, needs_space) = {
+            let text = self.chat_composer.text();
+            (
+                emote_fragment(text, text.chars().count()).is_some(),
+                !text.is_empty() && !text.ends_with(char::is_whitespace),
+            )
+        };
+        if !open {
+            if needs_space {
+                self.chat_composer.input(" ");
+            }
+            self.chat_composer.input(":");
+        }
+        self.emote_picker_dismissed = None;
+        self.keep_chat_composer_in_view();
+        self.chat_focus.focus(window);
+        cx.notify();
+    }
+
+    /// One scrolling row of results above the composer. Images come from the
+    /// chat cache, so a set that already painted downloads nothing new.
+    fn emote_picker_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let fragment = self.emote_picker_fragment()?;
+        let mut row = div()
+            .id("emote-picker")
+            .flex_none()
+            .w_full()
+            .flex()
+            .gap(px(4.0))
+            .pb(px(4.0))
+            .overflow_x_scroll();
+        for emote in self.emote_picker_matches(fragment.query) {
+            let key = emote_image_key(&emote);
+            self.request_chat_image(key.clone(), emote.url.clone());
+            let image = self.images.peek(&key).cloned();
+            let picked = emote.clone();
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("emote-picker:{}", emote.url)))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(RAISED))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(HOVER)).border_color(rgb(EDGE)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.pick_emote(picked.clone(), window, cx);
+                    }))
+                    .child(match image {
+                        Some(image) => div()
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .flex_none()
+                            .child(
+                                img(ImageSource::Render(image))
+                                    .object_fit(ObjectFit::Contain)
+                                    .w_full()
+                                    .h_full(),
+                            )
+                            .into_any_element(),
+                        None => div().w(px(18.0)).h(px(18.0)).flex_none().into_any_element(),
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.0))
+                            .text_color(rgb(TEXT))
+                            .child(SharedString::from(emote.name.clone())),
+                    ),
+            );
+        }
+        Some(row.into_any_element())
+    }
+
     fn on_chat_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         // A card over the composer closes first, so Escape does not also wipe
@@ -15457,12 +15594,25 @@ impl SpectateApp {
             return;
         }
         if keystroke.key.eq_ignore_ascii_case("enter") {
+            if self.pick_first_emote(window, cx) {
+                cx.stop_propagation();
+                return;
+            }
             self.send_chat(cx);
             cx.stop_propagation();
             return;
         }
         if keystroke.key.eq_ignore_ascii_case("escape") {
+            // The row closes first, on its own, and leaves the draft as typed.
+            let dismissed = self.emote_picker_fragment().map(|fragment| fragment.start);
+            if let Some(start) = dismissed {
+                self.emote_picker_dismissed = Some(start);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             self.chat_composer.clear();
+            self.emote_picker_dismissed = None;
             self.focus_handle.focus(window);
             cx.notify();
             cx.stop_propagation();
@@ -15470,6 +15620,9 @@ impl SpectateApp {
         }
         if keystroke.key.eq_ignore_ascii_case("backspace") {
             if self.chat_composer.backspace() {
+                if self.chat_composer.is_empty() {
+                    self.emote_picker_dismissed = None;
+                }
                 self.keep_chat_composer_in_view();
                 cx.notify();
             }
@@ -15518,6 +15671,7 @@ impl SpectateApp {
             self.chat_budget.mark(now);
             self.chat_slow_at = Some(now);
             self.chat_composer.clear();
+            self.emote_picker_dismissed = None;
             self.chat_status = SharedString::from("Connected");
             let Some(auth) = self.auth.as_ref() else {
                 return;
@@ -23080,6 +23234,19 @@ impl Render for SpectateApp {
                     }))
             };
 
+            let emote_button = div()
+                .id("emote-picker-open")
+                .flex_none()
+                .px(px(6.0))
+                .py(px(3.0))
+                .rounded(px(4.0))
+                .text_color(rgb(MUTED))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                .child("Emotes")
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.open_emote_picker(window, cx);
+                }));
             let mut bar = div()
                 .h(px(30.0))
                 .flex()
@@ -23091,6 +23258,7 @@ impl Render for SpectateApp {
                 .border_1()
                 .border_color(rgb(EDGE))
                 .text_size(px(11.0))
+                .child(emote_button)
                 .child(input);
             if let Some(wait) = wait {
                 bar = bar.child(
@@ -23101,11 +23269,11 @@ impl Render for SpectateApp {
                 );
             }
 
-            div()
-                .px(px(12.0))
-                .pb(px(12.0))
-                .pt(px(6.0))
-                .child(bar.child(send))
+            let mut stack = div().px(px(12.0)).pb(px(12.0)).pt(px(6.0));
+            if let Some(picker) = self.emote_picker_row(cx) {
+                stack = stack.child(picker);
+            }
+            stack.child(bar.child(send))
         } else if self.auth.is_some() {
             chat_composer_note("Log out and back in to enable sending.")
         } else {
