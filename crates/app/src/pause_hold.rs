@@ -40,6 +40,13 @@ impl LivePause {
     pub fn outcome(self, now: Instant) -> HoldOutcome {
         hold_outcome(now.saturating_duration_since(self.started), self.window)
     }
+
+    /// Whether the pause reached the window it holds. The poll releases the
+    /// hold there, so a pause left alone cannot keep the window open for the
+    /// whole session.
+    pub fn expired(self, now: Instant) -> bool {
+        self.outcome(now) == HoldOutcome::ResumeAtEdge
+    }
 }
 
 /// A pause shorter than the window keeps it; one that reached the window has
@@ -97,6 +104,18 @@ mod tests {
             HoldOutcome::Keep
         );
         assert_eq!(pause.outcome(started + WINDOW), HoldOutcome::ResumeAtEdge);
+    }
+
+    #[test]
+    fn a_pause_is_expired_once_it_reaches_the_window() {
+        let started = Instant::now();
+        let pause = LivePause::start(started, WINDOW);
+
+        assert!(!pause.expired(started));
+        assert!(!pause.expired(started + Duration::from_secs(60)));
+        assert!(!pause.expired(started + WINDOW - Duration::from_secs(1)));
+        assert!(pause.expired(started + WINDOW));
+        assert!(pause.expired(started + WINDOW + Duration::from_secs(3600)));
     }
 
     #[test]
