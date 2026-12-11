@@ -4,7 +4,7 @@ Observed from SummaDiaboli's Chrome fork (`main`, checked 2026-11-29) and CoolCm
 
 This is a description of what the clients do, not a supported API. Treat every endpoint as private and every field as optional.
 
-Spectate's implementation covers steps 1 and 2, the master and media parsers, the two-list ad loop, the local HLS proxy for live playback (M4), the IRC reader, the 7TV set and image path, the anonymous stream metadata query, and the optional viewer identity path for followed channels. It sends nothing except the requests below.
+Spectate's implementation covers steps 1 and 2, the master and media parsers, the two-list ad loop, the local HLS proxy for live playback (M4), the IRC reader, the 7TV, FFZ and BTTV set and image paths, the 7TV emote-owner lookup, the anonymous stream metadata and channel search queries, and the optional viewer identity path for followed channels. It sends nothing except the requests below.
 
 ## What Twitch serves
 
@@ -17,7 +17,7 @@ Two container shapes appear:
 
 As of this writing live HLS is clear. Both clients reject `#EXT-X-KEY`, and neither implements Widevine despite `cdm=wv` being present in the usher query. If Twitch starts encrypting live segments, native playback is the wrong project.
 
-The playlist parser is strict on purpose. It handles `#EXT-X-STREAM-INF`, `#EXT-X-MEDIA`, `#EXT-X-TARGETDURATION`, `#EXT-X-MEDIA-SEQUENCE`, `#EXT-X-DISCONTINUITY`, `#EXT-X-DISCONTINUITY-SEQUENCE`, `#EXT-X-ENDLIST`, `#EXT-X-MAP`, `#EXT-X-PROGRAM-DATE-TIME`, `#EXT-X-DATERANGE`, and two Twitch tags, `#EXT-X-TWITCH-INFO` and `#EXT-X-TWITCH-LIVE-SEQUENCE`. Anything else either asserts or is ignored.
+The playlist parsers are strict on purpose. `parse_master` reads `#EXT-X-STREAM-INF` and skips every other tag. `parse_media` reads `#EXT-X-TARGETDURATION`, `#EXT-X-MEDIA-SEQUENCE`, `#EXT-X-DISCONTINUITY`, `#EXT-X-ENDLIST`, `#EXT-X-MAP`, `#EXT-X-PROGRAM-DATE-TIME`, `#EXT-X-CUE-OUT` and `#EXT-X-CUE-IN`. It ignores `#EXT-X-DATERANGE`, `#EXT-X-DISCONTINUITY-SEQUENCE`, `#EXT-X-TWITCH-INFO` and `#EXT-X-TWITCH-LIVE-SEQUENCE`, and any line it does not recognise is skipped.
 
 ## Identity
 
@@ -51,7 +51,7 @@ The desktop client uses the device code grant, the only Twitch OAuth flow that f
 POST https://id.twitch.tv/oauth2/device
 Content-Type: application/x-www-form-urlencoded
 
-client_id=<app client id>&scopes=user%3Aread%3Afollows
+client_id=<app client id>&scopes=user%3Aread%3Afollows%20chat%3Aedit%20chat%3Aread
 ```
 
 The response carries `device_code`, `user_code`, `verification_uri` (`https://www.twitch.tv/activate`), `expires_in`, and `interval`. The app shows `user_code` and polls:
@@ -60,12 +60,12 @@ The response carries `device_code`, `user_code`, `verification_uri` (`https://ww
 POST https://id.twitch.tv/oauth2/token
 Content-Type: application/x-www-form-urlencoded
 
-client_id=<app client id>&scopes=user%3Aread%3Afollows&device_code=<device_code>&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code
+client_id=<app client id>&scopes=user%3Aread%3Afollows%20chat%3Aedit%20chat%3Aread&device_code=<device_code>&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code
 ```
 
 Until approval Twitch answers 400 with `{"status":400,"message":"authorization_pending"}`. `slow_down` means add five seconds to the poll interval. `expired_token` and `access_denied` end the flow. Success returns `access_token`, `refresh_token`, `expires_in`, `scope`, and `token_type`.
 
-The app asks for `user:read:follows` up front, so a pairing login always has the scope the follows endpoint needs. Pasting a website token is the fallback and may lack it; that case shows the pairing prompt instead of an error.
+The app asks for `user:read:follows`, `chat:edit` and `chat:read` up front, so a pairing login always has the scope the follows endpoint needs and both chat scopes. Pasting a website token is the fallback and may lack them; that case shows the pairing prompt instead of an error.
 
 Refresh a public client without a secret:
 
@@ -320,7 +320,7 @@ That URL points at a JSON info file. Its array has one entry per quality; the hi
    "width": 220, "height": 124, "images": ["<id>-high-0.jpg", "<id>-high-1.jpg"] }]
 ```
 
-The tile index is `floor(seconds / interval)`. Divide that index by `cols * rows` to pick the image, then take the remainder: the column is `remainder % cols` and the row is `remainder / cols`. Sheet names resolve against the info file's directory. This is optional metadata: a failed request means no hover previews, and playback is unaffected. The info file and sheets are public; no token is involved.
+The tile index is `floor(seconds / interval)`. Divide that index by `cols * rows` to pick the image, then take the remainder: the column is `remainder % cols` and the row is `remainder / cols`. Sheet names resolve against the info file's directory. This is optional metadata: a failed request means no hover previews, and playback is unaffected. The info file and sheets are public; no token is involved. The client refuses an info or sheet URL that is not on a Twitch media host, so a compromised response cannot point the fetcher at a local address.
 
 ## Step 3: media playlist
 
@@ -401,18 +401,18 @@ The direct path (no proxy) hands mpv the accepted media playlist URL. That reloa
 
 ## Local HLS proxy (M4)
 
-`spectate-proxy` is a loopback HTTP server that gives mpv one synthetic live playlist. It is enabled in debug builds with `SPECTATE_HLS_PROXY=1`; the direct path stays as the fallback. Routes, all under a per-run 32-character hex path token:
+`spectate-proxy` is a loopback HTTP server that gives mpv one synthetic live playlist. A release build enables it by default. A debug build keeps it off unless `SPECTATE_HLS_PROXY=1` or the setting turns it on. The direct path stays as the fallback. Routes, all under a per-run 32-character hex path token:
 
 | Route | Body |
 | --- | --- |
 | `GET /{token}/master.m3u8` | The upstream master rewritten for the selected rendition. |
 | `GET /{token}/v/{index}/live.m3u8` | The synthetic media playlist. |
-| `GET /{token}/seg/{id}` | One segment body, fetched from the upstream CDN. |
+| `GET /{token}/seg/{id}` | One segment body, fetched from the upstream CDN or served from the segment cache. |
 | `GET /{token}/init/{id}` | One `#EXT-X-MAP` init section, sliced to its `BYTERANGE` when the tag carries one. |
 
-The master rewrite copies `#EXT-X-MEDIA` lines and every `#EXT-X-STREAM-INF` attribute verbatim, so audio groups and renditions survive; each variant URI becomes a loopback URI. `#EXT-X-I-FRAME-STREAM-INF` is dropped because the proxy does not serve trick-play playlists. Any other tag that names a URI and is not rewritten (`#EXT-X-KEY`, `#EXT-X-SESSION-KEY`) is declined for the same reason, while `#EXT-X-SESSION-DATA` with a URI is dropped because it is metadata, not media. A master whose renditions live on separate URIs (`#EXT-X-MEDIA:...,URI=...`) is declined: the app streams directly rather than handing mpv an upstream audio address. Twitch's live masters are muxed, so this does not affect normal playback. This is the one bypass: on a master with separate rendition URIs the app streams directly and mpv gets upstream URLs, because there is no second proxy path for those renditions. The master it serves holds only the rendition the app selected, because mpv would otherwise choose the highest bandwidth from the master and ignore the quality picker. A quality change starts a new proxy.
+The master rewrite copies `#EXT-X-MEDIA` lines and every `#EXT-X-STREAM-INF` attribute verbatim, so audio groups and renditions survive; each variant URI becomes a loopback URI. `#EXT-X-I-FRAME-STREAM-INF` is dropped because the proxy does not serve trick-play playlists. Any other tag that names a URI and is not rewritten (`#EXT-X-KEY`, `#EXT-X-SESSION-KEY`) is declined for the same reason, while `#EXT-X-SESSION-DATA` with a URI is dropped because it is metadata, not media. A master whose renditions live on separate URIs (`#EXT-X-MEDIA:...,URI=...`) is declined: the app streams directly rather than handing mpv an upstream audio address. Twitch's live masters are muxed, so this does not affect normal playback. This is the one bypass: on a master with separate rendition URIs the app streams directly and mpv gets upstream URLs, because there is no second proxy path for those renditions. The master it serves holds only the rendition the app selected, because mpv would otherwise choose the highest bandwidth from the master and ignore the quality picker. A quality change starts a new proxy. A split view runs one proxy per pane on its own port, and a second-pane quality change restarts only that pane's proxy.
 
-The server binds `127.0.0.1:0`, answers only its own token (403 otherwise, 404 for unknown paths), sends `Cache-Control: no-store`, and closes the connection. It serves at most eight segment or init fetches at once and answers a ninth with 503, and it keeps two further connections for playlist requests, so a slow segment fetch cannot refuse mpv the media playlist it reloads every couple of seconds. A request head has to arrive within ten seconds however slowly the client sends it, so a trickling local socket cannot hold a thread; a request that misses that deadline gets 408. It never logs a URL, a segment address, or the token.
+The server binds `127.0.0.1:0`, answers only its own token (403 otherwise, 404 for unknown paths), sends `Cache-Control: no-store`, and closes the connection. It serves at most eight segment or init fetches at once and answers a ninth with 503, and it keeps two further connections for playlist requests, so a slow segment fetch cannot refuse mpv the media playlist it reloads every couple of seconds. A request head has to arrive within ten seconds however slowly the client sends it, so a trickling local socket cannot hold a thread; a request that misses that deadline gets 408. Segment bodies are held in a bounded per-window cache, so a repeat request can be served without an upstream fetch. It never logs a URL, a segment address, or the token.
 
 The splicer keeps its own deque of content segments and its own `#EXT-X-MEDIA-SEQUENCE`:
 
@@ -423,9 +423,9 @@ The splicer keeps its own deque of content segments and its own `#EXT-X-MEDIA-SE
 - `#EXT-X-PROGRAM-DATE-TIME` is written before the first segment of the window and before the first segment after each splice, which gives mpv a clock for the live window. A segment whose upstream playlist had no timestamp writes no tag.
 - While the clean session plays, the normal list is only observed. Its first content segment after the ads is appended when the break ends, again behind a discontinuity.
 - `#EXT-X-MAP` is emitted at the top of the playlist and whenever the init section changes. The loopback URI already addresses only the tagged slice, so the rendered tag omits `BYTERANGE`: keeping it made mpv range-request the sliced body and cut it a second time, which no demuxer could read. The range still travels in the proxy's init map, and the init route returns exactly those bytes: the proxy fetches the whole upstream section and slices it, and answers 502 if the body is shorter than the range.
-- The rolling window defaults to 180 seconds. Pruning advances `#EXT-X-MEDIA-SEQUENCE` and `#EXT-X-DISCONTINUITY-SEQUENCE`, and the segment map forgets ids a grace period behind it. mpv's demuxer cache sits in front of the window, so a seek back needs the playlist to keep listing the target for as long as the cache cannot cover it.
+- The rolling window is the DVR window setting: Short is 60 seconds, Normal is 180 and is the default, and Long is 300, clamped between 30 and 300. Changing it restarts live playback. The Live delay setting picks the start index: Small starts on the newest segment with a 2 second margin, Normal starts two segments in with 4 seconds, and Large starts four segments in with 8 seconds. Pruning advances `#EXT-X-MEDIA-SEQUENCE` and `#EXT-X-DISCONTINUITY-SEQUENCE`, and the segment map forgets ids a grace period behind it. mpv's demuxer cache sits in front of the window, so a seek back needs the playlist to keep listing the target for as long as the cache cannot cover it.
 
-No ad events are sent, same as the direct path. Normal-list failures are counted only when no clean session is playing: while a clean session serves content, a 401, 403, 404, a token error, or repeated normal failures are logged and the clean playlist keeps playing. A fatal normal-list poll with no clean session gets three fresh resolves with 5 and 10 second waits, about 15 seconds. Each attempt resolves the channel and fetches the media playlist, so a stale URL or a channel that restarts in that window can come back. If all three fail, or ten seconds of the break pass without any clean content, the proxy marks itself dead; the app restarts playback on the direct stream and plays the ad instead of leaving mpv frozen on an empty playlist. A 404 from a segment is not retried.
+No ad events are sent, same as the direct path. Normal-list failures are counted only when no clean session is playing: while a clean session serves content, a 401, 403, 404, a token error, or repeated normal failures are logged and the clean playlist keeps playing. A fatal normal-list poll with no clean session gets three fresh resolves with 5 and 10 second waits, about 15 seconds. Each attempt resolves the channel and fetches the media playlist, so a stale URL or a channel that restarts in that window can come back. If all three fail, or ten seconds of the break pass without any clean content, the proxy marks itself dead; the app restarts playback on the direct stream and plays the ad instead of leaving mpv frozen on an empty playlist. A 404 from a segment is not retried. A segment rejected with 401 or 403 makes the proxy re-read the media playlist once and retry the segment by path, at most once every 30 seconds.
 
 ## Ad reporting, and why not to copy it
 
@@ -449,7 +449,7 @@ Read access works with a `justinfan` nick and no PASS. A live run connected anon
 
 The reader in `spectate-chat` requests both tags and commands, answers `PING` with `PONG`, parses `ROOMSTATE` for the room id and the emote-only, slow, followers-only, and subs-only modes, and reconnects on a close or a transport error with a ladder of 1, 2, 4, 8, 16, then 30 second waits plus up to 500ms of jitter, reset once a link has stayed up for 30 seconds. Every websocket connect is bounded to five seconds at the TCP layer, so a blackholed network cannot leave the reader stuck inside the connect. A missing `@` tag block on `PRIVMSG` causes that line to be skipped rather than rendered with guessed fields.
 
-Tags on `PRIVMSG` carry what the UI needs: `display-name`, `color`, `badges`, `emotes`, `id`, `mod`, `room-id`, `user-id`. A reply also carries `reply-parent-msg-id`, `reply-parent-user-login`, `reply-parent-display-name`, and `reply-parent-msg-body`. The parser keeps all four when the parent id is present. The body is the plain text Twitch sent, so an emote in it is its name, not an image. The row draws the parent's name and a short cut of the body above the reply. A message without the parent id stays a plain row. A `NOTICE` with `msg-id` reports a rejected send or login; a chat notice targets `#channel` and a login notice targets `*`. `CLEARCHAT` covers a `/clear` and a timeout, `ROOMSTATE` covers the room modes, and `USERNOTICE` covers a raid, a sub, a resub, a gift, and an announcement.
+Tags on `PRIVMSG` carry what the UI needs: `display-name`, `color`, `badges`, `emotes`, `id`, `mod`, `room-id`, `user-id`. A reply also carries `reply-parent-msg-id`, `reply-parent-user-login`, `reply-parent-display-name`, and `reply-parent-msg-body`. The parser keeps all four when the parent id is present. The body is the plain text Twitch sent, so an emote in it is its name, not an image. The row draws the parent's name and a short cut of the body above the reply. A message without the parent id stays a plain row. A `NOTICE` with `msg-id` reports a rejected send or login; a chat notice targets `#channel` and a login notice targets `*`. `CLEARCHAT` covers a `/clear` and a timeout, `CLEARMSG` carries `target-msg-id` for a moderator-deleted message, `ROOMSTATE` covers the room modes, and `USERNOTICE` covers a raid, a sub, a resub, a gift, and an announcement.
 
 A raid arrives as `USERNOTICE #channel` with `msg-id=raid` plus `msg-param-displayName`, `msg-param-login`, and `msg-param-viewerCount`, next to the usual `id`, `color`, `display-name`, `login`, `room-id`, `system-msg`, and `tmi-sent-ts` tags. A captured raid line also carried `badges`, `flags`, `msg-param-profileImageURL`, `subscriber`, `user-id`, `user-type`, and `vip`; none of those is used. Spectate parses that one msg-id: the raider comes from `msg-param-displayName` and `msg-param-login`, the audience from `msg-param-viewerCount`. A line without a login tag is skipped, because there is no channel to open. A raid with no viewer count still becomes a row, without a number. The raid row is painted apart from normal chat and carries one control that opens the raider's channel through the same switch the channel field uses. Nothing switches on its own, and there is no follow action.
 
@@ -473,7 +473,7 @@ The response carries `emote_set` with an `emotes` array. Version 3 can return `e
 
 The global set is `GET https://7tv.io/v3/emote-sets/global`, with the same `emotes` shape. Resolve channel names first, then global. A channel emote and a global emote with the same name are different images; the channel one wins.
 
-An emote carries `id`, `name`, `flags`, and `data.host`. A missing or empty `id`, `name`, or host skips that emote instead of failing the whole set. `data.host.url` is a protocol-relative base such as `//cdn.7tv.app/emote/{id}`. `data.host.files` lists formats (`avif`, `webp`, `png`, `gif`) and sizes (1x to 4x). Pick static WebP for still emotes and an animated GIF for animated ones, preferring 2x for the chat rows. The hover card uses the 2x GIF when the set has one, then the 1x GIF, and otherwise a static 4x WebP. If the chosen GIF exceeds the app's download or decoded-byte cap, the card retries with the 1x GIF and then the static 4x WebP. An animated file keeps its normal name because `static_name` points at a still; the app's decoder does not handle AVIF.
+An emote carries `id`, `name`, `flags`, and `data.host`. A missing or empty `id` or `name`, a missing data block, or a file entry with no name drops that emote instead of failing the whole set. An empty host does not drop it; its base falls back to `https://cdn.7tv.app/emote/{id}`. `data.host.url` is a protocol-relative base such as `//cdn.7tv.app/emote/{id}`. `data.host.files` lists formats (`avif`, `webp`, `png`, `gif`) and sizes (1x to 4x). Pick static WebP for still emotes and an animated GIF for animated ones. A chat row takes the 1x GIF when the set has one, then any GIF, because the smaller file cuts download size and decoded frames. The hover card uses the 2x GIF when the set has one, then the 1x GIF, and otherwise a static 4x WebP. If the chosen GIF exceeds the app's download or decoded-byte cap, the card retries with the 1x GIF and then the static 4x WebP. An animated file keeps its normal name because `static_name` points at a still; the app's decoder does not handle AVIF.
 
 Zero-width emotes have a flag set in `flags`; clients test bit 256. They draw on top of the previous emote instead of taking a space, which is the one case where a word-to-image map is not enough.
 
@@ -483,13 +483,27 @@ For live emote-set changes Spectate opens one EventAPI websocket at `wss://event
 
 Third-party clients report a rate limit of roughly 10 requests per second. That is generous for set fetches and tight for per-user lookups, so cache sets per channel and images by emote ID.
 
-Spectate fetches the channel and global sets when playback resolves, using `channel_id` from the playback token for a stream, so its set load does not wait for chat, and the first replay page's `video.creator.id` for a VOD. A VOD token carries no channel id, and a VOD page carries `video.creator.id` even when it has no comments, so the replay starts the sets from its first page. The split fetch runs when the v3 user response has `emote_set: null`. Images are fetched inside the app with `ureq`: 2x WebP for still emotes, 2x GIF for animated ones, decoded with the `image` crate into multi-frame `gpui::RenderImage` values. The cache is capped at 400 images; a failed image stays failed for the session and the emote name is drawn instead.
+Spectate fetches the channel and global sets when playback resolves, using `channel_id` from the playback token for a stream, so its set load does not wait for chat, and the first replay page's `video.creator.id` for a VOD. A VOD token carries no channel id, and a VOD page carries `video.creator.id` even when it has no comments, so the replay starts the sets from its first page. The split fetch runs when the v3 user response has `emote_set: null`. The set endpoints carry `owner: null`, so the hover card's uploader comes from `GET https://7tv.io/v3/emotes/{id}`, fetched lazily for the open card.
+
+Images are fetched inside the app with `ureq`: 2x WebP for still emotes and the 1x GIF for animated chat rows. The `image` crate decodes the frames, and chat paints one frame from a shared epoch with `Window::paint_image`, not GPUI's `img`, so every copy of an emote shows the same frame and a slow paint skips ahead instead of slowing the animation. The memory cache is capped at 400 images and 96 MiB, with at most three decodes in flight. A failed download retries after 300 seconds, and a decoder-rejected disk copy retries at once; the emote name is drawn until an image arrives. The channel set also keeps downloads on disk under a 256 MiB cap and prefetches its first 64 images.
 
 ## Metadata
 
 Channel and stream metadata come from GQL, not Helix. The Chrome fork's `updateViewerAndChannelMetadata` (`src/player/twitch.js:522`) is the reference: title, game, viewer count, avatar, follower counts, subscription state. Most of it works without a viewer token.
 
-v1 sends one anonymous query per channel with the public `Client-ID`: `user(login:) { displayName stream { title viewersCount game { displayName name } } }`. A null `user` means the channel does not exist. A null `stream` with a user means the channel is offline. The app shows the display name, live or offline state, title, game, and viewer count in the top bar. The query runs independently of playback resolution, so a metadata failure only replaces the info block and never stops the video.
+v1 sends one anonymous query per channel with the public `Client-ID`: `user(login:) { displayName stream { title viewersCount game { displayName name } } }`. A null `user` means the channel does not exist. A null `stream` with a user means the channel is offline.
+
+Channel search is another anonymous GQL request, with the web player's persisted operation and the same public client id:
+
+```
+operationName: SearchResultsPage_SearchResults
+sha256Hash: f6c2575aee4418e8a616e03364d8bcdbf0b10a5c87b59f523569dacc963e8da5
+variables: { platform: "web", query: "<40 characters or fewer>", options: { targets: [{ index: "CHANNEL" }], shouldSkipDiscoveryControl: false }, includeIsDJ: true }
+```
+
+A term is trimmed, a leading `#` is dropped, and a term longer than 40 characters is rejected. The app requests at most 10 results.
+
+The app shows the display name, live or offline state, title, game, and viewer count in the channel bar. The query runs independently of playback resolution, so a metadata failure only replaces the info block and never stops the video.
 
 Helix is used only for identity: validate, `/helix/users` for followed profiles, `/helix/channels/followed` for the list, and `/helix/streams` for live state. The viewer's own display name and avatar come from the public GQL profile, not a Helix lookup. The playback path never calls Helix. Anonymous Helix calls with the site client id are rejected, so public channel profiles come from GQL, not `/helix/users?login=`.
 
