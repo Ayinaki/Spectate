@@ -36,23 +36,23 @@ The build is unsigned, so SmartScreen may warn. Choose More info, then Run anywa
 ## What it does
 
 ### Watch a channel
-- Type a login and press Enter; a pasted Twitch URL or `#name` is reduced to the login. Channel search opens a dropdown: Up and Down move, Enter watches, Esc closes.
+- Type a login and press Enter; a pasted Twitch URL or `#name` is reduced to the login. Channel search opens a dropdown: Up and Down move, Enter watches, Esc clears a highlight, or closes the dropdown when none is set.
 - With Reopen the last channel on, the last watched channel starts when it is live, and playback recovers after sleep or a network drop.
 
 ### Quality and audio
 - The channel bar's quality control offers Best available or a fixed rendition, and a VOD switch keeps its playhead and pause state. Remember channel quality starts each channel on the quality last picked there.
 - 2K (1440p) needs a pasted session token; Twitch does not list it to anonymous or pairing sessions.
-- Audio only hides the video window. Stats (S) shows resolution, codec, bitrate, buffer, dropped frames, and the delay behind live.
-- With the local proxy on, clean segments are spliced through an ad break. With it off, Spectate moves to a clean full-quality session for the break and returns when the stream is clean.
+- Audio only hides the video window. Stats (S) shows resolution, codec, bitrate, buffer and dropped frames; the delay behind live appears when the local proxy is running.
+- With the local proxy on, clean segments are spliced through an ad break. With it off, Spectate moves to a clean full-quality session for the break, or a labelled 360p preview when every session carries the break, and returns when the stream is clean.
 
 ### Two channels at once
 - P or the player bar's Split button opens a second pane on the right half. Click a pane to focus it; the accent frame, quality, volume, transport keys, and chat follow that pane.
-- Each pane keeps its own channel, quality, volume, mute, and loopback proxy. Split does nothing when no other followed channel is live, and the second pane has no VOD or adaptive quality.
+- Each pane keeps its own channel, quality, volume, mute, and loopback proxy. Split reports an error when no other followed channel is live, and the second pane has no VOD or adaptive quality.
 
 ### Chat
 - Chat shows badges, colours, native Twitch emotes, and the 7TV, FFZ, and BTTV sets. Rest on a 7TV emote for its card, click a name for the person card, and use right-click to copy a message or username.
 - Chat keeps the newest 200 messages at the bottom, and up to 2000 while you scroll up or pause. Scrolling up pauses the follow with a count of new messages.
-- Typing a colon or pressing Emotes opens a matching emote row. Sending needs a login with both chat scopes: Enter sends, Esc leaves the field, and a message is capped at 500 characters. Spectate echoes it at once and allows 20 sends in 30 seconds.
+- Typing a colon or pressing Emotes opens a matching emote row. Sending needs a login with both chat scopes: Enter sends, Esc closes the emote row or clears the draft and leaves the field, and a message is capped at 500 characters. Spectate echoes it at once and allows 20 sends in 30 seconds.
 
 ### Followed channels
 - A pairing login lists followed channels with avatar, live state, game, and viewers. Offline channels are dimmed and a click opens their VODs.
@@ -119,18 +119,18 @@ Press F1 for this list in the app. Settings, Keys rebinds the shortcuts it lists
 
 | Key | Action |
 | --- | --- |
-| `Tab` | Move between controls; from the shell, enter the followed list. |
+| `Tab` | Move between controls; with follows and no menu or quality drawer open, enter the followed list. |
 | `Shift+Tab` | Move to the previous control. |
 | `Shift+F10` | Open the followed row's menu. |
-| `Esc` | Clear a field, close a panel, or leave fullscreen or fill. |
+| `Esc` | Restore the saved channel, close a panel, or leave fullscreen or fill. |
 | `Ctrl+A` | Select the whole channel field. |
 | `Ctrl+C` | Copy the selection or the clicked chat message. |
 | `Ctrl+X` | Cut the selection. |
 | `Ctrl+V` | Paste into the channel or chat field. |
-| `Enter` | Send in the chat field, watch the typed channel, or press the control in focus. |
+| `Enter` | Send in the chat field, watch the typed channel, or press the focused control. Space also presses a focused player bar control. |
 
 ## Settings reference
-A change to the local proxy, DVR window, or live delay restarts live playback.
+A change to the local proxy or live delay restarts live playback; the DVR window restarts it only when the local proxy is running.
 
 ### Playback
 
@@ -194,16 +194,16 @@ A change to the local proxy, DVR window, or live delay restarts live playback.
 | --- | --- |
 | Black screen while a stream loads | The video area shows the app background until the first frame. If no frame arrives, use Retry, Use the direct path, or Open in browser on the failure line. |
 | A stream fails to open | The failure line names the cause and offers Retry, Open in browser, Use the direct path, or Sign in again. |
-| The local proxy fails | The player bar shows `DVR failed` and playback uses the direct stream. The next ad break starts the proxy again. |
+| The local proxy fails | The player bar shows `DVR failed` and playback uses the direct stream. The next ad break starts the proxy again, up to three failed starts per playback session. |
 | No 2K (1440p) | Twitch lists 2K only to a website session. Paste a session token under Session token. A pairing login stops at 1080p. |
 | SmartScreen blocks the installer | The build is unsigned. Choose More info, then Run anyway. |
 | Twitch login expired | If Twitch rejects the refresh, sign in again with a pairing code. A network or server failure keeps the saved login and retries. A pasted session token cannot refresh; paste a new one. |
 
 ## Performance
 
-These numbers come from one machine on 10 December 2026: the same live channel, the same 1080p60 rendition, the same 1280x720 window, five minutes per run, medians of three runs each side, on a Ryzen 7 7800X3D with an RTX 5070.
+These numbers come from one machine on 10 December 2026: the same live channel, the same 1080p60 rendition, the same 1280x720 window in the same place, five minutes measured per run, alternating runs, medians of three runs each side, on a Ryzen 7 7800X3D with an RTX 5070.
 
-| | Spectate | Vivaldi |
+| | Spectate | Browser (Vivaldi) |
 | --- | --- | --- |
 | CPU, percent of one core | 11.8 [11.7 - 14.0] | 36.0 [29.4 - 37.3] |
 | CPU, percent of all 16 cores | 0.74 [0.73 - 0.88] | 2.25 [1.84 - 2.33] |
@@ -212,13 +212,16 @@ These numbers come from one machine on 10 December 2026: the same live channel, 
 | GPU, dedicated memory | 204 MB [201 - 218] | 134 MB [134 - 136] |
 | Dropped frames per 5 min | not reported by Spectate | 1 [0 - 87] of 18,149 frames |
 
-- Picture areas differ because the two windows show different crops of the same source.
+- Picture areas differ: Spectate paints 904x479, the browser 1199x451 with black bars (about 802x451 of picture); both decode the same 1080p60.
 - Spectate is 2 processes and the browser is 10.
-- Spectate strips ads and the browser plays them, and no ad appeared in these runs.
-- The browser GPU and dropped frame numbers come from its own counters.
-- GPU percent is engine use summed, not a share of the card.
+- No ad appeared in the checks, so a run with a break is not comparable.
+- The browser dropped-frame number comes from getVideoPlaybackQuality, not Twitch's overlay.
+- GPU percent is per-engine use summed, not a share of the card.
+- Spectate has no drop counter in its log; its Stats panel shows one that was not captured mid-run, and the logs show 0 playlist stalls, 0 warnings and 0 errors across the three Spectate runs.
 - Content differs between runs because the channel is live.
 - Background load was equal, with OBS and Discord running.
+
+The browser column includes its own chat rendering, and Spectate strips ads.
 
 ## Build from source
 You need Windows, Git, Rust 1.89 from https://rustup.rs, and 7-Zip. `scripts/fetch-mpv.sh` downloads the pinned mpv build into `tools/mpv` and checks its SHA-256.
