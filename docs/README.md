@@ -29,6 +29,7 @@ The dated records below describe the state on their own date and may not match `
 
 - [DOCS_TRUTH_2026-12-11.md](DOCS_TRUTH_2026-12-11.md): a dated check from 11 December 2026 of `PLAN.md`, `PROTOCOL.md` and `RESEARCH.md` against the code at release 0.1.19, with 55 findings and their proof.
 - [README_TRUTH_2026-12-11.md](README_TRUTH_2026-12-11.md): a dated check from 11 December 2026 of the root README against the code and the changelog, with 11 corrections and their proof.
+- [HAND_CHECK_0_1_19.md](HAND_CHECK_0_1_19.md): a dated record, the hand check list for build 0.1.19, with eight groups for a live seek, the step buttons, a long pause, an ad break, a chat quote, the chat error row, the failure line in fullscreen and the rail handle, and none of the checks tried yet.
 - [manual-check-2026-12-09.md](manual-check-2026-12-09.md): a dated checklist from 9 December 2026, 20 steps in five groups for login, keys and focus, sleep and network, launch, and quality and chat, written against that day's build.
 - [a11y/gpui-path.md](a11y/gpui-path.md): a dated study from 9 December 2026 on giving Spectate a screen reader, comparing a gpui upgrade that carries accesskit with a Windows provider on the existing window, with line numbers tied to `d9c0808`.
 
