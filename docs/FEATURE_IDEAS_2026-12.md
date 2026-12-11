@@ -17,7 +17,7 @@ proxy, `spectate-player` for the mpv boundary, and `spectate-fixture` for local 
 pieces a viewer touches most are in place: playback, quality switching, fullscreen, live and VOD
 chat, 7TV, ad-session switching, VODs, history, followed channels, pairing login, and the updater.
 
-Three weak spots framed the original menu. All three have since been addressed:
+Three weak spots framed the original menu. Two are closed and one remains:
 
 - `crates/app/src/ui.rs` is 32,865 lines and owns chat, playback, auth, settings, history, and every
   popup. Each small feature still lands in the same file.
@@ -26,7 +26,7 @@ Three weak spots framed the original menu. All three have since been addressed:
   updates.
 
 Stale or settled, so not proposed here: audio-only and FFZ/BTTV shipped; channel search shipped;
-the HLS proxy is on in release by default (`crates/store/src/lib.rs:139`, `!cfg!(debug_assertions)`);
+the HLS proxy is on in release by default (`crates/store/src/lib.rs:379`, `!cfg!(debug_assertions)`);
 chat events (`CLEARCHAT`, `CLEARMSG`, `USERNOTICE`) now ship; the open add-channel box width bug stays
 a bug rather than an idea.
 
@@ -108,9 +108,9 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 6. Keyboard access for the followed sidebar
 
-- Status: shipped by 0.1.17. Tab reaches the list, Enter watches, Shift+F10 opens the row menu, and
-  `[` and `]` step live channels. Proof: `SpectateApp::on_follow_key`, `step_keyboard_focus`, and
-  the Tab and Shift+F10 rows in `crates/app/src/ui/shortcuts_panel.rs`.
+- Status: shipped by 0.1.18. Tab reached the list in 0.1.17, Enter watches, Shift+F10 opens the
+  row menu, and `[` and `]` step live channels in 0.1.18. Proof: `SpectateApp::on_follow_key`,
+  `step_keyboard_focus`, and the Tab and Shift+F10 rows in `crates/app/src/ui/shortcuts_panel.rs`.
 - What: focusable followed rows, Enter to watch, and a row menu reachable from the keyboard.
 - Where: the shell tracks only three focus handles (`crates/app/src/ui.rs:8891` channel field, 10074
   chat composer, 11072 global keys), so the sidebar is mouse-only URL. Favourites sit behind a
@@ -157,8 +157,9 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 10. Adaptive quality step-down
 
-- Status: shipped by 0.1.17. `crates/app/src/adaptive.rs` steps down on the measured drop and names
-  the step in Stats; 0.1.19 reset the sample window on every rendition load.
+- Status: partly shipped. `crates/app/src/adaptive.rs` steps down on the measured frame drop and
+  names the step in Stats by 0.1.17; 0.1.19 reset the sample window on every rendition load.
+  Missing: a stalled-window trigger. The decision reads the drop counters only.
 - What: drop one rendition when frame drops or a stalled window pass a threshold, and note the switch
   in Stats.
 - Where: playback stats already carry `dropped_frames` and `decoder_dropped_frames`
@@ -210,8 +211,8 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 14. Clear all watch history
 
-- Status: shipped by 0.1.17. The VOD history header has Clear all, and the channel History list has
-  Clear. Proof: `SpectateApp::request_clear_history` and `apply_clear_history`, and the
+- Status: shipped by 0.1.17 for the VOD history; the channel History list and its Clear followed in
+  0.1.18. Proof: `SpectateApp::request_clear_history` and `apply_clear_history`, and the
   `clear-vod-history` control in `crates/app/src/ui.rs`.
 - What: one action that empties the history list.
 - Where: the panel offers `Remove from watch history` per row (`crates/app/src/ui.rs:4266`), opened
@@ -241,9 +242,10 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 17. Shortcuts for the panels
 
-- Status: shipped by 0.1.17. C toggles chat, S opens Stats, P splits, F11 and F12 handle fullscreen
-  and fill, and F1 lists them. 0.1.18 added the F1 panel. Proof: `Action::Chat`, `Action::Stats`,
-  `Action::Fill` and `Action::Split` in `crates/app/src/ui/keymap.rs`.
+- Status: shipped by 0.1.18. C toggles chat, S opens Stats, P splits, and F11 and F12 handle
+  fullscreen and fill; 0.1.18 added the F1 panel. Tab, Enter, Shift+F10, `[` and `]` drive the
+  sidebar. Proof: `Action::Chat`, `Action::Stats`, `Action::Fill` and `Action::Split` in
+  `crates/app/src/ui/keymap.rs`, and `SpectateApp::on_follow_key` for the sidebar.
 - What: keys for the chat column, Stats, and the sidebar, beside the transport keys.
 - Where: `crates/app/src/shortcuts.rs` maps transport keys only, the Chat, Fill, and Stats controls are
   buttons per the README, and the global key handler already exists at `crates/app/src/ui.rs:11076`
@@ -254,7 +256,8 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ## Workstreams
 
-Six groups, each small enough for one focused chat.
+Six groups, each small enough for one focused chat. These groups keep the original order; the
+status line on each idea says what remains.
 
 ### W1. Chat room modes (ideas 1, 2)
 
@@ -315,8 +318,8 @@ No `plans/spectate-backlog.md` exists in this branch, so this order comes from t
 statuses above.
 
 1. Idea 1: add the followers-only and subs-only notes. The parser already carries both flags, so the
-   missing piece is the composer note that shows the room rule before a rejection.
-2. Idea 8: call `spectate --version` from the installer smoke. The flag ships but no CI step exercises
-   it, and the smoke already installs over the previous release.
-3. Idea 15: remember recent channel searches. It is the only untouched idea, and search is how a
-   viewer finds a new channel.
+   composer only needs a note that shows the room rule before a rejection.
+2. Idea 10: add the stalled-window trigger to adaptive quality. It is the one High impact gap, and
+   the step-down, the cooldown and the Stats note already ship.
+3. Idea 8: call `spectate --version` from the installer smoke. The flag ships, the smoke already
+   installs over the previous release, and only the read-back remains.
