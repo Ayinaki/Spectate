@@ -8578,12 +8578,15 @@ impl SpectateApp {
             self.fit_video();
         }
         // The proxy restarts live playback the way its switch does, so the new
-        // choice is in force now rather than at the next tune.
-        if (self.settings.hls_proxy != proxy_was || self.settings.dvr_window != dvr_was)
-            && self.session.is_some()
-            && self.current_vod.is_none()
-        {
-            self.go_live(cx);
+        // choice is in force now rather than at the next tune. The second pane
+        // reads the same settings, so it restarts with the primary.
+        let proxy_or_dvr_changed =
+            self.settings.hls_proxy != proxy_was || self.settings.dvr_window != dvr_was;
+        if proxy_or_dvr_changed && self.session.is_some() && self.current_vod.is_none() {
+            self.go_live_primary(cx);
+        }
+        if proxy_or_dvr_changed && self.split.as_ref().is_some_and(|pane| pane.mpv.is_some()) {
+            self.reload_second_pane(cx);
         }
         self.persist_settings("reset");
         self.status = SharedString::from("Settings are back to their defaults.");
@@ -11079,6 +11082,13 @@ impl SpectateApp {
             cx.notify();
             return;
         }
+        self.go_live_primary(cx);
+    }
+
+    /// Re-resolve the primary pane to a fresh live edge. The settings paths
+    /// restart it here even while the second pane has the focus, so a proxy or
+    /// DVR change does not leave the two panes on different settings.
+    fn go_live_primary(&mut self, cx: &mut Context<Self>) {
         self.close_channel_search(cx);
         let Some((channel, fallback)) = self
             .session
@@ -12396,6 +12406,38 @@ impl SpectateApp {
                 .ok();
         })
         .detach();
+    }
+
+    /// Restart the second pane on the rendition it already shows, so a proxy
+    /// or DVR change reaches it too without touching the primary player or
+    /// moving the focus. A pane with no layer of its own is left alone.
+    fn reload_second_pane(&mut self, cx: &mut Context<Self>) {
+        let Some((channel, master, master_text, variant)) = self.split.as_ref().and_then(|pane| {
+            let variant = pane
+                .variants
+                .iter()
+                .find(|variant| variant.id == pane.selected)?;
+            Some((
+                pane.channel.clone(),
+                pane.master.clone(),
+                pane.master_text.clone(),
+                variant.clone(),
+            ))
+        }) else {
+            return;
+        };
+        let url = if hls_proxy_enabled(&self.settings) {
+            self.start_second_proxy_with(&channel, &master_text, &master, &variant, cx)
+        } else {
+            // Turning the proxy off leaves its old instance running, so stop it
+            // before the pane falls back to the rendition's own URL.
+            if let Some(pane) = self.split.as_mut() {
+                retire_second_proxy(pane, cx);
+            }
+            None
+        };
+        self.load_second_pane(url.as_ref().unwrap_or(&variant.url), cx);
+        cx.notify();
     }
 
     /// Bring the second pane's host up on its own first frame, under the same
@@ -17721,7 +17763,16 @@ impl SpectateApp {
         self.settings.dvr_window = seconds;
         self.persist_settings("DVR window");
         if self.proxy.is_some() && self.session.is_some() && self.current_vod.is_none() {
-            self.go_live(cx);
+            self.go_live_primary(cx);
+        }
+        // The second pane runs its own proxy with the same window, so it
+        // restarts as well; go_live alone would only touch the focused pane.
+        if self
+            .split
+            .as_ref()
+            .is_some_and(|pane| pane.proxy.is_some() && pane.mpv.is_some())
+        {
+            self.reload_second_pane(cx);
         }
         cx.notify();
     }
@@ -19093,7 +19144,12 @@ impl SpectateApp {
                             this.settings.hls_proxy = !this.settings.hls_proxy;
                             this.persist_settings("local proxy");
                             if this.session.is_some() && this.current_vod.is_none() {
-                                this.go_live(cx);
+                                this.go_live_primary(cx);
+                            }
+                            // The second pane reads the same switch, so it
+                            // reloads as well instead of keeping the old proxy.
+                            if this.split.as_ref().is_some_and(|pane| pane.mpv.is_some()) {
+                                this.reload_second_pane(cx);
                             }
                             cx.notify();
                         })),
