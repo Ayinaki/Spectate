@@ -12,6 +12,20 @@ pub struct ChatMessage {
     /// takes the comment's `createdAt` in the same milliseconds, and a local
     /// echo carries no server time, so it leaves this empty.
     pub sent_at: Option<u64>,
+    /// The message this one answers, when Twitch sent the reply tags. A replay
+    /// comment and a local echo carry no parent. Boxed so one reply does not
+    /// grow every `ParsedLine`.
+    pub reply: Option<Box<ReplyContext>>,
+}
+
+/// The parent of a reply, from Twitch's `reply-parent-*` tags. The body is the
+/// plain text Twitch sent, so an emote in it is its name, not an image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyContext {
+    pub login: String,
+    pub display_name: String,
+    pub message_id: String,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -381,7 +395,33 @@ fn message_from_tags(
         emotes: parse_emotes(tags.get("emotes").map(String::as_str).unwrap_or(""), &text),
         text,
         sent_at: tags.get("tmi-sent-ts").and_then(|value| value.parse().ok()),
+        reply: reply_context(tags),
     }
+}
+
+/// A reply is defined by its parent id. The other parent tags can be missing,
+/// so they fall back to empty strings instead of dropping the whole context.
+fn reply_context(tags: &HashMap<String, String>) -> Option<Box<ReplyContext>> {
+    let message_id = tags
+        .get("reply-parent-msg-id")
+        .filter(|id| !id.is_empty())?
+        .clone();
+
+    Some(Box::new(ReplyContext {
+        login: tags
+            .get("reply-parent-user-login")
+            .cloned()
+            .unwrap_or_default(),
+        display_name: tags
+            .get("reply-parent-display-name")
+            .cloned()
+            .unwrap_or_default(),
+        message_id,
+        body: tags
+            .get("reply-parent-msg-body")
+            .cloned()
+            .unwrap_or_default(),
+    }))
 }
 
 /// Twitch normally sends an `id` tag. A line without one still needs a key:
@@ -500,6 +540,34 @@ tmi-sent-ts=1760000000000 :theuser!theuser@theuser.tmi.twitch.tv PRIVMSG #monste
         assert_eq!(message.emotes[0].name, "Kappa");
         assert_eq!(message.emotes[1].name, "Hello");
         assert_eq!(message.emotes[2].name, "Keepo");
+        assert!(message.reply.is_none());
+    }
+
+    #[test]
+    fn keeps_every_parent_field_of_a_reply() {
+        let line = "@display-name=ReplyGuy;id=reply-1;login=replyguy;room-id=12345;\
+reply-parent-display-name=ParentName;reply-parent-msg-body=Hello\\sKappa;\
+reply-parent-msg-id=parent-1;reply-parent-user-login=parentlogin;tmi-sent-ts=1 \
+:replyguy!replyguy@replyguy.tmi.twitch.tv PRIVMSG #monstercat :@ParentName yes";
+        let ParsedLine::Message { message, .. } = parse_line(line) else {
+            panic!("expected a message");
+        };
+
+        let reply = message.reply.expect("a reply keeps its parent");
+        assert_eq!(reply.login, "parentlogin");
+        assert_eq!(reply.display_name, "ParentName");
+        assert_eq!(reply.message_id, "parent-1");
+        assert_eq!(reply.body, "Hello Kappa");
+    }
+
+    #[test]
+    fn a_message_without_parent_tags_stays_a_plain_message() {
+        let line = "@display-name=TheUser;id=x;room-id=1;tmi-sent-ts=1 \
+:theuser!theuser@theuser.tmi.twitch.tv PRIVMSG #c :hello";
+        let ParsedLine::Message { message, .. } = parse_line(line) else {
+            panic!("expected a message");
+        };
+        assert_eq!(message.reply, None);
     }
 
     #[test]

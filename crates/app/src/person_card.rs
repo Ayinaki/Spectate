@@ -165,6 +165,7 @@ mod tests {
             text: "hello chat".to_string(),
             emotes: Vec::new(),
             sent_at: None,
+            reply: None,
         }
     }
 

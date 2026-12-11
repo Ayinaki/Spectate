@@ -222,6 +222,8 @@ const CHAT_HIDDEN_LOGINS_MAX: usize = 512;
 const CHAT_PENDING_LIMIT: usize = 64;
 /// The chat list's row gap, also counted when a trimmed row shifts the offset.
 const CHAT_ROW_GAP: f32 = 1.0;
+/// How much of a reply parent's body the quote line shows before it is cut.
+const REPLY_QUOTE_CHARS: usize = 80;
 const IMAGE_CACHE_LIMIT: usize = 400;
 const IMAGE_CACHE_BYTES: usize = 96 * 1024 * 1024;
 /// Decodes allowed at once. Three at the decoder's 32 MiB cap keep the peak
@@ -15692,6 +15694,7 @@ impl SpectateApp {
                 text,
                 emotes: Vec::new(),
                 sent_at: unix_now().map(|seconds| seconds * 1_000),
+                reply: None,
             };
             self.chat_pending.push_back(message.id.clone());
             while self.chat_pending.len() > CHAT_PENDING_LIMIT {
@@ -16099,6 +16102,7 @@ impl SpectateApp {
                         text: format!("@{viewer} debug mention input"),
                         emotes: Vec::new(),
                         sent_at: unix_now().map(|seconds| seconds * 1_000),
+                        reply: None,
                     };
                     self.push_chat_message(message, cx);
                     self.scroll_chat_to_bottom();
@@ -16180,6 +16184,7 @@ impl SpectateApp {
                 },
                 emotes: Vec::new(),
                 sent_at: now,
+                reply: None,
             };
             self.push_chat_message(message, cx);
         }
@@ -16221,6 +16226,7 @@ impl SpectateApp {
                 text: text.to_string(),
                 emotes: Vec::new(),
                 sent_at: now,
+                reply: None,
             };
             self.push_chat_message(message, cx);
         }
@@ -16297,6 +16303,7 @@ impl SpectateApp {
                 text,
                 emotes: Vec::new(),
                 sent_at: now,
+                reply: None,
             };
             self.push_chat_message(message.clone(), cx);
             messages.push(message);
@@ -16319,6 +16326,7 @@ impl SpectateApp {
             text: "welcome".to_string(),
             emotes: Vec::new(),
             sent_at: now,
+            reply: None,
         };
         self.push_chat_message(channel_row.clone(), cx);
         self.scroll_chat_to_bottom();
@@ -16369,6 +16377,7 @@ impl SpectateApp {
                     text: "another hello".to_string(),
                     emotes: Vec::new(),
                     sent_at: now,
+                    reply: None,
                 };
                 this.push_filtered_chat_message(again, cx);
                 tracing::info!(
@@ -16474,6 +16483,7 @@ impl SpectateApp {
                 text: text.to_string(),
                 emotes: Vec::new(),
                 sent_at: now,
+                reply: None,
             };
             self.push_filtered_chat_message(message, cx);
         }
@@ -17298,7 +17308,39 @@ impl SpectateApp {
             }
         }
 
-        row.into_any_element()
+        let quote_line = message.reply.as_ref().map(|reply| {
+            let name = if reply.display_name.is_empty() {
+                reply.login.clone()
+            } else {
+                reply.display_name.clone()
+            };
+            let body = reply_quote(&reply.body, REPLY_QUOTE_CHARS);
+            let text = if body.is_empty() {
+                name
+            } else {
+                format!("{name}: {body}")
+            };
+            div()
+                .w(px((chat_width - 18.0).max(1.0)))
+                .px(px(8.0))
+                .text_size(px((density.font_size() - 1.0).max(8.0)))
+                .text_color(rgb(DIM))
+                .truncate()
+                .child(SharedString::from(text))
+        });
+
+        let Some(quote) = quote_line else {
+            return row.into_any_element();
+        };
+        let mut container = div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .w(px((chat_width - 18.0).max(1.0)));
+        if row_background != PANEL {
+            container = container.bg(rgb(row_background));
+        }
+        container.child(quote).child(row).into_any_element()
     }
 
     /// A raid is not a message, so it paints on its own surface and shows one
@@ -25625,6 +25667,43 @@ fn chat_clock(epoch_millis: u64, offset_seconds: i64) -> String {
     format!("{:02}:{:02}", day / 3_600, (day % 3_600) / 60)
 }
 
+/// The parent body for the one-line reply quote. A blank body stays blank, and
+/// a long one loses its tail so the quote keeps one line. Count characters, not
+/// bytes, so a multi-byte glyph cannot be split.
+fn reply_quote(body: &str, max_chars: usize) -> String {
+    let body = body.trim();
+    if body.chars().count() <= max_chars {
+        return body.to_string();
+    }
+    let mut quote: String = body.chars().take(max_chars.saturating_sub(3)).collect();
+    quote.push_str("...");
+    quote
+}
+
+#[cfg(test)]
+mod reply_quote_tests {
+    use super::reply_quote;
+
+    #[test]
+    fn an_empty_body_stays_empty() {
+        assert_eq!(reply_quote("", 80), "");
+    }
+
+    #[test]
+    fn a_short_body_is_kept_whole() {
+        assert_eq!(reply_quote("Kappa Hello", 80), "Kappa Hello");
+    }
+
+    #[test]
+    fn a_long_body_is_cut_with_three_dots() {
+        let body = "a".repeat(100);
+        let quote = reply_quote(&body, 20);
+
+        assert_eq!(quote.chars().count(), 20);
+        assert_eq!(quote, format!("{}...", "a".repeat(17)));
+    }
+}
+
 /// The text a copy puts on the clipboard: the name and text the row shows,
 /// with the clock only when the chat already lists one for that message.
 fn chat_copy_text(message: &ChatMessage, timestamps: bool, offset_seconds: i64) -> String {
@@ -29453,6 +29532,7 @@ mod tests {
                 text: "hello".to_string(),
                 emotes: Vec::new(),
                 sent_at: None,
+                reply: None,
             })
         };
         let mut replay = super::VodReplay {
@@ -29470,6 +29550,7 @@ mod tests {
                     text: "hello".to_string(),
                     emotes: Vec::new(),
                     sent_at: None,
+                    reply: None,
                 },
             }]),
             last_offset: 300.0,
@@ -29528,6 +29609,7 @@ mod tests {
             text: "hello".to_string(),
             emotes: Vec::new(),
             sent_at: None,
+            reply: None,
         })
     }
 
@@ -32293,6 +32375,7 @@ mod tests {
             text: text.to_string(),
             emotes: Vec::new(),
             sent_at,
+            reply: None,
         }
     }
 
