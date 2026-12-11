@@ -1322,6 +1322,10 @@ struct SpectateApp {
     /// The reset button the held press landed on, if any. It only colours that
     /// control: a press that ends anywhere writes nothing.
     settings_reset_press: ResetPress,
+    /// The player bar's volume track press. Only a press that landed on the
+    /// track starts one, so a drag that began on the seek track cannot write
+    /// the volume on its way past.
+    volume_press: VolumePress,
     fullscreen: bool,
     /// Show the chat column in fullscreen, toggled from the player bar.
     fullscreen_chat: bool,
@@ -3000,6 +3004,7 @@ impl SpectateApp {
             chat_density,
             settings_slider_drag: None,
             settings_reset_press: ResetPress::default(),
+            volume_press: VolumePress::default(),
             fullscreen: false,
             fullscreen_chat: false,
             fill_window: false,
@@ -17953,6 +17958,16 @@ impl SpectateApp {
         }
     }
 
+    /// Store the volume track's press, so a release on the track, beside it,
+    /// or outside the window all end it and only a press on the track starts
+    /// one.
+    fn set_volume_press(&mut self, press: VolumePress, cx: &mut Context<Self>) {
+        if press != self.volume_press {
+            self.volume_press = press;
+            cx.notify();
+        }
+    }
+
     fn cycle_vod_speed(&mut self, cx: &mut Context<Self>) {
         if self.current_vod.is_none() {
             return;
@@ -20123,7 +20138,7 @@ impl Render for SpectateApp {
         // never arrives. End it on the first frame that sees either, and give
         // the focus back, so the held look and its ring cannot outlive the
         // button.
-        if self.settings_slider_drag.is_some() {
+        if self.settings_slider_drag.is_some() || self.volume_press.is_held() {
             let pointer = window.mouse_position();
             let size = window.viewport_size();
             let over_window = pointer_over_window(
@@ -20134,6 +20149,7 @@ impl Render for SpectateApp {
             );
             if !window.is_window_active() || !over_window {
                 self.end_settings_slider_drag_off_track(window, cx);
+                self.set_volume_press(VolumePress::default(), cx);
             }
         }
         // Every panel transition advances on the painted frame clock. This is
@@ -24971,6 +24987,30 @@ fn player_icon_label_button(path: &'static str, label: &'static str) -> Div {
         .child(label)
 }
 
+/// A press on the volume track, and only that. gpui reports a held left button
+/// for the whole window, so `dragging()` alone would let a press that began on
+/// the seek track rewrite the volume on the way past.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct VolumePress(bool);
+
+impl VolumePress {
+    fn start() -> Self {
+        Self(true)
+    }
+
+    /// The press a pointer report leaves behind. `held` is whether the left
+    /// button is down: with the button up no press survives, whether the
+    /// release landed on the track, beside it, or outside the window. A move
+    /// never starts a press, so `Default` is the only way in besides `start`.
+    fn after_pointer(self, held: bool) -> Self {
+        if held { self } else { Self(false) }
+    }
+
+    fn is_held(self) -> bool {
+        self.0
+    }
+}
+
 /// The player volume track. A click takes keyboard focus, so Home and End
 /// reach the ends of the range through `set_volume`.
 fn volume_slider(
@@ -24992,11 +25032,15 @@ fn volume_slider(
         .id("volume-slider")
         .track_focus(&track)
         .focus(focus::style)
-        .on_mouse_up_out(MouseButton::Left, move |_, window, _| {
-            if press.is_focused(window) {
-                return_to.focus(window);
-            }
-        })
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(move |this, _: &MouseUpEvent, window, cx| {
+                this.set_volume_press(VolumePress::default(), cx);
+                if press.is_focused(window) {
+                    return_to.focus(window);
+                }
+            }),
+        )
         .relative()
         .flex_none()
         .w(px(VOLUME_TRACK_WIDTH))
@@ -25006,6 +25050,9 @@ fn volume_slider(
             MouseButton::Left,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 focus.focus(window);
+                // This press owns the track until the button comes back up, so
+                // a press that started anywhere else can never write here.
+                this.set_volume_press(VolumePress::start(), cx);
                 if let Some(bounds) = volume_down.get() {
                     this.set_volume(
                         volume_at(
@@ -25018,10 +25065,21 @@ fn volume_slider(
                 }
             }),
         )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                this.set_volume_press(VolumePress::default(), cx);
+            }),
+        )
         .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-            if event.dragging()
-                && let Some(bounds) = volume_move.get()
-            {
+            // A move with the button down keeps a press that started here; a
+            // move with it up ends one whose release this element never saw.
+            let press = this.volume_press.after_pointer(event.dragging());
+            this.set_volume_press(press, cx);
+            if !this.volume_press.is_held() {
+                return;
+            }
+            if let Some(bounds) = volume_move.get() {
                 this.set_volume(
                     volume_at(
                         f32::from(event.position.x),
@@ -27731,6 +27789,32 @@ mod tests {
             .filter_map(super::vod_thumbnail_request)
             .collect();
         assert!(hidden.is_empty());
+    }
+
+    /// A held button only moves the volume after a press on its track. gpui
+    /// reports the left button for the whole window, so without this guard a
+    /// drag that began on the seek track or a neighbour writes the volume when
+    /// it crosses this control, and `set_volume` saves that wrong value per
+    /// channel.
+    #[test]
+    fn a_volume_drag_only_follows_a_press_on_the_track() {
+        use super::VolumePress;
+
+        let press = VolumePress::start();
+        assert!(press.is_held());
+        assert!(
+            press.after_pointer(true).is_held(),
+            "a move with the button down must keep the press"
+        );
+        assert!(
+            !press.after_pointer(false).is_held(),
+            "a release must end the press"
+        );
+        assert!(!VolumePress::default().is_held());
+        assert!(
+            !VolumePress::default().after_pointer(true).is_held(),
+            "a move must never start a press"
+        );
     }
 
     #[test]
