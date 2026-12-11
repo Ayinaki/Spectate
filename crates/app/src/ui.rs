@@ -42,6 +42,7 @@ use crate::adaptive;
 use crate::auth::{AuthFile, StoredAuth};
 use crate::channel_audio::resolve_audio;
 use crate::chat_history::ChatHistory;
+use crate::chat_notice::Notice;
 use crate::chat_search;
 use crate::chat_style::{AuthorColors, ChatDensity, is_own_author, mention_ranges};
 use crate::failure;
@@ -1490,6 +1491,8 @@ struct SpectateApp {
     /// The status line text a copy replaced, restored when the confirmation
     /// clears so a copy does not leave the chat state hidden.
     chat_status_flash: Option<SharedString>,
+    /// The fault notice above the composer: its text and when it goes away.
+    chat_notice: Notice,
     chat_highlight: LocalHighlight,
     chat_budget: SendBudget,
     chat_pending: VecDeque<String>,
@@ -3146,6 +3149,7 @@ impl SpectateApp {
             person_card_return_focus: None,
             person_avatars: HashMap::new(),
             chat_status_flash: None,
+            chat_notice: Notice::default(),
             chat_highlight: LocalHighlight::default(),
             chat_budget: SendBudget::new(20, Duration::from_secs(30)),
             chat_pending: VecDeque::new(),
@@ -14845,6 +14849,12 @@ impl SpectateApp {
             notify = true;
         }
 
+        // A chat fault keeps the composer row for a few seconds, then the
+        // chat rows get their space back.
+        if self.chat_notice.follow(&self.chat_status, Instant::now()) {
+            notify = true;
+        }
+
         self.sync_muted_badge();
         self.sync_scrub_preview(cx);
         self.flush_settings_if_idle(cx);
@@ -22824,7 +22834,10 @@ impl Render for SpectateApp {
         // "Connected" and "Chat offline" take none of this space.
         let composer = div()
             .flex_none()
-            .children(chat_status_line(&self.chat_status))
+            .children(chat_status_line(
+                self.chat_notice.text(Instant::now()),
+                chat_width,
+            ))
             .child(composer);
 
         let mut chat_body = div()
@@ -24469,23 +24482,28 @@ fn send_wait(
     }
 }
 
-/// The composer's line for a chat status the viewer needs to read in full.
-/// The header label stays short, so a cause is not cut to a fragment. The two
-/// ordinary states leave the chat rows their space.
-fn chat_status_line(status: &str) -> Option<Div> {
-    if matches!(status, "Connected" | "Chat offline") {
-        return None;
+/// The composer's row for a chat fault the viewer needs to read in full. The
+/// header label stays short, so a cause is not cut to a fragment. The row is
+/// word-wrapped to two lines and leaves with its notice.
+fn chat_status_line(text: Option<&str>, width: f32) -> Option<Div> {
+    let text = text?;
+    let mut row = div()
+        .flex_none()
+        .w_full()
+        .px(px(12.0))
+        .pt(px(4.0))
+        .text_size(px(10.0))
+        .text_color(rgb(MUTED));
+    for line in crate::chat_notice::lines(text, crate::chat_notice::chars_per_line(width)) {
+        row = row.child(
+            div()
+                .w_full()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(SharedString::from(line)),
+        );
     }
-    Some(
-        div()
-            .flex_none()
-            .w_full()
-            .px(px(12.0))
-            .pt(px(4.0))
-            .text_size(px(10.0))
-            .text_color(rgb(MUTED))
-            .child(SharedString::from(status.to_string())),
-    )
+    Some(row)
 }
 
 fn chat_composer_note(note: &'static str) -> Div {
@@ -27740,17 +27758,14 @@ mod tests {
 
     use crate::chat_style::{MIN_CONTRAST, contrast, unpack};
 
-    /// Only a status that names a cause takes the composer's line. The two
-    /// ordinary states keep the chat rows' space.
+    /// The row exists only while a notice is up. Which statuses become a
+    /// notice is decided and tested in `chat_notice`.
     #[test]
-    fn only_a_fault_status_takes_the_composer_line() {
-        assert!(super::chat_status_line("Connected").is_none());
-        assert!(super::chat_status_line("Chat offline").is_none());
+    fn only_a_shown_notice_takes_the_composer_line() {
+        assert!(super::chat_status_line(None, 340.0).is_none());
         assert!(
-            super::chat_status_line("Chat unavailable: connection refused. Retrying in 5s.")
-                .is_some()
+            super::chat_status_line(Some("Twitch: Login authentication failed"), 340.0).is_some()
         );
-        assert!(super::chat_status_line("Twitch: Login authentication failed").is_some());
     }
 
     /// The primary stops pane 2 only when pane 2 is playing. A pane the viewer
