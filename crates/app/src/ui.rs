@@ -8433,6 +8433,7 @@ impl SpectateApp {
                 export.last_identity = None;
                 export.vod_history.clear();
                 export.vod_positions.clear();
+                export.vod_position_used.clear();
                 export.watch_history.clear();
                 export
             }) {
