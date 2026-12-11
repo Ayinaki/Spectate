@@ -4,6 +4,10 @@ What changed in each Spectate build, newest first.
 
 ## Unreleased
 
+### Chat
+
+- A chat error reads in full above the composer: a refused send, a failed connect, a server refusal, or a dropped connection shows its whole text on two lines for 12 seconds, then the chat rows get the space back. Connected, Connecting, and Chat offline stay in the header's short label.
+
 ### Playback and ads
 
 - The Stats panel shows one proxy block per pane, headed by the pane and its port: Edge, Entries, Cache bytes, Fetches, Evictions, and Ads dropped. A split therefore says which numbers belong to which pane, and Ads dropped says how many ad segments that pane's proxy kept from the player.
