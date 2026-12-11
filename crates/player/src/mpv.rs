@@ -70,8 +70,9 @@ const OBSERVED: [(u64, &str); 17] = [
     // property is how the app learns the live stream ended.
     (16, "eof-reached"),
     // The live window mpv can seek inside, once the playlist clock gives the
-    // demuxer a timeline.
-    (17, "seekable-ranges"),
+    // demuxer a timeline. A direct observe of `seekable-ranges` sends no data,
+    // so the range comes out of this cache state's own array.
+    (17, "demuxer-cache-state"),
 ];
 
 static NEXT_PIPE: AtomicU64 = AtomicU64::new(0);
@@ -828,9 +829,16 @@ fn apply_event(stats: &Mutex<BackendStats>, event: &Event) {
         "time-pos" => stats.time_pos = value.as_f64(),
         "duration" => stats.duration = value.as_f64(),
         "speed" => stats.speed = value.as_f64(),
-        "seekable-ranges" => stats.seekable = seekable_range(value),
+        "demuxer-cache-state" => stats.seekable = cache_seekable_range(value),
         _ => {}
     }
+}
+
+/// The seekable range inside one `demuxer-cache-state` snapshot. Only the
+/// ranges are kept: the rest of the cache state changes on every tick and
+/// nothing else in the app reads it.
+fn cache_seekable_range(state: &Value) -> Option<SeekableRange> {
+    seekable_range(state.get("seekable-ranges")?)
 }
 
 /// The last range in mpv's `seekable-ranges` list. A live playlist reports
@@ -1155,14 +1163,27 @@ mod tests {
     }
 
     #[test]
-    fn an_observed_seekable_range_lands_in_stats() {
+    fn the_live_range_is_observed_through_the_cache_state() {
+        assert_eq!(
+            super::OBSERVED.iter().find(|(id, _)| *id == 17),
+            Some(&(17, "demuxer-cache-state")),
+            "a direct observe of seekable-ranges carries no data"
+        );
+    }
+
+    #[test]
+    fn an_observed_cache_state_lands_its_range_in_stats() {
         let stats = std::sync::Mutex::new(BackendStats::default());
 
         apply_event(
             &stats,
             &Event::PropertyChange {
-                name: "seekable-ranges".to_string(),
-                value: json!([{"start": 40.0, "end": 220.0}]),
+                name: "demuxer-cache-state".to_string(),
+                value: json!({
+                    "cache-end": 221.0,
+                    "eof": false,
+                    "seekable-ranges": [{"start": 40.0, "end": 220.0}]
+                }),
             },
         );
 
@@ -1173,6 +1194,31 @@ mod tests {
                 end: 220.0
             })
         );
+    }
+
+    #[test]
+    fn a_cache_state_reply_yields_its_seekable_range() {
+        assert_eq!(
+            super::cache_seekable_range(&json!({
+                "cache-end": 15.966667,
+                "seekable-ranges": [{"start": 2.005334, "end": 15.966667}]
+            })),
+            Some(crate::SeekableRange {
+                start: 2.005334,
+                end: 15.966667
+            })
+        );
+        // Without the array, or with an empty one, there is no range and the
+        // app falls back to duration.
+        assert_eq!(
+            super::cache_seekable_range(&json!({"cache-end": 15.966667})),
+            None
+        );
+        assert_eq!(
+            super::cache_seekable_range(&json!({"seekable-ranges": []})),
+            None
+        );
+        assert_eq!(super::cache_seekable_range(&json!(null)), None);
     }
 
     #[test]
