@@ -965,6 +965,24 @@ mod tests {
         );
     }
 
+    /// The video playing now stays even when it is the oldest entry, and the
+    /// oldest one that is not playing goes instead.
+    #[test]
+    fn the_video_playing_now_is_never_the_one_dropped() {
+        let mut settings = Settings::default();
+        for index in 0..MAX_VOD_POSITIONS {
+            settings.set_vod_position(&format!("video-{index}"), index as f64);
+        }
+
+        // No stamp, so the cap would take this one first were it not playing.
+        settings.vod_positions.insert("playing".to_string(), 120.0);
+        settings.prune_vod_positions(Some("playing"));
+
+        assert_eq!(settings.vod_positions.len(), MAX_VOD_POSITIONS);
+        assert_eq!(settings.vod_positions.get("playing"), Some(&120.0));
+        assert!(!settings.vod_positions.contains_key("video-0"));
+    }
+
     /// A video watched again is newer than one opened once, even when it was
     /// added first, so the cap keeps the one the viewer went back to.
     #[test]
