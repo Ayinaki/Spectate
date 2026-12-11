@@ -15016,8 +15016,8 @@ impl SpectateApp {
     }
 
     /// Delivers the replay comments the playhead has passed and keeps the
-    /// queue ahead of it. A jump of a few seconds is a seek, so the queue and
-    /// the in-flight page are dropped.
+    /// queue ahead of it. A jump of a few seconds is a seek, so the queue, the
+    /// rows drawn from it and the in-flight page are dropped.
     fn poll_vod_replay(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.settings.vod_chat || self.current_vod.is_none() {
             return false;
@@ -15033,22 +15033,12 @@ impl SpectateApp {
         };
 
         let reset = replay_needs_reset(replay.started, position, replay.position);
-        if reset {
-            replay.started = true;
-            replay.position = position;
-            replay.generation += 1;
-            replay.queue.clear();
-            replay.last_offset = position;
-            replay.start_offset = position;
-            replay.previous_ids.clear();
-            replay.exhausted = false;
-            replay.errors = 0;
-            replay.empty_probes = 0;
-            replay.retry_at = None;
-            replay.fetching = false;
+        let dropped = if reset {
+            replay_seek_reset(replay, &mut self.chat_rows, position)
         } else {
             replay.position = position;
-        }
+            Vec::new()
+        };
 
         let mut delivered = Vec::new();
         while replay
@@ -15067,6 +15057,22 @@ impl SpectateApp {
         let next_offset = replay.last_offset.floor() as u64;
 
         let pushed = !delivered.is_empty();
+        if reset {
+            // The rows on screen belong to the old position, so they leave
+            // with the queue. Releasing their fragments leaves the drawn id
+            // set in step, so a page that arrives twice is still drawn once.
+            for row in &dropped {
+                if let Some(message) = row.message() {
+                    self.release_chat_message(message);
+                }
+            }
+            self.chat_focused = None;
+            self.chat_list.reset(0);
+            self.reset_chat_follow();
+            if self.chat_search_open {
+                self.rebuild_chat_search(cx);
+            }
+        }
         for message in delivered {
             self.push_filtered_chat_message(message.message, cx);
         }
@@ -24804,6 +24810,31 @@ fn replay_needs_reset(started: bool, position: f64, last_position: f64) -> bool 
     !started || (position - last_position).abs() > REPLAY_SEEK_THRESHOLD
 }
 
+/// A seek puts the playhead at another place in the video. The queued page,
+/// the offsets, the ids that drop page overlap and the rows already drawn all
+/// describe the old place, so a reset drops them together. A replay keeps no
+/// rows above the playhead, the same as a replay start; the returned rows are
+/// the ones the caller still has to release.
+fn replay_seek_reset(
+    replay: &mut VodReplay,
+    rows: &mut VecDeque<ChatRow>,
+    position: f64,
+) -> Vec<ChatRow> {
+    replay.started = true;
+    replay.position = position;
+    replay.generation += 1;
+    replay.queue.clear();
+    replay.last_offset = position;
+    replay.start_offset = position;
+    replay.previous_ids.clear();
+    replay.exhausted = false;
+    replay.errors = 0;
+    replay.empty_probes = 0;
+    replay.retry_at = None;
+    replay.fetching = false;
+    rows.drain(..).collect()
+}
+
 /// A page request is refused while one is in flight, and after the replay has
 /// run out of comments.
 fn replay_fetch_allowed(fetching: bool, exhausted: bool) -> bool {
@@ -27779,6 +27810,73 @@ mod tests {
         assert!(super::replay_needs_reset(true, 90.0, 100.0));
         assert!(!super::replay_needs_reset(true, 93.9, 90.0));
         assert!(!super::replay_needs_reset(true, 94.0, 90.0));
+    }
+
+    #[test]
+    fn a_seek_drops_the_rows_and_the_ids_from_the_old_position() {
+        use std::collections::VecDeque;
+
+        use spectate_chat::Author;
+
+        let row = |id: &str| {
+            super::ChatRow::Message(super::ChatMessage {
+                id: id.to_string(),
+                author: Author {
+                    name: "viewer".to_string(),
+                    login: "viewer".to_string(),
+                    color: None,
+                    badges: Vec::new(),
+                },
+                text: "hello".to_string(),
+                emotes: Vec::new(),
+                sent_at: None,
+            })
+        };
+        let mut replay = super::VodReplay {
+            video_id: "2948219250".to_string(),
+            queue: VecDeque::from([super::ReplayMessage {
+                offset: 300.0,
+                message: super::ChatMessage {
+                    id: "queued".to_string(),
+                    author: Author {
+                        name: "viewer".to_string(),
+                        login: "viewer".to_string(),
+                        color: None,
+                        badges: Vec::new(),
+                    },
+                    text: "hello".to_string(),
+                    emotes: Vec::new(),
+                    sent_at: None,
+                },
+            }]),
+            last_offset: 300.0,
+            start_offset: 240.0,
+            length: 3600.0,
+            previous_ids: ["old".to_string()].into(),
+            position: 240.0,
+            started: true,
+            fetching: true,
+            exhausted: true,
+            errors: 2,
+            empty_probes: 3,
+            retry_at: Some(Instant::now()),
+            generation: 7,
+        };
+        let mut rows = VecDeque::from([row("first"), row("second")]);
+
+        let dropped = super::replay_seek_reset(&mut replay, &mut rows, 900.0);
+
+        assert!(rows.is_empty());
+        assert_eq!(dropped.len(), 2);
+        assert!(replay.queue.is_empty());
+        assert!(replay.previous_ids.is_empty());
+        assert_eq!(replay.position, 900.0);
+        assert_eq!(replay.start_offset, 900.0);
+        assert_eq!(replay.last_offset, 900.0);
+        assert_eq!(replay.generation, 8);
+        assert!(!replay.fetching);
+        assert!(!replay.exhausted);
+        assert!(replay.retry_at.is_none());
     }
 
     #[test]
