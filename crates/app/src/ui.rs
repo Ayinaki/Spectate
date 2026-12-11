@@ -12419,7 +12419,14 @@ impl SpectateApp {
             return;
         }
         match result {
-            Ok(mpv) => {
+            Ok(mut mpv) => {
+                // The primary stopped while this player was starting, so the
+                // new pane must not play under a hidden window.
+                if self.playing_channel.is_none()
+                    && let Err(err) = mpv.set_paused(true)
+                {
+                    tracing::warn!(error = %err, pane = 2, "could not pause the second pane");
+                }
                 if let Some(pane) = self.split.as_mut() {
                     pane.mpv = Some(mpv);
                 }
@@ -12701,7 +12708,12 @@ impl SpectateApp {
             notify = true;
         }
 
-        let restart = pane.mpv.is_none() && pane.retry_at.is_some_and(|at| at <= Instant::now());
+        // A retry waits while the primary has no channel, so a pane that was
+        // recovering when the primary stopped cannot bring its sound back
+        // under a hidden window.
+        let restart = self.playing_channel.is_some()
+            && pane.mpv.is_none()
+            && pane.retry_at.is_some_and(|at| at <= Instant::now());
         let channel = pane.channel.clone();
         self.split = Some(pane);
         if restart {
@@ -12888,6 +12900,14 @@ impl SpectateApp {
         if let Some(mpv) = self.mpv.take() {
             self.retire_mpv(mpv, cx);
             tracing::info!("playback stopped");
+        }
+        // The second pane's window hides with the primary's, so its sound stops
+        // in the same call. A pause keeps its frame and its own controls, and
+        // the split stays open the way the primary stop left it.
+        if let Some(mpv) = self.split.as_mut().and_then(|pane| pane.mpv.as_mut())
+            && let Err(err) = mpv.set_paused(true)
+        {
+            tracing::warn!(error = %err, pane = 2, "could not pause the second pane");
         }
         if let Some(video) = self.video_hwnd {
             win32::clear_video_frame(video);
