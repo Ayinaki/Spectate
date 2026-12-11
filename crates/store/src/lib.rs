@@ -190,6 +190,11 @@ pub struct Settings {
     /// Saved playback positions for VODs, keyed by video id.
     #[serde(default)]
     pub vod_positions: HashMap<String, f64>,
+    /// The `Settings::channel_clock` stamp of the last write to each saved
+    /// position, keyed by video id. A file from before the stamp existed loads
+    /// with none here, which makes its positions the first the cap drops.
+    #[serde(default)]
+    pub vod_position_used: HashMap<String, u64>,
     /// VODs the viewer has started, newest first. The app caps the list.
     #[serde(default)]
     pub vod_history: Vec<VodHistoryEntry>,
@@ -234,8 +239,9 @@ pub struct Settings {
     /// prunes it, and a save writes at most `MAX_CHANNEL_PREFS` of it.
     #[serde(default)]
     pub channel_prefs: BTreeMap<String, ChannelPrefs>,
-    /// The last stamp handed to a `ChannelPrefs` entry. It only orders the
-    /// per-channel map, so the cap can drop the channel used longest ago.
+    /// The last stamp handed to a `ChannelPrefs` entry or a saved VOD position.
+    /// It orders those two maps only, so each cap can drop the entry used
+    /// longest ago.
     #[serde(default)]
     pub channel_clock: u64,
     /// Start each channel on the quality last picked there. Off starts every
@@ -325,6 +331,7 @@ impl Default for Settings {
             sidebar_collapsed: false,
             space_pause_hint_seen: false,
             vod_positions: HashMap::new(),
+            vod_position_used: HashMap::new(),
             vod_history: Vec::new(),
             vod_resume: true,
             vod_skip_muted: false,
@@ -407,6 +414,9 @@ impl Settings {
     /// entry removed: the viewer is watching it right now.
     pub fn set_vod_position(&mut self, id: &str, position: f64) {
         self.vod_positions.insert(id.to_string(), position);
+        self.channel_clock = self.channel_clock.saturating_add(1);
+        self.vod_position_used
+            .insert(id.to_string(), self.channel_clock);
         self.prune_vod_positions(Some(id));
     }
 
@@ -443,20 +453,35 @@ impl Settings {
         }
     }
 
-    /// The map is unordered, so beyond the cap an entry with a zero or old
-    /// stamp goes.
-    /// The UI intentionally keeps a position after its history row is removed,
-    /// which is why this is not pruned by `vod_history`.
+    /// Past the cap the position watched longest ago goes, so a video the
+    /// viewer came back to keeps its place over one opened once. A position
+    /// saved before the watch stamp existed counts as the oldest. `keep` is the
+    /// video playing now and is never removed. The UI intentionally keeps a
+    /// position after its history row is removed, which is why this is not
+    /// pruned by `vod_history`.
     fn prune_vod_positions(&mut self, keep: Option<&str>) {
+        // A position removed through the map itself leaves its stamp behind.
+        self.vod_position_used
+            .retain(|id, _| self.vod_positions.contains_key(id));
         while self.vod_positions.len() > MAX_VOD_POSITIONS {
             let old = self
                 .vod_positions
                 .keys()
-                .find(|key| Some(key.as_str()) != keep)
+                .filter(|key| Some(key.as_str()) != keep)
+                .min_by_key(|key| {
+                    (
+                        self.vod_position_used
+                            .get(key.as_str())
+                            .copied()
+                            .unwrap_or(0),
+                        key.as_str(),
+                    )
+                })
                 .cloned();
             match old {
                 Some(key) => {
                     self.vod_positions.remove(&key);
+                    self.vod_position_used.remove(&key);
                 }
                 None => break,
             }
@@ -527,6 +552,7 @@ impl Settings {
             twitch_client_id: kept.twitch_client_id,
             last_identity: kept.last_identity,
             vod_positions: kept.vod_positions,
+            vod_position_used: kept.vod_position_used,
             vod_history: kept.vod_history,
             watch_history: kept.watch_history,
             channel_prefs: kept.channel_prefs,
@@ -725,6 +751,7 @@ mod tests {
             sidebar_collapsed: true,
             space_pause_hint_seen: true,
             vod_positions: HashMap::from([("2943617316".to_string(), 1800.0)]),
+            vod_position_used: HashMap::from([("2943617316".to_string(), 1)]),
             vod_history: vec![VodHistoryEntry {
                 id: "2943617316".to_string(),
                 channel: "shroud".to_string(),
@@ -828,6 +855,7 @@ mod tests {
         assert!(settings.twitch_client_id.is_empty());
         assert!(!settings.sidebar_collapsed);
         assert!(settings.vod_positions.is_empty());
+        assert!(settings.vod_position_used.is_empty());
         assert!(settings.vod_history.is_empty());
         assert!(settings.vod_resume);
         assert!(!settings.vod_skip_muted);
@@ -916,6 +944,77 @@ mod tests {
 
         assert_eq!(settings.vod_positions.len(), MAX_VOD_POSITIONS);
         assert_eq!(settings.vod_positions.get("current"), Some(&42.0));
+    }
+
+    /// Over the cap the position watched longest ago goes, and only the cap
+    /// stays.
+    #[test]
+    fn the_cap_drops_the_position_watched_longest_ago() {
+        let mut settings = Settings::default();
+        for index in 0..=MAX_VOD_POSITIONS {
+            settings.set_vod_position(&format!("video-{index}"), index as f64);
+        }
+
+        assert_eq!(settings.vod_positions.len(), MAX_VOD_POSITIONS);
+        assert!(!settings.vod_positions.contains_key("video-0"));
+        assert!(settings.vod_positions.contains_key("video-1"));
+        assert!(
+            settings
+                .vod_positions
+                .contains_key(&format!("video-{MAX_VOD_POSITIONS}"))
+        );
+    }
+
+    /// A video watched again is newer than one opened once, even when it was
+    /// added first, so the cap keeps the one the viewer went back to.
+    #[test]
+    fn a_video_watched_again_outlives_one_left_behind() {
+        let mut settings = Settings::default();
+        for index in 0..MAX_VOD_POSITIONS {
+            settings.set_vod_position(&format!("video-{index}"), index as f64);
+        }
+
+        settings.set_vod_position("video-0", 1800.0);
+        settings.set_vod_position("video-new", 30.0);
+
+        assert_eq!(settings.vod_positions.len(), MAX_VOD_POSITIONS);
+        assert_eq!(settings.vod_positions.get("video-0"), Some(&1800.0));
+        assert!(!settings.vod_positions.contains_key("video-1"));
+    }
+
+    /// A file from before the watch stamp keeps its positions, and it is the
+    /// untimed ones the cap drops once it has to.
+    #[test]
+    fn saved_positions_without_a_watch_stamp_still_load() {
+        let dir = temp_dir("position-stamp-missing");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(
+            &path,
+            r#"{"vod_positions": {"2943617316": 1800.0, "2943617317": 90.0}}"#,
+        )
+        .unwrap();
+        let settings = load(&path).unwrap();
+        assert_eq!(settings.vod_positions.get("2943617316"), Some(&1800.0));
+        assert_eq!(settings.vod_positions.get("2943617317"), Some(&90.0));
+        assert!(settings.vod_position_used.is_empty());
+
+        let positions = (0..MAX_VOD_POSITIONS + 2)
+            .map(|index| format!("\"video-{index}\": {index}.0"))
+            .collect::<Vec<_>>()
+            .join(",");
+        fs::write(&path, format!(r#"{{"vod_positions": {{{positions}}}}}"#)).unwrap();
+        let mut settings = load(&path).unwrap();
+        assert_eq!(settings.vod_positions.len(), MAX_VOD_POSITIONS);
+
+        // The next watch is stamped, and an untimed position is the one that
+        // goes when the cap is over again.
+        settings.set_vod_position("current", 42.0);
+        assert_eq!(settings.vod_positions.len(), MAX_VOD_POSITIONS);
+        assert_eq!(settings.vod_positions.get("current"), Some(&42.0));
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1587,6 +1686,7 @@ mod tests {
             sidebar_collapsed: true,
             space_pause_hint_seen: true,
             vod_positions: HashMap::from([("2943617316".to_string(), 1800.0)]),
+            vod_position_used: HashMap::from([("2943617316".to_string(), 1)]),
             vod_history: vec![VodHistoryEntry {
                 id: "2943617316".to_string(),
                 channel: "shroud".to_string(),
@@ -1640,6 +1740,7 @@ mod tests {
             twitch_client_id: before.twitch_client_id.clone(),
             last_identity: before.last_identity.clone(),
             vod_positions: before.vod_positions.clone(),
+            vod_position_used: before.vod_position_used.clone(),
             vod_history: before.vod_history.clone(),
             watch_history: before.watch_history.clone(),
             channel_prefs: before.channel_prefs.clone(),
