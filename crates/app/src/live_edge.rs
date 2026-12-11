@@ -1,10 +1,10 @@
 //! The window behind the live edge, and the seeks that move inside it.
 //!
-//! mpv reports a live playlist's seekable range through `seekable-ranges` once
-//! the playlist clock gives the demuxer a timeline. `time-pos` is the playhead
-//! inside that range, so the gap to its end is the real delay. A player that
-//! reports no range falls back to `duration` as the end, and to the relative
-//! step the bar counted before.
+//! The seekable range arrives in the player's stats, which take it from mpv's
+//! `demuxer-cache-state` once the playlist clock gives the demuxer a timeline.
+//! `time-pos` is the playhead inside that range, so the gap to its end is the
+//! real delay. A player that reports no range falls back to `duration` as the
+//! end, and to the relative step the bar counted before.
 
 use spectate_player::SeekableRange;
 
