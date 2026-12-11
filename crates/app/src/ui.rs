@@ -52,6 +52,7 @@ use crate::live_edge;
 use crate::live_notice::newly_live;
 use crate::login_warning::{self, TokenConsent};
 use crate::notify::LiveNotifications;
+use crate::pause_hold;
 use crate::person_actions::{self, Action};
 use crate::person_avatar::{self, AvatarState};
 use crate::person_card::{self, PersonCard};
@@ -1665,6 +1666,9 @@ struct SpectateApp {
     /// The last playback action the viewer took. A stream end just after one
     /// is left alone.
     playback_touched_at: Option<Instant>,
+    /// A paused live playback and the proxy window it holds, so the window
+    /// does not prune the segment under the playhead.
+    live_pause: Option<pause_hold::LivePause>,
     /// The line the bar shows once the next channel's first frame is up.
     move_notice: Option<String>,
     /// The watch clock for the channel that is playing, set on its first
@@ -3208,6 +3212,7 @@ impl SpectateApp {
             followed_at: None,
             auto_next_pending: None,
             playback_touched_at: None,
+            live_pause: None,
             move_notice: None,
             watch_started: None,
             history_open: false,
@@ -11263,6 +11268,61 @@ impl SpectateApp {
         {
             pane.pause_reason = next.then_some(PanePause::Viewer);
         }
+        if applied {
+            self.note_live_pause(next, cx);
+        }
+        cx.notify();
+    }
+
+    /// Keep the proxy window under the playhead while a live stream is paused.
+    /// The window holds for one pause; a pause that outlasts it resumes at the
+    /// live edge in one resolve, and the status line says why.
+    fn note_live_pause(&mut self, paused: bool, cx: &mut Context<Self>) {
+        if !paused {
+            let Some(pause) = self.live_pause.take() else {
+                return;
+            };
+            if let Some(proxy) = self.proxy.as_ref() {
+                proxy.hold(false);
+            }
+            if pause.outcome(Instant::now()) == pause_hold::HoldOutcome::ResumeAtEdge {
+                self.resume_past_window(cx);
+            }
+            return;
+        }
+        // Only the primary live stream has a proxy window to hold.
+        if self.focus != Pane::Primary || self.current_vod.is_some() {
+            return;
+        }
+        let Some(proxy) = self.proxy.as_ref() else {
+            return;
+        };
+        proxy.hold(true);
+        self.live_pause = Some(pause_hold::LivePause::start(
+            Instant::now(),
+            pause_hold::window_from_seconds(self.proxy_window_seconds),
+        ));
+    }
+
+    /// Whether the paused stream still holds the window under the player. A
+    /// stream with no proxy has no window to hold.
+    fn pause_held(&self) -> bool {
+        self.proxy.is_some()
+            && self
+                .live_pause
+                .is_some_and(|pause| pause.outcome(Instant::now()) == pause_hold::HoldOutcome::Keep)
+    }
+
+    /// The paused window is gone. One resolve puts playback on the live edge,
+    /// so a long pause ends there instead of in a silent reconnect.
+    fn resume_past_window(&mut self, cx: &mut Context<Self>) {
+        if self.session.is_none() {
+            return;
+        }
+        tracing::info!("the paused window passed; returning to the live edge");
+        self.go_live_primary(cx);
+        self.status = SharedString::from("Paused past the DVR window. Back at the live edge.");
+        self.status_is_error = false;
         cx.notify();
     }
 
@@ -13236,6 +13296,7 @@ impl SpectateApp {
         if let Some(cancel) = self.vod_info_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
+        self.live_pause = None;
         self.drop_proxy(cx);
         if let Some(mpv) = self.mpv.take() {
             self.retire_mpv(mpv, cx);
@@ -13621,6 +13682,16 @@ impl SpectateApp {
     }
 
     fn live_end(&mut self, reason: &str, cx: &mut Context<Self>) {
+        // A paused player that outlived its window has nothing left to reload.
+        // One resolve puts it back on the live edge.
+        if self.live_pause.is_some() && !self.pause_held() {
+            self.live_pause = None;
+            if let Some(proxy) = self.proxy.as_ref() {
+                proxy.hold(false);
+            }
+            self.resume_past_window(cx);
+            return;
+        }
         if !next_live_end_attempt(&mut self.live_end_retries) {
             tracing::warn!(
                 attempts = self.live_end_retries,

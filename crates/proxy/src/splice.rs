@@ -156,6 +156,9 @@ pub struct Splicer {
     /// The path prefix every segment and init URI is built from.
     base: String,
     window: Duration,
+    /// A live pause holds the window: appends stop pruning until release, so
+    /// the segment under the paused playhead stays in the playlist.
+    held: bool,
     entries: VecDeque<Entry>,
     cursors: [Cursor; 2],
     active: Option<Source>,
@@ -211,6 +214,7 @@ impl Splicer {
         Self {
             base: base.into(),
             window,
+            held: false,
             entries: VecDeque::new(),
             cursors: [Cursor::default(); 2],
             active: None,
@@ -232,6 +236,12 @@ impl Splicer {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Hold or release the window. A hold stops the prune in `append`; the
+    /// next append after release trims the playlist back to the window.
+    pub fn hold(&mut self, hold: bool) {
+        self.held = hold;
     }
 
     /// The id of the oldest segment still in the window.
@@ -470,7 +480,11 @@ impl Splicer {
             self.active = Some(source);
         }
 
-        self.prune();
+        // While held, the playlist keeps growing past the window, so a paused
+        // player can reload it and still find the segment it sits on.
+        if !self.held {
+            self.prune();
+        }
         self.media_sequence = self
             .entries
             .front()
@@ -669,6 +683,55 @@ https://video-edge.test/live/648.ts
             .iter()
             .filter(|(_, url)| url.path().contains("ad-"))
             .count()
+    }
+
+    /// A media playlist of `count` two second segments starting at `sequence`.
+    fn window_media(sequence: u64, count: u64) -> MediaPlaylist {
+        let mut text = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
+        let _ = writeln!(text, "#EXT-X-MEDIA-SEQUENCE:{sequence}");
+        for index in 0..count {
+            let id = sequence + index;
+            let _ = writeln!(
+                text,
+                "#EXTINF:2.000,live\nhttps://video-edge.test/live/{id}.ts"
+            );
+        }
+        media(&text)
+    }
+
+    #[test]
+    fn a_held_window_keeps_the_paused_segment() {
+        let mut splicer = splicer(60);
+        splicer.append(Source::Normal, &window_media(0, 10));
+        splicer.hold(true);
+        for sequence in 10..70 {
+            splicer.append(Source::Normal, &window_media(sequence, 1));
+        }
+
+        assert_eq!(splicer.len(), 70, "the held window keeps every segment");
+        assert_eq!(splicer.oldest_id(), Some(0));
+        assert!(splicer.render().body.contains("#EXT-X-MEDIA-SEQUENCE:0\n"));
+    }
+
+    #[test]
+    fn releasing_the_hold_prunes_back_to_the_window() {
+        let mut splicer = splicer(60);
+        splicer.append(Source::Normal, &window_media(0, 10));
+        splicer.hold(true);
+        for sequence in 10..70 {
+            splicer.append(Source::Normal, &window_media(sequence, 1));
+        }
+        splicer.hold(false);
+        splicer.append(Source::Normal, &window_media(70, 1));
+
+        assert!(
+            splicer.window_info().seconds <= 62.0,
+            "the window is back to its length"
+        );
+        assert!(
+            splicer.oldest_id().is_some_and(|id| id > 0),
+            "the oldest segment was pruned again"
+        );
     }
 
     #[test]
