@@ -55,6 +55,34 @@ impl Composer {
         changed
     }
 
+    /// Replace `remove` characters at `at` with `name` and one space, so a
+    /// picked emote name lands where its `:fragment` was and the text after it
+    /// stays. No second space when the character after the removed text is
+    /// already whitespace. `at` and `remove` clamp to the text, and the 500
+    /// character cap still applies. Returns whether the buffer changed.
+    pub fn insert_emote(&mut self, at: usize, remove: usize, name: &str) -> bool {
+        let chars: Vec<char> = self.text.chars().collect();
+        let at = at.min(chars.len());
+        let end = at.saturating_add(remove).min(chars.len());
+        let tail = &chars[end..];
+        let space = !tail.first().is_some_and(|ch| ch.is_whitespace());
+
+        let mut next: Vec<char> = chars[..at].to_vec();
+        next.extend(name.chars());
+        if space {
+            next.push(' ');
+        }
+        next.extend_from_slice(tail);
+        next.truncate(MAX_MESSAGE_CHARS);
+
+        let next: String = next.into_iter().collect();
+        if next == self.text {
+            return false;
+        }
+        self.text = next;
+        true
+    }
+
     pub fn backspace(&mut self) -> bool {
         self.text.pop().is_some()
     }
@@ -120,6 +148,56 @@ mod tests {
         assert_eq!(composer.text().chars().count(), MAX_MESSAGE_CHARS);
         assert_eq!(composer.text().chars().next_back(), Some('b'));
         assert!(!composer.input("c"));
+    }
+
+    #[test]
+    fn a_picked_emote_replaces_its_fragment_and_keeps_a_space() {
+        let mut composer = Composer::default();
+
+        assert!(composer.input("hi :kap"));
+        assert!(composer.insert_emote(3, 4, "Kappa"));
+        assert_eq!(composer.text(), "hi Kappa ");
+    }
+
+    #[test]
+    fn a_pick_keeps_the_text_after_the_fragment() {
+        let mut composer = Composer::default();
+
+        assert!(composer.input("hi :kap friend"));
+        assert!(composer.insert_emote(3, 4, "Kappa"));
+        assert_eq!(composer.text(), "hi Kappa friend");
+    }
+
+    #[test]
+    fn a_pick_replaces_a_lone_colon() {
+        let mut composer = Composer::default();
+
+        assert!(composer.input(":"));
+        assert!(composer.insert_emote(0, 1, "Kappa"));
+        assert_eq!(composer.text(), "Kappa ");
+
+        composer.clear();
+        assert!(composer.input("hi :"));
+        assert!(composer.insert_emote(3, 1, "Kappa"));
+        assert_eq!(composer.text(), "hi Kappa ");
+    }
+
+    #[test]
+    fn a_pick_clamps_past_the_end_of_the_text() {
+        let mut composer = Composer::default();
+
+        assert!(composer.input("hi :kap"));
+        assert!(composer.insert_emote(3, 99, "Kappa"));
+        assert_eq!(composer.text(), "hi Kappa ");
+    }
+
+    #[test]
+    fn a_pick_that_the_cap_cuts_changes_nothing_on_a_full_field() {
+        let mut composer = Composer::default();
+
+        assert!(composer.input(&"a".repeat(MAX_MESSAGE_CHARS)));
+        assert!(!composer.insert_emote(MAX_MESSAGE_CHARS, 0, "Kappa"));
+        assert_eq!(composer.text().chars().count(), MAX_MESSAGE_CHARS);
     }
 
     #[test]
