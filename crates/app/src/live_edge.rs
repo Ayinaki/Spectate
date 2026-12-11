@@ -8,13 +8,17 @@
 
 use spectate_player::SeekableRange;
 
-/// Under this many seconds the viewer counts as at the live edge. A fresh live
-/// load starts inside its newest segment, so the gap never reaches zero.
-pub const EDGE_TOLERANCE_SECONDS: f64 = 3.0;
+/// The delay playback keeps behind the live edge. A live segment takes a
+/// moment to arrive after it starts, so a player at the very end of the
+/// playlist runs out and waits for it. Two large segments leave enough runway
+/// for the next part. This matches the player's live start index, which starts
+/// a load two segments before the newest one.
+pub const EDGE_MARGIN_SECONDS: f64 = 4.0;
 
-/// A jump leaves this much before the end, so playback has somewhere to go
-/// instead of landing on the last frame of the playlist.
-pub const EDGE_MARGIN_SECONDS: f64 = 1.0;
+/// This much beyond the target margin still counts as at the edge. A load sits
+/// on the margin, and one late segment must not make the control look like the
+/// viewer rewound on purpose.
+pub const EDGE_TOLERANCE_SECONDS: f64 = EDGE_MARGIN_SECONDS + 1.0;
 
 /// One step of the live seek buttons, in seconds.
 pub const STEP_SECONDS: f64 = 10.0;
@@ -194,11 +198,11 @@ mod tests {
     }
 
     #[test]
-    fn a_short_gap_reads_as_the_edge() {
+    fn a_gap_near_the_margin_reads_as_the_edge() {
         assert_eq!(delay(None, Some(30.0), Some(30.0)), None);
-        assert_eq!(delay(None, Some(30.0), Some(27.1)), None);
-        assert_eq!(delay(None, Some(30.0), Some(27.0)), Some(3));
-        assert_eq!(delay(None, Some(30.0), Some(26.0)), Some(4));
+        assert_eq!(delay(None, Some(30.0), Some(25.1)), None);
+        assert_eq!(delay(None, Some(30.0), Some(25.0)), Some(5));
+        assert_eq!(delay(None, Some(30.0), Some(20.0)), Some(10));
     }
 
     #[test]
@@ -231,17 +235,34 @@ mod tests {
     }
 
     #[test]
-    fn the_target_sits_one_margin_before_the_end() {
-        assert_eq!(target(None, Some(120.0)), Some(119.0));
-        assert_eq!(target(range(40.0, 220.0), None), Some(219.0));
+    fn the_target_sits_two_segments_before_the_end() {
+        assert_eq!(target(None, Some(120.0)), Some(116.0));
+        assert_eq!(target(range(40.0, 220.0), None), Some(216.0));
         assert!(target(None, Some(120.0)).is_some_and(f64::is_finite));
     }
 
     #[test]
+    fn a_jump_leaves_the_margin_instead_of_the_last_frame() {
+        let duration = Some(120.0);
+        let landing = target(None, duration).expect("a seekable range");
+
+        assert_eq!(
+            delay(None, duration, Some(landing)),
+            None,
+            "a jump to the target must read as the edge, not as a rewind"
+        );
+        assert_eq!(
+            delay(None, duration, Some(landing - 10.0)),
+            Some(14),
+            "a deliberate rewind still shows its delay"
+        );
+    }
+
+    #[test]
     fn a_pause_moves_a_fresh_edge_load_behind() {
-        // A load lands inside the newest segment, so the gap is under the
-        // tolerance and the control reads as at the edge.
-        assert_eq!(delay(None, Some(30.0), Some(28.0)), None);
+        // A load lands on the margin, so the gap is under the tolerance and
+        // the control reads as at the edge.
+        assert_eq!(delay(None, Some(30.0), Some(26.0)), None);
         // The same load after a 20 second pause: the playhead held still while
         // the seekable end grew.
         assert_eq!(delay(None, Some(30.0), Some(8.0)), Some(22));
@@ -296,8 +317,8 @@ mod tests {
         let window = range(40.0, 220.0).expect("a range");
         assert_eq!(position_at(window, 0.0), 40.0);
         assert_eq!(position_at(window, 0.5), 130.0);
-        assert_eq!(position_at(window, 1.0), 219.0);
-        assert_eq!(position_at(window, 2.0), 219.0);
+        assert_eq!(position_at(window, 1.0), 216.0);
+        assert_eq!(position_at(window, 2.0), 216.0);
         assert_eq!(fraction(window, 130.0), 0.5);
         assert_eq!(fraction(window, 40.0), 0.0);
         assert_eq!(fraction(window, 400.0), 1.0);
@@ -329,7 +350,7 @@ mod tests {
 
     #[test]
     fn a_rewind_inside_the_new_window_is_kept() {
-        assert_eq!(resume(range(0.0, 220.0), 60.0), Some(Kept(159.0)));
+        assert_eq!(resume(range(0.0, 220.0), 60.0), Some(Kept(156.0)));
     }
 
     #[test]

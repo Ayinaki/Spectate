@@ -148,9 +148,11 @@ impl MpvOptions {
             "--stream-lavf-o=reconnect=1,reconnect_streamed=1".to_string(),
             // An HLS load starts three segments behind the live edge by
             // default and plays forward, so it never catches up. Start every
-            // unfinished playlist at its newest segment: a load then lands at
-            // the live edge. A finished playlist ignores this option.
-            "--demuxer-lavf-o=live_start_index=-1".to_string(),
+            // unfinished playlist two segments in instead: that leaves about
+            // four seconds of runway, so the next segment arrives before
+            // playback reaches the end of the playlist. A finished playlist
+            // ignores this option.
+            "--demuxer-lavf-o=live_start_index=-2".to_string(),
             format!("--msg-level={}", self.msg_level),
             "--osd-level=1".to_string(),
             "--osd-align-x=right".to_string(),
@@ -1034,16 +1036,21 @@ mod tests {
     }
 
     #[test]
-    fn a_live_load_starts_at_the_newest_segment() {
+    fn a_live_load_keeps_two_segments_of_runway() {
         let options = MpvOptions::new("mpv.exe");
         let args = options.args();
 
-        // Without this the HLS demuxer starts three segments behind the live
-        // edge, and a load that replaces the file (the ad-break return, a
-        // proxy load) never catches up.
+        // Starting at the newest segment leaves no runway, so a load that
+        // replaces the file (the ad-break return, a proxy load) stalls while
+        // the next segment arrives. Two segments in lands about four seconds
+        // behind the edge.
         assert!(
-            args.contains(&"--demuxer-lavf-o=live_start_index=-1".to_string()),
-            "a live load must start at the newest segment"
+            args.contains(&"--demuxer-lavf-o=live_start_index=-2".to_string()),
+            "a live load must leave two segments of runway"
+        );
+        assert!(
+            !args.contains(&"--demuxer-lavf-o=live_start_index=-1".to_string()),
+            "the old edge start leaves no runway"
         );
         // The stream layer keeps its reconnect options; this is a demuxer
         // option, so it must not replace that argument.
