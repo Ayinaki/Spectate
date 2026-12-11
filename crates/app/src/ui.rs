@@ -22262,6 +22262,13 @@ impl Render for SpectateApp {
         } else {
             chat_composer_note("Log in to send chat.")
         };
+        // The header keeps its short label. A status that names a cause shows
+        // its whole text here, above the composer, where the column has room.
+        // "Connected" and "Chat offline" take none of this space.
+        let composer = div()
+            .flex_none()
+            .children(chat_status_line(&self.chat_status))
+            .child(composer);
 
         let mut chat_body = div()
             .flex_1()
@@ -23874,6 +23881,25 @@ fn send_wait(
         (Some(slow), Some(budget)) => Some(slow.max(budget)),
         (wait, None) | (None, wait) => wait,
     }
+}
+
+/// The composer's line for a chat status the viewer needs to read in full.
+/// The header label stays short, so a cause is not cut to a fragment. The two
+/// ordinary states leave the chat rows their space.
+fn chat_status_line(status: &str) -> Option<Div> {
+    if matches!(status, "Connected" | "Chat offline") {
+        return None;
+    }
+    Some(
+        div()
+            .flex_none()
+            .w_full()
+            .px(px(12.0))
+            .pt(px(4.0))
+            .text_size(px(10.0))
+            .text_color(rgb(MUTED))
+            .child(SharedString::from(status.to_string())),
+    )
 }
 
 fn chat_composer_note(note: &'static str) -> Div {
@@ -26830,6 +26856,19 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::chat_style::{MIN_CONTRAST, contrast, unpack};
+
+    /// Only a status that names a cause takes the composer's line. The two
+    /// ordinary states keep the chat rows' space.
+    #[test]
+    fn only_a_fault_status_takes_the_composer_line() {
+        assert!(super::chat_status_line("Connected").is_none());
+        assert!(super::chat_status_line("Chat offline").is_none());
+        assert!(
+            super::chat_status_line("Chat unavailable: connection refused. Retrying in 5s.")
+                .is_some()
+        );
+        assert!(super::chat_status_line("Twitch: Login authentication failed").is_some());
+    }
 
     /// The primary stops pane 2 only when pane 2 is playing. A pane the viewer
     /// already paused keeps its own pause and is never resumed by the shell.
