@@ -880,6 +880,31 @@ impl Pane {
     }
 }
 
+/// The reason recorded for a second-pane pause. An absent reason in
+/// `SecondPane::pause_reason` means no pause is recorded.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PanePause {
+    /// The primary stopped, so the second pane stops with it until the
+    /// primary shows a picture again.
+    PrimaryStop,
+    /// The viewer paused the pane. The shell never lifts this.
+    Viewer,
+}
+
+/// The reason to record when the primary stops. A pane the viewer already
+/// paused keeps its own pause, so it gets no reason and the shell never
+/// resumes it. The reason is checked as well as the player state, because the
+/// state follows mpv's events with a short delay.
+fn stop_pause_reason(already_paused: bool, reason: Option<PanePause>) -> Option<PanePause> {
+    (reason != Some(PanePause::Viewer) && !already_paused).then_some(PanePause::PrimaryStop)
+}
+
+/// Whether a new primary picture lifts the pause. Only the shell's stop pause
+/// is lifted, so a viewer pause stays.
+fn primary_play_lifts(reason: Option<PanePause>) -> bool {
+    reason == Some(PanePause::PrimaryStop)
+}
+
 /// The second player of a split view. It runs its own local HLS proxy, so a
 /// break in this pane is spliced the same way the primary's is and the DVR
 /// window setting applies here too. Each proxy binds its own port.
@@ -895,6 +920,9 @@ struct SecondPane {
     ready: bool,
     /// When to retry after the player stopped.
     retry_at: Option<Instant>,
+    /// Why this player is paused, when a pause is recorded. `None` means no
+    /// pause is recorded.
+    pause_reason: Option<PanePause>,
     /// The volume its player runs at, from this channel's preferences.
     volume: f32,
     muted: bool,
@@ -11018,13 +11046,23 @@ impl SpectateApp {
     fn toggle_pause(&mut self, cx: &mut Context<Self>) {
         self.playback_touched_at = Some(Instant::now());
         let paused = self.focused_stats().paused.unwrap_or(false);
+        let next = toggled_pause(paused);
+        let mut applied = false;
         if let Some(mpv) = self.focused_mpv_mut() {
-            let next = toggled_pause(paused);
             if let Err(err) = mpv.set_paused(next) {
                 tracing::warn!(error = %err, "could not toggle pause");
             } else {
+                applied = true;
                 tracing::debug!(paused = next, "pause toggled");
             }
+        }
+        // The viewer owns this pause, so a later primary picture must not lift
+        // it. A resume leaves no pause to own.
+        if applied
+            && self.focus == Pane::Second
+            && let Some(pane) = self.split.as_mut()
+        {
+            pane.pause_reason = next.then_some(PanePause::Viewer);
         }
         cx.notify();
     }
@@ -12123,6 +12161,7 @@ impl SpectateApp {
             mpv: None,
             ready: false,
             retry_at: None,
+            pause_reason: None,
             volume: self.last_volume,
             muted: self.muted,
             info: None,
@@ -12383,6 +12422,8 @@ impl SpectateApp {
         if let Some(pane) = self.split.as_mut() {
             pane.ready = false;
             pane.retry_at = None;
+            // A new player starts unpaused, so any earlier reason is stale.
+            pane.pause_reason = None;
             pane.load_since = Some(Instant::now());
         }
 
@@ -12442,13 +12483,19 @@ impl SpectateApp {
         match result {
             Ok(mut mpv) => {
                 // The primary stopped while this player was starting, so the
-                // new pane must not play under a hidden window.
-                if self.playing_channel.is_none()
-                    && let Err(err) = mpv.set_paused(true)
-                {
-                    tracing::warn!(error = %err, pane = 2, "could not pause the second pane");
+                // new pane must not play under a hidden window. The reason lets
+                // the primary's next picture lift the pause.
+                let mut reason = None;
+                if self.playing_channel.is_none() {
+                    match mpv.set_paused(true) {
+                        Ok(()) => reason = Some(PanePause::PrimaryStop),
+                        Err(err) => {
+                            tracing::warn!(error = %err, pane = 2, "could not pause the second pane");
+                        }
+                    }
                 }
                 if let Some(pane) = self.split.as_mut() {
+                    pane.pause_reason = reason;
                     pane.mpv = Some(mpv);
                 }
             }
@@ -12706,6 +12753,8 @@ impl SpectateApp {
         if stopped {
             pane.ready = false;
             pane.load_since = None;
+            // The player is gone, so the pause state that came with it is too.
+            pane.pause_reason = None;
             if let Some(mpv) = pane.mpv.take() {
                 self.retire_mpv(mpv, cx);
             }
@@ -12923,12 +12972,25 @@ impl SpectateApp {
             tracing::info!("playback stopped");
         }
         // The second pane's window hides with the primary's, so its sound stops
-        // in the same call. A pause keeps its frame and its own controls, and
-        // the split stays open the way the primary stop left it.
-        if let Some(mpv) = self.split.as_mut().and_then(|pane| pane.mpv.as_mut())
-            && let Err(err) = mpv.set_paused(true)
-        {
-            tracing::warn!(error = %err, pane = 2, "could not pause the second pane");
+        // in the same call. The reason is recorded only for a pane this call
+        // paused, so the primary's next picture can lift that pause and a pause
+        // the viewer made stays.
+        if let Some(pane) = self.split.as_mut() {
+            let already_paused = pane
+                .mpv
+                .as_ref()
+                .and_then(|mpv| mpv.stats().paused)
+                .unwrap_or(false);
+            if let Some(reason) = stop_pause_reason(already_paused, pane.pause_reason)
+                && let Some(mpv) = pane.mpv.as_mut()
+            {
+                match mpv.set_paused(true) {
+                    Ok(()) => pane.pause_reason = Some(reason),
+                    Err(err) => {
+                        tracing::warn!(error = %err, pane = 2, "could not pause the second pane");
+                    }
+                }
+            }
         }
         if let Some(video) = self.video_hwnd {
             win32::clear_video_frame(video);
@@ -13013,10 +13075,32 @@ impl SpectateApp {
         Some(video)
     }
 
+    /// Lift the pause the shell placed on the second pane when the primary
+    /// stopped. A pause the viewer made has no reason and stays.
+    fn resume_second_pane(&mut self) {
+        let Some(pane) = self.split.as_mut() else {
+            return;
+        };
+        if !primary_play_lifts(pane.pause_reason) {
+            return;
+        }
+        if let Some(mpv) = pane.mpv.as_mut()
+            && let Err(err) = mpv.set_paused(false)
+        {
+            // Keep the reason so the next primary picture tries again.
+            tracing::warn!(error = %err, pane = 2, "could not resume the second pane");
+            return;
+        }
+        pane.pause_reason = None;
+    }
+
     /// Bring the host back once mpv has a frame. A host shown before that
     /// carries mpv's output window with nothing in it, and an unpainted window
     /// is a hole onto the desktop.
     fn show_video_first_frame(&mut self) {
+        // The primary has a picture again, so a pause this shell placed on the
+        // second pane stops applying. A viewer pause stays.
+        self.resume_second_pane();
         if self.settings.audio_only {
             return;
         }
@@ -26494,6 +26578,32 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::chat_style::{MIN_CONTRAST, contrast, unpack};
+
+    /// The primary stops pane 2 only when pane 2 is playing. A pane the viewer
+    /// already paused keeps its own pause and is never resumed by the shell.
+    #[test]
+    fn a_primary_stop_marks_only_a_playing_second_pane() {
+        assert_eq!(
+            super::stop_pause_reason(false, None),
+            Some(super::PanePause::PrimaryStop)
+        );
+        assert_eq!(super::stop_pause_reason(true, None), None);
+        // A viewer pause pressed just before the stop is still theirs.
+        assert_eq!(
+            super::stop_pause_reason(false, Some(super::PanePause::Viewer)),
+            None
+        );
+    }
+
+    /// Only the shell's own stop pause is lifted. A viewer pause carries no
+    /// reason, so a new primary picture leaves it alone.
+    #[test]
+    fn a_primary_picture_lifts_only_the_stop_pause() {
+        assert!(super::primary_play_lifts(Some(
+            super::PanePause::PrimaryStop
+        )));
+        assert!(!super::primary_play_lifts(None));
+    }
 
     /// Every accent variant is a mix of ACCENT, so none of them can drift when
     /// the accent changes. A hand-picked hex for any of them fails here.
