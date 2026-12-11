@@ -116,7 +116,7 @@ Window: F11 is borderless fullscreen, F12 or F fills the window, P splits the vi
 
 ### Skip the ad break
 
-Release builds play live video through a local proxy by default. The proxy splices clean segments through an ad break and keeps a short DVR window, so the break costs no reload; once the window is seekable the player bar adds `-10s` and `+10s` buttons, the Live label shows the measured delay behind the edge, and the seek rail seeks inside the window mpv reports.
+Release builds play live video through a local proxy by default. The proxy splices clean segments through an ad break and keeps a short DVR window, so the break costs no reload; once the window is seekable the player bar adds `-10s` and `+10s` buttons, the Live label shows the measured delay behind the edge, and the seek rail seeks inside the window mpv reports. A live stream can step back inside that window, and a very long rewind stops at the oldest point the window holds.
 
 With the proxy off, Spectate moves to one clean full-quality session for each break and returns to the original playlist when it is clean again. If every full-quality session is in the break, it shows a labelled 360p preview and keeps retrying.
 
