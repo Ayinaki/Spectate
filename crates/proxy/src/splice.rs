@@ -56,9 +56,8 @@ pub struct Append {
     pub spliced: bool,
 }
 
-/// What the synthetic playlist currently holds. The rendered playlist carries
-/// no program date time, so this is a media sequence range and the total
-/// segment duration, not a playback timestamp.
+/// What the synthetic playlist currently holds. This is a media sequence
+/// range and the total segment duration, not a playback timestamp.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct WindowInfo {
     /// The oldest media sequence still in the playlist.
@@ -144,6 +143,9 @@ struct Entry {
     duration: f32,
     url: Url,
     init: Option<InitMark>,
+    /// The segment's start in Unix seconds, when the upstream playlist dated
+    /// it. An undated segment writes no program date time tag.
+    start: Option<f64>,
     discontinuity: bool,
 }
 
@@ -455,6 +457,7 @@ impl Splicer {
                 duration: segment.duration,
                 url: segment.url.clone(),
                 init,
+                start: segment.program_date_time,
                 discontinuity,
             });
             self.next_id += 1;
@@ -584,7 +587,7 @@ impl Splicer {
         let mut inits = Vec::new();
         let mut current_init: Option<u64> = None;
 
-        for entry in &self.entries {
+        for (index, entry) in self.entries.iter().enumerate() {
             if entry.discontinuity {
                 body.push_str("#EXT-X-DISCONTINUITY\n");
             }
@@ -604,6 +607,15 @@ impl Splicer {
                 }
                 Some(_) => {}
                 None => current_init = None,
+            }
+
+            // Date the window start and each splice. A segment without a
+            // Twitch timestamp writes no tag.
+            if (index == 0 || entry.discontinuity)
+                && let Some(start) = entry.start
+                && let Some(stamp) = program_date_time(start)
+            {
+                let _ = writeln!(body, "#EXT-X-PROGRAM-DATE-TIME:{stamp}");
             }
 
             let _ = writeln!(body, "#EXTINF:{:.3},", entry.duration);
@@ -627,6 +639,46 @@ fn ceil_duration(duration: f32) -> u32 {
     // The cast saturates, but an absurd target duration is still unusable, so
     // it is capped at a value a long segment can reach.
     duration.ceil().clamp(1.0, TARGET_DURATION_MAX as f32) as u32
+}
+
+/// Format Unix seconds as the UTC timestamp `#EXT-X-PROGRAM-DATE-TIME` uses.
+fn program_date_time(seconds: f64) -> Option<String> {
+    if !seconds.is_finite() {
+        return None;
+    }
+
+    let millis = (seconds * 1000.0).round() as i64;
+    let days = millis.div_euclid(86_400_000);
+    let day_millis = millis.rem_euclid(86_400_000);
+    let (year, month, day) = civil_from_days(days);
+
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        day_millis / 3_600_000,
+        (day_millis / 60_000) % 60,
+        (day_millis / 1_000) % 60,
+        day_millis % 1_000
+    ))
+}
+
+/// The civil date for a day count from 1970-01-01.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let days = days + 719_468;
+    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
+    let day_of_era = days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * shifted_month + 2) / 5 + 1) as u32;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    } as u32;
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+
+    (year, month, day)
 }
 
 #[cfg(test)]
@@ -884,6 +936,65 @@ https://video-edge.test/live/648.ts
         assert!(!has(&rendered, "clean-88.ts"));
         assert!(has(&rendered, "clean-89.ts"));
         assert!(has(&rendered, "clean-90.ts"));
+    }
+
+    #[test]
+    fn the_window_start_writes_its_program_date_time() {
+        let mut splicer = splicer(60);
+        splicer.append(Source::Normal, &media(TIMED_NORMAL));
+        let rendered = splicer.render();
+
+        assert!(
+            rendered
+                .body
+                .contains("#EXT-X-PROGRAM-DATE-TIME:2026-11-29T10:00:00.000Z\n")
+        );
+        assert_eq!(
+            rendered.body.matches("#EXT-X-PROGRAM-DATE-TIME:").count(),
+            1,
+            "only the first segment dates the window"
+        );
+    }
+
+    #[test]
+    fn an_undated_segment_writes_no_program_date_time() {
+        let mut splicer = splicer(60);
+        splicer.append(Source::Normal, &media(CLEAN_AGAIN));
+        let rendered = splicer.render();
+
+        assert_eq!(rendered.body.matches("#EXTINF").count(), 2);
+        assert!(!rendered.body.contains("#EXT-X-PROGRAM-DATE-TIME"));
+    }
+
+    #[test]
+    fn a_splice_writes_its_own_program_date_time() {
+        let mut splicer = splicer(60);
+        splicer.append(Source::Normal, &media(TIMED_NORMAL));
+        let outcome = splicer.append(Source::Clean, &media(TIMED_CLEAN));
+        assert!(outcome.spliced);
+
+        let rendered = splicer.render();
+        assert_eq!(
+            rendered.body.matches("#EXT-X-PROGRAM-DATE-TIME:").count(),
+            2,
+            "the window start and the splice are dated"
+        );
+        assert!(
+            rendered
+                .body
+                .contains("#EXT-X-PROGRAM-DATE-TIME:2026-11-29T10:00:04.000Z\n")
+        );
+
+        let body = &rendered.body;
+        let gap = body.find("#EXT-X-DISCONTINUITY\n").unwrap();
+        let stamp = body
+            .find("#EXT-X-PROGRAM-DATE-TIME:2026-11-29T10:00:04.000Z\n")
+            .unwrap();
+        let spliced = body.find("/seg/2\n").unwrap();
+        assert!(
+            gap < stamp && stamp < spliced,
+            "the tag dates the first segment after the splice"
+        );
     }
 
     #[test]
