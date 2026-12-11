@@ -2,220 +2,148 @@
 
 <img src="assets/LOGO@2x.png" alt="Spectate" width="96">
 
-Spectate is a Windows app that plays a live Twitch channel in its own window, with chat beside it. Video runs through mpv and chat arrives over Twitch's IRC socket, so a stream opens without a browser, without a web view, and without the rest of the Twitch site.
+Spectate is a native Windows Twitch viewer: live channels and VODs, chat, and the channels you follow in one window, with no browser.
+
+[Download](https://github.com/Ayinaki/Spectate/releases/latest) | [Latest release](https://github.com/Ayinaki/Spectate/releases/tag/v0.1.19) | [Documentation](docs/PLAN.md)
+
+Contents: [Download](#download-and-install) | [Quick start](#quick-start) | [Features](#what-it-does) | [Keys](#keyboard-shortcuts) | [Settings](#settings-reference) | [Files](#files-and-data) | [Troubleshooting](#troubleshooting) | [Build](#build-from-source) | [Docs](#documentation)
 
 ## Screenshots
-
-<img src="docs/images/spectate-home.png" alt="Spectate's home view with the chat column open" width="100%">
-
-*The home view: channel search, the chat column, and the account row.*
-
-<img src="docs/images/spectate-streamer.png" alt="Spectate watching Jynxzi with the chat column open" width="100%">
-
-*Watching a streamer: the live video, the chat column, the followed-channel sidebar, and the channel bar.*
+<p align="center">
+  <img src="docs/images/spectate-home.png" alt="Spectate's home view with the chat column open" width="100%"><br>
+  <em>The home view: channel search, the chat column, and the account row.</em><br><br>
+  <img src="docs/images/spectate-streamer.png" alt="Spectate watching Jynxzi with the chat column open" width="100%"><br>
+  <em>Watching a streamer: the live video, the chat column, the followed-channel sidebar, and the channel bar.</em>
+</p>
 
 ## Download and install
+Spectate needs Windows 10 or newer on x86_64.
 
-Spectate is a Windows x86_64 build and needs Windows 10 or newer. Get it from the [releases page](https://github.com/Ayinaki/Spectate/releases/latest).
+1. Download `Spectate-Setup-0.1.19.exe` from the [latest release](https://github.com/Ayinaki/Spectate/releases/latest).
+2. Compare it with `Spectate-Setup-0.1.19.exe.sha256` from the same release. In Command Prompt, in the download folder, run `certutil -hashfile Spectate-Setup-0.1.19.exe SHA256`. The two hashes must match.
+3. Run the installer. It is per user, asks for no administrator rights, installs to `%LOCALAPPDATA%\Programs\Spectate`, and includes mpv. The desktop shortcut is off by default.
 
-1. Download `Spectate-Setup-0.1.17.exe`.
-2. Check it against `Spectate-Setup-0.1.17.exe.sha256` from the same release. In a Command Prompt in the download folder, run `certutil -hashfile Spectate-Setup-0.1.17.exe SHA256` and compare the two lines.
-3. Run the installer.
+The portable copy is `spectate-v0.1.19-windows-x86_64.zip`. Unpack it and run `spectate.exe`. The folder holds `portable.txt`, which keeps settings, logs, and history in `config` beside the executable instead of `%APPDATA%`.
 
-The installer is per user and asks for no administrator rights. It installs to `%LOCALAPPDATA%\Programs\Spectate`, includes mpv, and offers a desktop shortcut that is off by default. Remove the app from Windows Settings, Apps, Installed apps.
+The build is unsigned, so SmartScreen may warn. Choose More info, then Run anyway. Release builds check the latest release on launch and show an update button when a newer installer exists. The installer is downloaded over HTTPS and checked against the release SHA-256. Starting the update stops playback and then runs the installer.
 
-There is also a portable copy: `spectate-v0.1.17-windows-x86_64.zip`. Unpack it and run `spectate.exe`; the folder holds a `portable.txt`, which keeps settings, logs, and history in `config` there instead of `%APPDATA%`.
-
-Release builds check the latest release on launch and show an update button in the top bar when a newer installer exists. The installer downloads over HTTPS, is checked against the release SHA-256, and runs after playback stops.
-
-The build is unsigned, so Windows may show a SmartScreen warning.
+## Quick start
+1. Start Spectate.
+2. Type a Twitch login in the top bar and press Enter. A pasted Twitch URL or `#name` is reduced to the login. Playback needs no account.
+3. For followed channels and chat sending, open Settings, Account, Log in with Twitch. Create a Public app with the Application Integration category and the redirect URL `http://localhost` at https://dev.twitch.tv/console/apps, then paste its Client ID. Enter the code at https://www.twitch.tv/activate.
+4. Press C for the chat column. Enter sends once a chat-scoped login is active.
+5. Press F1 for the shortcut list. Settings holds playback, chat, key, account, and update controls.
 
 ## What it does
-
 ### Watch a channel
-
-Type a login into the top bar and press Enter; a pasted Twitch URL or a `#` channel is reduced to the login. Channel search opens a dropdown under the field and stays above the video: Up and Down move, Enter watches the selected channel, Esc closes it.
-
-Turn on Reopen the last channel and Spectate opens the channel you watched last when it starts, when that channel is live. A channel that has gone offline is named in the status line; one that no longer exists is dropped, once.
-
-The window remembers its size, place, and maximized state, on the monitor it was mostly on. A saved place that no longer matches a monitor, after unplugging one for example, opens the window centred on the primary monitor. The window stays hidden until the first frame is painted, so you see the splash rather than an empty window.
-
-Playback recovers on its own after sleep or a network drop.
-
-### Pick a quality
-
-The channel bar has a quality control once a channel resolves. Auto picks a rendition; a fixed choice stays on that rendition until you change it. A VOD quality switch keeps its playhead and stays paused if it was paused.
-
-Audio only is a rendition in that menu. Picking it hides the video window; picking a video rendition brings the window back.
-
-Spectate remembers the quality you last picked on a channel and starts there next time, unless you turn Remember channel quality off in settings. If a rendition drops frames for several seconds, Spectate steps down one rendition and names the step in Stats.
-
-Stats (S) shows resolution, codec, bitrate, buffer, dropped frames, and the delay behind live.
-
-2K (1440p) renditions appear when the streamer offers them and you are signed in with a Twitch session token. Twitch does not list 2K to anonymous players.
-
-### Watch two channels at once
-
-P or the player bar's Split button opens a second pane on the right half. The panes split the video area evenly with a fixed divider, so the focused pane never grows at the other's cost. Click a pane to focus it: the accent frame, the quality control, the volume slider, the transport keys, and the chat column all follow that pane.
-
-Each pane keeps its own channel, quality, volume, and mute, saved per channel the same way the single view saves them. Type a login or pick a followed channel while the second pane has the focus and that pane changes channel. The channel bar under the video follows the focus too, with that pane's name, badges, title, and uptime. Each pane runs its own local HLS proxy on its own loopback port, so an ad break in either pane is spliced the same way and the DVR window setting applies to both. Closing the split stops the second pane's proxy and leaves the first pane's running. Each pane measures its own live edge, so the Live label and the DVR steps follow the focused pane. The second pane still has no adaptive quality and no VOD. A pane that stops, freezes, or never starts goes back on the same retry ladder as the first pane: one, two, five, ten, then thirty seconds. Go live restarts it when it has the focus.
-
-### Read and send chat
-
-Chat shows badges, colours, native Twitch emotes, and the 7TV, FFZ, and BTTV channel and global sets. Rest on a 7TV emote and a card opens with the emote's image, name, and uploader. Native Twitch emotes have no card. Click a name in a chat row to open a person card with Open channel, Copy name, Reply, and Hide @login.
-
-The list keeps the newest 200 messages. Scroll up and the follow pauses behind a pill that counts the new messages; scroll back down or press the return button to follow again.
-
-Right-click a message to copy the message or the username. A link in a message opens in your browser when you click it. Your own messages carry the same stripe as a highlighted row, and a line that names your login in full draws it in the accent colour.
-
-Chat replay on a VOD is read-only and off by default.
-
-Sending needs a login with both chat scopes. Enter sends, Esc leaves the field, and a message is trimmed to one line and capped at 500 characters. Spectate echoes your message straight away because Twitch does not echo it on the sending connection, allows 20 sends in 30 seconds, and removes the echo with Twitch's reason if a message is rejected.
-
-### Follow people
-
-Sign in with a pairing code and the sidebar lists the channels you follow, with avatars, live state, game, and viewers. Offline channels are dimmed; clicking one opens its VODs instead of a stream.
-
-A followed channel that goes live while Spectate is in the background or minimised raises a Windows notification with its game and viewers; click it to bring Spectate forward and play the channel. The switch sits beside the taskbar flash in settings.
-
-Right-click a followed channel for Add to favourites, Remove from favourites, and Open VODs. Favourites sort above the other channels in their group and wear a star in the brand purple.
-
-The History list above the followed channels scrolls through every kept entry, its filter box narrows the list by channel name ignoring case, and the small x on a row drops that one entry.
-
-### Watch a VOD
-
-The History button opens the last 50 VODs you started, and the channel bar's VODs button opens that channel's archive. Previous VOD and Next VOD step through the open archive.
-
-The seek bar shows a preview frame while you rest the pointer on it, and names the whole muted stretch under the pointer. Speed runs from 0.5x to 2x. Reopening a VOD asks whether to continue from the saved position when Resume VODs is on.
-
-### Sleep timer
-
-The player bar's Sleep button pauses playback after 15, 30, 60, or 90 minutes, and the button shows the minutes left. Off cancels it. The stream stays connected while it is paused, pausing by hand does not cancel the timer, and a channel switch does. A restart clears it.
-
-### Fullscreen
-
-F11 is borderless fullscreen, F12 is a windowed fill, and Esc leaves either. In fullscreen the player bar's Chat toggle shows chat as a right column.
-
-### Keys
-
-F1 opens this list in the app, and Esc closes it. The same list is drawn from one table in the code, and this section is checked against it.
-
-Settings > Keys rebinds pause, mute, volume up and down, chat, stats, fullscreen, fill, split, the quick switcher, the person card, the chat search, and the previous and next live channel keys. Click a chord, press the new one, and Reset keys puts every chord back. F1 shows the chords you have now; this section lists the shipped chords, because the check against the table reads them.
-
-Playback: Space or K pauses and resumes. Up and Down change the volume by 5. M mutes. Home and End, with the volume control focused, drop the volume to 0 or raise it to 100.
-
-Seek, on a VOD: Left and Right seek 10 seconds, and Shift+Left and Shift+Right seek 60.
-
-Chat: C shows or hides the chat column. Ctrl+P opens the person card for the newest message. F3 searches the buffer: matching is on message text and login, without case, and the count sits beside the box; Enter or a click on a result jumps to that row, and Esc closes the search. In the chat field, Enter sends, Esc clears the line and leaves the field, and Ctrl+V pastes.
-
-Channel: in the channel field, Enter watches the typed channel, Ctrl+A selects the whole field, Ctrl+C copies the selection or the clicked chat message, Ctrl+X cuts, Ctrl+V pastes, and Esc clears the search highlight and then closes the results. Up and Down move through the search results, or through the followed list while it has the keyboard. Ctrl+K or Ctrl+F opens the quick switcher over the saved channel, the followed channels, an open channel's VODs, and the watch history; type to filter, and when nothing local matches it searches all of Twitch for channels, live ones first; Up and Down move the highlight, Enter plays the row, and Esc closes it without changing anything.
-
-Followed list: Tab hands the keyboard to it, Up and Down move, Enter watches the row or opens its VODs, Shift+F10 opens the row's menu, and Esc returns to the app. `[` and `]` move to the previous and next followed channel that is live, in the sidebar's order, and wrap at the ends.
-
-Window: F11 is borderless fullscreen, F12 or F fills the window, P splits the video into two panes or closes the second one, S opens Stats, and Esc leaves fullscreen or fill or closes an open panel. Tab and Shift+Tab move the keyboard between controls, and Enter or Space presses the control in focus.
-
-### Skip the ad break
-
-Release builds play live video through a local proxy by default. The proxy splices clean segments through an ad break and keeps a short DVR window, so the break costs no reload; once the window is seekable the player bar adds `-10s` and `+10s` buttons, the Live label shows the measured delay behind the edge, and the seek rail seeks inside the window mpv reports. A live stream can step back inside that window, and a very long rewind stops at the oldest point the window holds.
-
-With the proxy off, Spectate moves to one clean full-quality session for each break and returns to the original playlist when it is clean again. If every full-quality session is in the break, it shows a labelled 360p preview and keeps retrying.
-
-## Performance
-
-These numbers come from one machine on 10 December 2026: the same live channel, the same 1080p60 rendition, the same 1280x720 window in the same place, five minutes measured per run, alternating runs, medians of three runs each side, on a Ryzen 7 7800X3D with an RTX 5070.
-
-`tools/perf/measure.ps1` repeats the Spectate side of the table: a release build in a 1280x720 window, the first 30 seconds of playback discarded, then five minutes of samples. Run it once for each of the three runs:
-
-```
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/perf/measure.ps1 -Channel <login> -Seconds 300 -Output perf.csv
-```
-
-| | Spectate | Browser (Vivaldi) |
-|---|---|---|
-| CPU, percent of one core | 11.8 [11.7 - 14.0] | 36.0 [29.4 - 37.3] |
-| CPU, percent of all 16 cores | 0.74 [0.73 - 0.88] | 2.25 [1.84 - 2.33] |
-| Memory, working set | 358 MB [357 - 364] | 1469 MB [1427 - 1473] |
-| GPU, engine use summed | 4.23% [4.19 - 4.23] | 4.32% [4.24 - 4.33] |
-| GPU, dedicated memory | 204 MB [201 - 218] | 134 MB [134 - 136] |
-| Dropped frames per 5 min | not reported by Spectate | 1 [0 - 87] of 18,149 frames |
-
-- Picture areas differ: Spectate paints 904x479 inside the window, the browser video is 1199x451
-  with black bars, about 802x451 of picture. Both decode the same 1080p60.
-- Spectate is 2 processes, the browser 10. The browser number includes chat rendering.
-- Spectate strips ads, the browser plays them. No ad appeared in the checks, so these runs are
-  clean, but a run with an ad break is not comparable.
-- The browser dropped-frame number comes from getVideoPlaybackQuality, not Twitch's overlay.
-- GPU percent is per-engine use summed, not a share of the card.
-- Spectate has no drop counter in its log; its Stats panel shows one, not captured mid-run. Logs
-  show 0 playlist stalls, 0 warnings, 0 errors across the three Spectate runs.
-- Content differs between windows because the station is live.
-- Background load equal in all runs (OBS, Discord still running).
-
-The browser column includes its own chat rendering, and Spectate strips ads.
-
-## Settings worth knowing
-
-Open the settings sheet from the sidebar's account button. It has four sections: Account, Playback, Chat, and Diagnostics.
-
-### Signing in
-
-Playback is anonymous. A login gives you followed channels, the account row, and chat sending.
-
-The pairing login uses Twitch's device code grant. You create one app at https://dev.twitch.tv/console/apps, set the client type to Public, set the category to Application Integration, set the redirect URL to `http://localhost`, and paste the Client ID into the login panel. That id is public. Spectate shows a short code, you enter it at https://www.twitch.tv/activate, and the app asks for `user:read:follows`, `chat:read`, and `chat:edit`. There is no client secret in the build or on disk.
-
-The tokens are sealed with Windows DPAPI in `%APPDATA%\Spectate\auth.bin`, never written to `settings.json` or the log. The access token lasts about four hours and Spectate refreshes the pair. Logging out deletes the file.
-
-### The Session token option
-
-The second tab takes a pasted Twitch website session token. It is the only way to get 2K (1440p), because Twitch does not list those renditions to anonymous or pairing sessions.
-
-The token is not a Spectate login. It is the whole signed-in session for your Twitch account, and it works outside this app. Anyone who holds it can act as your account. Treat it like your password. You can end it from any device: change your Twitch password, or sign out of the browser you copied it from. Spectate seals it on this PC, sends it only to Twitch, and asks once before it saves a new token.
-
-The followed channel list usually stops working with it, because the token often lacks the permission that list needs. Chat may work until the token expires, and Spectate cannot refresh it, so you paste a new one. The pairing login is the path for followed channels and chat; it refreshes itself and stops at 1080p.
-
-Use the pairing code unless you need 2K. It is on the first tab, and the app offers it again in the confirmation and in the Account settings.
-
-### Playback
-
-Remember channel quality keeps each channel on the quality you last picked there. Off starts every channel on Auto.
-
-Hardware decode uses the graphics card for decoding; off uses the CPU.
-
-Local proxy runs live video through the local copy described above. Changing it restarts live playback.
-
-DVR window sets how far back live playback can go: Short 60 seconds, Normal 180, or Long 300. Each choice has a segment cache sized for its window: 64 MiB and 36 segments for Short, 192 MiB and 108 segments for Normal, and 320 MiB and 180 segments for Long. A 1080p60 segment measured about 1.84 MiB and two seconds, so a 60, 180, or 300 second window needs about 30, 90, or 150 bodies. In five minute runs Short peaked at 62.6 MiB of cache and 203 MiB of app working set, Normal at 191 MiB and 313 MiB, and Long at 270 MiB and 396 MiB. Seeks reached 57.7, 179.6, and 299.6 seconds back. Long had no evictions and no fetch failures. Short uses the least memory; Long holds the whole window. Changing it restarts live playback.
-
-Reopen the last channel and Resume VODs control what happens at launch and when a VOD reopens.
-
-Record watch history adds a channel to the sidebar's History list once it plays for 30 seconds, with the time and how long it played; turning it off stops new entries and keeps the ones already there.
-
-Move to the next live channel when a stream ends hands playback to the next live channel in the followed list, in its own order, when the channel you watch goes offline. It fills only the pane whose channel just ended: it stays put if you paused or switched channel in the last few seconds, if you picked another channel, or if no other followed channel is live, and with a split open it never replaces the channel in the other pane.
+- Type a login and press Enter; a pasted Twitch URL or `#name` is reduced to the login. Channel search opens a dropdown: Up and Down move, Enter watches, Esc closes.
+- With Reopen the last channel on, the last watched channel starts when it is live, and playback recovers after sleep or a network drop.
+
+### Quality and audio
+- The channel bar's quality control offers Best available or a fixed rendition, and a VOD switch keeps its playhead and pause state. Remember channel quality starts each channel on the quality last picked there.
+- 2K (1440p) needs a pasted session token; Twitch does not list it to anonymous or pairing sessions.
+- Audio only hides the video window. Stats (S) shows resolution, codec, bitrate, buffer, dropped frames, and the delay behind live.
+- With the local proxy on, clean segments are spliced through an ad break. With it off, Spectate moves to a clean full-quality session for the break and returns when the stream is clean.
+
+### Two channels at once
+- P or the player bar's Split button opens a second pane on the right half. Click a pane to focus it; the accent frame, quality, volume, transport keys, and chat follow that pane.
+- Each pane keeps its own channel, quality, volume, mute, and loopback proxy. Split does nothing when no other followed channel is live, and the second pane has no VOD or adaptive quality.
 
 ### Chat
+- Chat shows badges, colours, native Twitch emotes, and the 7TV, FFZ, and BTTV sets. Rest on a 7TV emote for its card, click a name for the person card, and use right-click to copy a message or username.
+- Chat keeps the newest 200 messages at the bottom, and up to 2000 while you scroll up or pause. Scrolling up pauses the follow with a count of new messages.
+- Typing a colon or pressing Emotes opens a matching emote row. Sending needs a login with both chat scopes: Enter sends, Esc leaves the field, and a message is capped at 500 characters. Spectate echoes it at once and allows 20 sends in 30 seconds.
 
-Chat sets the text size, the width of the chat column, and whether each live message carries its send time. Filters hide commands, Twitch's bot badge and common bots, and logins you list; the header counts what they hid in the last minute.
+### Followed channels
+- A pairing login lists followed channels with avatar, live state, game, and viewers. Offline channels are dimmed and a click opens their VODs.
+- Right-click for favourites or Open VODs; favourites sort first with a purple star, and History lists channels watched for 30 seconds or more. A live channel can flash the taskbar or raise a Windows notification.
 
-### Account and Diagnostics
+### VODs and DVR
+- History shows the last 50 started VODs; the channel bar's VODs button opens an archive, and Previous VOD and Next VOD step through it. Seek previews name the muted stretch under the pointer, and speed runs from 0.5x to 2x.
+- Reopening a VOD asks to continue when Resume VODs is on. Chat replay is read-only and off by default. With the local proxy on, the DVR window allows 60, 180, or 300 seconds back. The Live label shows the delay, for example `Live 12s`, and a pause holds the window for one DVR window.
 
-Account holds the login, Switch account, Log out, Export settings, Import settings, and Reset settings. Import checks the file the same way a launch does, lists every field it replaces, asks first, and keeps the old file as `settings.json.bak`. Reset asks first, then puts every setting back to the shipped default and keeps your login, channels, favourites, per-channel quality and volume, watch history, saved VOD positions, and window.
+### Clips and the quick switcher
+- Clip management is not supported. Ctrl+K or Ctrl+F opens the quick switcher over the saved channel, followed channels, an open archive, and watch history. Type to filter; when nothing local matches, it searches Twitch. Enter plays the row and Esc closes it.
 
-Diagnostics shows the version, checks for updates, and opens the folder that holds the log and the settings file.
+### Settings and updates
+- The settings sheet opens from the sidebar's account button; its pages are Account, Playback, Chat, Keys, and Diagnostics. Settings survive restarts, including sidebar state, per-channel quality and volume, saved VOD positions, and the window. Export settings and Import settings move the file to another PC.
+- Release builds check for updates on launch, and starting an update stops playback, then runs the installer.
 
-Settings, the log, and the sealed login live in `%APPDATA%\Spectate`. With `portable.txt` beside `spectate.exe`, they live in `config` next to the exe instead.
+## Keyboard shortcuts
+Press F1 for this list in the app. Settings, Keys rebinds the shortcuts it lists; the channel and chat field keys stay fixed.
 
-## How it is built
+### Keys
+| Key | Action |
+| --- | --- |
+| `Space` / `K` | Pause or resume. |
+| `M` | Mute or unmute. |
+| `Up` / `Down` / `Home` / `End` | Volume by 5; `Home` and `End` jump to 0 or 100 with the volume control focused. |
+| `Left` / `Right` | Seek 10 seconds on a VOD. |
+| `Shift+Left` / `Shift+Right` | Seek 60 seconds on a VOD. |
+| `C` | Show or hide the chat column. |
+| `F3` | Search the chat buffer. |
+| `Ctrl+P` | Open the person card for the newest message. |
+| `F1` | Show the shortcut list. |
+| `S` | Open Stats. |
+| `Ctrl+K` / `Ctrl+F` | Open the quick switcher. |
+| `Ctrl+A` / `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Select, copy, cut, and paste in the channel field or chat. |
+| `Esc` | Clear a field, close a panel, or leave fullscreen or fill. |
+| `Tab` / `Shift+Tab` | Move between controls. `Tab` from the shell enters the followed list. |
+| `Shift+F10` | Open the followed row's menu. |
+| `[` / `]` | Previous or next live followed channel. |
+| `P` | Split the video into two panes, or close the second. |
+| `F11` / `F12` / `F` | Borderless fullscreen, or windowed fill. |
+| `Enter` | Send in the chat field, or watch the typed channel. |
+| `Enter` / `Space` | Press the control in focus. |
 
-- GPUI 0.2.2 draws the shell and the chrome.
-- mpv plays the video in its own window, so a decoder crash cannot take the UI with it.
-- `spectate-twitch` owns tokens, playlist selection, ad handling, and session state.
-- `spectate-chat` owns the IRC socket, parsing, and the native, 7TV, FFZ, and BTTV emote resolver.
-- `spectate-proxy` is the local HLS proxy: splicer, master rewrite, and loopback server.
-- `spectate-store` owns settings, channel history, and the sealed login.
-- `spectate-player` is the renderer boundary. The core never imports mpv types, and the player never parses HLS.
+## Settings reference
+| Page | Setting | What it does |
+| --- | --- | --- |
+| Playback | Remember channel quality | Starts each channel on the quality last picked there. Off picks the best rendition each time. |
+| Playback | Hardware decode | Uses the graphics card to decode video. Off uses the CPU. |
+| Playback | Local proxy | Runs live video through a local copy with the DVR window and ad splicing. A change restarts live playback. |
+| Playback | DVR window | Short 60 s, Normal 180 s (default), Long 300 s. Cache sizes are 64, 192, and 320 MiB. A change restarts live playback. |
+| Playback | Live delay | Small 2 s, Normal 4 s (default), Large 8 s behind the edge. A change restarts live playback. |
+| Playback | Reopen the last channel | Starts the last watched channel when it is live. |
+| Playback | Resume VODs | Asks whether to continue a VOD from its saved position. |
+| Playback | Flash the taskbar when a followed channel goes live | Alerts while the window is in the background, with no focus or sound. |
+| Playback | Show a Windows notification when a followed channel goes live | Shows the channel, game, and viewers; a click plays the channel. |
+| Playback | Move to the next live channel when a stream ends | Plays the next live followed channel when the current one goes offline. |
+| Playback | Record watch history | Adds a channel to History after 30 seconds. Off keeps the existing entries. |
+| Chat | Chat text size | Sets message and emote size from 10 to 16 px. The default is 12. |
+| Chat | Chat panel width | Sets the column width from 240 to 420 px. The default is 300. |
+| Chat | Timestamps | Shows the send time in front of each live message. |
+| Chat | Command messages | Hides messages that start with `!`. On by default. |
+| Chat | Bots | Hides Twitch's Chat Bot badge and common bot accounts. |
+| Chat | Logins and Logins to hide | Hides the listed logins, separated by commas. |
+| Keys | Shortcut rows and Reset keys | Click a chord, then press a new one. Reset keys restores the shipped chords. |
+| Account | Log in with Twitch, Switch account, Log out | Manages the pairing login. Logging out deletes the sealed token. |
+| Account | Export settings and Import settings | Moves the settings file. Import asks first and keeps `settings.json.bak`. |
+| Account | Reset settings | Restores shipped defaults. Keeps the login, channels, favourites, per-channel quality and volume, history, VOD positions, and window. |
+| Diagnostics | Version, Check for updates, Open log folder, Copy diagnostics | Shows the build, checks GitHub, opens the data folder, and copies build, system, playback facts, and the last 20 log lines with secrets redacted. |
+| Diagnostics | Log rotation and Settings file | Rotates the log at 4 MiB and keeps `spectate.log.1`; shows the settings path. |
+
+## Files and data
+| Path | Contents |
+| --- | --- |
+| `%APPDATA%\Spectate\settings.json` | Settings, favourites, watch history, and saved VOD positions. |
+| `%APPDATA%\Spectate\auth.bin` | Login tokens, sealed with Windows DPAPI. Logging out deletes it. |
+| `%APPDATA%\Spectate\spectate.log` | Current log. It rotates at 4 MiB to `spectate.log.1`. |
+| `%APPDATA%\Spectate\emote-cache\` | 7TV emote images, capped at 256 MiB. |
+| `config\` beside `spectate.exe` | Portable data, when `portable.txt` is in the same folder. |
+
+## Troubleshooting
+| Symptom | Fix |
+| --- | --- |
+| Black screen while a stream loads | The video area shows the app background until the first frame. If no frame arrives, use Retry, Use the direct path, or Open in browser on the failure line. |
+| A stream fails to open | The failure line names the cause and offers Retry, Open in browser, Use the direct path, or Sign in again. |
+| The local proxy fails | The player bar shows `DVR failed` and playback uses the direct stream. The next ad break starts the proxy again. |
+| No 2K (1440p) | Twitch lists 2K only to a website session. Paste a session token under Session token. A pairing login stops at 1080p. |
+| SmartScreen blocks the installer | The build is unsigned. Choose More info, then Run anyway. |
+| Twitch login expired | If Twitch rejects the refresh, sign in again with a pairing code. A network or server failure keeps the saved login and retries. A pasted session token cannot refresh; paste a new one. |
 
 ## Build from source
-
-You need Windows, Git, Rust stable from https://rustup.rs, and 7-Zip. The mpv download also uses `curl` and `sha256sum`, which Git Bash provides.
+You need Windows, Git, Rust 1.89 from https://rustup.rs, and 7-Zip. `scripts/fetch-mpv.sh` downloads the pinned mpv build into `tools/mpv` and checks its SHA-256.
 
 ```
 git clone https://github.com/Ayinaki/Spectate.git
@@ -224,35 +152,15 @@ bash scripts/fetch-mpv.sh
 cargo run -p spectate-app
 ```
 
-`scripts/fetch-mpv.sh` downloads one pinned mpv build into `tools/mpv` and checks its SHA-256 before unpacking it. Set `SEVEN_ZIP` if 7-Zip is not on `PATH`, or point `SPECTATE_MPV` at another `mpv.exe`. `scripts/run.sh` builds the app and opens the window on the bottom half of the second monitor.
+Set `SEVEN_ZIP` if 7-Zip is not on `PATH`, or `SPECTATE_MPV` to another `mpv.exe`. The workspace has seven crates: `crates/app` (GPUI shell, app state, and the sealed login), `crates/twitch` (tokens, playlists, and ads), `crates/chat` (IRC and emotes), `crates/proxy` (local HLS proxy), `crates/store` (settings and paths), `crates/player` (renderer boundary), and `crates/fixture` (local HLS source for debug runs and CI).
 
-A debug build opens on that second monitor without taking focus. Set `SPECTATE_WINDOW_PLACEMENT=saved` for a normal window. `RUST_LOG=spectate=debug` sets the log filter. `SPECTATE_FIXTURE_URL` plays a local live playlist and skips the Twitch resolve; `cargo run -p spectate-fixture` serves one for the CI smoke job. `SPECTATE_FAKE_MENTION=<login>` adds one chat row from that login that mentions the signed-in viewer, and `SPECTATE_FAKE_TOAST=<login>` pushes one live card for that login. Both act on the first live chat message, only in a debug build, and only when the variable is set, so a check can reach the mention tint and the card without waiting for a real one. `SPECTATE_FAKE_LIVE_TOAST=<login>` marks a followed channel live after startup and runs the normal notice path, and `SPECTATE_FAKE_TOAST_CLICK=<login>` feeds the same click path when the machine drops toasts. `SPECTATE_TOAST_APP_ID` points a debug run at a registered shortcut's app id when it is not the release one. `SPECTATE_FAKE_LOGIN_TOKEN=<value>` opens the Session token panel with that value and then the confirmation, for checking the warning in a debug build; the value is never logged or saved.
+Run `cargo fmt --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `cargo test --locked --workspace`. CI runs them on Windows for every push and pull request.
 
-CI runs these on Windows for every push and pull request:
-
-```
-cargo fmt --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
-```
-
-To build the installer, install Inno Setup 6.3 or newer and run:
-
-```
-VERSION=0.1.17 bash scripts/package-windows.sh
-```
-
-The version must match `crates/app/Cargo.toml`. The installer and its `.sha256` land in `dist/`. Set `ISCC` if Inno Setup is not in a default location.
-
-## Licence and problems
-
-This repository has no licence file yet. Under the default copyright rules that means you may read the code, but you have no permission to copy, change, or redistribute it. Open an issue if you want to use it for something. The icon set in `assets/icons` carries its own `LICENSE` file.
-
-Report a problem on the [issues page](https://github.com/Ayinaki/Spectate/issues). These details save a round trip:
-
-- the version from the settings sheet's Diagnostics section, or the release name
-- your Windows version
-- what you did just before the problem, and what you expected
-- the log at `%APPDATA%\Spectate\spectate.log`
-
-Never post a playback token, an auth token, or a session token. Spectate keeps them out of the log, and an issue is public.
+## Documentation
+| File | Contents |
+| --- | --- |
+| `docs/PLAN.md` | Scope, architecture, milestones, and risks. |
+| `docs/PROTOCOL.md` | The Twitch playback pipeline and port notes. |
+| `docs/RESEARCH.md` | What was inspected, the options, and the spikes. |
+| `docs/FEATURE_IDEAS_2026-12.md` | Proposed features and their costs. |
+| `CHANGELOG.md` | What changed in each build. |
