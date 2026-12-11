@@ -4,14 +4,55 @@ What changed in each Spectate build, newest first.
 
 ## Unreleased
 
-### Chat
-
-- A chat error reads in full above the composer: a refused send, a failed connect, a server refusal, or a dropped connection shows its whole text on two lines for 12 seconds, then the chat rows get the space back. Connected, Connecting, and Chat offline stay in the header's short label.
+## 0.1.19 - 2026-12-11
 
 ### Playback and ads
 
-- The Stats panel shows one proxy block per pane, headed by the pane and its port: Edge, Entries, Cache bytes, Fetches, Evictions, and Ads dropped. A split therefore says which numbers belong to which pane, and Ads dropped says how many ad segments that pane's proxy kept from the player.
-- The proxy logs how many ad segments it dropped from the normal window and how large that window was when a break was detected, and the adbreak fixture logs every request it serves, so a run can show that a hidden break was counted and that no ad body was fetched.
+- Settings, Playback has a Live delay choice: Small starts on the newest segment with a 2 second jump margin, Normal starts two segments in with 4 seconds and is the default, and Large starts four segments in with 8 seconds. An old settings file loads as Normal.
+- A live pause holds the proxy window, so the paused segment stays in the playlist and playback does not reconnect on its own. The hold lasts one DVR window, so a Short 60 second window holds for 60 seconds, and a resume past it goes back to the live edge and says so. The pause survives a live-end reload and an ad-break retry.
+- A quality switch on live keeps the rewind offset. The new player seeks back to the same point behind the edge, or to its oldest point with a status line when the window is too short.
+- The Live control and the rail follow the seek range mpv reports. The back and forward steps move 10 seconds inside that range, a rail click or drag seeks on live, and the control shows the measured gap to the edge, for example `Live 12s`.
+- The Live control keeps one width as the delay number changes, so the controls beside it no longer shift under the pointer.
+- A failed playback shows its cause and its action, Retry included, on the bottom edge of the video in fullscreen and windowed fill.
+- A proxy that cannot start shows `DVR failed` instead of `DVR off`. Stats names the cause and the direct fallback, and the next ad break starts the proxy again, up to three failed starts in a session.
+- A hand-picked quality stays through a player restart on the same stream, so a recovery, a proxy fallback, or a quality switch does not drop the pin.
+- The channel bar's title, game, and viewer count refresh on the minute tick for the primary and the split pane. The refresh stops after five minutes out of focus and catches up on the next focused tick.
+- The Stats panel draws in the chat column, in the archive column when that replaces chat, or as a card over the video when neither has room. The card has its own Stats toggle and closes with Escape.
+
+### Sidebar
+
+- A follow hover card stays open across the minute refresh while the channel is still followed with the same details. The poll stops while the window is in the background or the sidebar is hidden.
+
+### Chat
+
+- A chat error reads in full above the composer: a refused send, a failed connect, a Twitch refusal, or a dropped connection shows its whole text on two lines for 12 seconds, then the chat rows get the space back. Connected, Connecting, and Chat offline stay in the header's short label.
+- Subs, resubs, gifts, and announcements show as system rows, with the notice text and login.
+- Typing a colon in the composer, or pressing Emotes, opens one scrolling row of matching channel and global emotes with image and name. Enter picks the first, a click picks any, Escape closes the row, and a pick replaces the typed fragment with the emote name.
+- A reply carries one dim line above it with the parent's name and the parent's text cut to 80 characters.
+- Chat keeps 2000 rows while it is scrolled up or a live stream is paused, then trims back to 200 at the bottom. Chat search reads the rows that are held.
+- A VOD replay row shows its own clock, the replay ends with one `End of replay chat.` row, and a page that fails after its retries adds one row with the minutes it skipped.
+- A VOD seek keeps the replay rows the playhead has already passed and the viewer's own message. It drops the rows past the new position and leaves the end and gap rows behind with the seek.
+- The composer sends in an emote-only room and lets Twitch's notice answer.
+- A refused message gives its send slot back and clears the slow-mode hold, so a Twitch refusal does not cost one of the 20 sends in 30 seconds.
+- The channel emote set starts loading its first 64 images when it arrives and keeps them on disk in `%APPDATA%\Spectate\emote-cache` under a 256 MiB cap. A failed download retries once at once.
+
+### Window and controls
+
+- Open split does nothing when no other followed channel is live. A second-pane switch no longer replaces the saved primary channel, the toast stack hides while Settings or the switcher is open, pane 2 keeps its own rendition on a proxy fallback, and the transport keys and volume follow the focused pane.
+- When the primary stops, the second pane pauses too, and it resumes when the primary shows its first picture after a channel switch. A pause the viewer set stays put.
+- Auto-next fills only an idle primary pane and never replaces a channel the viewer picked, including a pick made just before the stream ended.
+- A DVR window or local proxy change restarts the primary and reloads a playing second pane.
+- A drag that starts on the seek track or another control no longer writes the player volume when it crosses the volume track.
+
+### Settings
+
+- The import confirm compares every stored setting, including ones added later, and splits the result into settings that apply now and ones that wait for the next stream.
+- When the 200 saved VOD positions are full, the one watched longest ago goes and the playing video keeps its position.
+
+### Under the hood
+
+- The proxy playlist carries a program date time before the first segment of the window and after a splice, which gives mpv a live seek range.
+- The adaptive quality window starts fresh on every rendition load.
 
 ## 0.1.18 - 2026-12-10
 
@@ -22,6 +63,8 @@ What changed in each Spectate build, newest first.
 - The player bar's Live control shows how far playback sits behind the live edge, for example `Live 12s`. When it is behind, a click seeks to the edge in place; at the edge it is a muted label.
 - A live stream that ends on its own reconnects without pressing Watch. It reloads the same proxy playlist first, then asks Twitch for a fresh playback token, and shows a failure line when its retry allowance runs out.
 - Returning from an ad break through the ad-free proxy lands on the newest normal segment when the normal stream is more than two seconds ahead, so the break is not replayed.
+- The Stats panel shows one proxy block per pane, headed by the pane and its port: Edge, Entries, Cache bytes, Fetches, Evictions, and Ads dropped. A split therefore says which numbers belong to which pane, and Ads dropped says how many ad segments that pane's proxy kept from the player.
+- The proxy logs how many ad segments it dropped from the normal window and how large that window was when a break was detected, and the adbreak fixture logs every request it serves, so a run can show that a hidden break was counted and that no ad body was fetched.
 
 ### Sidebar
 
