@@ -189,7 +189,7 @@ Reopen the last channel and Resume VODs control what happens at launch and when 
 
 Record watch history adds a channel to the sidebar's History list once it plays for 30 seconds, with the time and how long it played; turning it off stops new entries and keeps the ones already there.
 
-Move to the next live channel when a stream ends hands playback to the next live channel in the followed list, in its own order, when the channel you watch goes offline. It stays put if you paused or switched channel in the last few seconds, or if no other followed channel is live.
+Move to the next live channel when a stream ends hands playback to the next live channel in the followed list, in its own order, when the channel you watch goes offline. It fills only the pane whose channel just ended: it stays put if you paused or switched channel in the last few seconds, if you picked another channel, or if no other followed channel is live, and with a split open it never replaces the channel in the other pane.
 
 ### Chat
 
