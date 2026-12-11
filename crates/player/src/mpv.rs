@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::protocol::{Command, Event, parse_line};
-use crate::{BackendStats, Result, Url, VideoBackend};
+use crate::{BackendStats, Result, SeekableRange, Url, VideoBackend};
 
 /// A brand-purple speaker with an X, drawn as ASS vectors so it does not need
 /// an emoji font. The ASS colour is #9146FF in BGR; keep it in step with the
@@ -50,7 +50,7 @@ const REPLY_LIMIT_MS: u64 = 2_000;
 /// The health clock's value when a pump has not reported that moment.
 const NEVER: u64 = u64::MAX;
 
-const OBSERVED: [(u64, &str); 16] = [
+const OBSERVED: [(u64, &str); 17] = [
     (1, "pause"),
     (2, "volume"),
     (3, "width"),
@@ -69,6 +69,9 @@ const OBSERVED: [(u64, &str); 16] = [
     // With --keep-open mpv holds the file and sends no end-file. This
     // property is how the app learns the live stream ended.
     (16, "eof-reached"),
+    // The live window mpv can seek inside, once the playlist clock gives the
+    // demuxer a timeline.
+    (17, "seekable-ranges"),
 ];
 
 static NEXT_PIPE: AtomicU64 = AtomicU64::new(0);
@@ -825,8 +828,21 @@ fn apply_event(stats: &Mutex<BackendStats>, event: &Event) {
         "time-pos" => stats.time_pos = value.as_f64(),
         "duration" => stats.duration = value.as_f64(),
         "speed" => stats.speed = value.as_f64(),
+        "seekable-ranges" => stats.seekable = seekable_range(value),
         _ => {}
     }
+}
+
+/// The last range in mpv's `seekable-ranges` list. A live playlist reports
+/// one range for the segments it still lists, and a VOD can list more; the
+/// newest is the one a playhead can move inside.
+fn seekable_range(value: &Value) -> Option<SeekableRange> {
+    value.as_array()?.iter().rev().find_map(|range| {
+        let start = range.get("start")?.as_f64()?;
+        let end = range.get("end")?.as_f64()?;
+        (start.is_finite() && end.is_finite() && end > start)
+            .then_some(SeekableRange { start, end })
+    })
 }
 
 fn as_u32(value: &Value) -> Option<u32> {
@@ -1136,6 +1152,51 @@ mod tests {
         assert_eq!(stats.time_pos, Some(91.5));
         assert_eq!(stats.duration, Some(19_911.0));
         assert_eq!(stats.speed, Some(1.25));
+    }
+
+    #[test]
+    fn an_observed_seekable_range_lands_in_stats() {
+        let stats = std::sync::Mutex::new(BackendStats::default());
+
+        apply_event(
+            &stats,
+            &Event::PropertyChange {
+                name: "seekable-ranges".to_string(),
+                value: json!([{"start": 40.0, "end": 220.0}]),
+            },
+        );
+
+        assert_eq!(
+            stats.lock().unwrap().seekable,
+            Some(crate::SeekableRange {
+                start: 40.0,
+                end: 220.0
+            })
+        );
+    }
+
+    #[test]
+    fn a_broken_seekable_range_is_no_range() {
+        assert_eq!(super::seekable_range(&json!(null)), None);
+        assert_eq!(super::seekable_range(&json!([])), None);
+        assert_eq!(
+            super::seekable_range(&json!([{"start": 90.0, "end": 90.0}])),
+            None
+        );
+        assert_eq!(
+            super::seekable_range(&json!([{"start": "a", "end": 5.0}])),
+            None
+        );
+        // The newest range wins when a file lists more than one.
+        assert_eq!(
+            super::seekable_range(
+                &json!([{"start": 0.0, "end": 10.0}, {"start": 10.0, "end": 40.0}])
+            ),
+            Some(crate::SeekableRange {
+                start: 10.0,
+                end: 40.0
+            })
+        );
     }
 
     #[test]
