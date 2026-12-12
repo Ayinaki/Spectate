@@ -25,7 +25,7 @@ What changed in each Spectate build, newest first.
 
 ### Chat
 
-- A chat error reads in full above the composer: a refused send, a failed connect, a Twitch refusal, or a dropped connection shows its whole text on two lines for 12 seconds, then the chat rows get the space back. Connected, Connecting, and Chat offline stay in the header's short label.
+- A chat error reads in full above the composer: a refused send, a Twitch refusal, or a dropped send shows its whole text on two lines for 12 seconds, then the chat rows get the space back. Connected, Connecting, and Chat offline stay in the header's short label. [A failed connect and a dropped connection still sit in that label.]
 - Subs, resubs, gifts, and announcements show as system rows, with the notice text and login.
 - Typing a colon in the composer, or pressing Emotes, opens one scrolling row of matching channel and global emotes with image and name. Enter picks the first, a click picks any, Escape closes the row, and a pick replaces the typed fragment with the emote name.
 - A reply carries one dim line above it with the parent's name and the parent's text cut to 80 characters.
@@ -38,7 +38,7 @@ What changed in each Spectate build, newest first.
 
 ### Window and controls
 
-- Open split does nothing when no other followed channel is live. A second-pane switch no longer replaces the saved primary channel, the toast stack hides while Settings or the switcher is open, pane 2 keeps its own rendition on a proxy fallback, and the transport keys and volume follow the focused pane.
+- Open split says so in the status line when no other followed channel is live. A second-pane switch no longer replaces the saved primary channel, the toast stack hides while Settings or the switcher is open, pane 2 keeps its own rendition on a proxy fallback, and the transport keys and volume follow the focused pane.
 - When the primary stops, the second pane pauses too, and it resumes when the primary shows its first picture after a channel switch. A pause the viewer set stays put.
 - Auto-next fills only an idle primary pane and never replaces a channel the viewer picked, including a pick made just before the stream ended.
 - A DVR window or local proxy change restarts the primary and reloads a playing second pane.
@@ -63,7 +63,7 @@ What changed in each Spectate build, newest first.
 - The player bar's Live control shows how far playback sits behind the live edge, for example `Live 12s`. When it is behind, a click seeks to the edge in place; at the edge it is a muted label.
 - A live stream that ends on its own reconnects without pressing Watch. It reloads the same proxy playlist first, then asks Twitch for a fresh playback token, and shows a failure line when its retry allowance runs out.
 - Returning from an ad break through the ad-free proxy lands on the newest normal segment when the normal stream is more than two seconds ahead, so the break is not replayed.
-- The Stats panel shows one proxy block per pane, headed by the pane and its port: Edge, Entries, Cache bytes, Fetches, Evictions, and Ads dropped. A split therefore says which numbers belong to which pane, and Ads dropped says how many ad segments that pane's proxy kept from the player.
+- The Stats panel shows one proxy block per pane, headed by the pane and its port: Edge, Entries, Cache in MB, Fetches, Evictions, and Ads dropped. A split therefore says which numbers belong to which pane, and Ads dropped says how many ad segments that pane's proxy kept from the player.
 - The proxy logs how many ad segments it dropped from the normal window and how large that window was when a break was detected, and the adbreak fixture logs every request it serves, so a run can show that a hidden break was counted and that no ad body was fetched.
 
 ### Sidebar
@@ -80,11 +80,11 @@ What changed in each Spectate build, newest first.
 
 ### Window and controls
 
-- The player bar has a Sleep control that cycles Off, 15, 30, 60, and 90 minutes. When it reaches zero, playback pauses and the stream stays connected. A running timer also shows an Off button.
+- The player bar has a Sleep control that cycles Off, 15, 30, 60, and 90 minutes. When it reaches zero, playback pauses and the stream stays connected. [The paused DVR window can pass.] A running timer also shows an Off button.
 - Settings, Playback has a Notifications switch that flashes the taskbar when a followed channel goes live while the window is in the background. It is on by default and takes no focus or sound.
 - A followed channel that goes live shows a LIVE card in the corner with its name and a close button. Up to three stack, each waits 8 seconds, the deadline pauses while the pointer rests on a card, and a click watches the channel.
 - F1 opens a shortcuts panel grouped by where each key works. Esc or F1 closes it, and the video steps aside while it is open.
-- Settings, Diagnostics has a Copy diagnostics button. It copies the build, Windows, CPU, GPU, memory, mpv, playback facts, and the last 20 log lines, with held tokens, the client id, and `oauth:` values replaced by `[redacted]`. The row says the text is safe to paste.
+- Settings, Diagnostics has a Copy diagnostics button. It copies the build, Windows, CPU, GPU, memory, mpv, playback facts, and the last 20 log lines, with held tokens, the client id, and `oauth:` values replaced by `[redacted]`. The copy notice says the text is safe to paste.
 - `spectate --channel <login>`, `--window-size <width>x<height>`, and `--stats` change one run only and never write settings.
 - A stream that fails to open now shows one line that names the cause and, where it helps, one action: Retry, Open in browser, Use the direct path, or Sign in again.
 
@@ -118,9 +118,9 @@ Still unverified in a running window: a pairing login, the login card keyboard, 
 
 - Spectate opens where you left it. The size, the position, and the maximized state come back on the next launch, on the monitor the window was mostly on.
 - A maximized window returns to the size and place it had before it was maximized, because that rectangle is saved with the state.
-- When the saved place no longer matches a monitor, for example after a monitor is unplugged or the layout changes, the window opens centred on the primary monitor at the default size.
+- When the saved place no longer matches a monitor, for example after a monitor is unplugged or the layout changes, the window opens centred on the primary monitor at its saved size, or at the default size when that size does not fit.
 - The window stays hidden until the app has painted its first frame, so a launch shows the splash at once instead of an empty window while the window is created and a maximized restore runs.
-- A settings file written by an older build keeps its size and opens centred. The place is recorded only when the window moves or resizes, so a window that is never touched opens centred again.
+- A settings file written by an older build keeps its size and opens centred. The place is recorded when the window moves or resizes and once more at close, so a window that is never touched opens centred again.
 
 ### Player
 
@@ -161,7 +161,7 @@ Still unverified in a running window: a pairing login, the login card keyboard, 
 
 - The first time you pause with Space, the status line says what the key does: Space pauses and resumes playback. It says it once, with the sidebar open or closed.
 - A channel start hands the keyboard to the player, so Space pauses instead of typing into the channel field. The transport keys stay out of the channel field and the chat composer.
-- Tab now walks the channel field, the player bar controls, the quality list, the followed list, the channel search results, the follow menu, the 7TV hover card, and the settings dialogs. Enter and Space run the focused control, and the channel field no longer swallows Tab.
+- Tab now walks the channel field, the player bar controls, the quality list, the followed list, and the settings dialogs. [The channel search and the follow menu step with the arrow keys, and the 7TV hover card is pointer only.] Enter and Space run the focused control, and the channel field no longer swallows Tab.
 - One focus mark is used everywhere: an accent border with a 2px bar under the control, so the mark is a shape and not only a colour. The login sheet and a confirm dialog keep Tab inside their own stops while they are open.
 
 ### Text and messages
