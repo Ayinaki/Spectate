@@ -96,11 +96,11 @@ and the Stats panel has one block because there is one pane.
 - The proxy logs `ad segments dropped from the normal window` with `ads` and the
   running `total`, and `ad break detected` now carries `ads` and
   `window_segments`.
-- `tests/ad_skip.rs` drives a fake upstream whose normal playlist ends in four
-  ad segments and records every URL it is asked for. It fails unless the break
-  is detected, at least four ad segments are counted, no upstream URL and no
-  rendered playlist contains an ad segment, and the body the client gets is the
-  clean session's.
+- `crates/proxy/tests/ad_skip.rs` drives a fake upstream whose normal playlist
+  ends in four ad segments and records every URL it is asked for. It fails
+  unless the break is detected, at least four ad segments are counted, no
+  upstream URL and no rendered playlist contains an ad segment, and the body
+  the client gets is the clean session's.
 - The fixture prints `fixture request <method> <path> <status>` for every
   request, so a run can assert zero ad fetches from outside the proxy.
 - The Stats panel shows one block per pane: `Proxy 1 port N`, then Edge,
