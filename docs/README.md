@@ -24,6 +24,7 @@ The dated records below describe the state on their own date and may not match `
 
 - [PLANS_2026-12-11.md](PLANS_2026-12-11.md): a dated record from 11 December 2026, a plan for six backlog items with the cause and the proof for each, read from `origin/main` at `3871028`; nothing in it is built.
 - [PLAN_GRAY_SCREEN_2026-12-12.md](PLAN_GRAY_SCREEN_2026-12-12.md): a dated record from 12 December 2026, a plan for the six places the picture can go flat during a restart, a failed proxy path or a quality switch, with the smallest fix and a named test for each; nothing in it is built.
+- [PLANS_NEXT_THREE_2026-12-12.md](PLANS_NEXT_THREE_2026-12-12.md): a dated record from 12 December 2026, a plan for the last missing piece of three partly shipped ideas, the followers-only and subs-only notes, the stalled-window trigger and the installer smoke read-back, read from `origin/main` at `70386f6`; it is not built.
 
 ## Records
 
