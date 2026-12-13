@@ -66,7 +66,7 @@ use crate::shortcuts::{PanelAction, TransportAction, live_neighbour, toggled_pau
 use crate::sleep_timer;
 use crate::time_display::{TimeDisplay, format_time_label};
 use crate::toast::Toasts;
-use crate::update::{self, UpdateInfo};
+use crate::update::{self, PromptAction, PromptAnswer, UpdateState};
 use crate::wake;
 use crate::win32;
 
@@ -622,13 +622,6 @@ struct DeviceLogin {
     expires_in: u64,
 }
 
-enum UpdateState {
-    Hidden,
-    Available(UpdateInfo),
-    Downloading(UpdateInfo),
-    Failed(UpdateInfo),
-}
-
 impl AuthState {
     fn credentials(&self) -> Credentials {
         Credentials {
@@ -1007,11 +1000,11 @@ fn video_hosts_to_raise(
 }
 
 /// Whether something the shell draws itself is up over the picture: a sheet or
-/// panel, or the VOD resume question. mpv draws into its own window above the
-/// shell, so the picture has to step aside while one of them is up, and a load
-/// that finishes behind it stays hidden.
-fn overlay_hides_video(panel: bool, resume_prompt: bool) -> bool {
-    panel || resume_prompt
+/// panel, the VOD resume question, or the update dialog. mpv draws into its own
+/// window above the shell, so the picture has to step aside while one of them
+/// is up, and a load that finishes behind it stays hidden.
+fn overlay_hides_video(panel: bool, resume_prompt: bool, update_prompt: bool) -> bool {
+    panel || resume_prompt || update_prompt
 }
 
 /// The second player of a split view. It runs its own local HLS proxy, so a
@@ -1886,6 +1879,12 @@ struct SpectateApp {
     /// clipboard. Empty until then.
     diagnostics_notice: SharedString,
     update: UpdateState,
+    /// The changelog dialog between the title bar's Update control and the
+    /// download. Nothing starts until Continue, and nothing is remembered
+    /// between runs.
+    update_prompt: update::Prompt,
+    /// The changelog dialog's stops: cancel, then continue.
+    update_focus: Vec<FocusHandle>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -3395,6 +3394,8 @@ impl SpectateApp {
             update_notice_error: false,
             diagnostics_notice: SharedString::default(),
             update: UpdateState::Hidden,
+            update_prompt: update::Prompt::new(),
+            update_focus: (0..2).map(|_| cx.focus_handle()).collect(),
         };
 
         app.restore_auth(cx);
@@ -3629,12 +3630,68 @@ impl SpectateApp {
         self.start_update_check(cx, true);
     }
 
-    fn install_update(&mut self, cx: &mut Context<Self>) {
-        let info = match &self.update {
-            UpdateState::Available(info) | UpdateState::Failed(info) => info.clone(),
-            UpdateState::Downloading(_) | UpdateState::Hidden => return,
+    /// Open the changelog dialog. Nothing starts here: the download waits for
+    /// Continue.
+    fn open_update_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_prompt.is_open() || self.update.pending().is_none() {
+            return;
+        }
+        self.update_prompt.open();
+        // The dialog is drawn in the shell and the picture is its own window
+        // above it, so the picture steps aside until the dialog closes.
+        self.show_video(false);
+        self.focus_update_answer(window);
+        cx.notify();
+    }
+
+    /// A press on one of the dialog's two answers.
+    fn answer_update_prompt(
+        &mut self,
+        answer: PromptAnswer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let action = self.update_prompt.press(answer);
+        self.settle_update_prompt(action, window, cx);
+    }
+
+    /// Act on the dialog's answer. Continue starts the one download; any other
+    /// answer only gives the keyboard and the picture back.
+    fn settle_update_prompt(
+        &mut self,
+        action: PromptAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PromptAction::Start => self.install_update(cx),
+            PromptAction::Close => {}
+            PromptAction::None => {
+                self.focus_update_answer(window);
+                return;
+            }
+        }
+        self.restore_focus(FocusStop::Shell(ShellControl::Update), window);
+        self.restore_video();
+        cx.notify();
+    }
+
+    /// Put the keyboard on the answer the dialog is focused on, so Tab's ring
+    /// and the next key land on the same control.
+    fn focus_update_answer(&self, window: &mut Window) {
+        let index = match self.update_prompt.answer() {
+            PromptAnswer::Cancel => 0,
+            PromptAnswer::Continue => 1,
         };
-        self.update = UpdateState::Downloading(info.clone());
+        if let Some(handle) = self.update_focus.get(index) {
+            handle.focus(window);
+        }
+    }
+
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let Some(info) = self.update.start() else {
+            return;
+        };
         self.status = SharedString::from(format!("Downloading Spectate {}...", info.version));
         self.status_is_error = false;
         cx.notify();
@@ -5440,7 +5497,11 @@ impl SpectateApp {
     fn restore_video(&mut self) {
         let panel = self.login_open || self.shortcuts_open || self.switcher_open;
         if !self.video_started
-            || overlay_hides_video(panel, self.vod_resume_prompt.is_some())
+            || overlay_hides_video(
+                panel,
+                self.vod_resume_prompt.is_some(),
+                self.update_prompt.is_open(),
+            )
             || self.settings.audio_only
         {
             return;
@@ -6740,7 +6801,7 @@ impl SpectateApp {
             cx.stop_propagation();
             return;
         }
-        if self.login_open || self.settings_open {
+        if self.login_open || self.settings_open || self.update_prompt.is_open() {
             return;
         }
         let keystroke = &event.keystroke;
@@ -6970,6 +7031,16 @@ impl SpectateApp {
                 }
                 _ => {}
             }
+            cx.stop_propagation();
+            return;
+        }
+
+        // The changelog dialog traps the keyboard while it is up. Enter takes
+        // the focused answer and Escape takes Cancel, so no key starts an
+        // update except Continue.
+        if self.update_prompt.is_open() {
+            let action = self.update_prompt.on_key(event.keystroke.key.as_str());
+            self.settle_update_prompt(action, window, cx);
             cx.stop_propagation();
             return;
         }
@@ -13860,7 +13931,13 @@ impl SpectateApp {
         // video_started, which the first-frame path sets first.
         let panel =
             self.settings_open || self.login_open || self.shortcuts_open || self.switcher_open;
-        if show && overlay_hides_video(panel, self.vod_resume_prompt.is_some()) {
+        if show
+            && overlay_hides_video(
+                panel,
+                self.vod_resume_prompt.is_some(),
+                self.update_prompt.is_open(),
+            )
+        {
             return;
         }
         // A wake retry can start while the app is minimized. The video window
@@ -19867,6 +19944,139 @@ impl SpectateApp {
             .child(hover_block)
     }
 
+    /// The changelog dialog: the new version, the release's changes as a list,
+    /// and the two answers. Cancel holds the keyboard when it opens, and only
+    /// Continue starts the download.
+    fn update_modal(&mut self, info: update::UpdateInfo, cx: &mut Context<Self>) -> Stateful<Div> {
+        let missing_notes = info.notes_are_missing();
+        let mut notes = div().flex().flex_col().gap(px(5.0));
+        for line in info.changelog() {
+            let row = div()
+                .flex()
+                .items_start()
+                .gap(px(8.0))
+                .text_size(px(11.0))
+                .text_color(rgb(if missing_notes { MUTED } else { TEXT }));
+            let row = if missing_notes {
+                row
+            } else {
+                row.child(div().flex_none().text_color(rgb(DIM)).child("·"))
+            };
+            notes = notes.child(
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(SharedString::from(line)),
+                ),
+            );
+        }
+
+        div()
+            .id("update-backdrop")
+            .occlude()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(BG))
+            .child(
+                div()
+                    .w(px(440.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .p(px(20.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child(SharedString::from(format!(
+                                "Update to Spectate {}",
+                                info.version
+                            ))),
+                    )
+                    .child(notes)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(DIM))
+                                    .child("Tab to switch. Esc cancels."),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("update-cancel")
+                                            .track_focus(&self.update_focus[0])
+                                            .focus(focus::style)
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, window, cx| {
+                                                    this.answer_update_prompt(
+                                                        PromptAnswer::Cancel,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                },
+                                            ))
+                                            .h(px(30.0))
+                                            .px(px(10.0))
+                                            .rounded(px(4.0))
+                                            .flex()
+                                            .items_center()
+                                            .bg(rgb(RAISED))
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(MUTED))
+                                            .hover(|style| {
+                                                style.bg(rgb(HOVER)).text_color(rgb(TEXT))
+                                            })
+                                            .child("Cancel"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("update-continue")
+                                            .track_focus(&self.update_focus[1])
+                                            .focus(focus::style)
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, window, cx| {
+                                                    this.answer_update_prompt(
+                                                        PromptAnswer::Continue,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                },
+                                            ))
+                                            .h(px(30.0))
+                                            .px(px(10.0))
+                                            .rounded(px(4.0))
+                                            .flex()
+                                            .items_center()
+                                            .bg(rgb(SELECTED))
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(TEXT))
+                                            .hover(|style| style.bg(rgb(HOVER)))
+                                            .child("Continue to update"),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
     /// The in-app settings sheet: sections down the left, the chosen one on
     /// the right. The card fades, scales, and rises into place over a backdrop
     /// that dims the shell. The video window is separate and sits above the
@@ -21904,7 +22114,9 @@ impl Render for SpectateApp {
                         ),
                     )
                     .hover(|style| style.bg(rgb(ACCENT_HOVER)).text_color(rgb(TEXT)))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.install_update(cx)));
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_update_prompt(window, cx)
+                    }));
             }
             Some(button)
         } else {
@@ -24752,6 +24964,13 @@ impl Render for SpectateApp {
         let settings_modal = settings_sheet_shown(self.settings_open, self.settings_anim)
             .then(|| self.settings_modal(window, cx));
 
+        let pending_update = if self.update_prompt.is_open() {
+            self.update.pending().cloned()
+        } else {
+            None
+        };
+        let update_modal = pending_update.map(|info| self.update_modal(info, cx));
+
         // The confirm dialog takes the keyboard when it opens and gives it back
         // when it closes, so Escape and Tab always have a place to start.
         if self.confirm.is_some() && !self.confirm_held {
@@ -25115,6 +25334,9 @@ impl Render for SpectateApp {
             root = root.child(modal);
         }
         if let Some(modal) = settings_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = update_modal {
             root = root.child(modal);
         }
         if let Some(modal) = confirm_modal {
@@ -28649,10 +28871,19 @@ mod tests {
     /// video window away: the question would otherwise sit under the picture.
     #[test]
     fn the_resume_question_takes_the_video_away() {
-        assert!(!super::overlay_hides_video(false, false));
-        assert!(super::overlay_hides_video(true, false));
-        assert!(super::overlay_hides_video(false, true));
-        assert!(super::overlay_hides_video(true, true));
+        assert!(!super::overlay_hides_video(false, false, false));
+        assert!(super::overlay_hides_video(true, false, false));
+        assert!(super::overlay_hides_video(false, true, false));
+        assert!(super::overlay_hides_video(true, true, false));
+    }
+
+    /// The update dialog is drawn inside the shell too, so the picture steps
+    /// aside while it asks.
+    #[test]
+    fn the_update_dialog_takes_the_video_away() {
+        assert!(!super::overlay_hides_video(false, false, false));
+        assert!(super::overlay_hides_video(false, false, true));
+        assert!(super::overlay_hides_video(true, false, true));
     }
 
     /// A proxy retry during a break must keep a paused viewer paused. The

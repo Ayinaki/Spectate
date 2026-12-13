@@ -11,12 +11,167 @@ const LATEST_RELEASE: &str = "https://api.github.com/repos/Ayinaki/Spectate/rele
 const USER_AGENT: &str = concat!("Spectate/", env!("CARGO_PKG_VERSION"));
 const INSTALLER_PREFIX: &str = "Spectate-Setup";
 
+/// Shown in place of the list when the release has no readable notes. The
+/// dialog still opens, and the update still goes ahead.
+pub const NOTES_UNAVAILABLE: &str =
+    "The release notes are unavailable. The update can still continue.";
+
 /// A newer release and the installer that should replace this build.
 #[derive(Clone, Debug)]
 pub struct UpdateInfo {
     pub version: Version,
+    /// The release's changes, one line each. Empty when the release body is
+    /// missing or holds nothing but headings.
+    notes: Vec<String>,
     installer_url: String,
     checksum: Checksum,
+}
+
+impl UpdateInfo {
+    /// The list the dialog shows: the release's changes, or the one line that
+    /// says they are missing.
+    pub fn changelog(&self) -> Vec<String> {
+        if self.notes.is_empty() {
+            vec![NOTES_UNAVAILABLE.to_string()]
+        } else {
+            self.notes.clone()
+        }
+    }
+
+    pub fn notes_are_missing(&self) -> bool {
+        self.notes.is_empty()
+    }
+}
+
+/// What the title bar shows for a newer release. Nothing downloads until the
+/// viewer asks for it, and a release that is already downloading gives
+/// nothing to start, so Continue twice starts one download.
+#[derive(Clone, Debug)]
+pub enum UpdateState {
+    Hidden,
+    Available(UpdateInfo),
+    Downloading(UpdateInfo),
+    Failed(UpdateInfo),
+}
+
+impl UpdateState {
+    /// Take the release to start, and mark it as downloading in one step.
+    pub fn start(&mut self) -> Option<UpdateInfo> {
+        let info = match &*self {
+            UpdateState::Available(info) | UpdateState::Failed(info) => info.clone(),
+            UpdateState::Downloading(_) | UpdateState::Hidden => return None,
+        };
+        *self = UpdateState::Downloading(info.clone());
+        Some(info)
+    }
+
+    /// The release the dialog names. Only a release that is waiting to be
+    /// installed has one.
+    pub fn pending(&self) -> Option<&UpdateInfo> {
+        match self {
+            UpdateState::Available(info) | UpdateState::Failed(info) => Some(info),
+            UpdateState::Downloading(_) | UpdateState::Hidden => None,
+        }
+    }
+}
+
+/// The dialog's two answers. Cancel is the safe one and holds the focus when
+/// the dialog opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptAnswer {
+    Cancel,
+    Continue,
+}
+
+/// What a key or a press in the dialog asks the app to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptAction {
+    None,
+    Close,
+    Start,
+}
+
+/// The dialog between the title bar's Update control and the download. It
+/// holds no release and starts nothing: it only reports what the viewer chose,
+/// so it can be driven and checked without a window.
+#[derive(Clone, Debug)]
+pub struct Prompt {
+    open: bool,
+    answer: PromptAnswer,
+}
+
+impl Prompt {
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            answer: PromptAnswer::Cancel,
+        }
+    }
+
+    /// Open on the safe answer, with the update left exactly as it was.
+    pub fn open(&mut self) {
+        self.open = true;
+        self.answer = PromptAnswer::Cancel;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn answer(&self) -> PromptAnswer {
+        self.answer
+    }
+
+    /// Move the focus between the two answers. There is nothing else in the
+    /// dialog, so Tab stays inside it, and with two stops forward and back
+    /// land on the same control.
+    pub fn step_answer(&mut self) {
+        self.answer = match self.answer {
+            PromptAnswer::Cancel => PromptAnswer::Continue,
+            PromptAnswer::Continue => PromptAnswer::Cancel,
+        };
+    }
+
+    /// A key while the dialog is open. Enter takes the focused answer, and
+    /// Escape takes Cancel, so no key starts an update by accident.
+    pub fn on_key(&mut self, key: &str) -> PromptAction {
+        if !self.open {
+            return PromptAction::None;
+        }
+        match key {
+            "escape" => self.press(PromptAnswer::Cancel),
+            "tab" => {
+                self.step_answer();
+                PromptAction::None
+            }
+            "enter" => self.press(self.answer),
+            _ => PromptAction::None,
+        }
+    }
+
+    /// A press on one of the two answers. Continue closes the dialog before it
+    /// reports Start, so the dialog cannot start twice.
+    pub fn press(&mut self, answer: PromptAnswer) -> PromptAction {
+        if !self.open {
+            return PromptAction::None;
+        }
+        self.answer = answer;
+        self.close();
+        match answer {
+            PromptAnswer::Cancel => PromptAction::Close,
+            PromptAnswer::Continue => PromptAction::Start,
+        }
+    }
+}
+
+impl Default for Prompt {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -230,6 +385,7 @@ fn plan(release: Release, current: &Version) -> Result<Option<UpdateInfo>, Strin
 
     Ok(Some(UpdateInfo {
         version,
+        notes: changelog_lines(&release.body),
         installer_url: installer.browser_download_url.clone(),
         checksum,
     }))
@@ -288,8 +444,35 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
+    /// The release's Markdown notes. GitHub omits it when the release has none.
+    #[serde(default)]
+    body: String,
     #[serde(default)]
     assets: Vec<Asset>,
+}
+
+/// The release body as a short list of changes. Headings are dropped because
+/// the dialog already names the version, list markers are stripped, and the
+/// list stops at a screen's worth of lines instead of showing a wall of text.
+fn changelog_lines(body: &str) -> Vec<String> {
+    const MAX_LINES: usize = 8;
+
+    body.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let line = line
+                .strip_prefix("- ")
+                .or_else(|| line.strip_prefix("* "))
+                .or_else(|| line.strip_prefix("+ "))
+                .unwrap_or(line)
+                .trim();
+            (!line.is_empty()).then(|| line.to_string())
+        })
+        .take(MAX_LINES)
+        .collect()
 }
 
 #[derive(Clone, Deserialize)]
@@ -312,11 +495,33 @@ mod tests {
         }
     }
 
-    fn release(tag: &str, assets: Vec<Asset>) -> Release {
+    fn release_with_body(tag: &str, body: &str, assets: Vec<Asset>) -> Release {
         Release {
             tag_name: tag.to_string(),
+            body: body.to_string(),
             assets,
         }
+    }
+
+    fn release(tag: &str, assets: Vec<Asset>) -> Release {
+        release_with_body(tag, "", assets)
+    }
+
+    fn setup_asset() -> Asset {
+        asset(
+            "Spectate-Setup-0.2.0.exe",
+            "https://github.com/Ayinaki/Spectate/releases/download/v0.2.0/Spectate-Setup-0.2.0.exe",
+            Some(&digest()),
+        )
+    }
+
+    fn pending_update(body: &str) -> UpdateInfo {
+        plan(
+            release_with_body("v0.2.0", body, vec![setup_asset()]),
+            &Version::parse("0.1.0").unwrap(),
+        )
+        .unwrap()
+        .expect("an update")
     }
 
     fn digest() -> String {
@@ -493,6 +698,125 @@ mod tests {
 
         let err = plan(release, &Version::parse("0.1.0").unwrap()).unwrap_err();
         assert!(err.contains("untrusted checksum URL"), "{err}");
+    }
+
+    #[test]
+    fn a_release_body_becomes_a_short_list() {
+        let body = "## What's new\n\n- The changelog shows before the update\n* Tab stays in the dialog\n+ Cancel is focused\n\n";
+        assert_eq!(
+            changelog_lines(body),
+            vec![
+                "The changelog shows before the update".to_string(),
+                "Tab stays in the dialog".to_string(),
+                "Cancel is focused".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_release_body_stops_at_a_screen_of_lines() {
+        let body = (1..=20)
+            .map(|line| format!("- change {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let lines = changelog_lines(&body);
+        assert_eq!(lines.len(), 8);
+        assert_eq!(lines[0], "change 1");
+        assert_eq!(lines[7], "change 8");
+    }
+
+    #[test]
+    fn a_release_without_notes_still_opens_the_dialog() {
+        let info = pending_update("");
+        assert!(info.notes_are_missing());
+        assert_eq!(info.changelog(), vec![NOTES_UNAVAILABLE.to_string()]);
+
+        let mut prompt = Prompt::new();
+        prompt.open();
+        assert!(prompt.is_open());
+    }
+
+    #[test]
+    fn the_dialog_opens_on_cancel_and_starts_nothing() {
+        let mut prompt = Prompt::new();
+        prompt.open();
+        assert!(prompt.is_open());
+        assert_eq!(prompt.answer(), PromptAnswer::Cancel);
+
+        // Enter takes the safe answer, so the update is still waiting.
+        assert_eq!(prompt.on_key("enter"), PromptAction::Close);
+        assert!(!prompt.is_open());
+    }
+
+    #[test]
+    fn the_control_opens_the_dialog_and_starts_nothing() {
+        let state = UpdateState::Available(pending_update(""));
+        let mut prompt = Prompt::new();
+        prompt.open();
+
+        assert!(prompt.is_open());
+        assert!(state.pending().is_some());
+        assert!(matches!(state, UpdateState::Available(_)));
+        assert!(!matches!(state, UpdateState::Downloading(_)));
+    }
+
+    #[test]
+    fn continue_starts_the_update_exactly_once() {
+        let mut state = UpdateState::Available(pending_update(""));
+        let mut prompt = Prompt::new();
+        prompt.open();
+
+        prompt.step_answer();
+        assert_eq!(prompt.answer(), PromptAnswer::Continue);
+        assert_eq!(prompt.on_key("enter"), PromptAction::Start);
+        assert!(!prompt.is_open());
+
+        assert!(state.start().is_some());
+        assert!(matches!(state, UpdateState::Downloading(_)));
+        assert!(state.start().is_none());
+    }
+
+    #[test]
+    fn cancel_closes_the_dialog_and_starts_nothing() {
+        let state = UpdateState::Available(pending_update(""));
+        let mut prompt = Prompt::new();
+        prompt.open();
+
+        assert_eq!(prompt.press(PromptAnswer::Cancel), PromptAction::Close);
+        assert!(!prompt.is_open());
+        assert!(matches!(state, UpdateState::Available(_)));
+        assert!(state.pending().is_some());
+    }
+
+    #[test]
+    fn escape_takes_cancel_and_starts_nothing() {
+        let mut prompt = Prompt::new();
+        prompt.open();
+        prompt.step_answer();
+        assert_eq!(prompt.answer(), PromptAnswer::Continue);
+
+        assert_eq!(prompt.on_key("escape"), PromptAction::Close);
+        assert!(!prompt.is_open());
+    }
+
+    #[test]
+    fn tab_stays_between_the_two_answers() {
+        let mut prompt = Prompt::new();
+        prompt.open();
+
+        prompt.step_answer();
+        assert_eq!(prompt.answer(), PromptAnswer::Continue);
+        prompt.step_answer();
+        assert_eq!(prompt.answer(), PromptAnswer::Cancel);
+        prompt.step_answer();
+        assert_eq!(prompt.answer(), PromptAnswer::Continue);
+    }
+
+    #[test]
+    fn a_download_that_failed_can_be_started_again() {
+        let mut state = UpdateState::Failed(pending_update(""));
+        assert!(state.start().is_some());
+        assert!(state.start().is_none());
     }
 
     #[test]
