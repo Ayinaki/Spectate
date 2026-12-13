@@ -991,6 +991,21 @@ fn pause_after_stream_start() -> Option<pause_hold::LivePause> {
     None
 }
 
+/// The video hosts a shell raise has to put back above the shell. The video is
+/// an owned popup above the shell, so a raise that leaves it in place would
+/// cover the picture with the window the shell just came over. A video hidden
+/// behind a sheet, the login panel, or the audio-only switch stays hidden.
+fn video_hosts_to_raise(
+    video_visible: bool,
+    primary: Option<isize>,
+    second: Option<isize>,
+) -> Vec<isize> {
+    if !video_visible {
+        return Vec::new();
+    }
+    [primary, second].into_iter().flatten().collect()
+}
+
 /// The second player of a split view. It runs its own local HLS proxy, so a
 /// break in this pane is spliced the same way the primary's is and the DVR
 /// window setting applies here too. Each proxy binds its own port.
@@ -5952,7 +5967,7 @@ impl SpectateApp {
                     .detach();
                 }
                 if let Some(hwnd) = hwnd {
-                    win32::raise_preview_window(hwnd);
+                    win32::raise_without_activating(hwnd);
                 }
             }
         } else {
@@ -6039,7 +6054,7 @@ impl SpectateApp {
                     .ok()
                     .flatten()
                 {
-                    win32::raise_preview_window(hwnd);
+                    win32::raise_without_activating(hwnd);
                 }
                 self.channel_search_window = Some(handle);
             }
@@ -7612,12 +7627,33 @@ impl SpectateApp {
         }
     }
 
+    /// A press anywhere on the app's top bar brings the shell to the front,
+    /// whether the press ends as a click, a drag, or a double click. The bar is
+    /// a `Drag` area, so Windows treats the press as a caption press, but GPUI
+    /// takes that message for its own drag handling and the raise the caption
+    /// path would do never runs. The raise takes no focus: Windows has already
+    /// activated the shell for this press.
+    fn raise_shell(&mut self) {
+        let Some(owner) = self.hwnd else {
+            return;
+        };
+        win32::raise_without_activating(owner);
+        for video in video_hosts_to_raise(
+            self.video_visible,
+            self.video_hwnd,
+            self.split.as_ref().and_then(|pane| pane.video),
+        ) {
+            win32::show_video_window(owner, video, true);
+        }
+    }
+
     fn on_titlebar_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.raise_shell();
         self.window_drag = None;
         self.pending_drag = None;
         self.move_requested_at = None;
@@ -9861,7 +9897,7 @@ impl SpectateApp {
                     .ok()
                     .flatten()
                 {
-                    win32::raise_preview_window(hwnd);
+                    win32::raise_without_activating(hwnd);
                 }
                 self.follow_menu_window = Some(handle);
             }
@@ -9957,7 +9993,7 @@ impl SpectateApp {
                     .ok()
                     .flatten()
                 {
-                    win32::raise_preview_window(hwnd);
+                    win32::raise_without_activating(hwnd);
                 }
                 self.chat_menu_window = Some(handle);
             }
@@ -10832,7 +10868,7 @@ impl SpectateApp {
                     .ok()
                     .flatten()
                 {
-                    win32::raise_preview_window(hwnd);
+                    win32::raise_without_activating(hwnd);
                 }
                 tracing::debug!(login = %channel.login, left, top, "preview window opened");
                 self.follow_card = Some(handle);
@@ -11120,7 +11156,7 @@ impl SpectateApp {
                 win32::window_handle(window)
             });
             if let Ok(Some(hwnd)) = raised {
-                win32::raise_preview_window(hwnd);
+                win32::raise_without_activating(hwnd);
             }
             return;
         }
@@ -11173,7 +11209,7 @@ impl SpectateApp {
                     .ok()
                     .flatten()
                 {
-                    win32::raise_preview_window(hwnd);
+                    win32::raise_without_activating(hwnd);
                 }
                 self.toast_window = Some(handle);
                 self.toast_window_count = count;
@@ -11385,7 +11421,7 @@ impl SpectateApp {
                     .ok()
                     .flatten()
                 {
-                    win32::raise_preview_window(hwnd);
+                    win32::raise_without_activating(hwnd);
                 }
                 self.emote_card = Some(handle);
             }
@@ -11914,7 +11950,7 @@ impl SpectateApp {
                     .ok()
                     .flatten();
                 if let Some(hwnd) = hwnd {
-                    win32::raise_preview_window(hwnd);
+                    win32::raise_without_activating(hwnd);
                 }
                 self.scrub_hwnd = hwnd;
                 self.scrub_preview = Some(handle);
@@ -28586,6 +28622,20 @@ mod tests {
     #[test]
     fn a_new_stream_starts_without_a_live_pause() {
         assert!(super::pause_after_stream_start().is_none());
+    }
+
+    /// A top bar press that raises the shell puts the visible video back above
+    /// it, and leaves a hidden video hidden: the raise must not show a picture
+    /// that a sheet, the login panel, or the audio-only switch is covering.
+    #[test]
+    fn a_shell_raise_replaces_only_a_visible_video() {
+        assert_eq!(super::video_hosts_to_raise(true, Some(1), None), vec![1]);
+        assert_eq!(
+            super::video_hosts_to_raise(true, Some(1), Some(2)),
+            vec![1, 2]
+        );
+        assert!(super::video_hosts_to_raise(false, Some(1), Some(2)).is_empty());
+        assert!(super::video_hosts_to_raise(true, None, None).is_empty());
     }
 
     /// The hold belongs to the primary pane, so a pause or resume in the second
