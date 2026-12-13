@@ -5798,6 +5798,15 @@ impl SpectateApp {
         }
     }
 
+    /// How opaque the splash is right now. Zero is the end of startup.
+    fn boot_amount(&self) -> f32 {
+        splash_amount(
+            self.boot_at.elapsed(),
+            self.boot_ready_at
+                .map(|ready| ready.saturating_duration_since(self.boot_at)),
+        )
+    }
+
     /// Marks the splash ready to fade. The first call wins, so a later login
     /// cannot restart a fade that already ran.
     fn finish_boot(&mut self, cx: &mut Context<Self>) {
@@ -13837,8 +13846,11 @@ impl SpectateApp {
     }
 
     fn show_video(&mut self, show: bool) {
-        // Nothing to show before mpv's first frame.
-        if show && !self.video_started {
+        // Nothing to show before mpv's first frame, and a first frame that
+        // lands during startup waits for the splash to finish. The video is
+        // its own window above the shell, so a show now would cover the
+        // splash and the rest of the startup behind it.
+        if show && video_waits_for_boot(self.video_started, self.boot_amount()) {
             return;
         }
         // The sheet, the login panel, the shortcut panel, the switcher and the
@@ -25014,13 +25026,14 @@ impl Render for SpectateApp {
                 )
         });
 
-        let boot_amount = splash_amount(
-            self.boot_at.elapsed(),
-            self.boot_ready_at
-                .map(|ready| ready.saturating_duration_since(self.boot_at)),
-        );
+        let boot_amount = self.boot_amount();
         if boot_amount > 0.0 {
             window.request_animation_frame();
+        } else {
+            // A restored stream's first frame may have waited out the splash.
+            // Showing it on this frame, the one that drops the splash, keeps
+            // the launch from showing an empty video area behind it.
+            self.show_video(true);
         }
         let boot_splash = (boot_amount > 0.0).then(|| {
             div()
@@ -28076,6 +28089,15 @@ fn tag_pill(label: String) -> Div {
         .text_size(px(9.0))
         .text_color(rgb(MUTED))
         .child(SharedString::from(label))
+}
+
+/// Whether a show has to wait. The video is its own window above the shell, so
+/// a first frame that lands while the splash is up would cover it. A restored
+/// stream can reach that point: the launch lookup, the resolve, and mpv's first
+/// frame all fit inside the splash's hold. The render that clears the splash
+/// calls the normal show path.
+fn video_waits_for_boot(started: bool, boot_amount: f32) -> bool {
+    !started || boot_amount > 0.0
 }
 
 /// How opaque the boot splash is. It holds until the first follow refresh lands
@@ -32172,6 +32194,30 @@ mod tests {
             super::splash_amount(super::BOOT_CEILING + super::BOOT_FADE, Some(late)),
             0.0
         );
+    }
+
+    #[test]
+    fn a_restored_stream_waits_for_the_splash_before_showing_the_video() {
+        // A restored channel can resolve and paint its first frame while the
+        // splash is still up, so that frame waits.
+        let ready = Some(std::time::Duration::from_millis(1200));
+        let first_frame = std::time::Duration::from_millis(1400);
+        assert!(super::video_waits_for_boot(
+            true,
+            super::splash_amount(first_frame, ready)
+        ));
+
+        // The first frame after the splash shows at once. This is the normal
+        // case: a channel picked after startup has no splash to wait for.
+        let splash_done = std::time::Duration::from_millis(1760);
+        assert_eq!(super::splash_amount(splash_done, ready), 0.0);
+        assert!(!super::video_waits_for_boot(
+            true,
+            super::splash_amount(splash_done, ready)
+        ));
+
+        // No frame, no picture, splash or not.
+        assert!(super::video_waits_for_boot(false, 0.0));
     }
 
     #[test]

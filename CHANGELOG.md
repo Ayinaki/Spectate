@@ -4,6 +4,10 @@ What changed in each Spectate build, newest first.
 
 ## Unreleased
 
+### Startup
+
+- A stream restored at launch waits for the splash and the rest of the startup. The saved channel's lookup, resolve, and first frame can fit inside the splash's hold, and the video is its own window above the shell, so its first frames covered the splash. The video now shows when the splash clears. A channel picked after startup is unchanged.
+
 ## 0.1.20 - 2026-12-13
 
 ### Playback and windows
