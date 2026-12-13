@@ -2,9 +2,10 @@
 //!
 //! The seekable range arrives in the player's stats, which take it from mpv's
 //! `demuxer-cache-state` once the playlist clock gives the demuxer a timeline.
-//! `time-pos` is the playhead inside that range, so the gap to its end is the
-//! real delay. A player that reports no range falls back to `duration` as the
-//! end, and to the relative step the bar counted before.
+//! The range covers the data that demuxer has cached, so its end is the live
+//! edge only while playback keeps reading. A player that reports no range falls
+//! back to `duration` as the end, and to the relative step the bar counted
+//! before.
 //!
 //! The margin comes from the viewer's live delay choice, which is also the
 //! player's segment start index. Keeping one number for both means a load and
@@ -54,6 +55,18 @@ fn sane_range(range: Option<SeekableRange>) -> Option<SeekableRange> {
 /// before the end so playback has a frame to play.
 pub fn edge(range: SeekableRange, margin: f64) -> f64 {
     (range.end - margin).max(range.start)
+}
+
+/// Whether a jump to live has to reload the playlist instead of seeking to the
+/// end of the range.
+///
+/// A playing player keeps reading, so its range end is the live edge and a seek
+/// there lands on the margin. A paused player stops reading when its cache
+/// fills, so its range end is the tail of that cache: a seek there lands a
+/// cache length behind live, and the pause leaves it there however often the
+/// control is pressed. A reload starts on the delay offset a stream start uses.
+pub fn jump_reloads(paused: Option<bool>) -> bool {
+    paused.unwrap_or(false)
 }
 
 /// Where one step of `delta` seconds lands, clamped to the range.
@@ -181,8 +194,8 @@ mod tests {
     use super::{
         Resume::{Clamped, Kept},
         Step::{self, Edge, Target},
-        behind, control_label, delay, fraction, position_at, resume, step, target, time_label,
-        window,
+        behind, control_label, delay, fraction, jump_reloads, position_at, resume, step, target,
+        time_label, window,
     };
     use spectate_player::SeekableRange;
 
@@ -395,6 +408,16 @@ mod tests {
     fn a_player_without_a_window_does_not_seek() {
         assert_eq!(resume(None, 60.0, MARGIN), None);
         assert_eq!(resume(range(10.0, 10.0), 60.0, MARGIN), None);
+    }
+
+    /// A paused player cannot reach the live edge with a seek, because its
+    /// demuxer stopped at the end of its cache.
+    #[test]
+    fn only_a_playing_player_reaches_the_edge_with_a_seek() {
+        assert!(jump_reloads(Some(true)));
+        assert!(!jump_reloads(Some(false)));
+        // The same reading a proxy retry uses: no reported pause is playing.
+        assert!(!jump_reloads(None));
     }
 
     #[test]

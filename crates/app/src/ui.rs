@@ -11585,6 +11585,27 @@ impl SpectateApp {
             self.go_live(cx);
             return;
         }
+        // A paused player stops reading once its cache fills, so the range it
+        // reports ends at that cache and not at the live edge. A seek to that
+        // end lands a cache length behind live, and the pause holds it there.
+        // A reload of the same playlist starts on the Live delay offset, which
+        // is where a stream start lands, and it keeps the pause.
+        let reload_url = if live_edge::jump_reloads(stats.paused) && self.focus == Pane::Primary {
+            self.proxy
+                .as_ref()
+                .filter(|proxy| proxy.status().fatal.is_none())
+                .map(|proxy| proxy.playlist_url().clone())
+        } else {
+            None
+        };
+        if let Some(url) = reload_url
+            && self.load_url(&url, "Back at the live edge.", true, cx)
+        {
+            self.live_behind = None;
+            self.live_resume = None;
+            cx.notify();
+            return;
+        }
         let result = match self.focused_mpv_mut() {
             Some(mpv) => match (live_edge::target(range, stats.duration, margin), behind) {
                 (Some(target), _) => Some(mpv.seek(target)),
