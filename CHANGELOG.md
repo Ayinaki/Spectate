@@ -4,9 +4,12 @@ What changed in each Spectate build, newest first.
 
 ## Unreleased
 
-### Startup
+## 0.1.22 - 2026-12-13
 
-- A stream restored at launch waits for the splash and the rest of the startup. The saved channel's lookup, resolve, and first frame can fit inside the splash's hold, and the video is its own window above the shell, so its first frames covered the splash. The video now shows when the splash clears. A channel picked after startup is unchanged.
+### Playback and windows
+
+- A restored stream now waits for the splash to clear before the first picture shows. It used to draw its first frames over the splash while the saved channel resolved.
+- The Update control now opens a dialog with the new version's changes, Continue to update, and Cancel. Cancel holds the keyboard, Tab stays inside the dialog, Escape cancels, and nothing downloads until Continue.
 
 ## 0.1.20 - 2026-12-13
 
