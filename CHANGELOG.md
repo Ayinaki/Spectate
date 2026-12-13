@@ -4,11 +4,13 @@ What changed in each Spectate build, newest first.
 
 ## Unreleased
 
+## 0.1.20 - 2026-12-13
+
 ### Playback and windows
 
-- The Live control reaches the live edge from a pause. A paused player stops reading its cache, so its range ends where the pause began and a seek to that end stayed a whole pause behind the newest part, however often the control was pressed. A press while paused now reloads the same playlist, which starts on the Live delay offset and keeps the pause. The player bar control and the keyboard action share the path.
-- A press on the top bar brings the window in front of the window covering it. The bar is a drag area, so the press never reached the Windows code that raises a window, and the window took the focus while the other window stayed above it. The raise happens before the drag, double click, and snap handling, which are unchanged, and the video goes back above the window with it.
-- The Resume VOD question shows over the player instead of under it. The question is drawn inside the window and the video is a separate window above it, so a VOD opened from the watch history asked while the picture covered the controls. The video window steps aside while the question is up and comes back on either answer.
+- A Live press while paused reloads the stream at the Live delay setting, instead of landing at the paused cache point.
+- A click on the top bar brings the window in front of a window that covers it.
+- The Resume VOD question takes the video away while it is up, so it can be seen and clicked.
 
 ## 0.1.19 - 2026-12-11
 
