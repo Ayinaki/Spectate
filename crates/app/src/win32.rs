@@ -894,11 +894,14 @@ pub fn resize_preview_window(hwnd: isize, width: i32, height: i32) {
 #[cfg(not(windows))]
 pub fn resize_preview_window(_: isize, _: i32, _: i32) {}
 
-/// The video window is created first and owned by the app window, so Windows
-/// keeps every later popup below it and the opaque video covers the card.
-/// Raise the preview to the top of the non-topmost band, without activating.
+/// Raise a window to the top of the band it shares with the other non-topmost
+/// windows, without activating it. A preview popup needs this because the video
+/// window is created first and owned by the app window, so Windows keeps every
+/// later popup below it. The shell needs it on a top bar press: GPUI takes the
+/// caption message for its own drag, so the raise DefWindowProc would do on a
+/// caption press never happens.
 #[cfg(windows)]
-pub fn raise_preview_window(hwnd: isize) {
+pub fn raise_without_activating(hwnd: isize) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
         HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos,
@@ -918,7 +921,7 @@ pub fn raise_preview_window(hwnd: isize) {
 }
 
 #[cfg(not(windows))]
-pub fn raise_preview_window(_: isize) {}
+pub fn raise_without_activating(_: isize) {}
 
 /// GPUI 0.2.2 never reads `WindowOptions::focus` on Windows, so a new window
 /// activates itself while it is created. The hover card remembers who had the

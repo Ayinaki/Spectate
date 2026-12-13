@@ -991,6 +991,29 @@ fn pause_after_stream_start() -> Option<pause_hold::LivePause> {
     None
 }
 
+/// The video hosts a shell raise has to put back above the shell. The video is
+/// an owned popup above the shell, so a raise that leaves it in place would
+/// cover the picture with the window the shell just came over. A video hidden
+/// behind a sheet, the login panel, or the audio-only switch stays hidden.
+fn video_hosts_to_raise(
+    video_visible: bool,
+    primary: Option<isize>,
+    second: Option<isize>,
+) -> Vec<isize> {
+    if !video_visible {
+        return Vec::new();
+    }
+    [primary, second].into_iter().flatten().collect()
+}
+
+/// Whether something the shell draws itself is up over the picture: a sheet or
+/// panel, or the VOD resume question. mpv draws into its own window above the
+/// shell, so the picture has to step aside while one of them is up, and a load
+/// that finishes behind it stays hidden.
+fn overlay_hides_video(panel: bool, resume_prompt: bool) -> bool {
+    panel || resume_prompt
+}
+
 /// The second player of a split view. It runs its own local HLS proxy, so a
 /// break in this pane is spliced the same way the primary's is and the DVR
 /// window setting applies here too. Each proxy binds its own port.
@@ -5415,10 +5438,9 @@ impl SpectateApp {
     }
 
     fn restore_video(&mut self) {
+        let panel = self.login_open || self.shortcuts_open || self.switcher_open;
         if !self.video_started
-            || self.login_open
-            || self.shortcuts_open
-            || self.switcher_open
+            || overlay_hides_video(panel, self.vod_resume_prompt.is_some())
             || self.settings.audio_only
         {
             return;
@@ -5952,7 +5974,7 @@ impl SpectateApp {
                     .detach();
                 }
                 if let Some(hwnd) = hwnd {
-                    win32::raise_preview_window(hwnd);
+                    win32::raise_without_activating(hwnd);
                 }
             }
         } else {
@@ -6039,7 +6061,7 @@ impl SpectateApp {
                     .ok()
                     .flatten()
                 {
-                    win32::raise_preview_window(hwnd);
+                    win32::raise_without_activating(hwnd);
                 }
                 self.channel_search_window = Some(handle);
             }
@@ -7612,12 +7634,33 @@ impl SpectateApp {
         }
     }
 
+    /// A press anywhere on the app's top bar brings the shell to the front,
+    /// whether the press ends as a click, a drag, or a double click. The bar is
+    /// a `Drag` area, so Windows treats the press as a caption press, but GPUI
+    /// takes that message for its own drag handling and the raise the caption
+    /// path would do never runs. The raise takes no focus: Windows has already
+    /// activated the shell for this press.
+    fn raise_shell(&mut self) {
+        let Some(owner) = self.hwnd else {
+            return;
+        };
+        win32::raise_without_activating(owner);
+        for video in video_hosts_to_raise(
+            self.video_visible,
+            self.video_hwnd,
+            self.split.as_ref().and_then(|pane| pane.video),
+        ) {
+            win32::show_video_window(owner, video, true);
+        }
+    }
+
     fn on_titlebar_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.raise_shell();
         self.window_drag = None;
         self.pending_drag = None;
         self.move_requested_at = None;
@@ -8287,6 +8330,10 @@ impl SpectateApp {
                 self.settings.vod_resume,
             )
         {
+            // The question is drawn inside the shell, so the video window
+            // above it has to step aside or the question is hidden behind the
+            // picture and cannot be clicked.
+            self.show_video(false);
             self.vod_resume_prompt = Some(VodResumePrompt {
                 vod,
                 position,
@@ -8307,6 +8354,7 @@ impl SpectateApp {
         if !resume {
             self.vod_start_over = Some(prompt.vod.id.clone());
         }
+        self.restore_video();
         self.start_vod(prompt.vod, cx);
     }
 
@@ -9861,7 +9909,7 @@ impl SpectateApp {
                     .ok()
                     .flatten()
                 {
-                    win32::raise_preview_window(hwnd);
+                    win32::raise_without_activating(hwnd);
                 }
                 self.follow_menu_window = Some(handle);
             }
@@ -9957,7 +10005,7 @@ impl SpectateApp {
                     .ok()
                     .flatten()
                 {
-                    win32::raise_preview_window(hwnd);
+                    win32::raise_without_activating(hwnd);
                 }
                 self.chat_menu_window = Some(handle);
             }
@@ -10832,7 +10880,7 @@ impl SpectateApp {
                     .ok()
                     .flatten()
                 {
-                    win32::raise_preview_window(hwnd);
+                    win32::raise_without_activating(hwnd);
                 }
                 tracing::debug!(login = %channel.login, left, top, "preview window opened");
                 self.follow_card = Some(handle);
@@ -11120,7 +11168,7 @@ impl SpectateApp {
                 win32::window_handle(window)
             });
             if let Ok(Some(hwnd)) = raised {
-                win32::raise_preview_window(hwnd);
+                win32::raise_without_activating(hwnd);
             }
             return;
         }
@@ -11173,7 +11221,7 @@ impl SpectateApp {
                     .ok()
                     .flatten()
                 {
-                    win32::raise_preview_window(hwnd);
+                    win32::raise_without_activating(hwnd);
                 }
                 self.toast_window = Some(handle);
                 self.toast_window_count = count;
@@ -11385,7 +11433,7 @@ impl SpectateApp {
                     .ok()
                     .flatten()
                 {
-                    win32::raise_preview_window(hwnd);
+                    win32::raise_without_activating(hwnd);
                 }
                 self.emote_card = Some(handle);
             }
@@ -11583,6 +11631,27 @@ impl SpectateApp {
             // No range to measure or seek inside, so the reload is the only
             // way back. This is the one place the old path stays.
             self.go_live(cx);
+            return;
+        }
+        // A paused player stops reading once its cache fills, so the range it
+        // reports ends at that cache and not at the live edge. A seek to that
+        // end lands a cache length behind live, and the pause holds it there.
+        // A reload of the same playlist starts on the Live delay offset, which
+        // is where a stream start lands, and it keeps the pause.
+        let reload_url = if live_edge::jump_reloads(stats.paused) && self.focus == Pane::Primary {
+            self.proxy
+                .as_ref()
+                .filter(|proxy| proxy.status().fatal.is_none())
+                .map(|proxy| proxy.playlist_url().clone())
+        } else {
+            None
+        };
+        if let Some(url) = reload_url
+            && self.load_url(&url, "Back at the live edge.", true, cx)
+        {
+            self.live_behind = None;
+            self.live_resume = None;
+            cx.notify();
             return;
         }
         let result = match self.focused_mpv_mut() {
@@ -11914,7 +11983,7 @@ impl SpectateApp {
                     .ok()
                     .flatten();
                 if let Some(hwnd) = hwnd {
-                    win32::raise_preview_window(hwnd);
+                    win32::raise_without_activating(hwnd);
                 }
                 self.scrub_hwnd = hwnd;
                 self.scrub_preview = Some(handle);
@@ -13772,22 +13841,14 @@ impl SpectateApp {
         if show && !self.video_started {
             return;
         }
-        // The sheet has to cover the app, and the video is its own window above
-        // the shell. A playback restart behind the sheet stays hidden until it
-        // closes.
-        if show && self.settings_open {
-            return;
-        }
-        // The login panel is drawn inside the shell, so the video window above
-        // the shell would cover it. A playback restart behind the panel stays
-        // hidden; close_login's restore_video brings the frame back, and it
-        // needs video_started, which the first-frame path sets first.
-        if show && self.login_open {
-            return;
-        }
-        // The shortcut panel is drawn inside the shell too. A load that
-        // finishes while it is up must not put the video back over it.
-        if show && (self.shortcuts_open || self.switcher_open) {
+        // The sheet, the login panel, the shortcut panel, the switcher and the
+        // VOD resume question are all drawn inside the shell, and the video is
+        // its own window above it. A load that finishes behind one of them
+        // stays hidden; its close path restores the frame, and that needs
+        // video_started, which the first-frame path sets first.
+        let panel =
+            self.settings_open || self.login_open || self.shortcuts_open || self.switcher_open;
+        if show && overlay_hides_video(panel, self.vod_resume_prompt.is_some()) {
             return;
         }
         // A wake retry can start while the app is minimized. The video window
@@ -28562,6 +28623,16 @@ mod tests {
         );
     }
 
+    /// The VOD resume question is drawn inside the shell, so it takes the
+    /// video window away: the question would otherwise sit under the picture.
+    #[test]
+    fn the_resume_question_takes_the_video_away() {
+        assert!(!super::overlay_hides_video(false, false));
+        assert!(super::overlay_hides_video(true, false));
+        assert!(super::overlay_hides_video(false, true));
+        assert!(super::overlay_hides_video(true, true));
+    }
+
     /// A proxy retry during a break must keep a paused viewer paused. The
     /// reload replaces the file, not the pause.
     #[test]
@@ -28586,6 +28657,20 @@ mod tests {
     #[test]
     fn a_new_stream_starts_without_a_live_pause() {
         assert!(super::pause_after_stream_start().is_none());
+    }
+
+    /// A top bar press that raises the shell puts the visible video back above
+    /// it, and leaves a hidden video hidden: the raise must not show a picture
+    /// that a sheet, the login panel, or the audio-only switch is covering.
+    #[test]
+    fn a_shell_raise_replaces_only_a_visible_video() {
+        assert_eq!(super::video_hosts_to_raise(true, Some(1), None), vec![1]);
+        assert_eq!(
+            super::video_hosts_to_raise(true, Some(1), Some(2)),
+            vec![1, 2]
+        );
+        assert!(super::video_hosts_to_raise(false, Some(1), Some(2)).is_empty());
+        assert!(super::video_hosts_to_raise(true, None, None).is_empty());
     }
 
     /// The hold belongs to the primary pane, so a pause or resume in the second
