@@ -1006,6 +1006,14 @@ fn video_hosts_to_raise(
     [primary, second].into_iter().flatten().collect()
 }
 
+/// Whether something the shell draws itself is up over the picture: a sheet or
+/// panel, or the VOD resume question. mpv draws into its own window above the
+/// shell, so the picture has to step aside while one of them is up, and a load
+/// that finishes behind it stays hidden.
+fn overlay_hides_video(panel: bool, resume_prompt: bool) -> bool {
+    panel || resume_prompt
+}
+
 /// The second player of a split view. It runs its own local HLS proxy, so a
 /// break in this pane is spliced the same way the primary's is and the DVR
 /// window setting applies here too. Each proxy binds its own port.
@@ -5430,10 +5438,9 @@ impl SpectateApp {
     }
 
     fn restore_video(&mut self) {
+        let panel = self.login_open || self.shortcuts_open || self.switcher_open;
         if !self.video_started
-            || self.login_open
-            || self.shortcuts_open
-            || self.switcher_open
+            || overlay_hides_video(panel, self.vod_resume_prompt.is_some())
             || self.settings.audio_only
         {
             return;
@@ -8323,6 +8330,10 @@ impl SpectateApp {
                 self.settings.vod_resume,
             )
         {
+            // The question is drawn inside the shell, so the video window
+            // above it has to step aside or the question is hidden behind the
+            // picture and cannot be clicked.
+            self.show_video(false);
             self.vod_resume_prompt = Some(VodResumePrompt {
                 vod,
                 position,
@@ -8343,6 +8354,7 @@ impl SpectateApp {
         if !resume {
             self.vod_start_over = Some(prompt.vod.id.clone());
         }
+        self.restore_video();
         self.start_vod(prompt.vod, cx);
     }
 
@@ -13829,22 +13841,14 @@ impl SpectateApp {
         if show && !self.video_started {
             return;
         }
-        // The sheet has to cover the app, and the video is its own window above
-        // the shell. A playback restart behind the sheet stays hidden until it
-        // closes.
-        if show && self.settings_open {
-            return;
-        }
-        // The login panel is drawn inside the shell, so the video window above
-        // the shell would cover it. A playback restart behind the panel stays
-        // hidden; close_login's restore_video brings the frame back, and it
-        // needs video_started, which the first-frame path sets first.
-        if show && self.login_open {
-            return;
-        }
-        // The shortcut panel is drawn inside the shell too. A load that
-        // finishes while it is up must not put the video back over it.
-        if show && (self.shortcuts_open || self.switcher_open) {
+        // The sheet, the login panel, the shortcut panel, the switcher and the
+        // VOD resume question are all drawn inside the shell, and the video is
+        // its own window above it. A load that finishes behind one of them
+        // stays hidden; its close path restores the frame, and that needs
+        // video_started, which the first-frame path sets first.
+        let panel =
+            self.settings_open || self.login_open || self.shortcuts_open || self.switcher_open;
+        if show && overlay_hides_video(panel, self.vod_resume_prompt.is_some()) {
             return;
         }
         // A wake retry can start while the app is minimized. The video window
@@ -28617,6 +28621,16 @@ mod tests {
             super::stop_pause_reason(false, Some(super::PanePause::Viewer)),
             None
         );
+    }
+
+    /// The VOD resume question is drawn inside the shell, so it takes the
+    /// video window away: the question would otherwise sit under the picture.
+    #[test]
+    fn the_resume_question_takes_the_video_away() {
+        assert!(!super::overlay_hides_video(false, false));
+        assert!(super::overlay_hides_video(true, false));
+        assert!(super::overlay_hides_video(false, true));
+        assert!(super::overlay_hides_video(true, true));
     }
 
     /// A proxy retry during a break must keep a paused viewer paused. The
