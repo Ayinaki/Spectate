@@ -826,6 +826,10 @@ jobs:
             [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hwnd, int x, int y, int w, int h, bool repaint);
             [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
             [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+            [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+            [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
+            [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr hwnd);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder name, int max);
             [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hwnd, ref POINT point);
             [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
             [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
@@ -843,6 +847,15 @@ jobs:
                 }
               }
               return bright;
+            }
+
+            // A window as a line: its handle, class, frame and parent, so a log
+            // can say what a press would land on.
+            public static string Describe(IntPtr hwnd) {
+              var name = new System.Text.StringBuilder(128);
+              GetClassName(hwnd, name, 128);
+              RECT r; GetWindowRect(hwnd, out r);
+              return hwnd + " " + name + " at " + r.Left + "," + r.Top + " " + (r.Right - r.Left) + "x" + (r.Bottom - r.Top) + " parent " + GetParent(hwnd);
             }
 
             // Pixels of one colour: the Continue fill says the dialog is drawn
@@ -926,6 +939,7 @@ jobs:
               $script:frame = $null
               if ($drawn -gt 500) {
                 Write-Output "the dialog is drawn: $drawn pixels of the Continue fill"
+                $script:continueFill = $drawn
                 $script:continueDrawn = $true
                 return
               }
@@ -957,20 +971,39 @@ jobs:
               Write-Output "the Continue rect $x,$y ${bw}x${bh} is outside the $($script:clientWidth)x$($script:clientHeight) window"
               return
             }
+            # The app restores its last place, and a window that sits low leaves
+            # the answer row over the taskbar, where a press lands on the taskbar
+            # and not on the answer. Move the window, never resize it, so the
+            # layout the rect belongs to still stands.
+            $frame = New-Object DialogCapture+RECT
+            [void][DialogCapture]::GetWindowRect($script:app.MainWindowHandle, [ref]$frame)
+            [void][DialogCapture]::MoveWindow($script:app.MainWindowHandle, 40, 40, $frame.Right - $frame.Left, $frame.Bottom - $frame.Top, $true)
+            Start-Sleep -Milliseconds 700
             $spot = New-Object DialogCapture+POINT
             $spot.X = $x + [int]($bw / 2)
             $spot.Y = $y + [int]($bh / 2)
             [void][DialogCapture]::ClientToScreen($script:app.MainWindowHandle, [ref]$spot)
-            Write-Output "Continue rect $x,$y ${bw}x${bh}; pointer to $($spot.X),$($spot.Y)"
+            $origin = New-Object DialogCapture+POINT
+            [void][DialogCapture]::ClientToScreen($script:app.MainWindowHandle, [ref]$origin)
+            Write-Output "Continue rect $x,$y ${bw}x${bh}; client from $($origin.X),$($origin.Y); pointer to $($spot.X),$($spot.Y)"
             [void][DialogCapture]::SetForegroundWindow($script:app.MainWindowHandle)
             Start-Sleep -Milliseconds 600
             [void][DialogCapture]::SetCursorPos($spot.X, $spot.Y)
             Start-Sleep -Milliseconds 400
             $landed = New-Object DialogCapture+POINT
             [void][DialogCapture]::GetCursorPos([ref]$landed)
+            $under = [DialogCapture]::WindowFromPoint($landed)
+            Write-Output "the pointer is at $($landed.X),$($landed.Y) over $([DialogCapture]::Describe($under))"
+            Write-Output "the app is $([DialogCapture]::Describe($script:app.MainWindowHandle)), the foreground window is $([DialogCapture]::GetForegroundWindow())"
             if ([Math]::Abs($landed.X - $spot.X) -gt 1 -or [Math]::Abs($landed.Y - $spot.Y) -gt 1) {
               Write-Output "the pointer stopped at $($landed.X),$($landed.Y), so the desktop gives the button no room"
             }
+            # The fill goes dim while the button is under the pointer, so this
+            # number says whether the app saw the pointer arrive at all.
+            Capture
+            Write-Output "the Continue fill reads $($script:selected) pixels under the pointer, against $($script:continueFill) with the pointer away"
+            $script:frame.Dispose()
+            $script:frame = $null
             [DialogCapture]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
             Start-Sleep -Milliseconds 120
             [DialogCapture]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
