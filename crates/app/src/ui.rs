@@ -246,18 +246,15 @@ const IMAGE_RETRY_AFTER: Duration = Duration::from_secs(300);
 /// holds. Keep only the newest missing keys, and reload any that become visible.
 const DEFERRED_IMAGES_LIMIT: usize = 256;
 /// Emote images queued as soon as a channel's sets arrive, before a message or
-/// the picker uses one. The picker shows every channel, Twitch, and sub emote,
-/// so this covers four pages of its grid. The cache holds 400 images, and a
+/// the picker uses one. A busy 7TV channel's merged set is close to a thousand
+/// names, so the order spends this on the emotes already on disk, then the
+/// channel's set, then the globals. The cache holds 400 images, and a
 /// prefetched key that the cache drops loads again when its cell is visible.
 const PREFETCH_EMOTES: usize = 256;
 /// The picker grid's visible rows. Each row is one cell high, and the grid
 /// scrolls instead of growing, so an open picker costs one page of cells.
 const PICKER_ROWS: usize = 6;
 const PICKER_PANEL_HEIGHT: f32 = PICKER_CELL * PICKER_ROWS as f32;
-/// The cells the picker shows before its first scroll, at the widest chat
-/// column (10 cells). Prefetch puts these ahead of the rest of a large channel
-/// set, so the first page is on its way while the channel is still starting.
-const PREFETCH_FIRST_PAGE: usize = PICKER_ROWS * 10;
 /// The wait before each retry of a failed emote image. The first is immediate,
 /// then one, four, and sixteen seconds. A fifth failure leaves the key to the
 /// cache's normal retry window, so a dead CDN cannot spin.
@@ -2438,27 +2435,27 @@ fn emote_image_key(emote: &Emote) -> String {
     format!("emote:{}", emote.url)
 }
 
-/// The prefetch order: the grid's first page in the order it draws, then the
-/// global set chat resolves but the grid never lists, then the rest in emote id
-/// order, capped. The page must never wait behind a channel set's tail, and a
-/// global emote is warmed before that tail because every channel uses it. Both
-/// tails are sorted by id because a set is a map, so the same emotes warm on
-/// every run.
+/// The warm order: the emotes already on disk first, newest use first, then the
+/// channel's own set in picker order, then the global set, capped. A stored
+/// image warms with a decode and no request, and the disk cache is the record
+/// of what this viewer actually drew. A busy channel's set holds about a
+/// thousand names, and the picker order is a name sort, so without the cache
+/// first the cap would spend itself on names nobody typed.
 fn prefetch_order(
     mut wanted: Vec<(String, String, String)>,
-    mut globals: Vec<(String, String, String)>,
-    page: usize,
+    globals: Vec<(String, String, String)>,
+    recent: &HashMap<String, usize>,
     limit: usize,
 ) -> Vec<(String, String, String)> {
-    let split = page.min(wanted.len()).min(limit);
-    let mut head: Vec<(String, String, String)> = wanted.drain(..split).collect();
-    globals.sort_by(|left, right| left.0.cmp(&right.0));
-    let room = limit.saturating_sub(head.len());
-    head.extend(globals.into_iter().take(room));
-    wanted.sort_by(|left, right| left.0.cmp(&right.0));
-    head.append(&mut wanted);
-    head.truncate(limit);
-    head
+    let rank = |url: &str| -> usize {
+        crate::emote_cache::cache_id(url)
+            .and_then(|id| recent.get(id).copied())
+            .unwrap_or(usize::MAX)
+    };
+    wanted.extend(globals);
+    wanted.sort_by_key(|(_, _, url)| rank(url));
+    wanted.truncate(limit);
+    wanted
 }
 
 /// The wait before a retry, from the number of failures so far. None means the
@@ -16047,6 +16044,7 @@ impl SpectateApp {
                 ("Twitch channel", &self.channel_twitch_emotes),
                 ("Sub emotes", &self.viewer_twitch_emotes),
             ],
+            spectate_chat::PICKER_GRID_MAX,
         )
         .into_iter()
         .map(|section| PickerSection {
@@ -18550,9 +18548,10 @@ impl SpectateApp {
     /// the normal path with a disk copy first, so the row that first needs it
     /// usually paints it with the text.
     fn prefetch_emote_images(&mut self, cx: &mut Context<Self>) {
-        // The picker draws every group, so warm all of them, in the order the
-        // grid lists them. The prefetch order helper then sorts and caps, so
-        // the same emotes are warmed on every run.
+        // The picker draws every group, so warm all of them. The sections take
+        // no cap here: the warm list has its own, applied after the order, and
+        // the grid's cap would cut a large channel set before the disk cache
+        // could put the emotes the viewer used first.
         let sections = emote_sections(
             "",
             &self.settings.recent_emotes,
@@ -18561,6 +18560,7 @@ impl SpectateApp {
                 ("Twitch channel", &self.channel_twitch_emotes),
                 ("Sub emotes", &self.viewer_twitch_emotes),
             ],
+            usize::MAX,
         );
         let wanted: Vec<(String, String, String)> = sections
             .iter()
@@ -18577,7 +18577,12 @@ impl SpectateApp {
             .filter(|emote| !emote.url.is_empty())
             .map(|emote| (emote.id.clone(), emote_image_key(emote), emote.url.clone()))
             .collect();
-        let wanted = prefetch_order(wanted, globals, PREFETCH_FIRST_PAGE, PREFETCH_EMOTES);
+        let recent: HashMap<String, usize> = crate::emote_cache::recent_ids()
+            .into_iter()
+            .enumerate()
+            .map(|(rank, id)| (id, rank))
+            .collect();
+        let wanted = prefetch_order(wanted, globals, &recent, PREFETCH_EMOTES);
         for (_, key, url) in wanted {
             if self.images.peek(&key).is_some() || self.image_is_pending(&key) {
                 continue;
@@ -34185,6 +34190,7 @@ mod tests {
             "",
             &[],
             &[("Channel", &channel), ("Twitch channel", &twitch)],
+            spectate_chat::PICKER_GRID_MAX,
         )
         .into_iter()
         .map(|section| super::PickerSection {
@@ -34294,51 +34300,44 @@ mod tests {
         assert!(!emote.seven_tv);
     }
 
-    #[test]
-    fn the_prefetch_puts_the_grid_page_before_the_tail() {
-        // The grid draws these in this order. The first page keeps it even
-        // when its ids sort after the tail's.
-        let wanted = vec![
-            ("01ZZZ".to_string(), "z".to_string(), "z".to_string()),
-            ("01MMM".to_string(), "m".to_string(), "m".to_string()),
-            ("01AAA".to_string(), "a".to_string(), "a".to_string()),
-            ("01CCC".to_string(), "c".to_string(), "c".to_string()),
-        ];
-        let ordered = super::prefetch_order(wanted, Vec::new(), 3, 10);
-        let ids: Vec<&str> = ordered.iter().map(|(id, _, _)| id.as_str()).collect();
-        assert_eq!(&ids[..3], &["01ZZZ", "01MMM", "01AAA"]);
-        assert_eq!(&ids[3..], &["01CCC"]);
+    fn stored_url(id: &str) -> String {
+        format!("https://cdn.7tv.app/emote/{id}/1x.gif")
     }
 
+    /// A stored image warms with a decode and no request, and the cache is the
+    /// record of what the viewer drew, so it goes before the set's name order.
     #[test]
-    fn the_prefetch_tail_is_stable_and_capped() {
+    fn the_prefetch_warms_the_emotes_already_on_disk_first() {
         let wanted = vec![
-            ("01CCC".to_string(), "c".to_string(), "c".to_string()),
-            ("01AAA".to_string(), "a".to_string(), "a".to_string()),
-            ("01BBB".to_string(), "b".to_string(), "b".to_string()),
+            ("01BBB".to_string(), "b".to_string(), stored_url("01BBB")),
+            ("01AAA".to_string(), "a".to_string(), stored_url("01AAA")),
         ];
-        let ordered = super::prefetch_order(wanted, Vec::new(), 1, 2);
-        assert_eq!(ordered.len(), 2);
-        assert_eq!(ordered[0].0, "01CCC", "the page cell keeps its place");
-        assert_eq!(ordered[1].0, "01AAA", "the tail takes the lowest id");
+        let globals = vec![("01CCC".to_string(), "c".to_string(), stored_url("01CCC"))];
+        let recent: std::collections::HashMap<String, usize> =
+            [("01CCC".to_string(), 0), ("01AAA".to_string(), 1)]
+                .into_iter()
+                .collect();
+
+        let ordered = super::prefetch_order(wanted, globals, &recent, 3);
+
+        let ids: Vec<&str> = ordered.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["01CCC", "01AAA", "01BBB"]);
     }
 
-    /// Chat resolves a global emote that the grid never lists, so the warm
-    /// list takes it after the grid's first page and before the set's tail.
+    /// With nothing on disk the channel's set comes first, then the global set,
+    /// and the cap drops the global tail before a channel emote.
     #[test]
-    fn the_prefetch_warms_a_global_emote_before_the_channel_tail() {
+    fn the_prefetch_falls_back_to_the_channel_then_the_global_set() {
         let wanted = vec![
-            ("p1".to_string(), "p1".to_string(), "p1".to_string()),
-            ("p2".to_string(), "p2".to_string(), "p2".to_string()),
-            ("t1".to_string(), "t1".to_string(), "t1".to_string()),
+            ("01CCC".to_string(), "c".to_string(), stored_url("01CCC")),
+            ("01AAA".to_string(), "a".to_string(), stored_url("01AAA")),
         ];
-        let globals = vec![
-            ("g2".to_string(), "g2".to_string(), "g2".to_string()),
-            ("g1".to_string(), "g1".to_string(), "g1".to_string()),
-        ];
-        let ordered = super::prefetch_order(wanted, globals, 2, 5);
+        let globals = vec![("01GGG".to_string(), "g".to_string(), stored_url("01GGG"))];
+
+        let ordered = super::prefetch_order(wanted, globals, &Default::default(), 2);
+
         let ids: Vec<&str> = ordered.iter().map(|(id, _, _)| id.as_str()).collect();
-        assert_eq!(ids, vec!["p1", "p2", "g1", "g2", "t1"]);
+        assert_eq!(ids, vec!["01CCC", "01AAA"]);
     }
 
     #[test]

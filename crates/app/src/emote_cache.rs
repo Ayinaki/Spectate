@@ -44,6 +44,41 @@ pub fn remove(id: &str) {
     remove_from(&dir(), id);
 }
 
+/// The stored emote ids, newest written first. The image warm list spends its
+/// budget on what the last sessions drew, and a stored image warms with no
+/// request.
+pub fn recent_ids() -> Vec<String> {
+    recent_ids_in(&dir())
+}
+
+fn recent_ids_in(dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(SystemTime, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".img")) else {
+            continue;
+        };
+        if !valid_id(id) {
+            continue;
+        }
+        files.push((
+            meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            id.to_string(),
+        ));
+    }
+    files.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    files.into_iter().map(|(_, id)| id).collect()
+}
+
 fn remove_from(root: &Path, id: &str) {
     if !valid_id(id) {
         return;
@@ -183,7 +218,7 @@ fn prune_at(dir: &Path, cap: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{cache_id, load_from, prune_at, remove_from, save_to};
+    use super::{cache_id, load_from, prune_at, recent_ids_in, remove_from, save_to};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -443,6 +478,21 @@ mod tests {
             }
         });
         started.elapsed()
+    }
+
+    #[test]
+    fn recent_ids_lists_the_newest_use_first() {
+        let dir = temp_dir("recent");
+        for (id, seconds) in [("01AAA", 100), ("01BBB", 300), ("01CCC", 200)] {
+            let path = dir.join(format!("{id}.img"));
+            fs::write(&path, b"four").unwrap();
+            set_modified(&path, seconds);
+        }
+        fs::write(dir.join("note.txt"), b"a file that is not an emote").unwrap();
+
+        assert_eq!(recent_ids_in(&dir), vec!["01BBB", "01CCC", "01AAA"]);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
