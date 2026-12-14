@@ -51,16 +51,28 @@ fn remove_from(root: &Path, id: &str) {
     let _ = fs::remove_file(file_path(root, id));
 }
 
-/// The 7TV emote id in a chat image URL, or None for another source's URL.
-/// The id then names the file, so anything that is not a plain 7TV id is
-/// refused here and never reaches a path.
+/// The emote id in a chat image URL, or None for another source's URL. The id
+/// names the file, so anything that is not a plain 7TV or Twitch id is refused
+/// here and never reaches a path. A Twitch id is all digits, so the two hosts
+/// cannot name the same file.
 pub fn cache_id(url: &str) -> Option<&str> {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("//"))?;
-    let rest = rest.strip_prefix("cdn.7tv.app/emote/")?;
+    if let Some(rest) = rest.strip_prefix("cdn.7tv.app/emote/") {
+        let (id, file) = rest.split_once('/')?;
+        if file.is_empty() || !valid_id(id) {
+            return None;
+        }
+        return Some(id);
+    }
+    let rest = rest.strip_prefix("static-cdn.jtvnw.net/emoticons/v2/")?;
     let (id, file) = rest.split_once('/')?;
-    if file.is_empty() || !valid_id(id) {
+    if file.is_empty()
+        || id.is_empty()
+        || id.len() > ID_LEN
+        || !id.bytes().all(|byte| byte.is_ascii_digit())
+    {
         return None;
     }
     Some(id)
@@ -209,9 +221,21 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_id_from_a_twitch_url() {
+        assert_eq!(
+            cache_id("https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0"),
+            Some("25")
+        );
+        assert_eq!(
+            cache_id("https://static-cdn.jtvnw.net/emoticons/v2/304590227/default/dark/2.0"),
+            Some("304590227")
+        );
+    }
+
+    #[test]
     fn refuses_a_url_without_a_seven_tv_id() {
         for url in [
-            "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0",
+            "https://static-cdn.jtvnw.net/emoticons/v2/abc/default/dark/2.0",
             "https://cdn.frankerfacez.com/emote/12345/2",
             "https://cdn.7tv.app/ZOOM:card",
             "https://cdn.7tv.app/emote//2x.gif",
@@ -219,6 +243,8 @@ mod tests {
             "https://cdn.7tv.app/emote/01ABC",
             "https://cdn.7tv.app/emote/01ABC/",
             "https://example.com/emote/01ABC/2x.gif",
+            "https://static-cdn.jtvnw.net/emoticons/v2//default/dark/2.0",
+            "https://static-cdn.jtvnw.net/emoticons/v2/25",
         ] {
             assert_eq!(cache_id(url), None, "{url}");
         }

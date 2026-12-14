@@ -6,17 +6,18 @@ use rand::Rng;
 use url::Url;
 
 use crate::{
-    AccessToken, CLIENT_ID, ChannelHit, ChannelProfile, Credentials, DEVICE_URL, DeviceCode,
-    DevicePoll, DeviceToken, Error, FollowedChannel, GQL_URL, HELIX_URL, MasterPlaylist,
-    MediaPlaylist, MutedSegment, OAUTH_TOKEN_URL, PlaybackToken, PlayerType, Storyboard,
-    StreamMetadata, TokenInfo, TokenValidation, USER_AGENT, User, VALIDATE_URL, Variant, Vod,
-    device_request, device_token_request, merge_followed, metadata_request, normalize_channel,
-    parse_device_code, parse_device_poll, parse_device_token, parse_followed, parse_master,
-    parse_media, parse_metadata, parse_profile, parse_search, parse_seek_previews,
-    parse_storyboard_info, parse_streams, parse_token_response, parse_token_value, parse_users,
-    parse_validation, parse_vod_muted, parse_vod_token_response, parse_vods, pick_matching_variant,
-    pick_variant, profile_request, refresh_request, search_request, storyboard_request,
-    token_request, usher_url, vod_muted_request, vod_token_request, vod_usher_url, vods_request,
+    AccessToken, CLIENT_ID, ChannelHit, ChannelProfile, ChatEmote, Credentials, DEVICE_URL,
+    DeviceCode, DevicePoll, DeviceToken, Error, FollowedChannel, GQL_URL, HELIX_URL,
+    MasterPlaylist, MediaPlaylist, MutedSegment, OAUTH_TOKEN_URL, PlaybackToken, PlayerType,
+    Storyboard, StreamMetadata, TokenInfo, TokenValidation, USER_AGENT, User, VALIDATE_URL,
+    Variant, Vod, device_request, device_token_request, merge_followed, metadata_request,
+    normalize_channel, parse_chat_emotes, parse_device_code, parse_device_poll, parse_device_token,
+    parse_followed, parse_master, parse_media, parse_metadata, parse_profile, parse_search,
+    parse_seek_previews, parse_storyboard_info, parse_streams, parse_token_response,
+    parse_token_value, parse_users, parse_validation, parse_vod_muted, parse_vod_token_response,
+    parse_vods, pick_matching_variant, pick_variant, profile_request, refresh_request,
+    search_request, storyboard_request, token_request, usher_url, vod_muted_request,
+    vod_token_request, vod_usher_url, vods_request,
 };
 
 #[derive(Debug, Clone)]
@@ -289,6 +290,66 @@ impl Client {
         }
 
         Ok(merge_followed(followed, users, streams))
+    }
+
+    /// The viewed channel's own Twitch emotes through
+    /// `GET /helix/chat/emotes?broadcaster_id=`. A token with only the chat
+    /// scopes can read these; no extra scope is needed.
+    pub fn channel_chat_emotes(
+        &self,
+        creds: &Credentials,
+        broadcaster_id: &str,
+    ) -> Result<Vec<ChatEmote>, Error> {
+        self.chat_emotes(creds, "chat/emotes", "broadcaster_id", broadcaster_id)
+    }
+
+    /// The viewer's emotes through `GET /helix/chat/emotes/user`, sub emotes
+    /// included. The endpoint needs `user:read:emotes`; a token without it
+    /// comes back as `Error::Unauthorized`.
+    pub fn viewer_chat_emotes(&self, creds: &Credentials) -> Result<Vec<ChatEmote>, Error> {
+        self.chat_emotes(creds, "chat/emotes/user", "user_id", &creds.user_id)
+    }
+
+    /// Both emote reads page 100 at a time. Ten pages is a deliberate cap, the
+    /// same shape as the followed list: a viewer with more sub emotes than that
+    /// sees the first thousand.
+    fn chat_emotes(
+        &self,
+        creds: &Credentials,
+        path: &str,
+        id_key: &str,
+        id: &str,
+    ) -> Result<Vec<ChatEmote>, Error> {
+        if id.is_empty() {
+            return Err(Error::Twitch(
+                "the emote request needs a channel id".to_string(),
+            ));
+        }
+
+        let mut emotes = Vec::new();
+        let mut cursor: Option<String> = None;
+
+        for _ in 0..10 {
+            let mut url = Url::parse(&format!("{HELIX_URL}/{path}"))?;
+            {
+                let mut query = url.query_pairs_mut();
+                query.append_pair(id_key, id);
+                query.append_pair("first", "100");
+                if let Some(cursor) = cursor.as_deref() {
+                    query.append_pair("after", cursor);
+                }
+            }
+
+            let body = self.helix_get(&url, Some(&creds.token), &creds.client_id)?;
+            let (page, next) = parse_chat_emotes(body.as_bytes())?;
+            emotes.extend(page);
+            match next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+
+        Ok(emotes)
     }
 
     /// Avatar, join date, partner state, and stream tags for the channel page.
