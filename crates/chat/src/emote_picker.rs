@@ -117,16 +117,15 @@ pub fn emote_ranked<'a>(sets: &[&'a EmoteSet], query: &str) -> Vec<&'a Emote> {
 /// Matching and sorting inside a group follow `emote_ranked`: prefix matches
 /// before substring matches, each in case-insensitive name order. `budget` caps
 /// the whole list: the picker passes `PICKER_GRID_MAX`, and the image warm list
-/// passes a size that keeps every emote, because it has a cap of its own.
+/// passes a size that keeps every emote, because it has a cap of its own. The
+/// budget is shared across the groups, so a large channel set cannot use all
+/// the cells and hide the Twitch and sub sets.
 pub fn emote_sections<'a>(
     query: &str,
     recent: &[String],
     groups: &[(&'static str, &'a EmoteSet)],
-    mut budget: usize,
+    budget: usize,
 ) -> Vec<EmoteSection<'a>> {
-    let mut seen: HashSet<&'a str> = HashSet::new();
-    let mut sections = Vec::new();
-
     // A recent name resolves through the same sets the grid lists, so it can
     // never offer an emote this channel does not have. A name that is not in
     // any group is dropped.
@@ -134,28 +133,93 @@ pub fn emote_sections<'a>(
         .iter()
         .filter_map(|name| groups.iter().find_map(|(_, set)| set.get(name)))
         .collect();
+
+    // Count the matching names in draw order before picking any, so the grid
+    // budget can be shared. The provisional seen set predicts the first-wins
+    // dedupe; the final pass dedupes against the emotes it actually keeps.
+    let mut counted: HashSet<&'a str> = HashSet::new();
+    let mut wanted = Vec::with_capacity(groups.len() + 1);
+    wanted.push(count_matches(
+        query,
+        recent_emotes.iter().copied(),
+        &mut counted,
+    ));
+    for (_, set) in groups {
+        wanted.push(count_matches(query, set.iter(), &mut counted));
+    }
+    let caps = allocate_budget(&wanted, budget);
+
+    let mut seen: HashSet<&'a str> = HashSet::new();
+    let mut sections = Vec::new();
     if let Some(section) = make_section(
         PICKER_RECENT_LABEL,
         query,
         recent_emotes.into_iter(),
         &mut seen,
-        budget,
+        caps[0],
     ) {
-        budget -= section.emotes.len();
         sections.push(section);
     }
 
-    for (label, set) in groups {
-        if budget == 0 {
-            break;
+    for ((label, set), cap) in groups.iter().zip(caps.iter().skip(1)) {
+        if *cap == 0 {
+            continue;
         }
-        if let Some(section) = make_section(label, query, set.iter(), &mut seen, budget) {
-            budget -= section.emotes.len();
+        if let Some(section) = make_section(label, query, set.iter(), &mut seen, *cap) {
             sections.push(section);
         }
     }
 
     sections
+}
+
+/// Count the matching names in one group, marking each as seen so the next
+/// group does not count a duplicate.
+fn count_matches<'a>(
+    query: &str,
+    emotes: impl Iterator<Item = &'a Emote>,
+    seen: &mut HashSet<&'a str>,
+) -> usize {
+    let mut count = 0;
+    for emote in emotes {
+        if seen.contains(emote.name.as_str()) {
+            continue;
+        }
+        if query.is_empty()
+            || starts_with_name(&emote.name, query)
+            || contains_name(&emote.name, query)
+        {
+            seen.insert(emote.name.as_str());
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Share a grid budget across groups in draw order. Each group with matches
+/// gets a fair share, and budget a smaller group does not need goes to the
+/// groups that can still use it. A zero budget stays zero.
+fn allocate_budget(wanted: &[usize], budget: usize) -> Vec<usize> {
+    let mut caps = vec![0usize; wanted.len()];
+    let mut remaining = budget;
+    loop {
+        let open: Vec<usize> = (0..wanted.len())
+            .filter(|&index| caps[index] < wanted[index])
+            .collect();
+        if remaining == 0 || open.is_empty() {
+            break;
+        }
+        let share = (remaining / open.len()).max(1);
+        for index in open {
+            if remaining == 0 {
+                break;
+            }
+            let take = share.min(wanted[index] - caps[index]).min(remaining);
+            caps[index] += take;
+            remaining -= take;
+        }
+    }
+    caps
 }
 
 /// Filter, rank, and dedupe one group, stopping at `budget` emotes. Returns
@@ -207,6 +271,12 @@ fn make_section<'a>(
 /// column so the grid never divides by zero.
 pub fn grid_columns(width: f32) -> usize {
     ((width / PICKER_CELL).floor() as usize).max(1)
+}
+
+/// Whether a cell whose top edge sits at `cell_top` in the scroll content is
+/// inside the visible panel, with `overdraw` pixels above and below it.
+pub fn grid_cell_visible(cell_top: f32, view_top: f32, view_height: f32, overdraw: f32) -> bool {
+    cell_top + PICKER_CELL > view_top - overdraw && cell_top < view_top + view_height + overdraw
 }
 
 /// One arrow key press in the grid.
@@ -588,6 +658,41 @@ mod tests {
             labels(&sections),
             vec!["Channel", "Your channel", "Sub emotes"]
         );
+    }
+
+    #[test]
+    fn a_huge_channel_set_leaves_room_for_sub_emotes() {
+        let mut channel = EmoteSet::default();
+        for index in 0..600 {
+            channel.insert(Emote::twitch(
+                &format!("c{index}"),
+                &format!("Channel{index:03}"),
+            ));
+        }
+        let mut subs = EmoteSet::default();
+        for index in 0..20 {
+            subs.insert(Emote::twitch(
+                &format!("s{index}"),
+                &format!("Sub{index:03}"),
+            ));
+        }
+        let groups = [("Channel", &channel), ("Sub emotes", &subs)];
+
+        let sections = emote_sections("", &[], &groups, PICKER_GRID_MAX);
+        let total: usize = sections.iter().map(|section| section.emotes.len()).sum();
+
+        assert_eq!(labels(&sections), vec!["Channel", "Sub emotes"]);
+        assert_eq!(total, PICKER_GRID_MAX);
+        assert_eq!(sections[1].emotes.len(), 20);
+        assert_eq!(sections[0].emotes.len(), PICKER_GRID_MAX - 20);
+    }
+
+    #[test]
+    fn the_visible_window_keeps_the_cells_around_it() {
+        assert!(super::grid_cell_visible(0.0, 0.0, 228.0, 38.0));
+        assert!(!super::grid_cell_visible(400.0, 0.0, 228.0, 38.0));
+        assert!(super::grid_cell_visible(400.0, 200.0, 228.0, 38.0));
+        assert!(!super::grid_cell_visible(0.0, 200.0, 228.0, 38.0));
     }
 
     #[test]

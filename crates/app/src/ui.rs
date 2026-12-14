@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Application, Bounds, ClickEvent, ClipboardItem, Context, Corners, Div,
-    ElementId, Entity, FocusHandle, FontWeight, ImageSource, KeyDownEvent, Keystroke,
+    ElementId, Entity, FocusHandle, FontWeight, ImageSource, KeyDownEvent, Keystroke, LineFragment,
     ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage, Rgba, ScrollHandle,
     ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement, Subscription, Svg,
@@ -21,8 +21,8 @@ use spectate_chat::{
     Bttv, ChatConnection, ChatCredentials, ChatEvent, ChatMessage, ChatReplay, Composer, Emote,
     EmoteFragment, EmoteSet, Ffz, Fragment, GridKey, LinkRun, LocalHighlight, PICKER_CELL,
     RaidNotice, ReplayMessage, RoomModes, SendBudget, SevenTv, SevenTvEvents, UserNotice,
-    emote_fragment, emote_sections, grid_columns, grid_move, next_page_offset, probe_page_offset,
-    resolve, split_links,
+    emote_fragment, emote_sections, grid_cell_visible, grid_columns, grid_move, next_page_offset,
+    probe_page_offset, resolve, split_links,
 };
 use spectate_player::{
     BackendStats, Event, Mpv, MpvOptions, Url, VideoBackend, compact_label, next_speed,
@@ -256,6 +256,9 @@ const PREFETCH_EMOTES: usize = 256;
 /// scrolls instead of growing, so an open picker costs one page of cells.
 const PICKER_ROWS: usize = 6;
 const PICKER_PANEL_HEIGHT: f32 = PICKER_CELL * PICKER_ROWS as f32;
+/// Cells one row outside the picker's viewport still load, so a small scroll
+/// does not show a placeholder before the next paint asks for its image.
+const PICKER_OVERDRAW: f32 = PICKER_CELL;
 /// The wait before each retry of a failed emote image. The first is immediate,
 /// then one, four, and sixteen seconds. A fifth failure leaves the key to the
 /// cache's normal retry window, so a dead CDN cannot spin.
@@ -265,6 +268,10 @@ const IMAGE_RETRY_DELAYS: [Duration; 4] = [
     Duration::from_secs(4),
     Duration::from_secs(16),
 ];
+/// Once an avatar has spent the fast retries, it keeps trying at this steady
+/// interval. A sidebar row must not stay on its first letter for the session
+/// because one download failed.
+const AVATAR_RETRY_AFTER: Duration = Duration::from_secs(30);
 /// Failed keys waiting for a backoff retry. The attempt count bounds each key;
 /// this bounds the map when many distinct images fail.
 const IMAGE_RETRY_LIMIT: usize = 128;
@@ -350,6 +357,30 @@ const FOLLOW_MENU_RESET_ROW: f32 = 22.0;
 /// The chat copy menu: a name line over two actions.
 const CHAT_MENU_WIDTH: f32 = 190.0;
 const CHAT_MENU_HEIGHT: f32 = 84.0;
+/// The chat composer wraps to this many lines, then scrolls, and no further.
+const COMPOSER_LINE_HEIGHT: f32 = 16.0;
+const COMPOSER_MAX_LINES: usize = 4;
+const COMPOSER_MAX_HEIGHT: f32 = COMPOSER_LINE_HEIGHT * COMPOSER_MAX_LINES as f32;
+/// The composer row: the field, the optional cooldown, and Send. The Send and
+/// cooldown widths are fixed so the wrap width measured for the draft is the
+/// same text width the paint lays out.
+const COMPOSER_ROW_GAP: f32 = 6.0;
+const COMPOSER_SEND_WIDTH: f32 = 50.0;
+const COMPOSER_WAIT_WIDTH: f32 = 32.0;
+const COMPOSER_PAD_X: f32 = 8.0;
+const COMPOSER_PAD_Y: f32 = 5.0;
+const COMPOSER_ICON_SIZE: f32 = 16.0;
+const COMPOSER_ICON_GAP: f32 = 6.0;
+const COMPOSER_SCROLL_WIDTH: f32 = 3.0;
+/// The field's two borders, both horizontal paddings, the icon and its gap, a
+/// gutter for the scrollbar, and a little slack so a measured line never wraps
+/// a second time in the paint.
+const COMPOSER_TEXT_INSET: f32 = 2.0
+    + COMPOSER_PAD_X * 2.0
+    + COMPOSER_ICON_SIZE
+    + COMPOSER_ICON_GAP
+    + COMPOSER_SCROLL_WIDTH
+    + 3.0;
 /// The chat search close control's name. A lone glyph gives a reader and a
 /// new viewer nothing to go on.
 const CHAT_SEARCH_CLOSE_LABEL: &str = "Close";
@@ -1567,8 +1598,8 @@ struct SpectateApp {
     chat_wait_seconds: u64,
     chat_composer: Composer,
     chat_focus: FocusHandle,
-    /// The composer's horizontal scroll, so a message longer than the field
-    /// keeps its newest text and caret in view.
+    /// The composer's vertical scroll, so a draft longer than four lines
+    /// keeps its newest line and caret in view.
     chat_composer_scroll: ScrollHandle,
     /// The `:` an Escape closed the emote picker on, so it stays closed for
     /// that fragment and a new `:` opens it again.
@@ -1580,6 +1611,9 @@ struct SpectateApp {
     /// The open grid's scroll and the width it last wrapped to, so a key press
     /// moves by the row the viewer sees.
     emote_picker_scroll: ScrollHandle,
+    /// The grid's last painted scroll offset. A wheel scroll moves it without
+    /// a shell event, so the poll notices the change and paints the new rows.
+    emote_picker_scroll_y: f32,
     emote_picker_columns: Cell<usize>,
     /// The grid's own focus, so Tab can walk its cells.
     emote_picker_focus: FocusHandle,
@@ -2481,6 +2515,27 @@ fn prefetch_order(
 fn image_retry_delay(failures: u8) -> Option<Duration> {
     let index = usize::from(failures).checked_sub(1)?;
     IMAGE_RETRY_DELAYS.get(index).copied()
+}
+
+fn is_avatar_key(key: &str) -> bool {
+    key.starts_with("avatar:")
+}
+
+/// The retry wait for a key. An emote stops after its four fast attempts, so a
+/// dead CDN cannot spin. An avatar keeps retrying at a steady interval, because
+/// its row has no other way to replace the first-letter fallback.
+fn image_retry_delay_for(key: &str, failures: u8) -> Option<Duration> {
+    if is_avatar_key(key) {
+        Some(image_retry_delay(failures).unwrap_or(AVATAR_RETRY_AFTER))
+    } else {
+        image_retry_delay(failures)
+    }
+}
+
+/// Whether a sidebar avatar should ask for its image. A key that is already
+/// loading or waiting out its retry window is left alone.
+fn avatar_request_needed(has_image: bool, loading: bool, settled: bool, retry_ready: bool) -> bool {
+    !has_image && !loading && (!settled || retry_ready)
 }
 
 /// What a picker cell draws: its image, an empty placeholder while the load is
@@ -3561,6 +3616,7 @@ impl SpectateApp {
             emote_picker_selected: 0,
             emote_picker_hover: None,
             emote_picker_scroll: ScrollHandle::new(),
+            emote_picker_scroll_y: 0.0,
             emote_picker_columns: Cell::new(1),
             emote_picker_focus: cx.focus_handle(),
             emote_picker_return: None,
@@ -4455,6 +4511,9 @@ impl SpectateApp {
             };
             this.update(cx, |this, cx| {
                 if this.images.begin_load(key.clone()) {
+                    if is_avatar_key(&key) {
+                        this.images.pin(&key);
+                    }
                     let removed = this
                         .images
                         .finish_load_weighted(key, decoded.image, decoded.bytes);
@@ -15309,6 +15368,14 @@ impl SpectateApp {
             }
         }
 
+        if self.emote_picker_fragment().is_some() {
+            let picker_y = f32::from(self.emote_picker_scroll.offset().y);
+            if (self.emote_picker_scroll_y - picker_y).abs() > 0.01 {
+                self.emote_picker_scroll_y = picker_y;
+                notify = true;
+            }
+        }
+
         let follow_offset = self.follow_scroll.0.borrow().base_handle.offset();
         if self.follow_scroll_at != Some(follow_offset) {
             self.follow_scroll_at = Some(follow_offset);
@@ -16218,11 +16285,11 @@ impl SpectateApp {
         self.reset_chat_follow();
     }
 
-    /// Keep the newest text and the caret in the composer's window. The offset
-    /// goes past the end and the next paint clamps it to the real right edge.
+    /// Keep the newest text and the caret in the composer's viewport. The
+    /// offset goes past the end and the next paint clamps it to the bottom.
     fn keep_chat_composer_in_view(&self) {
         self.chat_composer_scroll
-            .set_offset(point(px(-1_000_000.0), px(0.0)));
+            .set_offset(point(px(0.0), px(-1_000_000.0)));
     }
 
     /// The `:fragment` at the end of the draft, when the picker shows. The
@@ -16486,7 +16553,7 @@ impl SpectateApp {
     /// Cells are images only; the name under the grid names the hovered cell or
     /// the keyboard's cell. A cell shows its name only when its load settled as
     /// a failure, never while the image is still on its way.
-    fn emote_picker_row(&self, chat_width: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn emote_picker_row(&mut self, chat_width: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let fragment = self.emote_picker_fragment()?;
         let sections = self.emote_picker_sections(fragment.query);
         let total: usize = sections.iter().map(|section| section.emotes.len()).sum();
@@ -16500,9 +16567,11 @@ impl SpectateApp {
         let columns = grid_columns((chat_width - 24.0).max(1.0));
         self.emote_picker_columns.set(columns);
         let selected = self.emote_picker_selected.min(total.saturating_sub(1));
+        let scroll_top = (-f32::from(self.emote_picker_scroll.offset().y)).max(0.0);
         let mut content = div().flex().flex_col().w_full();
         let mut index = 0usize;
         let mut selected_name = String::new();
+        let mut section_top = 0.0f32;
 
         for section in sections.iter() {
             content = content.child(
@@ -16516,9 +16585,30 @@ impl SpectateApp {
                     .child(SharedString::from(section.label)),
             );
             let mut grid = div().flex().flex_wrap().w_full();
-            for emote in &section.emotes {
+            for (local, emote) in section.emotes.iter().enumerate() {
                 let key = emote_image_key(emote);
-                self.request_chat_image(key.clone(), emote.url.clone());
+                let cell_top =
+                    section_top + PICKER_HEADER_HEIGHT + (local / columns) as f32 * PICKER_CELL;
+                let visible =
+                    grid_cell_visible(cell_top, scroll_top, PICKER_PANEL_HEIGHT, PICKER_OVERDRAW);
+                if visible {
+                    // Protect the cells on screen so LRU eviction takes the
+                    // offscreen set and the prefetch first, and promote a
+                    // visible cell out of the background prefetch queue.
+                    self.images.protect(&key);
+                    if self.images.peek(&key).is_none() {
+                        if let Some(position) = self
+                            .deferred_images
+                            .iter()
+                            .position(|(queued, _)| queued == &key)
+                        {
+                            self.deferred_images.remove(position);
+                        }
+                        if !self.images.settled(&key) || self.images.retry_ready(&key) {
+                            self.request_chat_image(key.clone(), emote.url.clone());
+                        }
+                    }
+                }
                 let image = self.images.peek(&key).cloned();
                 let face = emote_cell_face(image.is_some(), self.images.settled(&key));
                 let is_selected = index == selected;
@@ -16594,6 +16684,8 @@ impl SpectateApp {
                 grid = grid.child(cell);
                 index += 1;
             }
+            let rows = section.emotes.len().div_ceil(columns);
+            section_top += PICKER_HEADER_HEIGHT + rows as f32 * PICKER_CELL + PICKER_SECTION_GAP;
             content = content
                 .child(grid)
                 .child(div().flex_none().h(px(PICKER_SECTION_GAP)));
@@ -18811,9 +18903,36 @@ impl SpectateApp {
         self.start_deferred_image(cx);
     }
 
+    /// A visible sidebar avatar asks for its image on the next load pass. It
+    /// goes ahead of chat and picker requests: a row on screen is worth more
+    /// than offscreen work, and a failed avatar retries instead of keeping its
+    /// first letter for the session.
+    fn request_avatar_image(&self, url: &str) {
+        if url.is_empty() {
+            return;
+        }
+        let key = avatar_key(url);
+        let needed = avatar_request_needed(
+            self.images.peek(&key).is_some(),
+            self.images.is_loading(&key),
+            self.images.settled(&key),
+            self.images.retry_ready(&key),
+        );
+        if !needed {
+            return;
+        }
+        let mut requests = self.image_requests.borrow_mut();
+        if requests.iter().any(|(requested, _)| requested == &key) {
+            return;
+        }
+        requests.push_front((key, small_avatar_url(url)));
+        if requests.len() > DEFERRED_IMAGES_LIMIT {
+            requests.pop_back();
+        }
+    }
+
     fn request_chat_image(&self, key: String, url: String) {
         if url.is_empty()
-            || !self.images.can_accept_visible()
             || self.images.peek(&key).is_some()
             || self.images.is_loading(&key)
             || self
@@ -18852,7 +18971,7 @@ impl SpectateApp {
         entry.url = url;
         entry.failures = entry.failures.saturating_add(1);
         entry.queued = false;
-        match image_retry_delay(entry.failures) {
+        match image_retry_delay_for(&key, entry.failures) {
             Some(delay) => entry.due = now + delay,
             None => {
                 self.image_retries.remove(&key);
@@ -18948,7 +19067,7 @@ impl SpectateApp {
         if self.images.get(&key).is_some() || self.images.is_loading(&key) {
             return;
         }
-        if self.image_loads.is_full() || self.deferred_images.len() >= DEFERRED_IMAGES_LIMIT {
+        if self.image_loads.is_full() {
             if !self
                 .deferred_images
                 .iter()
@@ -19037,11 +19156,22 @@ impl SpectateApp {
                                 .insert(key.clone(), Arc::new(timing));
                         }
                         let card_key = key.clone();
+                        let avatar = is_avatar_key(&key);
+                        if avatar {
+                            this.images.pin(&card_key);
+                        }
                         let removed =
                             this.images
                                 .finish_load_weighted(key, decoded.image, decoded.bytes);
                         this.release_images(removed);
                         this.image_retries.remove(&card_key);
+                        if avatar && this.images.peek(&card_key).is_none() {
+                            // The byte budget refused the avatar. Release the
+                            // pin and try again on the same backoff as a
+                            // failed download.
+                            this.images.unpin(&card_key);
+                            this.schedule_image_retry(card_key.clone(), retry_url);
+                        }
                         if let Some(card_id) = card_id.as_ref() {
                             // The cache can still reject the decoded image
                             // when every cached frame is visible. In that
@@ -19059,10 +19189,11 @@ impl SpectateApp {
                         this.images.fail_load(key.clone());
                         if let Some(card_id) = card_id.as_ref() {
                             this.retry_emote_card_fallback(key, card_id, cx);
-                        } else if key.starts_with("emote:") {
+                        } else if key.starts_with("emote:") || is_avatar_key(&key) {
                             // One immediate retry, then waits of 1, 4 and 16
                             // seconds. A dead CDN spends four attempts and
-                            // stops, so no visible cell spins on it.
+                            // stops for an emote, so no visible cell spins on
+                            // it; an avatar keeps retrying at a steady interval.
                             this.schedule_image_retry(key, retry_url);
                         }
                     }
@@ -23570,6 +23701,7 @@ impl Render for SpectateApp {
                                     this.playing_channel.as_deref() == Some(channel.login.as_str());
                                 let focused =
                                     keyboard && cursor.as_deref() == Some(channel.login.as_str());
+                                this.request_avatar_image(&channel.avatar_url);
                                 let image =
                                     this.images.get(&avatar_key(&channel.avatar_url)).cloned();
                                 let favorite = this
@@ -23732,6 +23864,7 @@ impl Render for SpectateApp {
         };
 
         let sidebar_footer = if let Some(auth) = self.auth.as_ref() {
+            self.request_avatar_image(&auth.avatar_url);
             let image = self.images.get(&avatar_key(&auth.avatar_url)).cloned();
             if collapsed {
                 // The rail has room for one control. The avatar is the account
@@ -24241,6 +24374,7 @@ impl Render for SpectateApp {
             .as_ref()
             .map(|profile| profile.avatar_url.clone())
             .unwrap_or_default();
+        self.request_avatar_image(&channel_avatar);
         let channel_image = self.images.get(&avatar_key(&channel_avatar)).cloned();
         let partner = profile.as_ref().is_some_and(ChannelProfile::is_partner);
         let joined = profile
@@ -24898,18 +25032,58 @@ impl Render for SpectateApp {
         } else if self.chat.is_none() {
             chat_composer_note("Chat is not connected. Open a live channel to chat.")
         } else if self.chat_can_send() {
-            let mut input = div()
+            let draft = self.chat_composer.text().to_string();
+            let wait = self.chat_send_wait(Instant::now());
+            // The field takes the row's width after Send and the cooldown slot,
+            // and the draft is wrapped against the fixed text width left over.
+            // Send sits beside the field, never over its edge.
+            let composer_width = (chat_width - 24.0).max(1.0);
+            let wait_slot = if wait.is_some() {
+                COMPOSER_WAIT_WIDTH + COMPOSER_ROW_GAP
+            } else {
+                0.0
+            };
+            let field_width =
+                (composer_width - COMPOSER_SEND_WIDTH - COMPOSER_ROW_GAP - wait_slot).max(1.0);
+            let text_width = (field_width - COMPOSER_TEXT_INSET).max(1.0);
+            let lines: Vec<String> = if draft.is_empty() {
+                Vec::new()
+            } else {
+                let font = window.text_style().font();
+                let mut wrapper = cx.text_system().line_wrapper(font, px(11.0));
+                let ends: Vec<usize> = wrapper
+                    .wrap_line(&[LineFragment::text(&draft)], px(text_width))
+                    .map(|boundary| boundary.ix)
+                    .collect();
+                wrapped_line_ranges(draft.len(), ends)
+                    .into_iter()
+                    .map(|(start, end)| draft[start..end].to_string())
+                    .collect()
+            };
+            let line_count = lines.len().max(1);
+            let visible_lines = composer_visible_lines(line_count);
+            let scroll_height = visible_lines as f32 * COMPOSER_LINE_HEIGHT + 2.0;
+            let overflow_height =
+                (line_count as f32 * COMPOSER_LINE_HEIGHT - COMPOSER_MAX_HEIGHT).max(0.0);
+            let scroll_offset =
+                (-f32::from(self.chat_composer_scroll.offset().y)).clamp(0.0, overflow_height);
+            let (thumb_top, thumb_height) =
+                settings_scroll_thumb(COMPOSER_MAX_HEIGHT, overflow_height, scroll_offset);
+
+            let mut scroll = div()
                 .id("chat-composer")
                 .flex_1()
                 .min_w(px(0.0))
-                .h_full()
                 .flex()
-                .items_center()
-                // The field scrolls sideways instead of cutting the message at
-                // an ellipsis, so the newest text stays readable while typing.
-                .overflow_x_scroll()
+                .flex_col()
+                .h(px(scroll_height))
+                // Wrapped lines are measured above, so the field grows to four
+                // lines and then scrolls vertically for the rest.
+                .overflow_y_scroll()
                 .track_scroll(&self.chat_composer_scroll)
                 .track_focus(&self.chat_focus)
+                .border_b_2()
+                .border_color(rgba(0x00000000))
                 .focus(focus::style)
                 .on_mouse_up_out(
                     MouseButton::Left,
@@ -24920,32 +25094,114 @@ impl Render for SpectateApp {
                     this.chat_focus.focus(window);
                     cx.notify();
                 }));
-            if self.chat_composer.is_empty() {
-                input = input.child(div().truncate().text_color(rgb(DIM)).child(
-                    if self.chat_modes.emote_only {
-                        "Emote-only room. Send an emote"
-                    } else {
-                        "Send a message"
-                    },
-                ));
-            } else {
-                input = input.child(
+            if draft.is_empty() {
+                scroll = scroll.child(
                     div()
+                        .h(px(COMPOSER_LINE_HEIGHT))
+                        .flex()
+                        .items_center()
+                        .truncate()
+                        .text_color(rgb(DIM))
+                        .child(if self.chat_modes.emote_only {
+                            "Emote-only room. Send an emote"
+                        } else {
+                            "Send a message"
+                        }),
+                );
+            } else {
+                let mut content = div().flex().flex_col().w_full();
+                let last = lines.len().saturating_sub(1);
+                for (index, line) in lines.iter().enumerate() {
+                    let mut line_div = div()
+                        .flex()
                         .flex_none()
+                        .items_center()
+                        .h(px(COMPOSER_LINE_HEIGHT))
                         .whitespace_nowrap()
                         .text_color(rgb(TEXT))
-                        .child(SharedString::from(self.chat_composer.text().to_string())),
-                );
-                input = input.child(div().w(px(1.0)).h(px(13.0)).flex_none().bg(rgb(TEXT)));
+                        .child(SharedString::from(line.clone()));
+                    if index == last {
+                        line_div =
+                            line_div.child(div().w(px(1.0)).h(px(13.0)).flex_none().bg(rgb(TEXT)));
+                    }
+                    content = content.child(line_div);
+                }
+                scroll = scroll.child(content);
             }
 
-            let wait = self.chat_send_wait(Instant::now());
+            let emote_button = div()
+                .id("emote-picker-open")
+                .track_focus(self.shell_handle(ShellControl::EmotePicker))
+                .border_b_2()
+                .border_color(rgba(0x00000000))
+                .focus(focus::style)
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    drop_press_focus(
+                        self.shell_handle(ShellControl::EmotePicker).clone(),
+                        self.focus_handle.clone(),
+                    ),
+                )
+                .flex_none()
+                .w(px(COMPOSER_ICON_SIZE))
+                .h(px(COMPOSER_LINE_HEIGHT + 2.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(HOVER)))
+                .child(icon_svg(icons::EMOTE, MUTED, 15.0))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.open_emote_picker(window, cx);
+                }));
+            let field = div()
+                .id("chat-composer-field")
+                .relative()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .items_start()
+                .gap(px(COMPOSER_ICON_GAP))
+                .px(px(COMPOSER_PAD_X))
+                .py(px(COMPOSER_PAD_Y))
+                .rounded(px(4.0))
+                .bg(rgb(BG))
+                .border_1()
+                .border_color(rgb(EDGE))
+                .text_size(px(11.0))
+                .line_height(px(COMPOSER_LINE_HEIGHT))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.chat_focus.focus(window);
+                    cx.notify();
+                }))
+                .child(emote_button)
+                .child(scroll);
+            let field = if thumb_height > 0.0 {
+                field.child(
+                    div()
+                        .absolute()
+                        .right(px(2.0))
+                        .top(px(1.0 + COMPOSER_PAD_Y + thumb_top))
+                        .w(px(COMPOSER_SCROLL_WIDTH))
+                        .h(px(thumb_height))
+                        .rounded(px(COMPOSER_SCROLL_WIDTH / 2.0))
+                        .bg(rgb(EDGE)),
+                )
+            } else {
+                field
+            };
+
             let send = div()
                 .id("send-chat")
                 .flex_none()
-                .px(px(9.0))
-                .py(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(COMPOSER_SEND_WIDTH))
+                .h(px(30.0))
                 .rounded(px(4.0))
+                .text_size(px(11.0))
                 .child("Send");
             let send = if wait.is_some() {
                 send.bg(rgb(BG)).text_color(rgb(DIM))
@@ -24968,55 +25224,32 @@ impl Render for SpectateApp {
                     }))
             };
 
-            let emote_button = div()
-                .id("emote-picker-open")
-                .track_focus(self.shell_handle(ShellControl::EmotePicker))
-                .focus(focus::style)
-                .on_mouse_up_out(
-                    MouseButton::Left,
-                    drop_press_focus(
-                        self.shell_handle(ShellControl::EmotePicker).clone(),
-                        self.focus_handle.clone(),
-                    ),
-                )
-                .flex_none()
-                .px(px(6.0))
-                .py(px(3.0))
-                .rounded(px(4.0))
-                .text_color(rgb(MUTED))
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-                .child("Emotes")
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.open_emote_picker(window, cx);
-                }));
-            let mut bar = div()
-                .h(px(30.0))
+            let mut row = div()
+                .w_full()
                 .flex()
-                .items_center()
-                .gap(px(8.0))
-                .px(px(10.0))
-                .rounded(px(4.0))
-                .bg(rgb(BG))
-                .border_1()
-                .border_color(rgb(EDGE))
-                .text_size(px(11.0))
-                .child(emote_button)
-                .child(input);
+                .items_end()
+                .gap(px(COMPOSER_ROW_GAP))
+                .child(field);
             if let Some(wait) = wait {
-                bar = bar.child(
+                row = row.child(
                     div()
                         .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .w(px(COMPOSER_WAIT_WIDTH))
+                        .h(px(30.0))
                         .text_color(rgb(MUTED))
                         .child(format!("{}s", wait_seconds(wait))),
                 );
             }
+            row = row.child(send);
 
             let mut stack = div().px(px(12.0)).pb(px(12.0)).pt(px(6.0));
             if let Some(picker) = self.emote_picker_row(chat_width, cx) {
                 stack = stack.child(picker);
             }
-            stack.child(bar.child(send))
+            stack.child(row)
         } else if self.auth.is_some() {
             chat_composer_note("Log out and back in to enable sending.")
         } else {
@@ -26720,6 +26953,30 @@ fn chat_status_line(text: Option<&str>, width: f32) -> Option<Div> {
         );
     }
     Some(row)
+}
+
+/// The composer's viewport covers a draft of `lines` lines, up to four.
+fn composer_visible_lines(lines: usize) -> usize {
+    lines.clamp(1, COMPOSER_MAX_LINES)
+}
+
+/// Byte ranges for the lines GPUI's wrapper broke `text` into. Each end is the
+/// offset where the next line starts; anything that is not strictly inside the
+/// text is dropped, and the tail after the last end is the final line.
+fn wrapped_line_ranges(len: usize, mut ends: Vec<usize>) -> Vec<(usize, usize)> {
+    ends.retain(|end| *end > 0 && *end < len);
+    ends.sort_unstable();
+    ends.dedup();
+    let mut ranges = Vec::with_capacity(ends.len() + 1);
+    let mut start = 0;
+    for end in ends {
+        if end > start {
+            ranges.push((start, end));
+            start = end;
+        }
+    }
+    ranges.push((start, len));
+    ranges
 }
 
 fn chat_composer_note(note: &'static str) -> Div {
@@ -32749,6 +33006,30 @@ mod tests {
     }
 
     #[test]
+    fn the_composer_stops_growing_at_four_lines() {
+        assert_eq!(super::composer_visible_lines(0), 1);
+        assert_eq!(super::composer_visible_lines(1), 1);
+        assert_eq!(super::composer_visible_lines(4), 4);
+        assert_eq!(super::composer_visible_lines(12), 4);
+    }
+
+    #[test]
+    fn wrapped_line_ranges_split_the_draft_at_its_boundaries() {
+        let text = "aa bbb cccc ddddd eeee";
+        assert_eq!(
+            super::wrapped_line_ranges(text.len(), vec![7, 12, 18]),
+            vec![(0, 7), (7, 12), (12, 18), (18, text.len())]
+        );
+        // A boundary that is not strictly inside the text is ignored, and a
+        // short draft is one line.
+        assert_eq!(
+            super::wrapped_line_ranges(text.len(), vec![0, 5, 5, text.len(), 99]),
+            vec![(0, 5), (5, text.len())]
+        );
+        assert_eq!(super::wrapped_line_ranges(0, vec![]), vec![(0, 0)]);
+    }
+
+    #[test]
     fn the_chat_width_setting_stays_in_range() {
         for width in [240.0, 300.0, 420.0] {
             assert_eq!(
@@ -34747,6 +35028,34 @@ mod tests {
         assert_eq!(super::image_retry_delay(4), Some(Duration::from_secs(16)));
         assert_eq!(super::image_retry_delay(5), None);
         assert_eq!(super::image_retry_delay(200), None);
+    }
+
+    #[test]
+    fn avatars_keep_retrying_after_the_fast_backoff() {
+        use std::time::Duration;
+        let avatar = super::avatar_key("https://example.invalid/a-70x70.png");
+        assert_eq!(
+            super::image_retry_delay_for(&avatar, 1),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            super::image_retry_delay_for(&avatar, 4),
+            Some(Duration::from_secs(16))
+        );
+        assert_eq!(
+            super::image_retry_delay_for(&avatar, 5),
+            Some(super::AVATAR_RETRY_AFTER)
+        );
+        assert_eq!(super::image_retry_delay_for("emote:x", 5), None);
+    }
+
+    #[test]
+    fn a_missing_avatar_asks_again_only_before_its_retry_window() {
+        assert!(super::avatar_request_needed(false, false, false, false));
+        assert!(super::avatar_request_needed(false, false, true, true));
+        assert!(!super::avatar_request_needed(true, false, true, true));
+        assert!(!super::avatar_request_needed(false, true, false, false));
+        assert!(!super::avatar_request_needed(false, false, true, false));
     }
 
     #[test]

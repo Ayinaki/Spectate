@@ -26,8 +26,8 @@ pub use client::{ChatConnection, ChatCredentials, ChatEvent};
 pub use compose::Composer;
 pub use emote_picker::{
     EmoteFragment, EmoteSection, GridKey, MAX_EMOTE_RESULTS, PICKER_CELL, PICKER_GRID_MAX,
-    PICKER_RECENT_LABEL, emote_fragment, emote_ranked, emote_sections, grid_columns,
-    grid_first_row, grid_move,
+    PICKER_RECENT_LABEL, emote_fragment, emote_ranked, emote_sections, grid_cell_visible,
+    grid_columns, grid_first_row, grid_move,
 };
 pub use emotes::{Emote, EmoteSet, Fragment, merge_sets, resolve};
 /// FFZ channel and global emote sets. The app merges these with the 7TV
