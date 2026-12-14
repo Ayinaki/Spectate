@@ -2,6 +2,17 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.43 - 2026-12-14
+
+### Updates
+
+- The What's new card opens the chat column when it is closed, so the first start on a new build shows it even with nothing playing. Before, it drew inside a column that was not there, and it held the keyboard while out of sight.
+
+### Tools
+
+- A debug run with `SPECTATE_UPDATE_PROMPT=1` opens the update dialog at launch on a made-up offer one version up, with notes from the shipped changelog, so a run with no one at the window can check what it draws. A release build ignores the variable, and the offer cannot download.
+- CI has a smoke job that draws the dialog at 1280x720 and at 640x480 and the What's new card at 640x480, then fails when the notes are missing, the answer row is missing, Escape no longer closes the dialog, the lower-right band is blank, or anything reaches the download path.
+
 ## 0.1.42 - 2026-12-14
 
 ### Updates
