@@ -4,6 +4,13 @@ What changed in each Spectate build, newest first.
 
 ## Unreleased
 
+### Playback
+
+- A live load now starts one segment deeper than the Live delay margin, so the picture no longer stops at the edge while the next part of the stream arrives. Small keeps about 2 seconds of runway, Normal about 4 and Large about 8, and the measured delay and the jump to live are unchanged. Measured on a live channel: a load on the margin alone held 0 seconds of buffer and stopped for about 2 seconds, and one segment deeper held 1.1 to 2.6 seconds and did not stop.
+- The Live control keeps its width while its delay number changes. The seconds sit in a reserved slot, so the buttons and the volume slider beside it stay where they are.
+- A press on Live stops the Live delay before the newest segment: 2 seconds on Small, 4 on Normal, and 8 on Large. A player that reports no seek range stepped the whole gap and landed on the newest segment.
+- The live seek rail measures from the live edge over the DVR window, so a new segment no longer moves the handle. A press holds its place until the release, and no seek happens while the pointer is down.
+
 ## 0.1.24 - 2026-12-14
 
 ### Chat
@@ -11,12 +18,6 @@ What changed in each Spectate build, newest first.
 - The emote picker now explains an empty sub emote section instead of leaving it blank. A token saved before the emote scope gets one line and a Sign in again action, a failed read gets one line and Retry, and a channel with no sub emotes stays quiet.
 
 ## 0.1.23 - 2026-12-14
-
-### Playback and windows
-
-- The Live control keeps its width while its delay number changes. The seconds sit in a reserved slot, so the buttons and the volume slider beside it stay where they are.
-- A press on Live stops the Live delay before the newest segment: 2 seconds on Small, 4 on Normal, and 8 on Large. A player that reports no seek range stepped the whole gap and landed on the newest segment.
-- The live seek rail measures from the live edge over the DVR window, so a new segment no longer moves the handle. A press holds its place until the release, and no seek happens while the pointer is down.
 
 ### Chat
 

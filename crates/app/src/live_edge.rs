@@ -7,9 +7,10 @@
 //! back to `duration` as the end, and to the relative step the bar counted
 //! before.
 //!
-//! The margin comes from the viewer's live delay choice, which is also the
-//! player's segment start index. Keeping one number for both means a load and
-//! a later jump to live agree.
+//! The margin comes from the viewer's live delay choice. The player turns it
+//! into a segment start index one segment deeper, so a load keeps the margin as
+//! runway, and a jump to live lands the same margin before the edge the player
+//! reports.
 
 use spectate_player::SeekableRange;
 
@@ -502,18 +503,6 @@ mod tests {
         assert_eq!(relative_jump(3.0, 4.0), 0.0);
     }
 
-    /// Every Live delay choice reaches the jump target, not the range end.
-    #[test]
-    fn the_jump_target_leaves_each_choice_s_margin() {
-        for (margin, expected) in [(2.0, 118.0), (4.0, 116.0), (8.0, 112.0)] {
-            assert_eq!(target(None, Some(120.0), margin), Some(expected));
-            assert_eq!(
-                target(range(10.0, 120.0), Some(120.0), margin),
-                Some(expected)
-            );
-        }
-    }
-
     /// The control keeps its second part, empty or not, so the button cannot
     /// change width when the gap appears.
     #[test]
@@ -521,5 +510,46 @@ mod tests {
         assert_eq!(control_parts(Some(45)), ("Live", " 45s".to_string()));
         assert_eq!(control_parts(Some(4)), ("Live", " 4s".to_string()));
         assert_eq!(control_parts(None), ("Live", String::new()));
+    }
+
+    /// Twitch serves 2 s segments, so the range end moves in 2 s steps and can
+    /// arrive late. A playhead sitting just inside the edge must still read as
+    /// at the edge, not as a rewind, or the control would offer a jump the
+    /// viewer does not need.
+    #[test]
+    fn a_late_segment_at_the_edge_is_not_a_rewind() {
+        assert_eq!(delay(range(0.0, 30.0), None, Some(28.0), 2.0), None);
+        assert_eq!(delay(range(0.0, 32.0), None, Some(30.0), 2.0), None);
+        // A day of steps later, the same reading still holds.
+        assert_eq!(delay(range(600.0, 626.0), None, Some(624.0), 2.0), None);
+        // A deliberate rewind is still measured.
+        assert_eq!(delay(range(0.0, 32.0), None, Some(20.0), 2.0), Some(12));
+    }
+
+    /// A catch-up from the DVR window is the viewer's own position. The
+    /// measured gap reports it and no jump target pulls the playhead forward
+    /// on its own.
+    #[test]
+    fn a_catch_up_from_the_dvr_window_is_left_alone() {
+        let window = range(0.0, 120.0).expect("a range");
+        assert_eq!(delay(Some(window), None, Some(60.0), 4.0), Some(60));
+        assert_eq!(behind(Some(window), None, Some(60.0), 4.0), Some(60.0));
+        // The target is a function of the range and the margin only, so a
+        // rewound playhead changes nothing until a control asks for it.
+        assert_eq!(target(Some(window), None, 4.0), Some(116.0));
+    }
+
+    /// A jump to live lands the choice's margin before the edge, for each of
+    /// the three choices, and the landing reads as the edge.
+    #[test]
+    fn a_jump_lands_the_margin_before_the_end() {
+        let window = range(0.0, 120.0);
+        assert_eq!(target(window, None, 2.0), Some(118.0));
+        assert_eq!(target(window, None, 4.0), Some(116.0));
+        assert_eq!(target(window, None, 8.0), Some(112.0));
+        for margin in [2.0, 4.0, 8.0] {
+            let landing = target(window, None, margin).expect("a target");
+            assert_eq!(delay(window, None, Some(landing), margin), None);
+        }
     }
 }

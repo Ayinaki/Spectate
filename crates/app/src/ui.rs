@@ -21275,7 +21275,7 @@ impl SpectateApp {
             .child(setting_label(
                 "Live delay",
                 Some(
-                    "Where a live load starts behind the newest part of the stream. Small starts on the newest segment and sits closest to live. Normal starts two segments in, with more runway. Large starts four segments in. Each choice sets the jump-to-live margin too. Changing this restarts live playback.",
+                    "Where a live load starts behind the newest part of the stream, and how much runway the picture keeps. Twitch sends 2 second segments, and the player needs one segment of runway past the delay it aims for, so Small starts two segments in, Normal three, and Large five. The same seconds set the jump-to-live margin. Changing this restarts live playback.",
                 ),
             ))
             .child(
@@ -21286,7 +21286,7 @@ impl SpectateApp {
                         LiveDelay::Small,
                         "Small",
                         "About 2 s",
-                        "Newest segment",
+                        "Two segments in",
                         live_delay == LiveDelay::Small,
                         cx,
                     ))
@@ -21294,7 +21294,7 @@ impl SpectateApp {
                         LiveDelay::Normal,
                         "Normal",
                         "About 4 s",
-                        "Two segments in",
+                        "Three segments in",
                         live_delay == LiveDelay::Normal,
                         cx,
                     ))
@@ -21302,7 +21302,7 @@ impl SpectateApp {
                         LiveDelay::Large,
                         "Large",
                         "About 8 s",
-                        "Four segments in",
+                        "Five segments in",
                         live_delay == LiveDelay::Large,
                         cx,
                     )),
