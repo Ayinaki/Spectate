@@ -4,120 +4,32 @@ What changed in each Spectate build, newest first.
 
 ## 0.1.45 - 2026-12-14
 
-### Tools
-
-- The smoke job now presses Continue for real. It waits until the update dialog is drawn over the start-up splash, presses the rect the dialog logged for the button at the size the dialog drew it, and fails unless the dialog settles on Start and nothing reaches the download path. Before, the press landed on the splash, and on the 640x480 run it landed outside the window, because the logged rect belongs to the layout the app drew and the run had already resized it.
-- The 640x480 picture of the What's new card is taken after the card scrolls to its end, so the oldest section sits in the picture the job keeps.
-
-## 0.1.44 - 2026-12-14
-
-### Tools
-
-- A debug run with `SPECTATE_NOTES_PROBE=1` logs where the What's new card opens and where it ends, so the newest section at the top and the bottom of the oldest one are two numbers in the log, read without a picture.
-- The update dialog logs the rect of its Continue button once per open, so a run can put the pointer on it. The smoke job moves the pointer there and presses. A synthesized press is delivered to the window and the app records no click, on a desktop session and on a runner alike, so the job reports the miss, and the unit test stays the cover for the answer. Nothing downloads either way.
-
-## 0.1.43 - 2026-12-14
+This is the first build since 0.1.27. No build shipped under 0.1.28 to 0.1.44, so their changes are in this section.
 
 ### Updates
 
-- The What's new card opens the chat column when it is closed, so the first start on a new build shows it even with nothing playing. Before, it drew inside a column that was not there, and it held the keyboard while out of sight.
-
-### Tools
-
-- A debug run with `SPECTATE_UPDATE_PROMPT=1` opens the update dialog at launch on a made-up offer one version up, with notes from the shipped changelog, so a run with no one at the window can check what it draws. A release build ignores the variable, and the offer cannot download.
-- CI has a smoke job that draws the dialog at 1280x720 and at 640x480 and the What's new card at 640x480, then fails when the notes are missing, the answer row is missing, Escape no longer closes the dialog, the lower-right band is blank, or anything reaches the download path.
-
-## 0.1.42 - 2026-12-14
-
-### Updates
-
+- The first start on a new build shows a What's new panel with the newest changelog section and the older ones under it, scrolled in one card. It reads the changelog compiled into the exe, so it needs no network and no extra file. Escape, Enter, or Close puts it away, the version is then remembered, and it does not return until the next build. The card sits in the chat column and opens that column when it is closed, so the picture and playback are never covered.
 - The update dialog now shows the sections of the shipped changelog between the running build and the one on offer, not the release body fetched over the network, so it says what the download will bring and needs no network read for the notes. Continue to update starts the download as before, Cancel and Escape close it and change nothing, and an offered build with no section of its own says so. The start-up card and this dialog share one renderer for the notes.
-
-## 0.1.41 - 2026-12-14
-
-### Updates
-
-- The first start on a new build shows a What's new panel with the newest changelog section and the older ones under it, scrolled in one card. It reads the changelog compiled into the exe, so it needs no network and no extra file. Escape, Enter, or Close puts it away, the version is then remembered, and it does not return until the next build. The card sits in the chat column, so the picture and playback are never covered.
-
-## 0.1.40 - 2026-12-14
-
-Docs: [docs/AUDIT_CHAT_RATE_2026-12-14.md](docs/AUDIT_CHAT_RATE_2026-12-14.md) settles the last two numbers on the chat path: the audit line's write against a buffered one, and the two row caps the store switches between.
-
-### Tools
-
-- The measurement in `crates/chat/tests/mailbox_burst.rs` prints the same audit line three ways: one write call, the formatter the log writer uses, and an 8 KiB buffer.
-
-## 0.1.39 - 2026-12-14
-
-Docs: [docs/AUDIT_CHAT_RATE_2026-12-14.md](docs/AUDIT_CHAT_RATE_2026-12-14.md) adds the app run on a real socket, 2200 rows in one frame: 1692 dropped, 508 kept in order, and the cost of the audit line's file write.
-
-### Chat
-
-- The queue's warn line reports a drop episode once, with the dropped count and the rows in that drain, instead of once per frame that still finds the queue full.
-
-### Tools
-
-- `crates/chat/tests/mailbox_burst.rs` drives the real connection, worker and parser over a local websocket, so a burst that overflows the queue is covered without a window or an account.
-
-## 0.1.38 - 2026-12-14
-
-Docs: [docs/AUDIT_CHAT_RATE_2026-12-14.md](docs/AUDIT_CHAT_RATE_2026-12-14.md) records what one chat row costs on a 964 name channel set, 3.04 microseconds from the IRC line to the row store, against 7.5 rows a second delivered by a busy channel.
-
-### Chat
-
-- A burst of chat that outruns the wall now drops the oldest queued rows instead of the newest, so a slow frame does not cost the messages that just arrived. The queue stays at 512 events, a control event is never dropped, and the log gets one warn line when the count rises.
-
-## 0.1.37 - 2026-12-14
-
-Docs: [docs/CHECK_0_1_36.md](docs/CHECK_0_1_36.md) is a ten minute pass on a live channel for the four changes since 0.1.27 that no test can settle: the live edge at each Live delay setting, the LIVE readout slot, the emote image repeats, and the player bar peek.
-
-### Tools
-
-- A debug run with `SPECTATE_FORCE_PLAYER_STOP=1` retires the player as if it had failed to start, so the failed playback line and its Retry button can be checked on demand. A release build ignores the variable.
-
-## 0.1.36 - 2026-12-14
-
-### Chat
-
-- Emote images warm in the order the viewer uses them: the images already in the disk cache first, then the channel's own set, then the global set. A busy channel's set holds about a thousand names, so a name-order budget spent itself on emotes nobody typed.
-
-## 0.1.35 - 2026-12-14
-
-### Chat
-
-- Emote images warm when a channel opens for the global 7TV, FFZ and BTTV sets as well as the channel's own, so an emote chat uses from a global set usually draws its image on the first sight instead of its name.
-
-## 0.1.34 - 2026-12-14
 
 ### Playback
 
 - A click on Live, and a forward step that passes the edge, now settle one segment deeper than the Live delay, the same runway a stream load starts with, so a segment that arrives late has room instead of stopping the picture.
-
-## 0.1.33 - 2026-12-14
-
-### Playback
-
 - The LIVE readout at the end of the player bar keeps its width as the delay number appears and clears, so the Sleep, fullscreen and fill buttons beside it stay where they are.
-
-## 0.1.32 - 2026-12-14
-
-### Under the hood
-
-- Nothing the viewer sees changed in this build. The accessibility notes gained a build plan for screen-reader output, which is not built yet.
-
-## 0.1.31 - 2026-12-14
-
-### Playback
-
 - A wait on the demuxer end now leaves one line in `spectate.log` with how long it lasted and how far behind live the playhead was, so a stall seen in a session is a record and needs no probe run.
 
 ### Chat
 
+- Emote images warm when a channel opens, for the global 7TV, FFZ and BTTV sets as well as the channel's own, so an emote from a global set usually draws its image on the first sight instead of its name. They warm in the order the viewer uses them: the images already on disk first, then the channel's own set, then the global set. A busy channel's set holds about a thousand names, so a name-order budget spent itself on emotes nobody typed.
+- A burst of chat that outruns the wall now drops the oldest queued rows instead of the newest, so a slow frame does not cost the messages that just arrived. The queue stays at 512 events, a control event is never dropped, and the log gets one warn line for a drop episode instead of one per frame that still finds the queue full.
 - Stats has a Chat row that counts the older rows a scrollback trim dropped, so a long read shows what the 2,000 row cap takes. Measured at 10,000 and 50,000 messages: 3.61 MB retained, about 1.9 KB per row.
 
-### Tools
+### Under the hood
 
+- CI has a smoke job that draws the update dialog at 1280x720 and at 640x480 and the What's new card at 640x480, then fails when the notes are missing, the answer row is missing, Escape no longer closes the dialog, the lower-right band is blank, or anything reaches the download path. It now presses Continue for real: it waits until the dialog is drawn over the start-up splash, presses the rect the dialog logged at the size the dialog drew it, and fails unless the dialog settles on Start and nothing downloads. The 640x480 picture of the card is taken after the card scrolls to its end, so the oldest section sits in the picture the job keeps.
+- A debug run can open the update dialog at launch on a made-up offer one version up (`SPECTATE_UPDATE_PROMPT=1`), log where the What's new card opens and where it ends (`SPECTATE_NOTES_PROBE=1`), log the rect of the Continue button once per open, or retire the player as if it had failed to start (`SPECTATE_FORCE_PLAYER_STOP=1`). A release build ignores all of them, and the offer cannot download.
 - `cargo run --release --bin stall-probe -- <channel>` measures the live edge through the real proxy: segment length, how often a segment is published, the gap to the playable end, the buffer it holds, every wait over 300 ms with its place in the run, and one verdict line. It runs with no picture and no sound, so it measures the demuxer and not the window.
+- `crates/chat/tests/mailbox_burst.rs` drives the real connection, worker and parser over a local websocket, so a burst that overflows the queue is covered without a window or an account. It prints the audit line three ways: one write call, the formatter the log writer uses, and an 8 KiB buffer.
+- The audit in [docs/AUDIT_CHAT_RATE_2026-12-14.md](docs/AUDIT_CHAT_RATE_2026-12-14.md) records the app run behind these numbers: 2200 rows in one frame, 1692 dropped, 508 kept in order.
 
 ## 0.1.27 - 2026-12-14
 

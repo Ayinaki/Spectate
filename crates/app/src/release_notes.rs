@@ -176,12 +176,12 @@ mod tests {
 
     #[test]
     fn a_jump_across_two_versions_takes_both_sections() {
-        let versions: Vec<String> = between("0.1.39", "0.1.41")
+        let versions: Vec<String> = between("0.1.22", "0.1.45")
             .into_iter()
             .map(|section| section.version)
             .collect();
 
-        assert_eq!(versions, vec!["0.1.41".to_string(), "0.1.40".to_string()]);
+        assert_eq!(versions, vec!["0.1.45".to_string(), "0.1.27".to_string()]);
     }
 
     #[test]
