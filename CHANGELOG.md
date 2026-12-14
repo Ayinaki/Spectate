@@ -10,6 +10,10 @@ What changed in each Spectate build, newest first.
 
 ### Chat
 
+- Tab now lands on the chat composer itself instead of an unpainted handle, and the Emotes control is a Tab stop that opens the picker with Enter or Space.
+- With the picker open on an empty grid, Enter runs the notice action (Sign in again or Retry) instead of sending the draft.
+- The selected picker cell draws a 2px bottom bar as well as its accent border, so the selection no longer rests on colour alone, and the chat search close control says Close instead of x.
+- The outline on a secondary button is lifted to clear 3:1 against the selected fill it can sit on.
 - Emote images now start with the picker's first page, so a warm cache has the visible grid ready before the picker opens. A failed image retries four times with growing waits instead of once, and a cell shows its name only after the load has failed.
 
 ## 0.1.24 - 2026-12-14
