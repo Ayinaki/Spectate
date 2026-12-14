@@ -58,6 +58,33 @@ fn parse(text: &str) -> Vec<Section> {
     sections
 }
 
+/// The sections a jump from `from` to `to` adds: every shipped section newer
+/// than the running build and no newer than the offered one, newest first. An
+/// offered version with no section of its own adds nothing, and the caller says
+/// so.
+pub fn between(from: &str, to: &str) -> Vec<Section> {
+    let from = version_key(from);
+    let to = version_key(to);
+    sections()
+        .into_iter()
+        .filter(|section| {
+            let key = version_key(&section.version);
+            key > from && key <= to
+        })
+        .collect()
+}
+
+/// A version as three numbers, so 0.1.9 sorts before 0.1.41. A part that does
+/// not parse counts as zero, which keeps a hand-written tag from panicking.
+fn version_key(version: &str) -> (u64, u64, u64) {
+    let mut parts = version.split('.').map(|part| part.parse().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
 /// Whether the notes open on this start: a build the viewer has not seen, and
 /// a note to show for it.
 pub fn should_show(current: &str, seen: &str) -> bool {
@@ -124,6 +151,29 @@ mod tests {
         assert!(should_show("0.1.41", "0.1.40"));
         assert!(should_show("0.1.41", ""), "a fresh install shows them once");
         assert!(!should_show("0.1.41", "0.1.41"));
+    }
+
+    #[test]
+    fn a_jump_across_two_versions_takes_both_sections() {
+        let versions: Vec<String> = between("0.1.39", "0.1.41")
+            .into_iter()
+            .map(|section| section.version)
+            .collect();
+
+        assert_eq!(versions, vec!["0.1.41".to_string(), "0.1.40".to_string()]);
+    }
+
+    #[test]
+    fn a_version_with_no_section_adds_nothing() {
+        assert!(
+            between(VERSION, "99.0.0").is_empty(),
+            "the offered build has no section"
+        );
+        assert!(between("0.1.41", "0.1.41").is_empty());
+        assert!(
+            between("0.1.41", "0.1.40").is_empty(),
+            "a jump backwards adds nothing"
+        );
     }
 
     #[test]

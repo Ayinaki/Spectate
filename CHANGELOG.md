@@ -2,6 +2,12 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.42 - 2026-12-14
+
+### Updates
+
+- The update dialog now shows the sections of the shipped changelog between the running build and the one on offer, not the release body fetched over the network, so it says what the download will bring and needs no network read for the notes. Continue to update starts the download as before, Cancel and Escape close it and change nothing, and an offered build with no section of its own says so. The start-up card and this dialog share one renderer for the notes.
+
 ## 0.1.41 - 2026-12-14
 
 ### Updates

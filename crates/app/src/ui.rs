@@ -5663,115 +5663,61 @@ impl SpectateApp {
         cx.notify();
     }
 
-    /// The release notes: every shipped section, newest first, in one card
-    /// beside the chat with a Close button that holds the keyboard. It stays
-    /// in the chat column, so the picture is never covered and playback keeps
-    /// running.
-    fn notes_modal(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
-        let mut body = div()
-            .id("notes-body")
+    /// The release notes as a row at the top of the chat column: every shipped
+    /// section, newest first, with one Close button that holds the keyboard.
+    /// The card sits in the column, so chat rows, the picture and playback are
+    /// untouched while it is up.
+    fn notes_card(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let body = notes_body("notes-body", &release_notes::sections());
+        div()
+            .id("notes-card")
             .flex()
             .flex_col()
-            .gap(px(12.0))
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll();
-        for section in release_notes::sections() {
-            let mut block = div().flex().flex_col().gap(px(6.0)).child(
+            .gap(px(10.0))
+            .p(px(12.0))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(13.0))
                     .font_weight(FontWeight::BOLD)
-                    .child(SharedString::from(format!("Spectate {}", section.version))),
-            );
-            for line in section.lines {
-                block = block.child(match line {
-                    release_notes::Line::Heading(text) => div()
-                        .pt(px(4.0))
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(MUTED))
-                        .child(SharedString::from(text)),
-                    release_notes::Line::Change(text) => div()
-                        .flex()
-                        .items_start()
-                        .gap(px(8.0))
-                        .text_size(px(11.0))
-                        .text_color(rgb(TEXT))
-                        .child(div().flex_none().text_color(rgb(DIM)).child("·"))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(SharedString::from(text)),
-                        ),
-                });
-            }
-            body = body.child(block);
-        }
-
-        div()
-            .id("notes-column")
-            .occlude()
-            .absolute()
-            .top(px(0.0))
-            .right(px(0.0))
-            .h_full()
-            .w(px(width))
-            .p(px(10.0))
+                    .child(SharedString::from(format!(
+                        "What's new in Spectate {}",
+                        release_notes::VERSION
+                    ))),
+            )
+            .child(body)
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .h_full()
-                    .p(px(14.0))
-                    .rounded(px(6.0))
-                    .bg(rgb(PANEL))
-                    .border_1()
-                    .border_color(rgb(BORDER))
+                    .items_center()
+                    .justify_between()
                     .child(
                         div()
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::BOLD)
-                            .child(SharedString::from(format!(
-                                "What's new in Spectate {}",
-                                release_notes::VERSION
-                            ))),
+                            .text_size(px(10.0))
+                            .text_color(rgb(DIM))
+                            .child("Esc or Enter closes."),
                     )
-                    .child(body)
                     .child(
                         div()
+                            .id("notes-close")
+                            .track_focus(&self.notes_focus)
+                            .focus(focus::style)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.close_notes(window, cx)
+                            }))
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .rounded(px(4.0))
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(DIM))
-                                    .child("Esc or Enter closes."),
-                            )
-                            .child(
-                                div()
-                                    .id("notes-close")
-                                    .track_focus(&self.notes_focus)
-                                    .focus(focus::style)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.close_notes(window, cx)
-                                    }))
-                                    .h(px(30.0))
-                                    .px(px(10.0))
-                                    .rounded(px(4.0))
-                                    .flex()
-                                    .items_center()
-                                    .bg(rgb(RAISED))
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(TEXT))
-                                    .hover(|style| style.bg(rgb(HOVER)))
-                                    .child("Close"),
-                            ),
+                            .bg(rgb(RAISED))
+                            .text_size(px(11.0))
+                            .text_color(rgb(TEXT))
+                            .hover(|style| style.bg(rgb(HOVER)))
+                            .child("Close"),
                     ),
             )
-            .into_any_element()
     }
 
     fn shortcuts_modal(&mut self, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
@@ -21173,29 +21119,21 @@ impl SpectateApp {
     /// and the two answers. Cancel holds the keyboard when it opens, and only
     /// Continue starts the download.
     fn update_modal(&mut self, info: update::UpdateInfo, cx: &mut Context<Self>) -> Stateful<Div> {
-        let missing_notes = info.notes_are_missing();
-        let mut notes = div().flex().flex_col().gap(px(5.0));
-        for line in info.changelog() {
-            let row = div()
-                .flex()
-                .items_start()
-                .gap(px(8.0))
+        // The notes come from the changelog compiled into this build, so the
+        // dialog reads no network and shows the same text the build shipped.
+        let sections = release_notes::between(release_notes::VERSION, &info.version.to_string());
+        let notes = if sections.is_empty() {
+            div()
                 .text_size(px(11.0))
-                .text_color(rgb(if missing_notes { MUTED } else { TEXT }));
-            let row = if missing_notes {
-                row
-            } else {
-                row.child(div().flex_none().text_color(rgb(DIM)).child("·"))
-            };
-            notes = notes.child(
-                row.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(SharedString::from(line)),
-                ),
-            );
-        }
+                .text_color(rgb(MUTED))
+                .child(SharedString::from(format!(
+                    "This build has no notes for {}. The update can still continue.",
+                    info.version
+                )))
+                .into_any_element()
+        } else {
+            notes_body("update-body", &sections).into_any_element()
+        };
 
         div()
             .id("update-backdrop")
@@ -25108,6 +25046,8 @@ impl Render for SpectateApp {
         }
         chat_body = chat_body.child(chat_area).child(composer);
 
+        let notes_card = self.notes_open.then(|| self.notes_card(cx));
+
         let chat = div()
             .w(px(chat_width))
             .min_h(px(0.0))
@@ -25119,6 +25059,7 @@ impl Render for SpectateApp {
             .border_color(rgb(BORDER))
             .child(chat_header)
             .children(search_panel)
+            .children(notes_card)
             .child(chat_body);
 
         let right_panel = if archive_open {
@@ -26195,9 +26136,6 @@ impl Render for SpectateApp {
         let shortcuts_modal = self
             .shortcuts_open
             .then(|| self.shortcuts_modal(window_height, cx));
-        let notes_modal = self
-            .notes_open
-            .then(|| self.notes_modal(right_visible_width.max(300.0), cx));
         let switcher_modal = self.switcher_open.then(|| self.switcher_modal(cx));
 
         // The sheet stays in the tree while it animates out, so the closing
@@ -26577,9 +26515,6 @@ impl Render for SpectateApp {
             root = root.child(modal);
         }
         if let Some(modal) = settings_modal {
-            root = root.child(modal);
-        }
-        if let Some(modal) = notes_modal {
             root = root.child(modal);
         }
         if let Some(modal) = update_modal {
@@ -28956,6 +28891,52 @@ fn chat_visible_in(fullscreen: bool, fullscreen_chat: bool, normal: bool) -> boo
 /// as a logical top at the item count.
 fn chat_is_at_bottom(top_item: usize, item_count: usize) -> bool {
     item_count == 0 || top_item >= item_count
+}
+
+/// The notes body: each section's version, its group headings and its changes
+/// in one scrolling column. The start-up card and the update dialog share it,
+/// so the same notes never get two shapes.
+fn notes_body(id: &'static str, sections: &[release_notes::Section]) -> Stateful<Div> {
+    let mut body = div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .max_h(px(420.0))
+        .overflow_y_scroll();
+    for section in sections {
+        let mut block = div().flex().flex_col().gap(px(6.0)).child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::BOLD)
+                .child(SharedString::from(format!("Spectate {}", section.version))),
+        );
+        for line in &section.lines {
+            block = block.child(match line {
+                release_notes::Line::Heading(text) => div()
+                    .pt(px(4.0))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(MUTED))
+                    .child(SharedString::from(text.clone())),
+                release_notes::Line::Change(text) => div()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(TEXT))
+                    .child(div().flex_none().text_color(rgb(DIM)).child("·"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(SharedString::from(text.clone())),
+                    ),
+            });
+        }
+        body = body.child(block);
+    }
+    body
 }
 
 /// Rows the chat keeps. A viewer at the bottom of a playing stream gets the
