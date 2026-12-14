@@ -5663,76 +5663,61 @@ impl SpectateApp {
         cx.notify();
     }
 
-    /// The release notes: every shipped section, newest first, in one card
-    /// beside the chat with a Close button that holds the keyboard. It stays
-    /// in the chat column, so the picture is never covered and playback keeps
-    /// running.
-    fn notes_modal(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    /// The release notes as a row at the top of the chat column: every shipped
+    /// section, newest first, with one Close button that holds the keyboard.
+    /// The card sits in the column, so chat rows, the picture and playback are
+    /// untouched while it is up.
+    fn notes_card(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
         let body = notes_body("notes-body", &release_notes::sections());
-
         div()
-            .id("notes-column")
-            .occlude()
-            .absolute()
-            .top(px(0.0))
-            .right(px(0.0))
-            .h_full()
-            .w(px(width))
-            .p(px(10.0))
+            .id("notes-card")
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(12.0))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::BOLD)
+                    .child(SharedString::from(format!(
+                        "What's new in Spectate {}",
+                        release_notes::VERSION
+                    ))),
+            )
+            .child(body)
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .h_full()
-                    .p(px(14.0))
-                    .rounded(px(6.0))
-                    .bg(rgb(PANEL))
-                    .border_1()
-                    .border_color(rgb(BORDER))
+                    .items_center()
+                    .justify_between()
                     .child(
                         div()
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::BOLD)
-                            .child(SharedString::from(format!(
-                                "What's new in Spectate {}",
-                                release_notes::VERSION
-                            ))),
+                            .text_size(px(10.0))
+                            .text_color(rgb(DIM))
+                            .child("Esc or Enter closes."),
                     )
-                    .child(body)
                     .child(
                         div()
+                            .id("notes-close")
+                            .track_focus(&self.notes_focus)
+                            .focus(focus::style)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.close_notes(window, cx)
+                            }))
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .rounded(px(4.0))
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(DIM))
-                                    .child("Esc or Enter closes."),
-                            )
-                            .child(
-                                div()
-                                    .id("notes-close")
-                                    .track_focus(&self.notes_focus)
-                                    .focus(focus::style)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.close_notes(window, cx)
-                                    }))
-                                    .h(px(30.0))
-                                    .px(px(10.0))
-                                    .rounded(px(4.0))
-                                    .flex()
-                                    .items_center()
-                                    .bg(rgb(RAISED))
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(TEXT))
-                                    .hover(|style| style.bg(rgb(HOVER)))
-                                    .child("Close"),
-                            ),
+                            .bg(rgb(RAISED))
+                            .text_size(px(11.0))
+                            .text_color(rgb(TEXT))
+                            .hover(|style| style.bg(rgb(HOVER)))
+                            .child("Close"),
                     ),
             )
-            .into_any_element()
     }
 
     fn shortcuts_modal(&mut self, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
@@ -25061,6 +25046,8 @@ impl Render for SpectateApp {
         }
         chat_body = chat_body.child(chat_area).child(composer);
 
+        let notes_card = self.notes_open.then(|| self.notes_card(cx));
+
         let chat = div()
             .w(px(chat_width))
             .min_h(px(0.0))
@@ -25072,6 +25059,7 @@ impl Render for SpectateApp {
             .border_color(rgb(BORDER))
             .child(chat_header)
             .children(search_panel)
+            .children(notes_card)
             .child(chat_body);
 
         let right_panel = if archive_open {
@@ -26148,9 +26136,6 @@ impl Render for SpectateApp {
         let shortcuts_modal = self
             .shortcuts_open
             .then(|| self.shortcuts_modal(window_height, cx));
-        let notes_modal = self
-            .notes_open
-            .then(|| self.notes_modal(right_visible_width.max(300.0), cx));
         let switcher_modal = self.switcher_open.then(|| self.switcher_modal(cx));
 
         // The sheet stays in the tree while it animates out, so the closing
@@ -26530,9 +26515,6 @@ impl Render for SpectateApp {
             root = root.child(modal);
         }
         if let Some(modal) = settings_modal {
-            root = root.child(modal);
-        }
-        if let Some(modal) = notes_modal {
             root = root.child(modal);
         }
         if let Some(modal) = update_modal {
