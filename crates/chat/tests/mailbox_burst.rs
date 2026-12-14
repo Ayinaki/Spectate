@@ -151,7 +151,9 @@ fn a_normal_rate_is_quiet() {
 }
 
 /// A write of the audit line to an append-only file, the shape the log writer
-/// uses: one lock and one write per line. Ignored: it is a measurement. Run:
+/// uses: one lock and one write per line. Then the same lines through a buffered
+/// writer, which is what batching them would cost instead. Ignored: it is a
+/// measurement. Run:
 /// cargo test --release -p spectate-chat --test mailbox_burst -- --ignored --nocapture
 #[test]
 #[ignore = "a measurement, not a check"]
@@ -160,8 +162,23 @@ fn the_audit_line_write_cost() {
     let _ = std::fs::remove_file(&path);
     let mut file = std::fs::File::create(&path).expect("a file");
     let line = message(1234);
+    let record = format!("2026-12-14T12:00:00.000000Z  INFO spectate::ui: chat row {line}\n");
 
     const LINES: usize = 2000;
+    let started = Instant::now();
+    for _ in 0..LINES {
+        file.write_all(record.as_bytes()).expect("a write");
+    }
+    let elapsed = started.elapsed();
+    let per_line = elapsed.as_secs_f64() * 1_000_000.0 / LINES as f64;
+    println!(
+        "audit line append: {per_line:.2} us/line, {:.0} lines/s",
+        1.0 / (elapsed.as_secs_f64() / LINES as f64)
+    );
+
+    // The shape the log writer takes: a format string handed to the writer, so
+    // the line leaves in several write calls.
+    let mut file = std::fs::File::create(&path).expect("a file");
     let started = Instant::now();
     for _ in 0..LINES {
         writeln!(
@@ -171,10 +188,20 @@ fn the_audit_line_write_cost() {
         .expect("a write");
     }
     let elapsed = started.elapsed();
+    let per_line = elapsed.as_secs_f64() * 1_000_000.0 / LINES as f64;
+    println!("audit line formatted: {per_line:.2} us/line");
 
+    let mut buffered =
+        std::io::BufWriter::with_capacity(8 * 1024, std::fs::File::create(&path).expect("a file"));
+    let started = Instant::now();
+    for _ in 0..LINES {
+        buffered.write_all(record.as_bytes()).expect("a write");
+    }
+    buffered.flush().expect("a flush");
+    let elapsed = started.elapsed();
     let per_line = elapsed.as_secs_f64() * 1_000_000.0 / LINES as f64;
     println!(
-        "audit line append: {per_line:.2} us/line, {:.0} lines/s",
+        "audit line buffered: {per_line:.2} us/line, {:.0} lines/s",
         1.0 / (elapsed.as_secs_f64() / LINES as f64)
     );
 

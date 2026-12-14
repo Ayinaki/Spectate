@@ -2,6 +2,14 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.40 - 2026-12-14
+
+Docs: [docs/AUDIT_CHAT_RATE_2026-12-14.md](docs/AUDIT_CHAT_RATE_2026-12-14.md) settles the last two numbers on the chat path: the audit line's write against a buffered one, and the two row caps the store switches between.
+
+### Tools
+
+- The measurement in `crates/chat/tests/mailbox_burst.rs` prints the same audit line three ways: one write call, the formatter the log writer uses, and an 8 KiB buffer.
+
 ## 0.1.39 - 2026-12-14
 
 Docs: [docs/AUDIT_CHAT_RATE_2026-12-14.md](docs/AUDIT_CHAT_RATE_2026-12-14.md) adds the app run on a real socket, 2200 rows in one frame: 1692 dropped, 508 kept in order, and the cost of the audit line's file write.
