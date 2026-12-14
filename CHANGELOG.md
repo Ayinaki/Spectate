@@ -2,6 +2,12 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.34 - 2026-12-14
+
+### Playback
+
+- A click on Live, and a forward step that passes the edge, now settle one segment deeper than the Live delay, the same runway a stream load starts with, so a segment that arrives late has room instead of stopping the picture.
+
 ## 0.1.33 - 2026-12-14
 
 ### Playback

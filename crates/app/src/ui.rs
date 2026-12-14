@@ -12053,11 +12053,28 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// The focused pane's mean segment length, in seconds, from the proxy's
+    /// playlist. A settle to live leaves this much extra runway beyond the Live
+    /// delay, the same one-segment head start a load gets. No proxy means no
+    /// measurement, so the settle keeps the margin alone.
+    fn focused_segment_seconds(&self) -> f64 {
+        let Some(proxy) = self.focused_proxy() else {
+            return 0.0;
+        };
+        let status = proxy.status();
+        if status.segments == 0 {
+            0.0
+        } else {
+            status.window.seconds / status.segments as f64
+        }
+    }
+
     /// Return to the live edge inside the playlist mpv already has. Nothing is
     /// re-resolved, no playlist is fetched, and chat keeps running. The seek
-    /// lands the chosen Live delay before the end of the seekable range, or
-    /// forward by the offset the rewind control recorded when mpv cannot report
-    /// a range, so a click keeps the same margin a stream load starts with.
+    /// lands the Live delay plus one segment before the end of the seekable
+    /// range, the runway a stream load starts with, so a late segment is
+    /// absorbed instead of stopping the picture. A player with no range steps
+    /// forward by the gap the rewind control counted, less that reserve.
     fn jump_to_live(&mut self, cx: &mut Context<Self>) {
         if self.current_vod.is_some() || self.session.is_none() {
             return;
@@ -12071,14 +12088,18 @@ impl SpectateApp {
             None
         };
         let margin = self.settings.live_delay.edge_margin_seconds();
-        let range = live_edge::window(stats.seekable, stats.time_pos, margin);
-        if live_edge::delay(stats.seekable, stats.duration, stats.time_pos, margin).is_none()
-            && behind.is_none()
-        {
-            if range.is_some() || (stats.duration.is_some() && stats.time_pos.is_some()) {
-                // Measured, and the viewer is already at the edge.
-                return;
-            }
+        let settle = live_edge::settle(
+            stats.seekable,
+            stats.duration,
+            stats.time_pos,
+            behind,
+            margin,
+            self.focused_segment_seconds(),
+        );
+        if settle == live_edge::Settle::Stay {
+            return;
+        }
+        if settle == live_edge::Settle::Reload {
             // No range to measure or seek inside, so the reload is the only
             // way back. This is the one place the old path stays.
             self.go_live(cx);
@@ -12106,14 +12127,11 @@ impl SpectateApp {
             return;
         }
         let result = match self.focused_mpv_mut() {
-            Some(mpv) => match (live_edge::target(range, stats.duration, margin), behind) {
-                (Some(target), _) => Some(mpv.seek(target)),
-                // A counted gap has no range to stop the margin before the
-                // edge, so the step carries the margin itself.
-                (None, Some(behind)) => {
-                    Some(mpv.seek_relative(live_edge::relative_jump(behind, margin)))
-                }
-                (None, None) => None,
+            Some(mpv) => match settle {
+                live_edge::Settle::Seek(target) => Some(mpv.seek(target)),
+                live_edge::Settle::Step(delta) => Some(mpv.seek_relative(delta)),
+                // Stay and Reload returned above.
+                live_edge::Settle::Stay | live_edge::Settle::Reload => None,
             },
             None => None,
         };
