@@ -119,7 +119,7 @@ impl MpvOptions {
             audio: true,
             video: true,
             hardware_decode: true,
-            live_start_index: -2,
+            live_start_index: -3,
             demuxer_max_bytes: 64 * 1024 * 1024,
             msg_level: msg_level_from_env(),
             log_request: log_request_from_env(),
@@ -151,10 +151,10 @@ impl MpvOptions {
             // session, so libavformat retries it instead of failing the open.
             "--stream-lavf-o=reconnect=1,reconnect_streamed=1".to_string(),
             // An HLS load starts at the segment the app picks and plays
-            // forward. The default two segments in leaves about four seconds
-            // of runway at Twitch's segment length, so the next segment
-            // arrives before playback reaches the end of the playlist. A
-            // finished playlist ignores this option.
+            // forward. Three segments in leaves one segment of runway beyond
+            // the demuxer's own delay at Twitch's 2 s segment length, so the
+            // next segment is read before playback reaches the end of the
+            // playlist. A finished playlist ignores this option.
             format!(
                 "--demuxer-lavf-o=live_start_index={}",
                 self.live_start_index
@@ -1042,21 +1042,21 @@ mod tests {
     }
 
     #[test]
-    fn a_live_load_keeps_two_segments_of_runway() {
+    fn a_live_load_keeps_a_segment_of_runway() {
         let options = MpvOptions::new("mpv.exe");
         let args = options.args();
 
-        // Starting at the newest segment leaves no runway, so a load that
-        // replaces the file (the ad-break return, a proxy load) stalls while
-        // the next segment arrives. Two segments in lands about four seconds
-        // behind the edge.
+        // A load on the margin itself leaves no runway: the demuxer's playable
+        // end trails the playlist tail by about one segment, so the picture
+        // waits there for the next segment. Three segments in is the Normal
+        // margin plus that one segment.
         assert!(
-            args.contains(&"--demuxer-lavf-o=live_start_index=-2".to_string()),
-            "a live load must leave two segments of runway"
+            args.contains(&"--demuxer-lavf-o=live_start_index=-3".to_string()),
+            "a live load must leave a segment of runway past the margin"
         );
         assert!(
-            !args.contains(&"--demuxer-lavf-o=live_start_index=-1".to_string()),
-            "the old edge start leaves no runway"
+            !args.contains(&"--demuxer-lavf-o=live_start_index=-2".to_string()),
+            "a load on the margin itself leaves no runway"
         );
         // The stream layer keeps its reconnect options; this is a demuxer
         // option, so it must not replace that argument.
