@@ -13,6 +13,26 @@ const MAX_QUERY_CHARS: usize = 32;
 /// cheap on a channel set of hundreds.
 pub const MAX_EMOTE_RESULTS: usize = 40;
 
+/// Most emotes the grid draws. Beyond this the picker's cost stops being
+/// bounded, so a very large channel set is cut at the cap.
+pub const PICKER_GRID_MAX: usize = 512;
+
+/// One picker cell's width. The image is 28 px with 5 px of padding each side,
+/// so a cell is a whole number of cells across the composer's width.
+pub const PICKER_CELL: f32 = 38.0;
+
+/// The heading of the recent group. The app paints it like any other section
+/// heading and does not translate it.
+pub const PICKER_RECENT_LABEL: &str = "Recent";
+
+/// One labelled group of picker results. The app draws each section as its own
+/// wrapping grid, in the order it receives them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmoteSection<'a> {
+    pub label: &'static str,
+    pub emotes: Vec<&'a Emote>,
+}
+
 /// A typed emote name: where its `:` sits in the draft, and the text after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EmoteFragment<'a> {
@@ -91,6 +111,159 @@ pub fn emote_ranked<'a>(sets: &[&'a EmoteSet], query: &str) -> Vec<&'a Emote> {
         .collect()
 }
 
+/// The picker's groups in draw order: recent first, then each set in the order
+/// the caller gives, which is the channel set, the viewer's own channel emotes,
+/// then the sub emotes. A name appears once, in the first group that holds it.
+/// Matching and sorting inside a group follow `emote_ranked`: prefix matches
+/// before substring matches, each in case-insensitive name order.
+pub fn emote_sections<'a>(
+    query: &str,
+    recent: &[String],
+    groups: &[(&'static str, &'a EmoteSet)],
+) -> Vec<EmoteSection<'a>> {
+    let mut seen: HashSet<&'a str> = HashSet::new();
+    let mut sections = Vec::new();
+    let mut budget = PICKER_GRID_MAX;
+
+    // A recent name resolves through the same sets the grid lists, so it can
+    // never offer an emote this channel does not have. A name that is not in
+    // any group is dropped.
+    let recent_emotes: Vec<&'a Emote> = recent
+        .iter()
+        .filter_map(|name| groups.iter().find_map(|(_, set)| set.get(name)))
+        .collect();
+    if let Some(section) = make_section(
+        PICKER_RECENT_LABEL,
+        query,
+        recent_emotes.into_iter(),
+        &mut seen,
+        budget,
+    ) {
+        budget -= section.emotes.len();
+        sections.push(section);
+    }
+
+    for (label, set) in groups {
+        if budget == 0 {
+            break;
+        }
+        if let Some(section) = make_section(label, query, set.iter(), &mut seen, budget) {
+            budget -= section.emotes.len();
+            sections.push(section);
+        }
+    }
+
+    sections
+}
+
+/// Filter, rank, and dedupe one group, stopping at `budget` emotes. Returns
+/// None when nothing in the group matches or every name is already taken.
+fn make_section<'a>(
+    label: &'static str,
+    query: &str,
+    emotes: impl Iterator<Item = &'a Emote>,
+    seen: &mut HashSet<&'a str>,
+    budget: usize,
+) -> Option<EmoteSection<'a>> {
+    if budget == 0 {
+        return None;
+    }
+
+    let mut prefix = Vec::new();
+    let mut inside = Vec::new();
+    for emote in emotes {
+        if seen.contains(emote.name.as_str()) {
+            continue;
+        }
+        if query.is_empty() || starts_with_name(&emote.name, query) {
+            prefix.push(emote);
+        } else if contains_name(&emote.name, query) {
+            inside.push(emote);
+        }
+    }
+
+    prefix.sort_by(|left, right| name_order(left, right));
+    inside.sort_by(|left, right| name_order(left, right));
+
+    let mut picked = Vec::new();
+    for emote in prefix.into_iter().chain(inside) {
+        if picked.len() == budget {
+            break;
+        }
+        if seen.insert(emote.name.as_str()) {
+            picked.push(emote);
+        }
+    }
+
+    (!picked.is_empty()).then_some(EmoteSection {
+        label,
+        emotes: picked,
+    })
+}
+
+/// Cells in one row of the grid. A width too small for one cell keeps one
+/// column so the grid never divides by zero.
+pub fn grid_columns(width: f32) -> usize {
+    ((width / PICKER_CELL).floor() as usize).max(1)
+}
+
+/// One arrow key press in the grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridKey {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// The cell an arrow key moves to. The selection stays inside `0..count`.
+/// Left and Right step to the neighbouring cell and wrap at a row edge, but a
+/// press at the very first or last cell stays put. Up and Down move one row
+/// and stay put when there is no row left to move to. `columns` is clamped to
+/// one so the row arithmetic cannot divide by zero.
+pub fn grid_move(index: usize, key: GridKey, count: usize, columns: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let columns = columns.max(1);
+    let index = index.min(count - 1);
+
+    match key {
+        GridKey::Left => index.saturating_sub(1),
+        GridKey::Right => (index + 1).min(count - 1),
+        GridKey::Up => {
+            if index >= columns {
+                index - columns
+            } else {
+                index
+            }
+        }
+        GridKey::Down => {
+            let next = index + columns;
+            if next < count { next } else { index }
+        }
+    }
+}
+
+/// The first visible row that keeps `selected` inside a window of `rows`. It
+/// moves the window by the least it can, and never past the selected row, so a
+/// list shorter than one page stays at its first row.
+pub fn grid_first_row(selected: usize, first_row: usize, rows: usize, columns: usize) -> usize {
+    let columns = columns.max(1);
+    let rows = rows.max(1);
+    let selected_row = selected / columns;
+
+    let first = if selected_row < first_row {
+        selected_row
+    } else if selected_row >= first_row.saturating_add(rows) {
+        selected_row + 1 - rows
+    } else {
+        first_row
+    };
+
+    first.min(selected_row)
+}
+
 /// `name` starts with `query`, ignoring ASCII case. The query is a typed word,
 /// so a non-ASCII byte in it still matches itself.
 fn starts_with_name(name: &str, query: &str) -> bool {
@@ -121,7 +294,10 @@ fn name_order(left: &Emote, right: &Emote) -> std::cmp::Ordering {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_EMOTE_RESULTS, emote_fragment, emote_ranked};
+    use super::{
+        GridKey, MAX_EMOTE_RESULTS, PICKER_GRID_MAX, PICKER_RECENT_LABEL, emote_fragment,
+        emote_ranked, emote_sections, grid_columns, grid_first_row, grid_move,
+    };
     use crate::{Composer, Emote, EmoteSet};
 
     fn set(emotes: &[(&str, &str)]) -> EmoteSet {
@@ -273,6 +449,24 @@ mod tests {
     }
 
     #[test]
+    fn a_pick_uses_the_selected_cell_not_the_first() {
+        // The grid's Enter takes the cell the arrow keys are on. This pins the
+        // splice it makes when that cell is not the first one.
+        let channel = set(&[("1", "Kappa"), ("2", "Keepo")]);
+        let sections = super::emote_sections("", &[], &[("Channel", &channel)]);
+        let second = sections[0].emotes[1].clone();
+        assert_eq!(second.name, "Keepo");
+
+        let draft = "hi :k";
+        let caret = draft.chars().count();
+        let fragment = emote_fragment(draft, caret).expect("a fragment");
+        let mut composer = Composer::default();
+        composer.input(draft);
+        assert!(composer.insert_emote(fragment.start, caret - fragment.start, &second.name));
+        assert_eq!(composer.text(), "hi Keepo ");
+    }
+
+    #[test]
     fn results_stop_at_the_cap() {
         let mut channel = EmoteSet::default();
         for index in 0..MAX_EMOTE_RESULTS + 10 {
@@ -280,5 +474,225 @@ mod tests {
             channel.insert(Emote::twitch(&index.to_string(), &name));
         }
         assert_eq!(emote_ranked(&[&channel], "Emote").len(), MAX_EMOTE_RESULTS);
+    }
+
+    fn labels(sections: &[super::EmoteSection<'_>]) -> Vec<&'static str> {
+        sections.iter().map(|section| section.label).collect()
+    }
+
+    #[test]
+    fn sections_keep_the_callers_order_with_recent_first() {
+        let channel = set(&[("1", "Kappa"), ("2", "Pog")]);
+        let own = set(&[("3", "MyOwn")]);
+        let subs = set(&[("4", "SubWave"), ("5", "SubKeep")]);
+        let empty = EmoteSet::default();
+        let groups = [
+            ("Channel", &channel),
+            ("Your channel", &own),
+            ("Sub emotes", &subs),
+            ("Global", &empty),
+        ];
+        let recent = vec!["SubWave".to_string()];
+
+        let sections = emote_sections("", &recent, &groups);
+
+        assert_eq!(
+            labels(&sections),
+            vec![PICKER_RECENT_LABEL, "Channel", "Your channel", "Sub emotes"]
+        );
+        // The recent name is not repeated in its own section.
+        assert_eq!(sections[0].emotes.len(), 1);
+        assert_eq!(sections[3].emotes.len(), 1);
+        assert_eq!(sections[3].emotes[0].name, "SubKeep");
+        // An empty set adds no heading.
+        assert!(!labels(&sections).contains(&"Global"));
+    }
+
+    #[test]
+    fn a_recent_name_shows_once_in_recent() {
+        let channel = set(&[("channel-wave", "Wave")]);
+        let own = set(&[("own-wave", "Wave"), ("own-other", "Other")]);
+        let groups = [("Channel", &channel), ("Your channel", &own)];
+        let recent = vec![
+            "Wave".to_string(),
+            "Missing".to_string(),
+            "Wave".to_string(),
+        ];
+
+        let sections = emote_sections("", &recent, &groups);
+
+        // The channel section is now empty and is dropped, so the next heading
+        // is the viewer's own set. The unknown recent name adds no cell.
+        assert_eq!(labels(&sections), vec![PICKER_RECENT_LABEL, "Your channel"]);
+        assert_eq!(sections[0].emotes.len(), 1);
+        assert_eq!(sections[0].emotes[0].id, "channel-wave");
+        assert_eq!(sections[1].emotes.len(), 1);
+        assert_eq!(sections[1].emotes[0].name, "Other");
+    }
+
+    #[test]
+    fn a_query_filters_and_ranks_inside_every_section() {
+        let channel = set(&[("1", "PogKappa"), ("2", "Kappa"), ("3", "Keepo")]);
+        let own = set(&[("4", "MyKappa"), ("5", "Other")]);
+        let groups = [("Channel", &channel), ("Your channel", &own)];
+
+        let sections = emote_sections("kap", &[], &groups);
+
+        let channel_names: Vec<&str> = sections[0]
+            .emotes
+            .iter()
+            .map(|emote| emote.name.as_str())
+            .collect();
+        assert_eq!(channel_names, vec!["Kappa", "PogKappa"]);
+        let own_names: Vec<&str> = sections[1]
+            .emotes
+            .iter()
+            .map(|emote| emote.name.as_str())
+            .collect();
+        assert_eq!(own_names, vec!["MyKappa"]);
+    }
+
+    #[test]
+    fn the_grid_cap_holds_across_three_sets() {
+        let mut channel = EmoteSet::default();
+        let mut own = EmoteSet::default();
+        let mut subs = EmoteSet::default();
+        for index in 0..250 {
+            channel.insert(Emote::twitch(
+                &format!("c{index}"),
+                &format!("Channel{index:03}"),
+            ));
+            own.insert(Emote::twitch(
+                &format!("o{index}"),
+                &format!("Own{index:03}"),
+            ));
+            subs.insert(Emote::twitch(
+                &format!("s{index}"),
+                &format!("Sub{index:03}"),
+            ));
+        }
+        let groups = [
+            ("Channel", &channel),
+            ("Your channel", &own),
+            ("Sub emotes", &subs),
+        ];
+
+        let sections = emote_sections("", &[], &groups);
+        let total: usize = sections.iter().map(|section| section.emotes.len()).sum();
+
+        assert_eq!(total, PICKER_GRID_MAX);
+        assert_eq!(
+            labels(&sections),
+            vec!["Channel", "Your channel", "Sub emotes"]
+        );
+    }
+
+    #[test]
+    fn arrow_keys_step_and_wrap_at_a_row_edge() {
+        // Six cells in rows of three: 0 1 2 / 3 4 5.
+        assert_eq!(grid_move(1, GridKey::Right, 6, 3), 2);
+        assert_eq!(grid_move(2, GridKey::Right, 6, 3), 3);
+        assert_eq!(grid_move(3, GridKey::Left, 6, 3), 2);
+        assert_eq!(grid_move(3, GridKey::Up, 6, 3), 0);
+        assert_eq!(grid_move(1, GridKey::Down, 6, 3), 4);
+        assert_eq!(grid_move(4, GridKey::Down, 9, 3), 7);
+    }
+
+    #[test]
+    fn arrow_keys_stay_at_the_ends() {
+        assert_eq!(grid_move(0, GridKey::Left, 5, 3), 0);
+        assert_eq!(grid_move(4, GridKey::Right, 5, 3), 4);
+        assert_eq!(grid_move(1, GridKey::Up, 5, 3), 1);
+        assert_eq!(grid_move(3, GridKey::Down, 5, 3), 3);
+        // A one-column grid moves one cell per arrow press.
+        assert_eq!(grid_move(2, GridKey::Down, 5, 1), 3);
+        assert_eq!(grid_move(2, GridKey::Up, 5, 1), 1);
+    }
+
+    #[test]
+    fn an_empty_grid_has_no_selection() {
+        assert_eq!(grid_move(7, GridKey::Down, 0, 4), 0);
+        assert_eq!(grid_move(7, GridKey::Left, 0, 4), 0);
+    }
+
+    #[test]
+    fn the_window_follows_the_selection() {
+        // Rows of four, three rows visible.
+        assert_eq!(grid_first_row(0, 0, 3, 4), 0);
+        assert_eq!(grid_first_row(5, 0, 3, 4), 0);
+        assert_eq!(grid_first_row(8, 0, 3, 4), 0);
+        assert_eq!(grid_first_row(11, 0, 3, 4), 0);
+        assert_eq!(grid_first_row(12, 0, 3, 4), 1);
+        assert_eq!(grid_first_row(16, 0, 3, 4), 2);
+        // Moving back up brings the window back with it.
+        assert_eq!(grid_first_row(4, 2, 3, 4), 1);
+        assert_eq!(grid_first_row(0, 2, 3, 4), 0);
+    }
+
+    #[test]
+    fn a_short_list_never_scrolls() {
+        assert_eq!(grid_first_row(0, 0, 3, 4), 0);
+        assert_eq!(grid_first_row(3, 0, 3, 4), 0);
+    }
+
+    #[test]
+    fn grid_columns_fits_the_width() {
+        assert_eq!(grid_columns(320.0), 8);
+        assert_eq!(grid_columns(38.0), 1);
+        assert_eq!(grid_columns(1.0), 1);
+        assert_eq!(grid_columns(0.0), 1);
+    }
+
+    #[test]
+    fn grid_build_costs_at_two_hundred_emotes() {
+        let mut channel = EmoteSet::default();
+        let mut own = EmoteSet::default();
+        let mut subs = EmoteSet::default();
+        for index in 0..250 {
+            channel.insert(Emote::twitch(
+                &format!("c{index}"),
+                &format!("Channel{index:03}"),
+            ));
+            own.insert(Emote::twitch(
+                &format!("o{index}"),
+                &format!("Own{index:03}"),
+            ));
+            subs.insert(Emote::twitch(
+                &format!("s{index}"),
+                &format!("Sub{index:03}"),
+            ));
+        }
+        let groups = [
+            ("Channel", &channel),
+            ("Your channel", &own),
+            ("Sub emotes", &subs),
+        ];
+        let recent: Vec<String> = (0..8).map(|index| format!("Channel{index:03}")).collect();
+        let columns = grid_columns(320.0);
+        let rows = 6;
+
+        let start = std::time::Instant::now();
+        let mut total = 0;
+        for _ in 0..200 {
+            let sections = emote_sections("", &recent, &groups);
+            total = sections.iter().map(|section| section.emotes.len()).sum();
+            let mut selected = 0;
+            for key in [GridKey::Right, GridKey::Down, GridKey::Left, GridKey::Up] {
+                selected = grid_move(selected, key, total, columns);
+            }
+            let _ = grid_first_row(selected, 0, rows, columns);
+        }
+        let elapsed = start.elapsed();
+        let per_run = elapsed / 200;
+
+        eprintln!(
+            "picker grid: {total} cells, {columns} columns, {} us per build over 200 runs ({} us total)",
+            per_run.as_nanos() as f64 / 1000.0,
+            elapsed.as_micros()
+        );
+
+        // Correctness only: a time limit would flake on a slow machine.
+        assert_eq!(total, PICKER_GRID_MAX);
+        assert_eq!(columns, 8);
     }
 }

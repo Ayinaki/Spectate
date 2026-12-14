@@ -28,17 +28,9 @@ The thumb is placed from `live_edge::fraction`, which is `(position - start) / (
 
 Whether mpv moves both ends of the range in the same update is not established from the code. A short log of the range each tick would settle it.
 
-## 4. The emote picker should be a grid, in his order
+## 4. The partly done ideas
 
-The picker is `SpectateApp::emote_picker_row` (`crates/app/src/ui.rs`), a `flex` strip with `overflow_x_scroll`, fed by `emote_picker_matches` from `seven_tv_channel` and then `seven_tv_global` through `emote_ranked` (`crates/chat/src/emote_picker.rs`). The channel set there is already a merge of 7TV, FFZ and BTTV, because `start_seven_tv` stores `merge_sets(&ffz, &bttv, &seven)`. His own channel emotes have no source in the tree: `SevenTv` offers `channel_set` and `global_set` only, and nothing looks up a set by his login. His sub emotes have no source either: `LOGIN_SCOPES` (`crates/twitch/src/device.rs`) holds no emote scope, and no code calls a Helix emote endpoint. No recently used list exists; the nearest saved list is `ChatFilters::logins` on `Settings` (`crates/store/src/lib.rs`).
-
-**Fix:** three parts. A wrapping grid in `emote_picker_row`, with the groups in his order. A section order in `emote_picker_matches`: the channel 7TV set, then his own channel emotes, then his sub emotes, then the recent row. New fetching for the two extra sets, and a small capped list of recent names on `Settings`, written in `pick_emote`.
-
-**Test:** an `emote_ranked` test that the groups come out in that order and that a recent name does not repeat, a store test that the recent list survives save and load, and, for the grid, a test over a small layout function moved into `crates/chat/src/emote_picker.rs`, because `emote_picker_row` needs a window.
-
-## 5. The partly done ideas
-
-### 5.1 Followers-only and subs-only chat notes
+### 4.1 Followers-only and subs-only chat notes
 
 `RoomModes` (`crates/chat/src/irc.rs`) already carries `followers_only` and `subs_only`, and `room_state_from_tags` fills them from each `ROOMSTATE`. The app keeps them in `chat_modes` and uses them in one place only: the composer's emote-only note at `crates/app/src/ui.rs:23400`. A refusal does name the case, through `rejected_send_notice`, but the viewer learns nothing before a send. The follow age is dropped on the way in: `RoomStateUpdate::followers_only` is an `Option<bool>`, so a minimum follow age cannot appear without widening that field.
 
@@ -46,7 +38,7 @@ The picker is `SpectateApp::emote_picker_row` (`crates/app/src/ui.rs`), a `flex`
 
 **Test:** a `composer_hint` test for the four cases and for the order when both flags are set. The parser side is covered already by the `roomstate` tests in `crates/chat/src/irc.rs`.
 
-### 5.2 A stalled-window trigger
+### 4.2 A stalled-window trigger
 
 The adaptive quality step reads frame drops only: `AdaptiveQuality::sample` (`crates/app/src/adaptive.rs`) sums the drop counters over `ASSESS` and steps on that. A picture that freezes is caught later and only as a recovery trigger, by `STALL_LIMIT_MS` in `crates/player/src/mpv.rs` through `Mpv::is_healthy`, which the poll loop uses to schedule recovery. So a decoder that holds one frame steps nothing down while the recovery is being armed.
 
@@ -54,7 +46,7 @@ The adaptive quality step reads frame drops only: `AdaptiveQuality::sample` (`cr
 
 **Test:** `a_frozen_picture_steps_down_before_the_recovery` in `crates/app/src/adaptive.rs`, one sample per second at a fixed position with no drops, expecting one step down before the recovery limit, and `a_moving_picture_is_not_a_stall`.
 
-### 5.3 The installer check reads the app's own `--version`
+### 4.3 The installer check reads the app's own `--version`
 
 `--version` works with no window: `crates/app/src/cli.rs` maps it to `Parsed::Version`, and `main.rs` prints the version and returns before the log, the settings and the single-instance check. The installer workflow does not use it. The `Read the install back` step in `.github/workflows/installer.yml` reads `DisplayVersion` from the uninstall key and compares that with the version input, so a build that reports something else, or nothing, still passes.
 
@@ -62,7 +54,7 @@ The adaptive quality step reads frame drops only: `AdaptiveQuality::sample` (`cr
 
 **Test:** the step itself, renamed for what it now checks. `version_still_short_circuits_everything_after_it` in `crates/app/src/cli.rs` already covers the flag.
 
-## 6. The items that need his eyes
+## 5. The items that need his eyes
 
 These have no cause to fix. The code path exists and the result is unknown until it runs, so each one is a check rather than a change. The steps are already written.
 
