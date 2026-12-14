@@ -33,7 +33,7 @@ pub struct Waited {
 }
 
 impl Waited {
-    /// The line a person reads in `phoenix.log`.
+    /// The line a person reads in `spectate.log`.
     pub fn line(&self) -> String {
         match self.behind_live {
             Some(behind) => format!(
