@@ -68,6 +68,7 @@ The build is unsigned, so SmartScreen may warn. Choose More info, then Run anywa
 ### Settings and updates
 - The settings sheet opens from the sidebar's account button; its pages are Account, Playback, Chat, Keys, and Diagnostics. Settings survive restarts, including sidebar state, per-channel quality and volume, saved VOD positions, and the window. Export settings and Import settings move the file to another PC.
 - Release builds check for updates on launch, and starting an update stops playback, then runs the installer.
+- The first start on a new build opens a What's new card beside the chat with that build's changes and the older ones under them. Escape, Enter, or Close puts it away, and it does not return for that build.
 
 ## Keyboard shortcuts
 Press F1 for this list in the app. Settings, Keys rebinds the shortcuts it lists; the channel and chat field keys stay fixed.

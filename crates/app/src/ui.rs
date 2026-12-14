@@ -63,6 +63,7 @@ use crate::person_avatar::{self, AvatarState};
 use crate::person_card::{self, PersonCard};
 use crate::placement::{self, PlacementMode};
 use crate::playback_wait;
+use crate::release_notes;
 use crate::resume::{self, LaunchCheck};
 use crate::shortcuts::{PanelAction, TransportAction, live_neighbour, toggled_pause};
 use crate::sleep_timer;
@@ -1323,6 +1324,10 @@ struct SpectateApp {
     /// while it is.
     shortcuts_open: bool,
     shortcuts_focus: FocusHandle,
+    /// The release notes panel: whether it is up, and the one button that
+    /// holds the keyboard while it is.
+    notes_open: bool,
+    notes_focus: FocusHandle,
     /// The quick switcher: whether it is up, its filter text, the rows built
     /// from memory, the highlighted row, and the handle that holds its keys.
     switcher_open: bool,
@@ -3406,6 +3411,8 @@ impl SpectateApp {
             confirm_focus: (0..2).map(|_| cx.focus_handle()).collect(),
             shortcuts_open: false,
             shortcuts_focus: cx.focus_handle(),
+            notes_open: false,
+            notes_focus: cx.focus_handle(),
             switcher_open: false,
             switcher_query: String::new(),
             switcher_rows: Vec::new(),
@@ -3750,6 +3757,9 @@ impl SpectateApp {
         app.start_follow_refresh(window, cx);
         app.start_metadata_refresh(window, cx);
         app.start_update_check(cx, false);
+        if release_notes::should_show(release_notes::VERSION, &app.settings.notes_version) {
+            app.open_notes(window, cx);
+        }
 
         app.bounds_subscription =
             Some(cx.observe_window_bounds(window, move |this, window, cx| {
@@ -5631,6 +5641,139 @@ impl SpectateApp {
             .into_any_element()
     }
 
+    /// Open the release notes beside the chat. They never cover the picture,
+    /// so playback and the video keep running while they are up.
+    fn open_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.notes_open {
+            return;
+        }
+        self.notes_open = true;
+        self.notes_focus.focus(window);
+        tracing::info!(version = release_notes::VERSION, "release notes shown");
+        cx.notify();
+    }
+
+    /// Close the panel and remember this build, so it opens on the next one
+    /// only.
+    fn close_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.notes_open = false;
+        self.settings.notes_version = release_notes::VERSION.to_string();
+        mark_settings_dirty(&mut self.settings_dirty, &mut self.settings_dirty_at);
+        self.screen_focus.focus(window);
+        cx.notify();
+    }
+
+    /// The release notes: every shipped section, newest first, in one card
+    /// beside the chat with a Close button that holds the keyboard. It stays
+    /// in the chat column, so the picture is never covered and playback keeps
+    /// running.
+    fn notes_modal(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let mut body = div()
+            .id("notes-body")
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll();
+        for section in release_notes::sections() {
+            let mut block = div().flex().flex_col().gap(px(6.0)).child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::BOLD)
+                    .child(SharedString::from(format!("Spectate {}", section.version))),
+            );
+            for line in section.lines {
+                block = block.child(match line {
+                    release_notes::Line::Heading(text) => div()
+                        .pt(px(4.0))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(MUTED))
+                        .child(SharedString::from(text)),
+                    release_notes::Line::Change(text) => div()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.0))
+                        .text_size(px(11.0))
+                        .text_color(rgb(TEXT))
+                        .child(div().flex_none().text_color(rgb(DIM)).child("·"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(SharedString::from(text)),
+                        ),
+                });
+            }
+            body = body.child(block);
+        }
+
+        div()
+            .id("notes-column")
+            .occlude()
+            .absolute()
+            .top(px(0.0))
+            .right(px(0.0))
+            .h_full()
+            .w(px(width))
+            .p(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .h_full()
+                    .p(px(14.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child(SharedString::from(format!(
+                                "What's new in Spectate {}",
+                                release_notes::VERSION
+                            ))),
+                    )
+                    .child(body)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(DIM))
+                                    .child("Esc or Enter closes."),
+                            )
+                            .child(
+                                div()
+                                    .id("notes-close")
+                                    .track_focus(&self.notes_focus)
+                                    .focus(focus::style)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.close_notes(window, cx)
+                                    }))
+                                    .h(px(30.0))
+                                    .px(px(10.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .bg(rgb(RAISED))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(TEXT))
+                                    .hover(|style| style.bg(rgb(HOVER)))
+                                    .child("Close"),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn shortcuts_modal(&mut self, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
         // The list scrolls inside the card, so the whole panel still fits a
         // window at its smallest height.
@@ -7422,6 +7565,27 @@ impl SpectateApp {
         if self.update_prompt.is_open() {
             let action = self.update_prompt.on_key(event.keystroke.key.as_str());
             self.settle_update_prompt(action, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // The release notes hold the keyboard while they are up: Escape or
+        // Enter closes them, Tab stays on the one button, and nothing behind
+        // them acts.
+        if self.notes_open {
+            match release_notes::on_key(event.keystroke.key.as_str()) {
+                Some(release_notes::Key::Close) => self.close_notes(window, cx),
+                Some(release_notes::Key::Tab) => {
+                    let handles = [self.notes_focus.clone()];
+                    self.advance_dialog_focus(
+                        &handles,
+                        event.keystroke.modifiers.shift,
+                        window,
+                        cx,
+                    );
+                }
+                None => {}
+            }
             cx.stop_propagation();
             return;
         }
@@ -26031,6 +26195,9 @@ impl Render for SpectateApp {
         let shortcuts_modal = self
             .shortcuts_open
             .then(|| self.shortcuts_modal(window_height, cx));
+        let notes_modal = self
+            .notes_open
+            .then(|| self.notes_modal(right_visible_width.max(300.0), cx));
         let switcher_modal = self.switcher_open.then(|| self.switcher_modal(cx));
 
         // The sheet stays in the tree while it animates out, so the closing
@@ -26410,6 +26577,9 @@ impl Render for SpectateApp {
             root = root.child(modal);
         }
         if let Some(modal) = settings_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = notes_modal {
             root = root.child(modal);
         }
         if let Some(modal) = update_modal {
@@ -27395,6 +27565,7 @@ fn import_label(key: &str, value: &serde_json::Value) -> String {
         "last_identity" => "last account".to_string(),
         "sidebar_collapsed" => "sidebar".to_string(),
         "space_pause_hint_seen" => "pause hint".to_string(),
+        "notes_version" => "release notes".to_string(),
         "vod_positions" => counted(count, "saved position"),
         "vod_position_used" => counted(count, "saved position stamp"),
         "vod_history" => counted(count, "history entry"),
