@@ -1,6 +1,6 @@
 [package]
 name = "spectate-app"
-version = "0.1.29"
+version = "0.1.28"
 edition = "2024"
 rust-version = "1.89"
 
