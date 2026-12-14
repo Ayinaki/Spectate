@@ -4,6 +4,14 @@ What changed in each Spectate build, newest first.
 
 ## Unreleased
 
+## 0.1.23 - 2026-12-14
+
+### Playback and windows
+
+- The Live control keeps its width while its delay number changes. The seconds sit in a reserved slot, so the buttons and the volume slider beside it stay where they are.
+- A press on Live stops the Live delay before the newest segment: 2 seconds on Small, 4 on Normal, and 8 on Large. A player that reports no seek range stepped the whole gap and landed on the newest segment.
+- The live seek rail measures from the live edge over the DVR window, so a new segment no longer moves the handle. A press holds its place until the release, and no seek happens while the pointer is down.
+
 ## 0.1.22 - 2026-12-13
 
 ### Playback and windows

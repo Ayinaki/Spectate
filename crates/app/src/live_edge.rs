@@ -83,21 +83,35 @@ pub fn step(range: SeekableRange, position: f64, delta: f64, margin: f64) -> Ste
     Step::Target((position + delta).max(range.start))
 }
 
-/// The position a click at `fraction` of the rail lands on, kept inside the
-/// range and one margin before the edge.
-pub fn position_at(range: SeekableRange, fraction: f32, margin: f64) -> f64 {
-    let fraction = f64::from(fraction.clamp(0.0, 1.0));
-    (range.start + (range.end - range.start) * fraction).clamp(range.start, edge(range, margin))
+/// The length the rail stands for: the DVR window the proxy serves. The range
+/// itself slides forward with every new segment, so a rail measured against
+/// that range would move its handle each time one arrives. A stream with no
+/// reported window falls back to the range it has.
+pub fn span(window_seconds: f64, range: SeekableRange) -> f64 {
+    if window_seconds.is_finite() && window_seconds > 0.0 {
+        window_seconds
+    } else {
+        (range.end - range.start).max(0.0)
+    }
 }
 
-/// Where the playhead sits in the range, from 0 at the oldest point to 1 at
-/// the edge.
-pub fn fraction(range: SeekableRange, position: f64) -> f32 {
-    let span = range.end - range.start;
+/// The position a click at `fraction` of the rail lands on, kept inside the
+/// range and one margin before the edge. The span is the same one the handle
+/// is drawn with, so a click lands where the pointer is.
+pub fn position_at(range: SeekableRange, fraction: f32, span: f64, margin: f64) -> f64 {
+    let fraction = f64::from(fraction.clamp(0.0, 1.0));
+    (range.end - (1.0 - fraction) * span.max(0.0)).clamp(range.start, edge(range, margin))
+}
+
+/// Where the playhead sits on the rail, from 0 at the oldest point of the span
+/// to 1 at the live edge. The edge is the anchor: the handle shows how far the
+/// playhead is behind it inside a window of this length, so the window sliding
+/// forward does not move the handle on its own.
+pub fn fraction(range: SeekableRange, position: f64, span: f64) -> f32 {
     if span <= 0.0 {
         return 1.0;
     }
-    (((position - range.start) / span) as f32).clamp(0.0, 1.0)
+    (1.0 - (range.end - position) / span).clamp(0.0, 1.0) as f32
 }
 
 /// Whole seconds behind the live edge, or None when the viewer is at the edge
@@ -147,6 +161,13 @@ pub fn target(range: Option<SeekableRange>, duration: Option<f64>, margin: f64) 
     }
 }
 
+/// The forward step a jump to live takes when the player reports no range to
+/// seek inside: the gap the rewind control counted, less the margin, so the
+/// step stops the margin before the edge instead of on the newest segment.
+pub fn relative_jump(behind: f64, margin: f64) -> f64 {
+    (behind - margin).max(0.0)
+}
+
 /// What a quality switch does with the gap the viewer had. A window that
 /// reaches back to it keeps the gap; one that does not starts at its oldest
 /// point instead.
@@ -173,11 +194,14 @@ pub fn resume(range: Option<SeekableRange>, behind: f64, margin: f64) -> Option<
     }
 }
 
-/// The player bar's live control: the measured gap, or its label at the edge.
-pub fn control_label(delay: Option<u32>) -> String {
+/// The player bar's live control in two parts: its word and the measured gap,
+/// which sits in a fixed slot. The slot keeps its width when there is no gap,
+/// so a label that gains its seconds cannot widen the button and move the
+/// controls beside it.
+pub fn control_parts(delay: Option<u32>) -> (&'static str, String) {
     match delay {
-        Some(seconds) => format!("Live {seconds}s"),
-        None => "Live".to_string(),
+        Some(seconds) => ("Live", format!(" {seconds}s")),
+        None => ("Live", String::new()),
     }
 }
 
@@ -194,8 +218,8 @@ mod tests {
     use super::{
         Resume::{Clamped, Kept},
         Step::{self, Edge, Target},
-        behind, control_label, delay, fraction, jump_reloads, position_at, resume, step, target,
-        time_label, window,
+        behind, control_parts, delay, fraction, jump_reloads, position_at, relative_jump, resume,
+        span, step, target, time_label, window,
     };
     use spectate_player::SeekableRange;
 
@@ -336,7 +360,7 @@ mod tests {
         let window = range(0.0, 30.0).expect("a range");
         assert_eq!(step(window, 25.0, 10.0, MARGIN), Edge);
         assert_eq!(delay(range(0.0, 30.0), None, Some(29.0), MARGIN), None);
-        assert_eq!(control_label(None), "Live");
+        assert_eq!(control_parts(None), ("Live", String::new()));
         assert_eq!(time_label(None), "LIVE");
     }
 
@@ -351,18 +375,19 @@ mod tests {
     #[test]
     fn the_rail_maps_a_click_into_the_window() {
         let window = range(40.0, 220.0).expect("a range");
-        assert_eq!(position_at(window, 0.0, MARGIN), 40.0);
-        assert_eq!(position_at(window, 0.5, MARGIN), 130.0);
-        assert_eq!(position_at(window, 1.0, MARGIN), 216.0);
-        assert_eq!(position_at(window, 2.0, MARGIN), 216.0);
-        assert_eq!(fraction(window, 130.0), 0.5);
-        assert_eq!(fraction(window, 40.0), 0.0);
-        assert_eq!(fraction(window, 400.0), 1.0);
+        let rail = span(0.0, window);
+        assert_eq!(position_at(window, 0.0, rail, MARGIN), 40.0);
+        assert_eq!(position_at(window, 0.5, rail, MARGIN), 130.0);
+        assert_eq!(position_at(window, 1.0, rail, MARGIN), 216.0);
+        assert_eq!(position_at(window, 2.0, rail, MARGIN), 216.0);
+        assert_eq!(fraction(window, 130.0, rail), 0.5);
+        assert_eq!(fraction(window, 40.0, rail), 0.0);
+        assert_eq!(fraction(window, 400.0, rail), 1.0);
     }
 
     #[test]
     fn the_labels_carry_the_measured_gap() {
-        assert_eq!(control_label(Some(12)), "Live 12s");
+        assert_eq!(control_parts(Some(12)), ("Live", " 12s".to_string()));
         assert_eq!(time_label(Some(12)), "LIVE -12s");
         // A player with no range keeps the label the press count gives it.
         assert_eq!(time_label(Some(30)), "LIVE -30s");
@@ -425,5 +450,76 @@ mod tests {
         let window = range(0.0, 30.0).expect("a range");
         assert!(matches!(step(window, 0.0, -10.0, MARGIN), Step::Target(_)));
         assert!(matches!(step(window, 25.0, 10.0, MARGIN), Step::Edge));
+    }
+
+    /// The rail stands for the DVR window, not for the range, so a segment
+    /// arriving does not slide the handle backwards.
+    #[test]
+    fn a_new_segment_does_not_move_the_handle() {
+        let rail = span(180.0, range(40.0, 220.0).expect("a range"));
+        assert_eq!(rail, 180.0);
+        // A stream without a reported window uses the range it has.
+        assert_eq!(span(0.0, range(40.0, 220.0).expect("a range")), 180.0);
+        assert_eq!(span(f64::NAN, range(0.0, 60.0).expect("a range")), 60.0);
+
+        // The playhead sits 30 s behind an edge that has moved on by 20 s.
+        let before = range(40.0, 220.0).expect("a range");
+        let after = range(60.0, 240.0).expect("a range");
+        assert_eq!(fraction(after, 210.0, rail), fraction(before, 190.0, rail));
+        // The round trip through the handle's f32 fraction lands on the same
+        // second within a rounding error.
+        let shown = fraction(after, 210.0, rail);
+        assert!((position_at(after, shown, rail, MARGIN) - 210.0).abs() < 0.01);
+    }
+
+    /// A press owns the handle and the span it maps through until the release.
+    /// The same fraction is the same place while the window slides under it.
+    #[test]
+    fn a_held_press_does_not_move_when_the_window_slides() {
+        let at_press = range(40.0, 220.0).expect("a range");
+        let rail = span(180.0, at_press);
+        let held = 0.5;
+        let target = position_at(at_press, held, rail, MARGIN);
+        assert_eq!(target, 130.0);
+
+        // 20 s of segments arrive while the pointer is still down. The held
+        // fraction is still the middle of the rail, so the handle has not
+        // moved, and the release lands the same distance behind the edge.
+        let later = range(60.0, 240.0).expect("a range");
+        let landed = position_at(later, held, rail, MARGIN);
+        assert_eq!(landed, 150.0);
+        assert_eq!(later.end - landed, at_press.end - target);
+    }
+
+    /// The jump carries the whole choice: a counted gap with no range must not
+    /// step onto the newest segment.
+    #[test]
+    fn a_jump_without_a_range_stops_the_margin_before_the_edge() {
+        assert_eq!(relative_jump(30.0, 2.0), 28.0);
+        assert_eq!(relative_jump(30.0, 4.0), 26.0);
+        assert_eq!(relative_jump(30.0, 8.0), 22.0);
+        assert_eq!(relative_jump(0.0, 4.0), 0.0);
+        assert_eq!(relative_jump(3.0, 4.0), 0.0);
+    }
+
+    /// Every Live delay choice reaches the jump target, not the range end.
+    #[test]
+    fn the_jump_target_leaves_each_choice_s_margin() {
+        for (margin, expected) in [(2.0, 118.0), (4.0, 116.0), (8.0, 112.0)] {
+            assert_eq!(target(None, Some(120.0), margin), Some(expected));
+            assert_eq!(
+                target(range(10.0, 120.0), Some(120.0), margin),
+                Some(expected)
+            );
+        }
+    }
+
+    /// The control keeps its second part, empty or not, so the button cannot
+    /// change width when the gap appears.
+    #[test]
+    fn the_control_keeps_its_slot_without_a_gap() {
+        assert_eq!(control_parts(Some(45)), ("Live", " 45s".to_string()));
+        assert_eq!(control_parts(Some(4)), ("Live", " 4s".to_string()));
+        assert_eq!(control_parts(None), ("Live", String::new()));
     }
 }
