@@ -4,6 +4,10 @@ What changed in each Spectate build, newest first.
 
 ## Unreleased
 
+### Playback
+
+- A live load now starts one segment deeper than the Live delay margin, so the picture no longer stops at the edge while the next part of the stream arrives. Small keeps about 2 seconds of runway, Normal about 4 and Large about 8, and the measured delay and the jump to live are unchanged. Measured on a live channel: a load on the margin alone held 0 seconds of buffer and stopped for about 2 seconds, and one segment deeper held 1.1 to 2.6 seconds and did not stop.
+
 ### Chat
 
 - A failed chat connect and a dropped connection now read in full above the composer for 12 seconds, like a refused send. They used to stay in the header's short label, where they were cut to a fragment. Every chat status now comes from one string in `chat_notice`, so the text and the row cannot disagree.

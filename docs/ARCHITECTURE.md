@@ -61,7 +61,7 @@ socket thread -> ChatEvent channel -> app pump -> filter -> resolve -> row -> pa
 ## 4. The DVR window and live delay
 
 - `Settings::dvr_window` (`crates/store/src/lib.rs`) is one of `DVR_WINDOW_SECONDS` 60, 180 or 300, with `DEFAULT_DVR_WINDOW` 180.
-- `Settings::live_delay` is a `LiveDelay` of `Small`, `Normal` or `Large`, with `start_index` of -1, -2 or -4 and `edge_margin_seconds` of 2, 4 or 8, in the same file.
+- `Settings::live_delay` is a `LiveDelay` of `Small`, `Normal` or `Large`, with `start_index` of -2, -3 or -5 and `edge_margin_seconds` of 2, 4 or 8, in the same file. The start index is one segment deeper than the margin, so a load keeps the margin as runway instead of sitting on the edge.
 - The window belongs to the proxy. `ProxyConfig.window` is fixed when the proxy starts, and `Splicer::append` prunes the playlist back to it. `Splicer::hold` (`crates/proxy/src/splice.rs`) stops the prune while a live pause is held, and the proxy clamps the value with `WINDOW_MIN` and `WINDOW_MAX`. `segment_cache_entries` and `segment_cache_bytes` (`crates/proxy/src/server.rs`) size the segment cache from the same window.
 - The position belongs to mpv. The app keeps no live playhead of its own: `VideoBackend::stats` returns `time_pos` and the seekable range mpv reports, and `live_edge::window` (`crates/app/src/live_edge.rs`) turns that into the usable range with the margin from the delay choice.
 - The controls read that one range: `live_edge::control_label` builds `Live 12s`, and `jump_to_live`, `live_seek_to` and the rail drag all end in the same place.
