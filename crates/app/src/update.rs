@@ -11,36 +11,12 @@ const LATEST_RELEASE: &str = "https://api.github.com/repos/Ayinaki/Spectate/rele
 const USER_AGENT: &str = concat!("Spectate/", env!("CARGO_PKG_VERSION"));
 const INSTALLER_PREFIX: &str = "Spectate-Setup";
 
-/// Shown in place of the list when the release has no readable notes. The
-/// dialog still opens, and the update still goes ahead.
-pub const NOTES_UNAVAILABLE: &str =
-    "The release notes are unavailable. The update can still continue.";
-
 /// A newer release and the installer that should replace this build.
 #[derive(Clone, Debug)]
 pub struct UpdateInfo {
     pub version: Version,
-    /// The release's changes, one line each. Empty when the release body is
-    /// missing or holds nothing but headings.
-    notes: Vec<String>,
     installer_url: String,
     checksum: Checksum,
-}
-
-impl UpdateInfo {
-    /// The list the dialog shows: the release's changes, or the one line that
-    /// says they are missing.
-    pub fn changelog(&self) -> Vec<String> {
-        if self.notes.is_empty() {
-            vec![NOTES_UNAVAILABLE.to_string()]
-        } else {
-            self.notes.clone()
-        }
-    }
-
-    pub fn notes_are_missing(&self) -> bool {
-        self.notes.is_empty()
-    }
 }
 
 /// What the title bar shows for a newer release. Nothing downloads until the
@@ -385,7 +361,6 @@ fn plan(release: Release, current: &Version) -> Result<Option<UpdateInfo>, Strin
 
     Ok(Some(UpdateInfo {
         version,
-        notes: changelog_lines(&release.body),
         installer_url: installer.browser_download_url.clone(),
         checksum,
     }))
@@ -444,35 +419,8 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
-    /// The release's Markdown notes. GitHub omits it when the release has none.
-    #[serde(default)]
-    body: String,
     #[serde(default)]
     assets: Vec<Asset>,
-}
-
-/// The release body as a short list of changes. Headings are dropped because
-/// the dialog already names the version, list markers are stripped, and the
-/// list stops at a screen's worth of lines instead of showing a wall of text.
-fn changelog_lines(body: &str) -> Vec<String> {
-    const MAX_LINES: usize = 8;
-
-    body.lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                return None;
-            }
-            let line = line
-                .strip_prefix("- ")
-                .or_else(|| line.strip_prefix("* "))
-                .or_else(|| line.strip_prefix("+ "))
-                .unwrap_or(line)
-                .trim();
-            (!line.is_empty()).then(|| line.to_string())
-        })
-        .take(MAX_LINES)
-        .collect()
 }
 
 #[derive(Clone, Deserialize)]
@@ -495,16 +443,11 @@ mod tests {
         }
     }
 
-    fn release_with_body(tag: &str, body: &str, assets: Vec<Asset>) -> Release {
+    fn release(tag: &str, assets: Vec<Asset>) -> Release {
         Release {
             tag_name: tag.to_string(),
-            body: body.to_string(),
             assets,
         }
-    }
-
-    fn release(tag: &str, assets: Vec<Asset>) -> Release {
-        release_with_body(tag, "", assets)
     }
 
     fn setup_asset() -> Asset {
@@ -515,9 +458,9 @@ mod tests {
         )
     }
 
-    fn pending_update(body: &str) -> UpdateInfo {
+    fn pending_update() -> UpdateInfo {
         plan(
-            release_with_body("v0.2.0", body, vec![setup_asset()]),
+            release("v0.2.0", vec![setup_asset()]),
             &Version::parse("0.1.0").unwrap(),
         )
         .unwrap()
@@ -701,42 +644,6 @@ mod tests {
     }
 
     #[test]
-    fn a_release_body_becomes_a_short_list() {
-        let body = "## What's new\n\n- The changelog shows before the update\n* Tab stays in the dialog\n+ Cancel is focused\n\n";
-        assert_eq!(
-            changelog_lines(body),
-            vec![
-                "The changelog shows before the update".to_string(),
-                "Tab stays in the dialog".to_string(),
-                "Cancel is focused".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_long_release_body_stops_at_a_screen_of_lines() {
-        let body = (1..=20)
-            .map(|line| format!("- change {line}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let lines = changelog_lines(&body);
-        assert_eq!(lines.len(), 8);
-        assert_eq!(lines[0], "change 1");
-        assert_eq!(lines[7], "change 8");
-    }
-
-    #[test]
-    fn a_release_without_notes_still_opens_the_dialog() {
-        let info = pending_update("");
-        assert!(info.notes_are_missing());
-        assert_eq!(info.changelog(), vec![NOTES_UNAVAILABLE.to_string()]);
-
-        let mut prompt = Prompt::new();
-        prompt.open();
-        assert!(prompt.is_open());
-    }
-
-    #[test]
     fn the_dialog_opens_on_cancel_and_starts_nothing() {
         let mut prompt = Prompt::new();
         prompt.open();
@@ -750,7 +657,7 @@ mod tests {
 
     #[test]
     fn the_control_opens_the_dialog_and_starts_nothing() {
-        let state = UpdateState::Available(pending_update(""));
+        let state = UpdateState::Available(pending_update());
         let mut prompt = Prompt::new();
         prompt.open();
 
@@ -762,7 +669,7 @@ mod tests {
 
     #[test]
     fn continue_starts_the_update_exactly_once() {
-        let mut state = UpdateState::Available(pending_update(""));
+        let mut state = UpdateState::Available(pending_update());
         let mut prompt = Prompt::new();
         prompt.open();
 
@@ -778,7 +685,7 @@ mod tests {
 
     #[test]
     fn cancel_closes_the_dialog_and_starts_nothing() {
-        let state = UpdateState::Available(pending_update(""));
+        let state = UpdateState::Available(pending_update());
         let mut prompt = Prompt::new();
         prompt.open();
 
@@ -814,7 +721,7 @@ mod tests {
 
     #[test]
     fn a_download_that_failed_can_be_started_again() {
-        let mut state = UpdateState::Failed(pending_update(""));
+        let mut state = UpdateState::Failed(pending_update());
         assert!(state.start().is_some());
         assert!(state.start().is_none());
     }

@@ -5668,46 +5668,7 @@ impl SpectateApp {
     /// in the chat column, so the picture is never covered and playback keeps
     /// running.
     fn notes_modal(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
-        let mut body = div()
-            .id("notes-body")
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll();
-        for section in release_notes::sections() {
-            let mut block = div().flex().flex_col().gap(px(6.0)).child(
-                div()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::BOLD)
-                    .child(SharedString::from(format!("Spectate {}", section.version))),
-            );
-            for line in section.lines {
-                block = block.child(match line {
-                    release_notes::Line::Heading(text) => div()
-                        .pt(px(4.0))
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(MUTED))
-                        .child(SharedString::from(text)),
-                    release_notes::Line::Change(text) => div()
-                        .flex()
-                        .items_start()
-                        .gap(px(8.0))
-                        .text_size(px(11.0))
-                        .text_color(rgb(TEXT))
-                        .child(div().flex_none().text_color(rgb(DIM)).child("·"))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(SharedString::from(text)),
-                        ),
-                });
-            }
-            body = body.child(block);
-        }
+        let body = notes_body("notes-body", &release_notes::sections());
 
         div()
             .id("notes-column")
@@ -21173,29 +21134,21 @@ impl SpectateApp {
     /// and the two answers. Cancel holds the keyboard when it opens, and only
     /// Continue starts the download.
     fn update_modal(&mut self, info: update::UpdateInfo, cx: &mut Context<Self>) -> Stateful<Div> {
-        let missing_notes = info.notes_are_missing();
-        let mut notes = div().flex().flex_col().gap(px(5.0));
-        for line in info.changelog() {
-            let row = div()
-                .flex()
-                .items_start()
-                .gap(px(8.0))
+        // The notes come from the changelog compiled into this build, so the
+        // dialog reads no network and shows the same text the build shipped.
+        let sections = release_notes::between(release_notes::VERSION, &info.version.to_string());
+        let notes = if sections.is_empty() {
+            div()
                 .text_size(px(11.0))
-                .text_color(rgb(if missing_notes { MUTED } else { TEXT }));
-            let row = if missing_notes {
-                row
-            } else {
-                row.child(div().flex_none().text_color(rgb(DIM)).child("·"))
-            };
-            notes = notes.child(
-                row.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(SharedString::from(line)),
-                ),
-            );
-        }
+                .text_color(rgb(MUTED))
+                .child(SharedString::from(format!(
+                    "This build has no notes for {}. The update can still continue.",
+                    info.version
+                )))
+                .into_any_element()
+        } else {
+            notes_body("update-body", &sections).into_any_element()
+        };
 
         div()
             .id("update-backdrop")
@@ -28956,6 +28909,52 @@ fn chat_visible_in(fullscreen: bool, fullscreen_chat: bool, normal: bool) -> boo
 /// as a logical top at the item count.
 fn chat_is_at_bottom(top_item: usize, item_count: usize) -> bool {
     item_count == 0 || top_item >= item_count
+}
+
+/// The notes body: each section's version, its group headings and its changes
+/// in one scrolling column. The start-up card and the update dialog share it,
+/// so the same notes never get two shapes.
+fn notes_body(id: &'static str, sections: &[release_notes::Section]) -> Stateful<Div> {
+    let mut body = div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .max_h(px(420.0))
+        .overflow_y_scroll();
+    for section in sections {
+        let mut block = div().flex().flex_col().gap(px(6.0)).child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::BOLD)
+                .child(SharedString::from(format!("Spectate {}", section.version))),
+        );
+        for line in &section.lines {
+            block = block.child(match line {
+                release_notes::Line::Heading(text) => div()
+                    .pt(px(4.0))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(MUTED))
+                    .child(SharedString::from(text.clone())),
+                release_notes::Line::Change(text) => div()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(TEXT))
+                    .child(div().flex_none().text_color(rgb(DIM)).child("·"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(SharedString::from(text.clone())),
+                    ),
+            });
+        }
+        body = body.child(block);
+    }
+    body
 }
 
 /// Rows the chat keeps. A viewer at the bottom of a playing stream gets the
