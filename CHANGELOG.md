@@ -2,6 +2,12 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.33 - 2026-12-14
+
+### Playback
+
+- The LIVE readout at the end of the player bar keeps its width as the delay number appears and clears, so the Sleep, fullscreen and fill buttons beside it stay where they are.
+
 ## 0.1.32 - 2026-12-14
 
 ### Under the hood
