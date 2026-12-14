@@ -781,7 +781,10 @@ jobs:
   # the dialog needs a press on the title bar, and a headless run has nobody to
   # press it. SPECTATE_UPDATE_PROMPT=1 opens the dialog at launch on a made-up
   # offer one version up, with notes from the shipped changelog. The update
-  # state stays hidden, so nothing can download from a preview.
+  # state stays hidden, so nothing can download from a preview. Four launches
+  # of the app, all in this job: the dialog at 1280x720, the press on Continue
+  # at the size the app drew the dialog, the dialog at 640x480, and the notes
+  # card at 640x480 scrolled to its end.
   smoke-dialog:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -823,8 +826,13 @@ jobs:
             [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hwnd, int x, int y, int w, int h, bool repaint);
             [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
             [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+            [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+            [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
+            [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr hwnd);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder name, int max);
             [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hwnd, ref POINT point);
             [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
             [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
             [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 
@@ -839,6 +847,28 @@ jobs:
                 }
               }
               return bright;
+            }
+
+            // A window as a line: its handle, class, frame and parent, so a log
+            // can say what a press would land on.
+            public static string Describe(IntPtr hwnd) {
+              var name = new System.Text.StringBuilder(128);
+              GetClassName(hwnd, name, 128);
+              RECT r; GetWindowRect(hwnd, out r);
+              return hwnd + " " + name + " at " + r.Left + "," + r.Top + " " + (r.Right - r.Left) + "x" + (r.Bottom - r.Top) + " parent " + GetParent(hwnd);
+            }
+
+            // Pixels of one colour: the Continue fill says the dialog is drawn
+            // and the splash that covers it at launch is gone.
+            public static int Count(byte[] bytes, int stride, int w, int h, int r, int g, int b, int slack, double x0, double x1, double y0, double y1) {
+              int hits = 0;
+              for (int y = (int)(h * y0); y < (int)(h * y1); y++) {
+                for (int x = (int)(w * x0); x < (int)(w * x1); x++) {
+                  int i = y * stride + x * 4;
+                  if (Math.Abs(bytes[i] - b) <= slack && Math.Abs(bytes[i + 1] - g) <= slack && Math.Abs(bytes[i + 2] - r) <= slack) hits++;
+                }
+              }
+              return hits;
             }
           }
           '@
@@ -863,6 +893,11 @@ jobs:
               $script:app.Refresh()
             }
             Start-Sleep -Milliseconds 1500
+            $client = New-Object DialogCapture+RECT
+            [void][DialogCapture]::GetClientRect($script:app.MainWindowHandle, [ref]$client)
+            $script:clientWidth = $client.Right - $client.Left
+            $script:clientHeight = $client.Bottom - $client.Top
+            Write-Output "window is $($script:clientWidth)x$($script:clientHeight) at launch"
           }
 
           # The app places its window at creation and can move it after a nudge,
@@ -891,43 +926,96 @@ jobs:
             }
           }
 
+          # The splash covers the shell for a few seconds at launch, and a press
+          # that lands on it goes nowhere. The Continue button has a fill of its
+          # own, which the splash never paints, so its pixels say the dialog is
+          # drawn and the press has something to land on.
+          function Wait-Continue {
+            $script:continueDrawn = $false
+            for ($i = 0; $i -lt 40; $i++) {
+              Capture
+              $drawn = $script:selected
+              $script:frame.Dispose()
+              $script:frame = $null
+              if ($drawn -gt 500) {
+                Write-Output "the dialog is drawn: $drawn pixels of the Continue fill"
+                $script:continueFill = $drawn
+                $script:continueDrawn = $true
+                return
+              }
+              Start-Sleep -Milliseconds 500
+            }
+          }
+
           # Put the pointer on the middle of the rect the app logged for the
           # Continue button and press it, so the answer takes the same path a
-          # person's click does.
+          # person's click does. The rect belongs to the layout the app drew, so
+          # it must lie inside the window the press lands on.
           function Press-Continue {
+            $script:pressed = $false
             $hit = Select-String -Path $log -Pattern 'update continue rect' -ErrorAction SilentlyContinue | Select-Object -Last 1
             if (-not $hit) {
               Write-Output 'the Continue button logged no rect'
-              return $false
+              return
             }
             $m = [regex]::Match($hit.Line, 'x=(-?\d+) y=(-?\d+) width=(\d+) height=(\d+)')
             if (-not $m.Success) {
               Write-Output "the Continue rect line did not parse: $($hit.Line)"
-              return $false
+              return
             }
+            $x = [int]$m.Groups[1].Value
+            $y = [int]$m.Groups[2].Value
+            $bw = [int]$m.Groups[3].Value
+            $bh = [int]$m.Groups[4].Value
+            if ($x -lt 0 -or $y -lt 0 -or ($x + $bw) -gt $script:clientWidth -or ($y + $bh) -gt $script:clientHeight) {
+              Write-Output "the Continue rect $x,$y ${bw}x${bh} is outside the $($script:clientWidth)x$($script:clientHeight) window"
+              return
+            }
+            # The app restores its last place, and a window that sits low leaves
+            # the answer row over the taskbar, where a press lands on the taskbar
+            # and not on the answer. Move the window, never resize it, so the
+            # layout the rect belongs to still stands.
+            $frame = New-Object DialogCapture+RECT
+            [void][DialogCapture]::GetWindowRect($script:app.MainWindowHandle, [ref]$frame)
+            [void][DialogCapture]::MoveWindow($script:app.MainWindowHandle, 40, 40, $frame.Right - $frame.Left, $frame.Bottom - $frame.Top, $true)
+            Start-Sleep -Milliseconds 700
             $spot = New-Object DialogCapture+POINT
-            $spot.X = [int]$m.Groups[1].Value + [int]([int]$m.Groups[3].Value / 2)
-            $spot.Y = [int]$m.Groups[2].Value + [int]([int]$m.Groups[4].Value / 2)
+            $spot.X = $x + [int]($bw / 2)
+            $spot.Y = $y + [int]($bh / 2)
             [void][DialogCapture]::ClientToScreen($script:app.MainWindowHandle, [ref]$spot)
-            Write-Output "Continue rect $($m.Groups[1].Value),$($m.Groups[2].Value) $($m.Groups[3].Value)x$($m.Groups[4].Value); pointer to $($spot.X),$($spot.Y)"
+            $origin = New-Object DialogCapture+POINT
+            [void][DialogCapture]::ClientToScreen($script:app.MainWindowHandle, [ref]$origin)
+            Write-Output "Continue rect $x,$y ${bw}x${bh}; client from $($origin.X),$($origin.Y); pointer to $($spot.X),$($spot.Y)"
             [void][DialogCapture]::SetForegroundWindow($script:app.MainWindowHandle)
             Start-Sleep -Milliseconds 600
             [void][DialogCapture]::SetCursorPos($spot.X, $spot.Y)
             Start-Sleep -Milliseconds 400
+            $landed = New-Object DialogCapture+POINT
+            [void][DialogCapture]::GetCursorPos([ref]$landed)
+            $under = [DialogCapture]::WindowFromPoint($landed)
+            Write-Output "the pointer is at $($landed.X),$($landed.Y) over $([DialogCapture]::Describe($under))"
+            Write-Output "the app is $([DialogCapture]::Describe($script:app.MainWindowHandle)), the foreground window is $([DialogCapture]::GetForegroundWindow())"
+            if ([Math]::Abs($landed.X - $spot.X) -gt 1 -or [Math]::Abs($landed.Y - $spot.Y) -gt 1) {
+              Write-Output "the pointer stopped at $($landed.X),$($landed.Y), so the desktop gives the button no room"
+            }
+            # The fill goes dim while the button is under the pointer, so this
+            # number says whether the app saw the pointer arrive at all.
+            Capture
+            Write-Output "the Continue fill reads $($script:selected) pixels under the pointer, against $($script:continueFill) with the pointer away"
+            $script:frame.Dispose()
+            $script:frame = $null
             [DialogCapture]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-            Start-Sleep -Milliseconds 80
+            Start-Sleep -Milliseconds 120
             [DialogCapture]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-            Start-Sleep -Milliseconds 1500
-            return $true
+            Start-Sleep -Milliseconds 200
+            $script:pressed = $true
           }
 
           # The capture is the window's own client area, so a band is a share of
           # the window and not of a larger bitmap.
-          function Shot {
-            param([string]$Prefix)
+          function Capture {
             $width = $script:clientWidth
             $height = $script:clientHeight
-            $Path = "$Prefix-$($width)x$($height).png"
             $bitmap = New-Object System.Drawing.Bitmap $width, $height
             $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
             $hdc = $graphics.GetHdc()
@@ -935,7 +1023,6 @@ jobs:
             if (-not $printed) { $printed = [DialogCapture]::PrintWindow($script:app.MainWindowHandle, $hdc, 0) }
             $graphics.ReleaseHdc($hdc)
             $graphics.Dispose()
-            $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
             $box = New-Object System.Drawing.Rectangle 0, 0, $width, $height
             $data = $bitmap.LockBits($box, [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
             $bytes = New-Object byte[] ($data.Stride * $height)
@@ -944,9 +1031,22 @@ jobs:
             $script:buttons = [DialogCapture]::Band($bytes, $data.Stride, $width, $height, 0.33, 0.67, 0.55, 0.75, 110)
             $script:painted = [DialogCapture]::Band($bytes, $data.Stride, $width, $height, 0.72, 1.0, 0.70, 0.90, 3)
             $script:chat = [DialogCapture]::Band($bytes, $data.Stride, $width, $height, 0.72, 1.0, 0.15, 0.75, 110)
+            $script:selected = [DialogCapture]::Count($bytes, $data.Stride, $width, $height, 42, 41, 38, 2, 0.0, 1.0, 0.40, 1.0)
+            $script:printed = $printed
             $bitmap.UnlockBits($data)
-            $bitmap.Dispose()
-            Write-Output "captured $Path ${width}x${height} $((Get-Item $Path).Length) bytes (PrintWindow=$printed) notes=$($script:notes) buttons=$($script:buttons) painted=$($script:painted) chat=$($script:chat)"
+            $script:frame = $bitmap
+          }
+
+          function Shot {
+            param([string]$Prefix)
+            Capture
+            $width = $script:clientWidth
+            $height = $script:clientHeight
+            $Path = "$Prefix-$($width)x$($height).png"
+            $script:frame.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+            $script:frame.Dispose()
+            $script:frame = $null
+            Write-Output "captured $Path ${width}x${height} $((Get-Item $Path).Length) bytes (PrintWindow=$($script:printed)) notes=$($script:notes) buttons=$($script:buttons) painted=$($script:painted) chat=$($script:chat) continue=$($script:selected)"
           }
 
           try {
@@ -972,26 +1072,30 @@ jobs:
             $script:app = $null
             Start-Sleep -Milliseconds 800
 
-            # 2. The dialog at the 640x480 minimum.
+            # 2. The press on Continue, at the size the app drew the dialog,
+            # before any resize and only once the splash has cleared. The answer
+            # then takes the same path a person's click does.
             $start = Count-Log 'update dialog shown'
             Start-App
-            Place 640 480
-            Shot 'update-dialog'
-            if ((Count-Log 'update dialog shown') -le $start) { Write-Output 'the dialog did not open at 640x480'; $failed = $true }
-            if ($script:notes -lt 300) { Write-Output 'the notes text is not in the card at 640x480'; $failed = $true }
-            if ($script:buttons -lt 60) { Write-Output 'the answer row is not in the card at 640x480'; $failed = $true }
-            if ($script:painted -lt 500) { Write-Output 'the lower-right band is blank at 640x480'; $failed = $true }
+            if ((Count-Log 'update dialog shown') -le $start) { Write-Output 'the dialog did not open for the press'; $failed = $true }
+            Wait-Continue
+            if (-not $script:continueDrawn) {
+              Write-Output 'the dialog never drew over the splash'
+              $failed = $true
+            }
             $settled = Count-Log 'update dialog settled action=Start'
-            $pressed = Press-Continue
-            if (-not $pressed) {
+            Press-Continue
+            if (-not $script:pressed) {
               Write-Output 'the Continue button could not be pressed'
-            } elseif ((Count-Log 'update dialog settled action=Start') -gt $settled) {
-              Write-Output 'the press reached Continue and the dialog settled on Start'
+              $failed = $true
             } else {
-              # A synthesized pointer event is delivered to the window and the
-              # app still records no click, on this runner and on a desktop
-              # session. The answer stays covered by the unit test.
-              Write-Output 'the pointer press did not reach Continue'
+              Start-Sleep -Milliseconds 1500
+              if ((Count-Log 'update dialog settled action=Start') -le $settled) {
+                Write-Output 'the press did not become a click on Continue'
+                $failed = $true
+              } else {
+                Write-Output 'the press became a click: the dialog settled on Start'
+              }
             }
             if ((Count-Log 'Downloading Spectate|installer started') -gt 0) {
               Write-Output 'a preview reached the download path from the press'
@@ -1001,14 +1105,34 @@ jobs:
             $script:app = $null
             Start-Sleep -Milliseconds 800
 
-            # 3. The start-up card in the chat column at 640x480, with its
+            # 3. The dialog at the 640x480 minimum.
+            $start = Count-Log 'update dialog shown'
+            Start-App
+            Place 640 480
+            Shot 'update-dialog'
+            if ((Count-Log 'update dialog shown') -le $start) { Write-Output 'the dialog did not open at 640x480'; $failed = $true }
+            if ($script:notes -lt 300) { Write-Output 'the notes text is not in the card at 640x480'; $failed = $true }
+            if ($script:buttons -lt 60) { Write-Output 'the answer row is not in the card at 640x480'; $failed = $true }
+            if ($script:painted -lt 500) { Write-Output 'the lower-right band is blank at 640x480'; $failed = $true }
+            if (-not $script:app.HasExited) { Stop-Process -Id $script:app.Id -Force }
+            $script:app = $null
+            Start-Sleep -Milliseconds 800
+
+            # 4. The start-up card in the chat column at 640x480, with its
             # scroll numbers: it opens on the newest section and reaches the
-            # oldest one.
+            # oldest one. The shot waits for the scroll to the end, so the
+            # picture shows the oldest section the numbers name.
             Remove-Item Env:\SPECTATE_UPDATE_PROMPT -ErrorAction SilentlyContinue
             $env:SPECTATE_NOTES_PROBE = '1'
             $start = Count-Log 'release notes shown'
             Start-App
             Place 640 480
+            $bottomBefore = Count-Log 'notes card bottom'
+            $waited = 0
+            while ($waited -lt 60 -and (Count-Log 'notes card bottom') -le $bottomBefore) {
+              Start-Sleep -Milliseconds 250
+              $waited++
+            }
             Shot 'notes-card'
             if ((Count-Log 'release notes shown') -le $start) {
               Write-Output 'the notes card did not open'
