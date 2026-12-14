@@ -17,8 +17,9 @@ A busy channel delivered 5900 chat rows in 13 minutes on this machine, 3002 emot
 | plus links and mention | UI | 0.75 | 1,327,962 |
 | plus the audit log line, formatted but not written | UI | 0.84 | 1,184,577 |
 | row store push and trim at the 2,000 limit | UI | 0.04 | 23,085,802 |
+| the audit line's file write, one append per row | UI | 5.49 | 182,149 |
 
-Where the time goes: the IRC parse is the largest single item at 2.2 microseconds, and it runs on the socket thread, so it never delays a frame. On the UI thread the emote resolve is 73% of the row path, the link and mention scans add 18%, the log line's own formatting adds 11%, and the row store is noise. The resolve cost is one `Vec<char>` copy of the text plus a set lookup per word. Together the parse and the row path are 3.04 microseconds a row, 329,000 rows a second across both threads.
+Where the time goes: the IRC parse is the largest single item at 2.2 microseconds, and it runs on the socket thread, so it never delays a frame. On the UI thread the emote resolve is 73% of the row path, the link and mention scans add 18%, the log line's own formatting adds 11%, and the row store is noise. The resolve cost is one `Vec<char>` copy of the text plus a set lookup per word. The log write is the largest single item at 5.49 microseconds, for an append of the whole line through the log file's lock. Together the parse, the row path and that write are 8.57 microseconds a row, 116,700 rows a second across both threads. The write is the audit trail, so it stays; it costs 41 microseconds of each second at the delivered rate.
 
 ## What the wall actually meets
 
@@ -26,7 +27,7 @@ Where the time goes: the IRC parse is the largest single item at 2.2 microsecond
 - The busiest second in the run carried 35 rows, 4.7 times the average. The log has no second above that.
 - 3002 emote occurrences, 0.51 per row, and 2034 rows with at least one emote.
 
-At 7.5 rows a second the parse and the row path spend 22.8 microseconds of each second, 0.0023% of it. At the 35 row peak they spend 106 microseconds a second. A 60 Hz frame lasts 16.6 milliseconds, so one frame could carry about 19,700 rows through the UI row path, or 5,400 rows with the socket parse included.
+At 7.5 rows a second the parse, the row path and the write spend 64 microseconds of each second, 0.0064% of it. At the 35 row peak they spend 300 microseconds a second. A 60 Hz frame lasts 16.6 milliseconds, so one frame could carry about 19,700 rows through the UI row path, or 1,900 rows with the socket parse and the log write included.
 
 The largest measured cost, the IRC parse, was left alone. It is 158,000 times faster than the delivered rate on the UI path and it runs off the frame, so a faster parse would buy nothing a viewer can see. The emote resolve is the same case at 1.18 million rows a second.
 
@@ -51,9 +52,23 @@ Before and after, 600 rows against a bound of 512:
 
 Tested by `a_burst_keeps_the_newest_rows_and_a_fixed_bound` and `a_control_event_evicts_a_row_not_itself` in `crates/chat/src/client.rs`.
 
+## The queue in the app, on a real socket
+
+The unit tests push events into the mailbox by hand. This run does it the way Twitch does. A local websocket sends 2200 IRC lines in one frame, then a NOTICE, through the real worker thread and the real parser, and the app runs on a hidden Windows desktop, so no window appears on screen.
+
+- 1692 rows dropped, 508 stored. The kept ids run from m1692 to m2199 with no gap, in order, and no repeats.
+- One warn line: `chat queue full; dropped the oldest rows dropped=1692 rows=512`. No second line for the rest of the burst, and none on a quiet run.
+- The store then held 200 rows, the bottom-of-chat limit, so a set reload at 32.114 re-cached those 200 and wrote their `chat row` lines again. The log line records every store, not every distinct row: 708 lines, 508 distinct ids.
+- The fixture socket closed and the app reconnected. The second `chat connected` is a control event that crossed the queue after the drops and arrived intact.
+
+Same run, quiet path: 20 rows at a walking rate through the same connection, no drops, from `a_normal_rate_is_quiet` in `crates/chat/tests/mailbox_burst.rs`.
+
+A drop removes a row, it does not corrupt one. A reply's quote comes from the reply tags on the message itself, not from the parent row, so a dropped parent leaves a complete reply line. A sub, raid or notice is a control event and is never dropped; the test asserts the notice survives a full queue, and the run's reconnect shows the same. What a drop does do is put a hole in the scrollback the viewer cannot see the cause of, which is why the warn line exists.
+
 ## What only a live channel can show
 
 - Whether a real burst ever reaches 512 queued events. At the measured peak it would take 15 seconds of a stalled UI. The first `chat queue full` line in the log is the evidence if it happens.
-- What layout and paint cost. The row path is measured and cheap; the visible rows' layout is the part that scales with the window, and it needs a screen to measure.
+- What layout and paint cost. The row path is measured and cheap; the visible rows' layout is the part that scales with the window, and it needs a screen to measure. Every number here is headless, including the app run on the hidden desktop.
+- Whether a real Twitch burst ever reaches 512 queued events. The loopback flood proves the mechanism under load; a real channel's busiest second measured 35 rows, so it would take a stalled frame of about 15 seconds.
 
 The check page for the build is [CHECK_0_1_36.md](CHECK_0_1_36.md). This one is a record, not a pass to run.

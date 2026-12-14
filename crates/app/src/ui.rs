@@ -1638,6 +1638,9 @@ struct SpectateApp {
     /// Rows the chat connection's bounded queue dropped, so the log says when
     /// a burst overran it.
     chat_queue_dropped: u64,
+    /// Set between the first drop of a burst and the drain that catches the
+    /// queue up, so one line covers a whole episode.
+    chat_drop_episode: bool,
     /// Virtualizes chat rows so only the visible rows and their overdraw are
     /// laid out, painted, and animated.
     chat_list: ListState,
@@ -3574,6 +3577,7 @@ impl SpectateApp {
             chat_sequence: 0,
             chat_trimmed: 0,
             chat_queue_dropped: 0,
+            chat_drop_episode: false,
             chat_list: ListState::new(0, ListAlignment::Bottom, px(CHAT_OVERDRAW)),
             chat_follow: true,
             chat_unread: 0,
@@ -15111,11 +15115,22 @@ impl SpectateApp {
                 chat_events.push(event);
             }
             // The queue keeps the newest rows and drops the oldest when a
-            // burst outruns the UI. One line per change is the record.
+            // burst outruns the UI. One line per episode, not per frame: the
+            // count at the first drop, the rows in that drain as the rate, and
+            // silence until the drain catches the queue up again.
             let dropped = chat.dropped_rows();
             if dropped > self.chat_queue_dropped {
                 self.chat_queue_dropped = dropped;
-                tracing::warn!(dropped, "chat queue full; dropped the oldest rows");
+                if !self.chat_drop_episode {
+                    self.chat_drop_episode = true;
+                    tracing::warn!(
+                        dropped,
+                        rows = chat_events.len(),
+                        "chat queue full; dropped the oldest rows"
+                    );
+                }
+            } else if self.chat_drop_episode && chat_events.is_empty() {
+                self.chat_drop_episode = false;
             }
         }
 

@@ -2,6 +2,18 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.39 - 2026-12-14
+
+Docs: [docs/AUDIT_CHAT_RATE_2026-12-14.md](docs/AUDIT_CHAT_RATE_2026-12-14.md) adds the app run on a real socket, 2200 rows in one frame: 1692 dropped, 508 kept in order, and the cost of the audit line's file write.
+
+### Chat
+
+- The queue's warn line reports a drop episode once, with the dropped count and the rows in that drain, instead of once per frame that still finds the queue full.
+
+### Tools
+
+- `crates/chat/tests/mailbox_burst.rs` drives the real connection, worker and parser over a local websocket, so a burst that overflows the queue is covered without a window or an account.
+
 ## 0.1.38 - 2026-12-14
 
 Docs: [docs/AUDIT_CHAT_RATE_2026-12-14.md](docs/AUDIT_CHAT_RATE_2026-12-14.md) records what one chat row costs on a 964 name channel set, 3.04 microseconds from the IRC line to the row store, against 7.5 rows a second delivered by a busy channel.
