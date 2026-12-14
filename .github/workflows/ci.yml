@@ -777,6 +777,221 @@ jobs:
           path: chat-window.png
           if-no-files-found: ignore
 
+  # The update dialog and the release notes card, which no other job can see:
+  # the dialog needs a press on the title bar, and a headless run has nobody to
+  # press it. SPECTATE_UPDATE_PROMPT=1 opens the dialog at launch on a made-up
+  # offer one version up, with notes from the shipped changelog. The update
+  # state stays hidden, so nothing can download from a preview.
+  smoke-dialog:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      # Pinned to the rust-version floor in crates/app/Cargo.toml.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.89.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build (debug)
+        run: cargo build -p spectate-app
+      - name: Widen the desktop
+        shell: pwsh
+        run: |
+          try {
+            Set-DisplayResolution -Width 1920 -Height 1080 -ErrorAction Stop
+            Write-Output 'the desktop is now 1920x1080'
+          } catch {
+            Add-Type -AssemblyName System.Windows.Forms
+            Write-Output "the desktop stays $([System.Windows.Forms.Screen]::PrimaryScreen.Bounds): $($_.Exception.Message)"
+          }
+      - name: Draw the dialog and the notes card
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.Drawing
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public class DialogCapture {
+            [StructLayout(LayoutKind.Sequential)]
+            public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+            [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
+            [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hwnd, int x, int y, int w, int h, bool repaint);
+            [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+            [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+
+            // Light pixels in a band of the window: the notes, the answer row,
+            // the chat column, and any paint at all for the backdrop.
+            public static int Band(byte[] bytes, int stride, int w, int h, double x0, double x1, double y0, double y1, int floor) {
+              int bright = 0;
+              for (int y = (int)(h * y0); y < (int)(h * y1); y++) {
+                for (int x = (int)(w * x0); x < (int)(w * x1); x++) {
+                  int i = y * stride + x * 4;
+                  if ((bytes[i] + bytes[i + 1] + bytes[i + 2]) / 3 > floor) bright++;
+                }
+              }
+              return bright;
+            }
+          }
+          '@
+          [void][DialogCapture]::SetProcessDPIAware()
+
+          $log = Join-Path $env:APPDATA 'Spectate\spectate.log'
+          $app = $null
+          $failed = $false
+
+          function Count-Log {
+            param([string]$Pattern)
+            if (-not (Test-Path $log)) { return 0 }
+            return @(Select-String -Path $log -Pattern $Pattern -ErrorAction SilentlyContinue).Count
+          }
+
+          function Start-App {
+            $script:app = Start-Process -FilePath '.\target\debug\spectate.exe' -PassThru
+            $script:app.Refresh()
+            $deadline = (Get-Date).AddSeconds(40)
+            while (-not $script:app.MainWindowHandle -and (Get-Date) -lt $deadline) {
+              Start-Sleep -Milliseconds 300
+              $script:app.Refresh()
+            }
+            Start-Sleep -Milliseconds 1500
+          }
+
+          # The app places its window at creation and can move it after a nudge,
+          # so the size is asked for again until the client area agrees.
+          function Place {
+            param([int]$width, [int]$height)
+            for ($i = 0; $i -lt 12; $i++) {
+              $rect = New-Object DialogCapture+RECT
+              [void][DialogCapture]::GetWindowRect($script:app.MainWindowHandle, [ref]$rect)
+              $x = $rect.Left
+              if ($x + $width -gt 3800) { $x = [Math]::Max(0, 3800 - $width) }
+              [void][DialogCapture]::MoveWindow($script:app.MainWindowHandle, $x, $rect.Top, $width, $height, $true)
+              Start-Sleep -Milliseconds 500
+              $client = New-Object DialogCapture+RECT
+              [void][DialogCapture]::GetClientRect($script:app.MainWindowHandle, [ref]$client)
+              $script:clientWidth = $client.Right - $client.Left
+              $script:clientHeight = $client.Bottom - $client.Top
+              if ([Math]::Abs($script:clientWidth - $width) -le 2 -and [Math]::Abs($script:clientHeight - $height) -le 2) { break }
+            }
+            Write-Output "window is $($script:clientWidth)x$($script:clientHeight), asked for ${width}x${height}"
+            # The app lays out from the resize it is told about, so let it
+            # draw at the new size before the capture.
+            Start-Sleep -Milliseconds 1500
+            if ($script:clientWidth -lt 1200 -and $width -gt 1200) {
+              Write-Output "the desktop allows only $($script:clientWidth)x$($script:clientHeight) of it"
+            }
+          }
+
+          # The capture is the window's own client area, so a band is a share of
+          # the window and not of a larger bitmap.
+          function Shot {
+            param([string]$Prefix)
+            $width = $script:clientWidth
+            $height = $script:clientHeight
+            $Path = "$Prefix-$($width)x$($height).png"
+            $bitmap = New-Object System.Drawing.Bitmap $width, $height
+            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+            $hdc = $graphics.GetHdc()
+            $printed = [DialogCapture]::PrintWindow($script:app.MainWindowHandle, $hdc, 2)
+            if (-not $printed) { $printed = [DialogCapture]::PrintWindow($script:app.MainWindowHandle, $hdc, 0) }
+            $graphics.ReleaseHdc($hdc)
+            $graphics.Dispose()
+            $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+            $box = New-Object System.Drawing.Rectangle 0, 0, $width, $height
+            $data = $bitmap.LockBits($box, [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+            $bytes = New-Object byte[] ($data.Stride * $height)
+            [System.Runtime.InteropServices.Marshal]::Copy($data.Scan0, $bytes, 0, $bytes.Length)
+            $script:notes = [DialogCapture]::Band($bytes, $data.Stride, $width, $height, 0.33, 0.67, 0.35, 0.70, 110)
+            $script:buttons = [DialogCapture]::Band($bytes, $data.Stride, $width, $height, 0.33, 0.67, 0.55, 0.75, 110)
+            $script:painted = [DialogCapture]::Band($bytes, $data.Stride, $width, $height, 0.72, 1.0, 0.70, 0.90, 3)
+            $script:chat = [DialogCapture]::Band($bytes, $data.Stride, $width, $height, 0.72, 1.0, 0.15, 0.75, 110)
+            $bitmap.UnlockBits($data)
+            $bitmap.Dispose()
+            Write-Output "captured $Path ${width}x${height} $((Get-Item $Path).Length) bytes (PrintWindow=$printed) notes=$($script:notes) buttons=$($script:buttons) painted=$($script:painted) chat=$($script:chat)"
+          }
+
+          try {
+            # 1. The dialog at 1280x720, then Escape closes it.
+            $env:SPECTATE_UPDATE_PROMPT = '1'
+            $start = Count-Log 'update dialog shown'
+            Start-App
+            Place 1280 720
+            Shot 'update-dialog'
+            if ((Count-Log 'update dialog shown') -le $start) { Write-Output 'the dialog did not open'; $failed = $true }
+            if ($script:notes -lt 500) { Write-Output 'the notes text is not in the card'; $failed = $true }
+            if ($script:buttons -lt 100) { Write-Output 'the answer row is not in the card'; $failed = $true }
+            if ($script:painted -lt 1000) { Write-Output 'the lower-right band is blank'; $failed = $true }
+            [void][DialogCapture]::SetForegroundWindow($script:app.MainWindowHandle)
+            Start-Sleep -Milliseconds 400
+            [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+            Start-Sleep -Milliseconds 1200
+            if ((Count-Log 'update dialog settled action=Close') -lt 1) {
+              Write-Output 'Escape did not close the dialog'
+              $failed = $true
+            }
+            if (-not $script:app.HasExited) { Stop-Process -Id $script:app.Id -Force }
+            $script:app = $null
+            Start-Sleep -Milliseconds 800
+
+            # 2. The dialog at the 640x480 minimum.
+            $start = Count-Log 'update dialog shown'
+            Start-App
+            Place 640 480
+            Shot 'update-dialog'
+            if ((Count-Log 'update dialog shown') -le $start) { Write-Output 'the dialog did not open at 640x480'; $failed = $true }
+            if ($script:notes -lt 300) { Write-Output 'the notes text is not in the card at 640x480'; $failed = $true }
+            if ($script:buttons -lt 60) { Write-Output 'the answer row is not in the card at 640x480'; $failed = $true }
+            if ($script:painted -lt 500) { Write-Output 'the lower-right band is blank at 640x480'; $failed = $true }
+            if (-not $script:app.HasExited) { Stop-Process -Id $script:app.Id -Force }
+            $script:app = $null
+            Start-Sleep -Milliseconds 800
+
+            # 3. The start-up card in the chat column at 640x480.
+            Remove-Item Env:\SPECTATE_UPDATE_PROMPT -ErrorAction SilentlyContinue
+            $start = Count-Log 'release notes shown'
+            Start-App
+            Place 640 480
+            Shot 'notes-card'
+            if ((Count-Log 'release notes shown') -le $start) {
+              Write-Output 'the notes card did not open'
+              $failed = $true
+            }
+            if ($script:chat -lt 500) { Write-Output 'the notes card is not in the chat column'; $failed = $true }
+
+            if ((Count-Log 'Downloading Spectate|installer started') -gt 0) {
+              Write-Output 'a preview reached the download path'
+              $failed = $true
+            }
+            $panic = Select-String -Path $log -Pattern 'panicked at|panic:' -ErrorAction SilentlyContinue | Select-Object -First 3
+            if ($panic) {
+              Write-Output 'a panic reached the log'
+              $panic | ForEach-Object { Write-Output $_.Line }
+              $failed = $true
+            }
+          } finally {
+            if ($script:app -and -not $script:app.HasExited) { Stop-Process -Id $script:app.Id -Force -ErrorAction SilentlyContinue }
+            if (Test-Path $log) {
+              Write-Output '--- spectate.log tail ---'
+              Get-Content $log -Tail 40
+            }
+          }
+
+          if ($failed) { exit 1 }
+
+      - name: Upload window captures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: update-dialog-shots
+          path: |
+            update-dialog-*.png
+            notes-card-*.png
+          if-no-files-found: ignore
+
   # A stalled stream, not an end: the playlist stops growing with no ENDLIST
   # for ten seconds, then grows again. The app must recover, or its stall
   # watchdog must say so, and the picture must not stay frozen.

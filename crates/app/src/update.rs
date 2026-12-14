@@ -231,6 +231,31 @@ fn retry_delay_millis() -> u64 {
     200 + nanos % 300
 }
 
+/// Whether the debug hook was asked for. Only the exact value `1` counts, so an
+/// empty or stray variable leaves the app alone.
+#[cfg(debug_assertions)]
+pub fn preview_requested(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// The dialog preview the debug hook shows: the offer is one patch above this
+/// build, and the notes range starts one patch below it, so the shipped
+/// section for this build is listed in a real changelog shape. Nothing here
+/// can download: the update state stays Hidden, so `install_update` returns at
+/// once.
+#[cfg(debug_assertions)]
+pub fn preview_offer() -> (String, String) {
+    let current =
+        Version::parse(env!("CARGO_PKG_VERSION")).unwrap_or_else(|_| Version::new(0, 0, 0));
+    let from = Version::new(
+        current.major,
+        current.minor,
+        current.patch.saturating_sub(1),
+    );
+    let offer = Version::new(current.major, current.minor, current.patch + 1);
+    (from.to_string(), offer.to_string())
+}
+
 /// Download the installer to a temporary file and verify its hash before it is
 /// ever allowed to run.
 pub fn download(info: &UpdateInfo) -> Result<PathBuf, String> {
@@ -757,6 +782,46 @@ mod tests {
             Some("a".repeat(64))
         );
         assert_eq!(parse_digest(&format!("sha512:{}", "a".repeat(64))), None);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_preview_offers_one_version_up_and_lists_this_build() {
+        let (from, offer) = preview_offer();
+        let current = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+        assert_eq!(
+            offer,
+            Version::new(current.major, current.minor, current.patch + 1).to_string()
+        );
+        assert_eq!(
+            from,
+            Version::new(current.major, current.minor, current.patch - 1).to_string()
+        );
+
+        let listed: Vec<String> = crate::release_notes::between(&from, &offer)
+            .into_iter()
+            .map(|section| section.version)
+            .collect();
+        assert!(
+            listed.contains(&env!("CARGO_PKG_VERSION").to_string()),
+            "the running build's section is listed: {listed:?}"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn only_the_value_one_asks_for_the_preview() {
+        assert!(preview_requested(Some("1")));
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("true"),
+            Some("yes"),
+            Some(" 1"),
+        ] {
+            assert!(!preview_requested(value), "{value:?}");
+        }
     }
 
     #[cfg(debug_assertions)]
