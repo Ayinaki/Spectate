@@ -10,6 +10,8 @@ What changed in each Spectate build, newest first.
 
 ### Chat
 
+- With the emote picker open, Tab now enters the grid on its first cell. The arrows walk the cells, Enter picks, Shift+Tab returns to the draft, and Escape closes the row and puts the keyboard back where it came from.
+- Chat rows keep their identity from the message store, so a trim, an edit or a delete above cannot move focus or the selection to a different message.
 - Tab now lands on the chat composer itself instead of an unpainted handle, and the Emotes control is a Tab stop that opens the picker with Enter or Space.
 - With the picker open on an empty grid, Enter runs the notice action (Sign in again or Retry) instead of sending the draft.
 - The selected picker cell draws a 2px bottom bar as well as its accent border, so the selection no longer rests on colour alone, and the chat search close control says Close instead of x.

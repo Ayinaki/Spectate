@@ -1567,6 +1567,10 @@ struct SpectateApp {
     /// moves by the row the viewer sees.
     emote_picker_scroll: ScrollHandle,
     emote_picker_columns: Cell<usize>,
+    /// The grid's own focus, so Tab can walk its cells.
+    emote_picker_focus: FocusHandle,
+    /// The stop Escape returns to when the grid closes.
+    emote_picker_return: Option<FocusStop>,
     /// The viewed channel's own Twitch emotes, and the viewer's own emotes,
     /// which include the ones from their subs.
     channel_twitch_emotes: EmoteSet,
@@ -2012,6 +2016,8 @@ enum FocusStop {
     Chat,
     /// The shell itself: the root element that runs the shortcut keys.
     Screen,
+    /// The open picker's grid, so Tab can walk its cells.
+    PickerGrid,
     Player(PlayerBarControl),
     QualityToggle,
     Chip(usize),
@@ -2157,6 +2163,7 @@ fn focus_order(
     chips: usize,
     followed: bool,
     shell: &[ShellControl],
+    picker: bool,
 ) -> Vec<FocusStop> {
     let mut stops = vec![FocusStop::Field];
     stops.extend(player.iter().map(|control| FocusStop::Player(*control)));
@@ -2173,6 +2180,16 @@ fn focus_order(
         ShellControl::ChatComposer => FocusStop::Chat,
         control => FocusStop::Shell(control),
     }));
+    if picker {
+        // The grid comes right after the draft: Tab from the composer enters
+        // it on the first cell, and Shift+Tab leaves it back to the draft.
+        let at = stops
+            .iter()
+            .position(|stop| *stop == FocusStop::Chat)
+            .map(|index| index + 1)
+            .unwrap_or(stops.len());
+        stops.insert(at, FocusStop::PickerGrid);
+    }
     stops
 }
 
@@ -2555,6 +2572,12 @@ enum PickerEnter {
     Pick,
     Notice(ViewerEmoteAction),
     Send,
+}
+
+/// Where Escape on the picker grid puts the keyboard. The grid is entered by
+/// Tab from the draft, and the draft is the fallback if that record is gone.
+fn picker_escape_target(returned: Option<FocusStop>) -> FocusStop {
+    returned.unwrap_or(FocusStop::Chat)
 }
 
 fn picker_enter(total: usize, notice: Option<ViewerEmoteNotice>) -> PickerEnter {
@@ -3501,6 +3524,8 @@ impl SpectateApp {
             emote_picker_hover: None,
             emote_picker_scroll: ScrollHandle::new(),
             emote_picker_columns: Cell::new(1),
+            emote_picker_focus: cx.focus_handle(),
+            emote_picker_return: None,
             channel_twitch_emotes: EmoteSet::default(),
             viewer_twitch_emotes: EmoteSet::default(),
             viewer_emotes_state: ViewerEmotesState::Unknown,
@@ -6765,6 +6790,7 @@ impl SpectateApp {
             chips,
             followed,
             &self.visible_shell_controls(window),
+            self.emote_picker_fragment().is_some(),
         )
         .into_iter()
         .map(|stop| (stop, self.stop_handle(stop).clone()))
@@ -6780,6 +6806,7 @@ impl SpectateApp {
             FocusStop::QualityToggle => &self.quality_toggle_focus,
             FocusStop::Chip(index) => self.quality_focus.get(index).unwrap_or(&self.screen_focus),
             FocusStop::Followed => &self.follow_focus,
+            FocusStop::PickerGrid => &self.emote_picker_focus,
             FocusStop::Shell(control) => self.shell_handle(control),
         }
     }
@@ -6865,6 +6892,7 @@ impl SpectateApp {
         let current = stops
             .iter()
             .position(|(_, handle)| handle.is_focused(window));
+        let previous = current.map(|index| stops[index].0);
         let next = match current {
             Some(index) if back => (index + stops.len() - 1) % stops.len(),
             Some(index) => (index + 1) % stops.len(),
@@ -6882,6 +6910,16 @@ impl SpectateApp {
                 cx.notify();
             }
             FocusStop::Followed => self.focus_followed(window, cx),
+            FocusStop::PickerGrid => {
+                // Tab enters the grid on its first cell, and Escape comes back
+                // to the stop the viewer left.
+                self.emote_picker_return = previous;
+                self.emote_picker_selected = 0;
+                self.emote_picker_hover = None;
+                self.emote_picker_scroll.set_offset(point(px(0.0), px(0.0)));
+                handle.focus(window);
+                cx.notify();
+            }
             _ => handle.focus(window),
         }
         // Tab into the list opens the card on its row, and Tab out hides it.
@@ -6952,7 +6990,8 @@ impl SpectateApp {
             | FocusStop::Chat
             | FocusStop::Screen
             | FocusStop::Chip(_)
-            | FocusStop::Followed => &self.screen_focus,
+            | FocusStop::Followed
+            | FocusStop::PickerGrid => &self.screen_focus,
         };
         target.focus(window);
         tracing::debug!(stop = ?stop, "panel focus returned");
@@ -16062,6 +16101,7 @@ impl SpectateApp {
             self.emote_picker_selected = 0;
             self.emote_picker_hover = None;
             self.emote_picker_scroll.set_offset(point(px(0.0), px(0.0)));
+            self.emote_picker_return = None;
             self.keep_chat_composer_in_view();
             self.chat_focus.focus(window);
             cx.notify();
@@ -16087,9 +16127,69 @@ impl SpectateApp {
         self.emote_picker_dismissed = None;
         self.emote_picker_selected = 0;
         self.emote_picker_hover = None;
+        self.emote_picker_return = None;
         self.emote_picker_scroll.set_offset(point(px(0.0), px(0.0)));
         self.keep_chat_composer_in_view();
         self.chat_focus.focus(window);
+        cx.notify();
+    }
+
+    /// The keys the grid owns once Tab has entered it. The arrows move its
+    /// cells, Enter picks one, and Escape closes the row and gives the keyboard
+    /// back to the stop the viewer came from. Tab itself is left to the shell,
+    /// so Shift+Tab leaves upward to the draft.
+    fn on_emote_picker_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let grid_key = match key {
+            "left" => Some(GridKey::Left),
+            "right" => Some(GridKey::Right),
+            "up" => Some(GridKey::Up),
+            "down" => Some(GridKey::Down),
+            _ => None,
+        };
+        if let Some(grid_key) = grid_key {
+            self.move_emote_picker(grid_key, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key.eq_ignore_ascii_case("enter") {
+            if self.picker_enter_action(window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if key.eq_ignore_ascii_case("tab") {
+            // Shift+Tab leaves the grid upward to the draft, and Tab carries
+            // on down the shell order. Without this the shell's Tab shortcut
+            // would send the keyboard to the followed list.
+            self.step_keyboard_focus(event.keystroke.modifiers.shift, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key.eq_ignore_ascii_case("escape") {
+            self.close_emote_picker_from_keyboard(window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    /// Escape on the grid closes the row and puts the keyboard back where the
+    /// viewer came from.
+    fn close_emote_picker_from_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(fragment) = self.emote_picker_fragment() else {
+            return;
+        };
+        let start = fragment.start;
+        let target = picker_escape_target(self.emote_picker_return.take());
+        self.emote_picker_dismissed = Some(start);
+        self.emote_picker_selected = 0;
+        self.emote_picker_hover = None;
+        let handle = self.stop_handle(target).clone();
+        handle.focus(window);
         cx.notify();
     }
 
@@ -16225,6 +16325,9 @@ impl SpectateApp {
                         .h(px(PICKER_PANEL_HEIGHT))
                         .overflow_y_scroll()
                         .track_scroll(&self.emote_picker_scroll)
+                        .track_focus(&self.emote_picker_focus)
+                        .focus(focus::style)
+                        .on_key_down(cx.listener(Self::on_emote_picker_key))
                         .child(content),
                 )
                 .child(
@@ -16301,6 +16404,14 @@ impl SpectateApp {
                 cx.stop_propagation();
                 return;
             }
+        }
+        if keystroke.key.eq_ignore_ascii_case("tab") {
+            // Tab leaves the draft for the next stop, which is the picker grid
+            // when it is open and Send when it is not. Without this the field
+            // swallowed Tab and a viewer could not walk the grid.
+            self.step_keyboard_focus(keystroke.modifiers.shift, window, cx);
+            cx.stop_propagation();
+            return;
         }
         if keystroke.key.eq_ignore_ascii_case("f3") {
             self.open_chat_search(window, cx);
@@ -17805,15 +17916,16 @@ impl SpectateApp {
             .chat_sequence
             .saturating_sub(self.chat_rows.len() as u64)
             .saturating_add(index as u64);
+        let row_id = row.id(sequence);
         let message = match row {
             ChatRow::Message(message) => message,
-            ChatRow::Raid(raid) => return self.render_raid_row(raid, sequence, chat_width, cx),
-            ChatRow::System(notice) => return self.render_system_row(notice, sequence, chat_width),
+            ChatRow::Raid(raid) => return self.render_raid_row(raid, &row_id, chat_width, cx),
+            ChatRow::System(notice) => return self.render_system_row(notice, &row_id, chat_width),
         };
         let mut emote_ordinal = 0usize;
         let density = self.chat_density;
         let mut row = div()
-            .id(SharedString::from(format!("chat-row:{sequence}")))
+            .id(SharedString::from(format!("chat-row:{row_id}")))
             .flex()
             .flex_none()
             .flex_wrap()
@@ -17931,7 +18043,7 @@ impl SpectateApp {
         let card_message = message.clone();
         row = row.child(
             div()
-                .id(SharedString::from(format!("chat-author:{sequence}")))
+                .id(SharedString::from(format!("chat-author:{row_id}")))
                 .cursor_pointer()
                 .text_color(rgb(color))
                 .font_weight(FontWeight::BOLD)
@@ -18034,7 +18146,7 @@ impl SpectateApp {
                                 row = row.child(
                                     text_span(url, LINK)
                                         .id(SharedString::from(format!(
-                                            "chat-link:{sequence}:{ordinal}"
+                                            "chat-link:{row_id}:{ordinal}"
                                         )))
                                         .cursor_pointer()
                                         .underline()
@@ -18210,7 +18322,7 @@ impl SpectateApp {
     fn render_raid_row(
         &self,
         raid: &RaidNotice,
-        sequence: u64,
+        row_id: &str,
         chat_width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -18224,7 +18336,7 @@ impl SpectateApp {
         let login = raid.login.clone();
 
         div()
-            .id(SharedString::from(format!("chat-raid:{sequence}")))
+            .id(SharedString::from(format!("chat-raid:{row_id}")))
             .flex()
             .flex_none()
             .flex_wrap()
@@ -18257,7 +18369,7 @@ impl SpectateApp {
             )
             .child(
                 div()
-                    .id(SharedString::from(format!("chat-raid-open:{sequence}")))
+                    .id(SharedString::from(format!("chat-raid-open:{row_id}")))
                     .flex_none()
                     .cursor_pointer()
                     .text_color(rgb(ACCENT_ON_DARK))
@@ -18273,11 +18385,11 @@ impl SpectateApp {
     /// One sub, resub, gift, or announcement line. Twitch's `system-msg` already
     /// names the user and the tier, so the row shows that sentence and nothing
     /// else.
-    fn render_system_row(&self, notice: &UserNotice, sequence: u64, chat_width: f32) -> AnyElement {
+    fn render_system_row(&self, notice: &UserNotice, row_id: &str, chat_width: f32) -> AnyElement {
         let density = self.chat_density;
 
         div()
-            .id(SharedString::from(format!("chat-system:{sequence}")))
+            .id(SharedString::from(format!("chat-system:{row_id}")))
             .flex()
             .flex_none()
             .flex_wrap()
@@ -26859,6 +26971,18 @@ impl ChatRow {
             ChatRow::Raid(_) | ChatRow::System(_) => None,
         }
     }
+
+    /// The store identity of this row. The paint reads it instead of the row's
+    /// position, so a trim or a delete above cannot rename a row and move its
+    /// focus or selection. A raid carries no id of its own, so it keeps the
+    /// paint position.
+    fn id(&self, sequence: u64) -> String {
+        match self {
+            ChatRow::Message(message) => message.id.clone(),
+            ChatRow::System(notice) => notice.message_id.clone(),
+            ChatRow::Raid(_) => format!("raid:{sequence}"),
+        }
+    }
 }
 
 /// A live message's send time as a wall clock, using the local offset sampled
@@ -32555,7 +32679,7 @@ mod tests {
         use super::{FocusStop, ShellControl, focus_order};
 
         let player = super::player_bar_keys::ALL;
-        let stops = focus_order(&player, true, 3, true, &ShellControl::ALL);
+        let stops = focus_order(&player, true, 3, true, &ShellControl::ALL, false);
 
         let mut seen = Vec::new();
         for stop in &stops {
@@ -32599,11 +32723,75 @@ mod tests {
             "the Emotes control is not a stop"
         );
 
+        // With the picker open the grid follows the draft, so Tab from the
+        // composer enters it on the first cell and Shift+Tab leaves upward.
+        let open = focus_order(&player, true, 3, true, &ShellControl::ALL, true);
+        let draft = open
+            .iter()
+            .position(|stop| *stop == FocusStop::Chat)
+            .expect("the draft is a stop");
+        assert_eq!(open[draft + 1], FocusStop::PickerGrid);
+        assert_eq!(open[draft - 1], FocusStop::Shell(ShellControl::EmotePicker));
+
         // Nothing painted means nothing to stop on.
         assert_eq!(
-            focus_order(&[], false, 0, false, &[]),
+            focus_order(&[], false, 0, false, &[], false),
             vec![FocusStop::Field]
         );
+    }
+
+    #[test]
+    fn tab_enters_the_grid_and_shift_tab_leaves_it_to_the_draft() {
+        use super::{FocusStop, ShellControl, focus_order};
+        let stops = focus_order(
+            &super::player_bar_keys::ALL,
+            true,
+            0,
+            false,
+            &ShellControl::ALL,
+            true,
+        );
+        let draft = stops
+            .iter()
+            .position(|stop| *stop == FocusStop::Chat)
+            .expect("the draft is a stop");
+        // Tab from the draft enters the grid, and Shift+Tab from the grid
+        // returns to the draft because it sits directly before it.
+        assert_eq!(stops[draft + 1], FocusStop::PickerGrid);
+        assert_eq!(stops[draft], FocusStop::Chat);
+    }
+
+    #[test]
+    fn escape_returns_the_picker_to_where_it_came_from() {
+        use super::{FocusStop, ShellControl, picker_escape_target};
+        assert_eq!(picker_escape_target(Some(FocusStop::Chat)), FocusStop::Chat);
+        assert_eq!(
+            picker_escape_target(Some(FocusStop::Shell(ShellControl::SendChat))),
+            FocusStop::Shell(ShellControl::SendChat)
+        );
+        assert_eq!(picker_escape_target(None), FocusStop::Chat);
+    }
+
+    /// A delete above the focused row moves its position but not its identity,
+    /// so the same element stays on the same message.
+    #[test]
+    fn a_delete_above_keeps_the_focused_row_identity() {
+        let mut rows = VecDeque::from([seek_row("m-1"), seek_row("m-2")]);
+        let focused = "m-2";
+        // Remove the row above, the way CLEARMSG does.
+        rows.remove(0);
+        let row = &rows[0];
+        assert_eq!(row.id(1), focused);
+        assert_eq!(format!("chat-row:{}", row.id(1)), "chat-row:m-2");
+        assert!(rows.iter().any(|row| row.id(0) == focused));
+
+        // A system row names itself from the store too.
+        let system = super::ChatRow::System(super::UserNotice {
+            message_id: "notice-1".to_string(),
+            login: String::new(),
+            text: "a sub".to_string(),
+        });
+        assert_eq!(system.id(9), "notice-1");
     }
 
     /// Every branch of the login card has its own controls, and each branch's
