@@ -4,6 +4,12 @@ What changed in each Spectate build, newest first.
 
 ## Unreleased
 
+## 0.1.25 - 2026-12-14
+
+### Chat
+
+- Emote images now start with the picker's first page, so a warm cache has the visible grid ready before the picker opens. A failed image retries four times with growing waits instead of once, and a cell shows its name only after the load has failed.
+
 ## 0.1.24 - 2026-12-14
 
 ### Chat

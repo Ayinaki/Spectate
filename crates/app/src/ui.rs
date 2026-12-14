@@ -1,5 +1,5 @@
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -251,6 +251,22 @@ const PREFETCH_EMOTES: usize = 256;
 /// scrolls instead of growing, so an open picker costs one page of cells.
 const PICKER_ROWS: usize = 6;
 const PICKER_PANEL_HEIGHT: f32 = PICKER_CELL * PICKER_ROWS as f32;
+/// The cells the picker shows before its first scroll, at the widest chat
+/// column (10 cells). Prefetch puts these ahead of the rest of a large channel
+/// set, so the first page is on its way while the channel is still starting.
+const PREFETCH_FIRST_PAGE: usize = PICKER_ROWS * 10;
+/// The wait before each retry of a failed emote image. The first is immediate,
+/// then one, four, and sixteen seconds. A fifth failure leaves the key to the
+/// cache's normal retry window, so a dead CDN cannot spin.
+const IMAGE_RETRY_DELAYS: [Duration; 4] = [
+    Duration::ZERO,
+    Duration::from_secs(1),
+    Duration::from_secs(4),
+    Duration::from_secs(16),
+];
+/// Failed keys waiting for a backoff retry. The attempt count bounds each key;
+/// this bounds the map when many distinct images fail.
+const IMAGE_RETRY_LIMIT: usize = 128;
 /// A section heading and the space after a section's grid.
 const PICKER_HEADER_HEIGHT: f32 = 16.0;
 const PICKER_SECTION_GAP: f32 = 4.0;
@@ -1747,9 +1763,9 @@ struct SpectateApp {
     image_requests: RefCell<VecDeque<(String, String)>>,
     /// Images that arrived while the decode slots were full.
     deferred_images: VecDeque<(String, String)>,
-    /// Emote keys that already spent their one immediate retry. A second
-    /// failure waits for the normal retry window instead of looping.
-    image_retried: HashSet<String>,
+    /// Failed emote keys waiting for a backoff retry, with the URL the poll
+    /// needs when the wait ends.
+    image_retries: HashMap<String, ImageRetry>,
     /// The shipped titlebar art, decoded once at startup.
     brand_mark: Option<Arc<RenderImage>>,
     brand_wordmark: Option<Arc<RenderImage>>,
@@ -2383,15 +2399,47 @@ fn emote_image_key(emote: &Emote) -> String {
     format!("emote:{}", emote.url)
 }
 
-/// The prefetch order: sorted by emote id, then capped. A set is a map, so its
-/// order changes between runs; sorting warms the same emotes every time.
+/// The prefetch order: the grid's first page in the order it draws, then the
+/// rest in emote id order, capped. The page must never wait behind a channel
+/// set's tail. The tail is sorted by id because a set is a map, so the same
+/// emotes warm on every run.
 fn prefetch_order(
     mut wanted: Vec<(String, String, String)>,
+    page: usize,
     limit: usize,
 ) -> Vec<(String, String, String)> {
+    let split = page.min(wanted.len()).min(limit);
+    let mut head: Vec<(String, String, String)> = wanted.drain(..split).collect();
     wanted.sort_by(|left, right| left.0.cmp(&right.0));
-    wanted.truncate(limit);
-    wanted
+    head.append(&mut wanted);
+    head.truncate(limit);
+    head
+}
+
+/// The wait before a retry, from the number of failures so far. None means the
+/// key has spent its attempts.
+fn image_retry_delay(failures: u8) -> Option<Duration> {
+    let index = usize::from(failures).checked_sub(1)?;
+    IMAGE_RETRY_DELAYS.get(index).copied()
+}
+
+/// What a picker cell draws: its image, an empty placeholder while the load is
+/// in flight, or the emote's name once the load settled as a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmoteCellFace {
+    Image,
+    Pending,
+    Name,
+}
+
+fn emote_cell_face(has_image: bool, settled: bool) -> EmoteCellFace {
+    if has_image {
+        EmoteCellFace::Image
+    } else if settled {
+        EmoteCellFace::Name
+    } else {
+        EmoteCellFace::Pending
+    }
 }
 
 /// The viewed channel's or the viewer's Helix emotes as a set the picker draws.
@@ -2423,6 +2471,15 @@ struct PickerCache {
     recent: Vec<String>,
     sets_version: u64,
     sections: Rc<Vec<PickerSection>>,
+}
+
+/// One failed emote image waiting to be asked for again.
+struct ImageRetry {
+    url: String,
+    failures: u8,
+    due: Instant,
+    /// A retry is queued or loading, so the poll must not queue a second one.
+    queued: bool,
 }
 
 /// How the viewer's own emote list stands. The picker names a missing scope or
@@ -3488,7 +3545,7 @@ impl SpectateApp {
             image_loads: crate::image_cache::DecodeSlots::new(IMAGE_LOADS),
             image_requests: RefCell::new(VecDeque::new()),
             deferred_images: VecDeque::new(),
-            image_retried: HashSet::new(),
+            image_retries: HashMap::new(),
             brand_mark,
             brand_wordmark,
             dropped_images: Vec::new(),
@@ -14819,6 +14876,7 @@ impl SpectateApp {
         notify |= self.adaptive_quality(cx);
         notify |= self.close_pointer_previews(cx);
         notify |= std::mem::take(&mut self.chat_images_dirty);
+        self.retry_due_images();
         self.load_requested_images(cx);
         #[cfg(debug_assertions)]
         proxy_check::tick(self, cx);
@@ -15717,6 +15775,7 @@ impl SpectateApp {
             .retain(|(key, _)| !key.starts_with("emote:"));
         let removed = self.images.remove_prefix("emote:");
         self.release_images(removed);
+        self.image_retries.clear();
         self.deferred_images
             .retain(|(key, _)| !key.starts_with("emote:"));
     }
@@ -15970,7 +16029,7 @@ impl SpectateApp {
                 let key = emote_image_key(emote);
                 self.request_chat_image(key.clone(), emote.url.clone());
                 let image = self.images.peek(&key).cloned();
-                let failed = image.is_none() && self.images.settled(&key);
+                let face = emote_cell_face(image.is_some(), self.images.settled(&key));
                 let is_selected = index == selected;
                 if is_selected {
                     selected_name = emote.name.clone();
@@ -16016,7 +16075,7 @@ impl SpectateApp {
                                 .h_full(),
                         )
                         .into_any_element(),
-                    None if failed => div()
+                    None if face == EmoteCellFace::Name => div()
                         .w_full()
                         .h_full()
                         .flex()
@@ -17605,6 +17664,7 @@ impl SpectateApp {
     fn queue_all_emote_images(&mut self, cx: &mut Context<Self>) {
         let removed = self.images.remove_prefix("emote:");
         self.release_images(removed);
+        self.image_retries.clear();
         self.image_requests
             .borrow_mut()
             .retain(|(key, _)| !key.starts_with("emote:"));
@@ -18214,7 +18274,7 @@ impl SpectateApp {
             .filter(|emote| !emote.url.is_empty())
             .map(|emote| (emote.id.clone(), emote_image_key(emote), emote.url.clone()))
             .collect();
-        let wanted = prefetch_order(wanted, PREFETCH_EMOTES);
+        let wanted = prefetch_order(wanted, PREFETCH_FIRST_PAGE, PREFETCH_EMOTES);
         for (_, key, url) in wanted {
             if self.images.peek(&key).is_some() || self.image_is_pending(&key) {
                 continue;
@@ -18250,6 +18310,67 @@ impl SpectateApp {
         // bottom requests last. Push it to the front to load what the user is
         // watching before older visible rows above it.
         requests.push_front((key, url));
+    }
+
+    /// Put a failed emote image back in the queue after its backoff delay. The
+    /// attempt count stops a dead CDN from spinning.
+    fn schedule_image_retry(&mut self, key: String, url: String) {
+        let now = Instant::now();
+        let entry = self
+            .image_retries
+            .entry(key.clone())
+            .or_insert_with(|| ImageRetry {
+                url: url.clone(),
+                failures: 0,
+                due: now,
+                queued: false,
+            });
+        entry.url = url;
+        entry.failures = entry.failures.saturating_add(1);
+        entry.queued = false;
+        match image_retry_delay(entry.failures) {
+            Some(delay) => entry.due = now + delay,
+            None => {
+                self.image_retries.remove(&key);
+                return;
+            }
+        }
+        // Keep the map small: drop the wait that ends first.
+        while self.image_retries.len() > IMAGE_RETRY_LIMIT {
+            let Some(oldest) = self
+                .image_retries
+                .iter()
+                .min_by_key(|(_, retry)| retry.due)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.image_retries.remove(&oldest);
+        }
+        self.retry_due_images();
+    }
+
+    /// Queue every failed image whose wait has ended, once. A retry that fails
+    /// again goes back through `schedule_image_retry` with the next wait.
+    fn retry_due_images(&mut self) {
+        let now = Instant::now();
+        let due: Vec<(String, String)> = self
+            .image_retries
+            .iter()
+            .filter(|(_, retry)| !retry.queued && retry.due <= now)
+            .map(|(key, retry)| (key.clone(), retry.url.clone()))
+            .collect();
+        for (key, url) in due {
+            if self.images.peek(&key).is_some() {
+                self.image_retries.remove(&key);
+                continue;
+            }
+            if let Some(retry) = self.image_retries.get_mut(&key) {
+                retry.queued = true;
+            }
+            self.images.retry_failure(&key);
+            self.image_requests.borrow_mut().push_back((key, url));
+        }
     }
 
     fn load_requested_images(&mut self, cx: &mut Context<Self>) {
@@ -18396,7 +18517,7 @@ impl SpectateApp {
                             this.images
                                 .finish_load_weighted(key, decoded.image, decoded.bytes);
                         this.release_images(removed);
-                        this.image_retried.remove(&card_key);
+                        this.image_retries.remove(&card_key);
                         if let Some(card_id) = card_id.as_ref() {
                             // The cache can still reject the decoded image
                             // when every cached frame is visible. In that
@@ -18414,14 +18535,11 @@ impl SpectateApp {
                         this.images.fail_load(key.clone());
                         if let Some(card_id) = card_id.as_ref() {
                             this.retry_emote_card_fallback(key, card_id, cx);
-                        } else if key.starts_with("emote:")
-                            && this.image_retried.insert(key.clone())
-                        {
-                            // One immediate retry: a dropped connection must
-                            // not cost this emote the full retry window while
-                            // its row is on screen. A second failure waits.
-                            this.images.retry_failure(&key);
-                            this.image_requests.borrow_mut().push_back((key, retry_url));
+                        } else if key.starts_with("emote:") {
+                            // One immediate retry, then waits of 1, 4 and 16
+                            // seconds. A dead CDN spends four attempts and
+                            // stops, so no visible cell spins on it.
+                            this.schedule_image_retry(key, retry_url);
                         }
                     }
                 }
@@ -33455,33 +33573,52 @@ mod tests {
     }
 
     #[test]
-    fn the_prefetch_takes_the_same_emotes_every_run() {
-        // A set is a map, so the input order changes between runs.
+    fn the_prefetch_puts_the_grid_page_before_the_tail() {
+        // The grid draws these in this order. The first page keeps it even
+        // when its ids sort after the tail's.
+        let wanted = vec![
+            ("01ZZZ".to_string(), "z".to_string(), "z".to_string()),
+            ("01MMM".to_string(), "m".to_string(), "m".to_string()),
+            ("01AAA".to_string(), "a".to_string(), "a".to_string()),
+            ("01CCC".to_string(), "c".to_string(), "c".to_string()),
+        ];
+        let ordered = super::prefetch_order(wanted, 3, 10);
+        let ids: Vec<&str> = ordered.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(&ids[..3], &["01ZZZ", "01MMM", "01AAA"]);
+        assert_eq!(&ids[3..], &["01CCC"]);
+    }
+
+    #[test]
+    fn the_prefetch_tail_is_stable_and_capped() {
         let wanted = vec![
             ("01CCC".to_string(), "c".to_string(), "c".to_string()),
             ("01AAA".to_string(), "a".to_string(), "a".to_string()),
             ("01BBB".to_string(), "b".to_string(), "b".to_string()),
         ];
-        let ordered = super::prefetch_order(wanted, super::PREFETCH_EMOTES);
-        assert_eq!(
-            ordered
-                .iter()
-                .map(|(id, _, _)| id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["01AAA", "01BBB", "01CCC"]
-        );
-        // The cap keeps the lowest ids, which are the same on every run.
-        let capped = super::prefetch_order(
-            vec![
-                ("01CCC".to_string(), "c".to_string(), "c".to_string()),
-                ("01AAA".to_string(), "a".to_string(), "a".to_string()),
-                ("01BBB".to_string(), "b".to_string(), "b".to_string()),
-            ],
-            2,
-        );
-        assert_eq!(capped.len(), 2);
-        assert_eq!(capped[0].0, "01AAA");
-        assert_eq!(capped[1].0, "01BBB");
+        let ordered = super::prefetch_order(wanted, 1, 2);
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].0, "01CCC", "the page cell keeps its place");
+        assert_eq!(ordered[1].0, "01AAA", "the tail takes the lowest id");
+    }
+
+    #[test]
+    fn a_failed_image_retries_four_times_then_stops() {
+        use std::time::Duration;
+        assert_eq!(super::image_retry_delay(1), Some(Duration::ZERO));
+        assert_eq!(super::image_retry_delay(2), Some(Duration::from_secs(1)));
+        assert_eq!(super::image_retry_delay(3), Some(Duration::from_secs(4)));
+        assert_eq!(super::image_retry_delay(4), Some(Duration::from_secs(16)));
+        assert_eq!(super::image_retry_delay(5), None);
+        assert_eq!(super::image_retry_delay(200), None);
+    }
+
+    #[test]
+    fn a_cell_names_an_emote_only_after_the_load_failed() {
+        use super::EmoteCellFace;
+        assert_eq!(super::emote_cell_face(true, false), EmoteCellFace::Image);
+        assert_eq!(super::emote_cell_face(true, true), EmoteCellFace::Image);
+        assert_eq!(super::emote_cell_face(false, false), EmoteCellFace::Pending);
+        assert_eq!(super::emote_cell_face(false, true), EmoteCellFace::Name);
     }
 
     #[test]
