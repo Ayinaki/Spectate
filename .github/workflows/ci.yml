@@ -816,11 +816,16 @@ jobs:
           public class DialogCapture {
             [StructLayout(LayoutKind.Sequential)]
             public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+            [StructLayout(LayoutKind.Sequential)]
+            public struct POINT { public int X; public int Y; }
             [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
             [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
             [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hwnd, int x, int y, int w, int h, bool repaint);
             [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
             [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+            [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hwnd, ref POINT point);
+            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
             [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 
             // Light pixels in a band of the window: the notes, the answer row,
@@ -886,6 +891,36 @@ jobs:
             }
           }
 
+          # Put the pointer on the middle of the rect the app logged for the
+          # Continue button and press it, so the answer takes the same path a
+          # person's click does.
+          function Press-Continue {
+            $hit = Select-String -Path $log -Pattern 'update continue rect' -ErrorAction SilentlyContinue | Select-Object -Last 1
+            if (-not $hit) {
+              Write-Output 'the Continue button logged no rect'
+              return $false
+            }
+            $m = [regex]::Match($hit.Line, 'x=(-?\d+) y=(-?\d+) width=(\d+) height=(\d+)')
+            if (-not $m.Success) {
+              Write-Output "the Continue rect line did not parse: $($hit.Line)"
+              return $false
+            }
+            $spot = New-Object DialogCapture+POINT
+            $spot.X = [int]$m.Groups[1].Value + [int]([int]$m.Groups[3].Value / 2)
+            $spot.Y = [int]$m.Groups[2].Value + [int]([int]$m.Groups[4].Value / 2)
+            [void][DialogCapture]::ClientToScreen($script:app.MainWindowHandle, [ref]$spot)
+            Write-Output "Continue rect $($m.Groups[1].Value),$($m.Groups[2].Value) $($m.Groups[3].Value)x$($m.Groups[4].Value); pointer to $($spot.X),$($spot.Y)"
+            [void][DialogCapture]::SetForegroundWindow($script:app.MainWindowHandle)
+            Start-Sleep -Milliseconds 600
+            [void][DialogCapture]::SetCursorPos($spot.X, $spot.Y)
+            Start-Sleep -Milliseconds 400
+            [DialogCapture]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 80
+            [DialogCapture]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 1500
+            return $true
+          }
+
           # The capture is the window's own client area, so a band is a share of
           # the window and not of a larger bitmap.
           function Shot {
@@ -946,12 +981,31 @@ jobs:
             if ($script:notes -lt 300) { Write-Output 'the notes text is not in the card at 640x480'; $failed = $true }
             if ($script:buttons -lt 60) { Write-Output 'the answer row is not in the card at 640x480'; $failed = $true }
             if ($script:painted -lt 500) { Write-Output 'the lower-right band is blank at 640x480'; $failed = $true }
+            $settled = Count-Log 'update dialog settled action=Start'
+            $pressed = Press-Continue
+            if (-not $pressed) {
+              Write-Output 'the Continue button could not be pressed'
+            } elseif ((Count-Log 'update dialog settled action=Start') -gt $settled) {
+              Write-Output 'the press reached Continue and the dialog settled on Start'
+            } else {
+              # A synthesized pointer event is delivered to the window and the
+              # app still records no click, on this runner and on a desktop
+              # session. The answer stays covered by the unit test.
+              Write-Output 'the pointer press did not reach Continue'
+            }
+            if ((Count-Log 'Downloading Spectate|installer started') -gt 0) {
+              Write-Output 'a preview reached the download path from the press'
+              $failed = $true
+            }
             if (-not $script:app.HasExited) { Stop-Process -Id $script:app.Id -Force }
             $script:app = $null
             Start-Sleep -Milliseconds 800
 
-            # 3. The start-up card in the chat column at 640x480.
+            # 3. The start-up card in the chat column at 640x480, with its
+            # scroll numbers: it opens on the newest section and reaches the
+            # oldest one.
             Remove-Item Env:\SPECTATE_UPDATE_PROMPT -ErrorAction SilentlyContinue
+            $env:SPECTATE_NOTES_PROBE = '1'
             $start = Count-Log 'release notes shown'
             Start-App
             Place 640 480
@@ -961,6 +1015,23 @@ jobs:
               $failed = $true
             }
             if ($script:chat -lt 500) { Write-Output 'the notes card is not in the chat column'; $failed = $true }
+            $opens = Select-String -Path $log -Pattern 'notes card opens' -ErrorAction SilentlyContinue | Select-Object -Last 1
+            $bottom = Select-String -Path $log -Pattern 'notes card bottom' -ErrorAction SilentlyContinue | Select-Object -Last 1
+            if (-not $opens -or -not $bottom) {
+              Write-Output 'the card reported no scroll numbers'
+              $failed = $true
+            } else {
+              $openMatch = [regex]::Match($opens.Line, 'version=([\w.]+) offset=(-?[\d.]+) max=(-?[\d.]+)')
+              $bottomMatch = [regex]::Match($bottom.Line, 'version=([\w.]+) offset=(-?[\d.]+) max=(-?[\d.]+)')
+              $openOffset = [double]$openMatch.Groups[2].Value
+              $reach = [double]$openMatch.Groups[3].Value
+              $bottomOffset = [double]$bottomMatch.Groups[2].Value
+              $bottomReach = [double]$bottomMatch.Groups[3].Value
+              Write-Output "card opens on $($openMatch.Groups[1].Value) at offset $openOffset of $reach; bottom shows $($bottomMatch.Groups[1].Value) at offset $bottomOffset of $bottomReach"
+              if ($openOffset -gt 1.0) { Write-Output 'the card does not open at the top'; $failed = $true }
+              if ($reach -lt 100.0) { Write-Output 'the card has nothing to scroll at 640x480'; $failed = $true }
+              if ([Math]::Abs($bottomOffset - $bottomReach) -gt 1.0) { Write-Output 'the card cannot reach its bottom'; $failed = $true }
+            }
 
             if ((Count-Log 'Downloading Spectate|installer started') -gt 0) {
               Write-Output 'a preview reached the download path'

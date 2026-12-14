@@ -30,6 +30,18 @@ pub fn sections() -> Vec<Section> {
     parse(SOURCE)
 }
 
+/// Whether the debug hook was asked for: `SPECTATE_NOTES_PROBE=1` reports the
+/// card's scroll numbers. Only the exact value `1` counts.
+#[cfg(debug_assertions)]
+pub fn probe_requested() -> bool {
+    probe_requested_value(std::env::var("SPECTATE_NOTES_PROBE").ok().as_deref())
+}
+
+#[cfg(debug_assertions)]
+fn probe_requested_value(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
 fn parse(text: &str) -> Vec<Section> {
     let mut sections: Vec<Section> = Vec::new();
     for raw in text.lines() {
@@ -111,6 +123,15 @@ pub fn on_key(key: &str) -> Option<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn only_the_value_one_asks_for_the_notes_probe() {
+        assert!(probe_requested_value(Some("1")));
+        for value in [None, Some(""), Some("0"), Some("true"), Some(" 1")] {
+            assert!(!probe_requested_value(value), "{value:?}");
+        }
+    }
 
     #[test]
     fn the_newest_section_is_this_build() {
