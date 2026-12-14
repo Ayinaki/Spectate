@@ -1556,6 +1556,9 @@ struct SpectateApp {
     /// which include the ones from their subs.
     channel_twitch_emotes: EmoteSet,
     viewer_twitch_emotes: EmoteSet,
+    /// How the viewer's emote read ended, so the picker can name a sign-in or
+    /// a retry instead of leaving an empty section.
+    viewer_emotes_state: ViewerEmotesState,
     /// The picker's filtered grid from the last paint, and a stamp that rises
     /// whenever any of the three sets is replaced.
     emote_picker_cache: RefCell<Option<PickerCache>>,
@@ -2424,6 +2427,83 @@ struct PickerCache {
     recent: Vec<String>,
     sets_version: u64,
     sections: Rc<Vec<PickerSection>>,
+}
+
+/// How the viewer's own emote list stands. The picker names a missing scope or
+/// a failed request, and stays quiet for every other case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ViewerEmotesState {
+    /// Nobody is logged in, or no channel has asked yet.
+    #[default]
+    Unknown,
+    Loading,
+    /// The request finished, with emotes or with none. Both stay quiet.
+    Ready,
+    /// The saved token lacks `user:read:emotes`. A new sign-in fixes it.
+    MissingScope,
+    /// The request failed for another reason. A retry fixes it.
+    Failed,
+}
+
+/// The action the picker's one line offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewerEmoteAction {
+    SignIn,
+    Retry,
+}
+
+impl ViewerEmoteAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::SignIn => "Sign in again",
+            Self::Retry => "Retry",
+        }
+    }
+}
+
+/// One short line about the viewer's own emotes, and the action it offers.
+struct ViewerEmoteNotice {
+    text: &'static str,
+    action: ViewerEmoteAction,
+}
+
+/// The picker's line for an emote read that needs the viewer: a missing scope
+/// asks for a sign-in, a failure asks for a retry, and a loaded or empty list
+/// says nothing. A channel with no sub emotes is a loaded list, so it is quiet.
+fn viewer_emote_notice(state: ViewerEmotesState) -> Option<ViewerEmoteNotice> {
+    match state {
+        ViewerEmotesState::MissingScope => Some(ViewerEmoteNotice {
+            text: "Sub emotes need a new Twitch sign-in.",
+            action: ViewerEmoteAction::SignIn,
+        }),
+        ViewerEmotesState::Failed => Some(ViewerEmoteNotice {
+            text: "Sub emotes did not load.",
+            action: ViewerEmoteAction::Retry,
+        }),
+        ViewerEmotesState::Unknown | ViewerEmotesState::Loading | ViewerEmotesState::Ready => None,
+    }
+}
+
+/// The state of the viewer emote read, from what is known before it and its
+/// result. A missing scope is not a failure, and a refusal from Twitch means
+/// the token lacks the scope even when the saved scopes said otherwise.
+fn viewer_emote_outcome(
+    logged_in: bool,
+    has_scope: bool,
+    result: Option<&Result<Vec<spectate_twitch::ChatEmote>, spectate_twitch::Error>>,
+) -> ViewerEmotesState {
+    if !logged_in {
+        return ViewerEmotesState::Unknown;
+    }
+    if !has_scope {
+        return ViewerEmotesState::MissingScope;
+    }
+    match result {
+        None => ViewerEmotesState::Loading,
+        Some(Ok(_)) => ViewerEmotesState::Ready,
+        Some(Err(spectate_twitch::Error::Unauthorized)) => ViewerEmotesState::MissingScope,
+        Some(Err(_)) => ViewerEmotesState::Failed,
+    }
 }
 
 /// The grid's scroll top that keeps `selected` inside the panel. It moves by
@@ -3316,6 +3396,7 @@ impl SpectateApp {
             emote_picker_columns: Cell::new(1),
             channel_twitch_emotes: EmoteSet::default(),
             viewer_twitch_emotes: EmoteSet::default(),
+            viewer_emotes_state: ViewerEmotesState::Unknown,
             emote_picker_cache: RefCell::new(None),
             emote_sets_version: 0,
             volume_focus: cx.focus_handle(),
@@ -4485,6 +4566,12 @@ impl SpectateApp {
                 self.follow_hover = None;
                 self.close_follow_card(cx);
                 self.auth = Some(auth);
+                // Pairing now asks for `user:read:emotes`, so a fresh login can
+                // fill the sub section without a channel reload. The old token
+                // kept chat, send, and 7TV working until this point.
+                if self.viewer_emotes_state == ViewerEmotesState::MissingScope {
+                    self.retry_viewer_emotes(cx);
+                }
                 self.followed = followed;
                 // A debug run can stand a followed list in for the real one.
                 #[cfg(debug_assertions)]
@@ -15678,6 +15765,7 @@ impl SpectateApp {
         self.emote_picker_selected = 0;
         self.emote_picker_hover = None;
         self.emote_sets_version = self.emote_sets_version.wrapping_add(1);
+        self.viewer_emotes_state = ViewerEmotesState::Unknown;
         self.close_channel_search(cx);
         self.close_emote_card(cx);
         self.emote_hover = None;
@@ -15861,13 +15949,16 @@ impl SpectateApp {
         let fragment = self.emote_picker_fragment()?;
         let sections = self.emote_picker_sections(fragment.query);
         let total: usize = sections.iter().map(|section| section.emotes.len()).sum();
-        if total == 0 {
+        // A grid with nothing in it still needs a line when the reason is a
+        // missing scope or a failed read.
+        let notice = viewer_emote_notice(self.viewer_emotes_state);
+        if total == 0 && notice.is_none() {
             return None;
         }
 
         let columns = grid_columns((chat_width - 24.0).max(1.0));
         self.emote_picker_columns.set(columns);
-        let selected = self.emote_picker_selected.min(total - 1);
+        let selected = self.emote_picker_selected.min(total.saturating_sub(1));
         let mut content = div().flex().flex_col().w_full();
         let mut index = 0usize;
         let mut selected_name = String::new();
@@ -15965,13 +16056,9 @@ impl SpectateApp {
             .clone()
             .filter(|name| !name.is_empty())
             .unwrap_or(selected_name);
-        Some(
-            div()
-                .flex_none()
-                .w_full()
-                .pb(px(4.0))
-                .flex()
-                .flex_col()
+        let mut stack = div().flex_none().w_full().pb(px(4.0)).flex().flex_col();
+        if total > 0 {
+            stack = stack
                 .child(
                     div()
                         .id("emote-picker-grid")
@@ -15988,9 +16075,42 @@ impl SpectateApp {
                         .text_size(px(10.0))
                         .text_color(rgb(TEXT))
                         .child(SharedString::from(label)),
-                )
-                .into_any_element(),
-        )
+                );
+        }
+        if let Some(notice) = notice {
+            let action = notice.action;
+            stack = stack.child(
+                div()
+                    .id("emote-picker-notice")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .h(px(16.0))
+                    .px(px(2.0))
+                    .overflow_hidden()
+                    .text_size(px(10.0))
+                    .text_color(rgb(MUTED))
+                    .child(SharedString::from(notice.text))
+                    .child(
+                        div()
+                            .id("emote-picker-notice-action")
+                            .flex_none()
+                            .cursor_pointer()
+                            .text_color(rgb(ACCENT_ON_DARK))
+                            .hover(|style| style.text_color(rgb(TEXT)))
+                            .child(SharedString::from(action.label()))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                match action {
+                                    ViewerEmoteAction::SignIn => {
+                                        this.open_login(window, cx, LoginReason::SwitchAccount)
+                                    }
+                                    ViewerEmoteAction::Retry => this.retry_viewer_emotes(cx),
+                                }
+                            })),
+                    ),
+            );
+        }
+        Some(stack.into_any_element())
     }
 
     fn on_chat_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -17258,6 +17378,8 @@ impl SpectateApp {
             .auth
             .as_ref()
             .is_some_and(|auth| spectate_twitch::has_emote_scope(&auth.scopes));
+        let logged_in = self.auth.is_some();
+        self.viewer_emotes_state = viewer_emote_outcome(logged_in, emote_scope, None);
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -17392,6 +17514,8 @@ impl SpectateApp {
                         tracing::debug!(error = %err, "could not load channel Twitch emotes");
                     }
                 }
+                this.viewer_emotes_state =
+                    viewer_emote_outcome(logged_in, emote_scope, Some(&result.7));
                 match result.7 {
                     Ok(emotes) => {
                         tracing::info!(emotes = emotes.len(), "viewer Twitch emotes loaded");
@@ -17403,6 +17527,59 @@ impl SpectateApp {
                 }
 
                 this.queue_all_emote_images(cx);
+                this.prefetch_emote_images(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Ask for the viewer's own emote list again after a failed read. A saved
+    /// token without the scope still needs a sign-in, so that case does not
+    /// spend a request on a refusal.
+    fn retry_viewer_emotes(&mut self, cx: &mut Context<Self>) {
+        let Some(auth) = self.auth.as_ref() else {
+            self.viewer_emotes_state = ViewerEmotesState::Unknown;
+            cx.notify();
+            return;
+        };
+        let creds = auth.credentials();
+        let has_scope = spectate_twitch::has_emote_scope(&auth.scopes);
+        self.viewer_emotes_state = viewer_emote_outcome(true, has_scope, None);
+        if !has_scope {
+            cx.notify();
+            return;
+        }
+
+        let generation = self.seven_tv_generation;
+        cx.spawn(async move |this, cx| {
+            let result =
+                cx.background_executor()
+                    .spawn(async move {
+                        spectate_twitch::Client::for_metadata().viewer_chat_emotes(&creds)
+                    })
+                    .await;
+            this.update(cx, |this, cx| {
+                if this.seven_tv_generation != generation {
+                    return;
+                }
+                if this.auth.is_none() {
+                    this.viewer_emotes_state = ViewerEmotesState::Unknown;
+                    cx.notify();
+                    return;
+                }
+                this.viewer_emotes_state = viewer_emote_outcome(true, true, Some(&result));
+                match result {
+                    Ok(emotes) => {
+                        tracing::info!(emotes = emotes.len(), "viewer Twitch emotes loaded");
+                        this.viewer_twitch_emotes = twitch_emote_set(emotes);
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "could not load viewer Twitch emotes");
+                    }
+                }
+                this.emote_sets_version = this.emote_sets_version.wrapping_add(1);
                 this.prefetch_emote_images(cx);
                 cx.notify();
             })
@@ -33266,6 +33443,68 @@ mod tests {
             super::picker_scroll_top(&sections, 0, 8, point(px(0.0), px(-100_000.0))),
             16.0
         );
+    }
+
+    fn chat_emote(name: &str) -> spectate_twitch::ChatEmote {
+        spectate_twitch::ChatEmote {
+            id: "25".to_string(),
+            name: name.to_string(),
+            url: "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0".to_string(),
+        }
+    }
+
+    #[test]
+    fn an_old_token_without_the_emote_scope_asks_for_a_sign_in() {
+        let state = super::viewer_emote_outcome(true, false, None);
+        assert_eq!(state, super::ViewerEmotesState::MissingScope);
+        let notice = super::viewer_emote_notice(state).expect("a line");
+        assert_eq!(notice.text, "Sub emotes need a new Twitch sign-in.");
+        assert_eq!(notice.action, super::ViewerEmoteAction::SignIn);
+        assert_eq!(notice.action.label(), "Sign in again");
+
+        // A refusal from the endpoint means the same thing as a known gap.
+        let refused = super::viewer_emote_outcome(
+            true,
+            true,
+            Some(&Err(spectate_twitch::Error::Unauthorized)),
+        );
+        assert_eq!(refused, super::ViewerEmotesState::MissingScope);
+    }
+
+    #[test]
+    fn a_new_token_with_the_emote_scope_loads_quietly() {
+        let state = super::viewer_emote_outcome(true, true, Some(&Ok(vec![chat_emote("Kappa")])));
+        assert_eq!(state, super::ViewerEmotesState::Ready);
+        assert!(super::viewer_emote_notice(state).is_none());
+    }
+
+    #[test]
+    fn a_failed_viewer_emote_read_offers_a_retry() {
+        let state = super::viewer_emote_outcome(
+            true,
+            true,
+            Some(&Err(spectate_twitch::Error::Http("timeout".to_string()))),
+        );
+        assert_eq!(state, super::ViewerEmotesState::Failed);
+        let notice = super::viewer_emote_notice(state).expect("a line");
+        assert_eq!(notice.text, "Sub emotes did not load.");
+        assert_eq!(notice.action, super::ViewerEmoteAction::Retry);
+        assert_eq!(notice.action.label(), "Retry");
+        assert_ne!(notice.text, "Sub emotes need a new Twitch sign-in.");
+    }
+
+    #[test]
+    fn a_channel_with_no_sub_emotes_stays_quiet() {
+        let state = super::viewer_emote_outcome(true, true, Some(&Ok(Vec::new())));
+        assert_eq!(state, super::ViewerEmotesState::Ready);
+        assert!(super::viewer_emote_notice(state).is_none());
+    }
+
+    #[test]
+    fn a_signed_out_viewer_has_no_emote_line() {
+        let state = super::viewer_emote_outcome(false, false, None);
+        assert_eq!(state, super::ViewerEmotesState::Unknown);
+        assert!(super::viewer_emote_notice(state).is_none());
     }
 
     #[test]

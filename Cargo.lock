@@ -4979,7 +4979,7 @@ dependencies = [
 
 [[package]]
 name = "spectate-app"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "gpui",
  "image",
