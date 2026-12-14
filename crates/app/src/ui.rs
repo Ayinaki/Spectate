@@ -117,9 +117,11 @@ const HISTORY_ROW_STEP: f32 = 25.0;
 /// from filling the field.
 const HISTORY_FILTER_MAX: usize = 24;
 const PLAYER_BAR_PADDING: f32 = 12.0;
-/// The slot the live control's gap sits in, the measure of " 9999s" at this
-/// text size. The slot keeps its width when the playhead is at the edge, so the
-/// seconds appearing cannot widen the button and shift the controls beside it.
+/// The slot the live gap sits in, in the player bar's button and in the readout
+/// at its end: the measure of " 9999s" at the button's text size and of
+/// " -999s" at the readout's. The slot keeps its width when the playhead is at
+/// the edge, so the seconds appearing cannot widen either one and shift the
+/// controls beside it.
 const PLAYER_BAR_LIVE_SECONDS_WIDTH: f32 = 34.0;
 /// The control row keeps every labelled action above this width.
 const PLAYER_BAR_FULL_WIDTH: f32 = 980.0;
@@ -12053,8 +12055,9 @@ impl SpectateApp {
 
     /// Return to the live edge inside the playlist mpv already has. Nothing is
     /// re-resolved, no playlist is fetched, and chat keeps running. The seek
-    /// goes to the end of the seekable range, or forward by the offset the
-    /// rewind control recorded when mpv cannot report a range.
+    /// lands the chosen Live delay before the end of the seekable range, or
+    /// forward by the offset the rewind control recorded when mpv cannot report
+    /// a range, so a click keeps the same margin a stream load starts with.
     fn jump_to_live(&mut self, cx: &mut Context<Self>) {
         if self.current_vod.is_some() || self.session.is_none() {
             return;
@@ -20738,12 +20741,24 @@ impl SpectateApp {
             .id("time-display")
             .flex_none()
             .text_size(px(10.0))
-            .text_color(if is_vod { rgb(MUTED) } else { rgb(LIVE_TEXT) })
-            .child(SharedString::from(if is_vod {
-                format_time_label(position, duration, self.time_display)
-            } else {
-                live_edge::time_label(behind)
-            }));
+            .text_color(if is_vod { rgb(MUTED) } else { rgb(LIVE_TEXT) });
+        if is_vod {
+            time_label = time_label.child(SharedString::from(format_time_label(
+                position,
+                duration,
+                self.time_display,
+            )));
+        } else {
+            // The gap sits in a fixed slot, so the number appearing cannot
+            // widen the readout and shift the buttons beside it.
+            let (word, gap) = live_edge::time_parts(behind);
+            time_label = time_label.child(word).child(
+                div()
+                    .flex_none()
+                    .w(px(PLAYER_BAR_LIVE_SECONDS_WIDTH))
+                    .child(gap),
+            );
+        }
         if is_vod {
             time_label = time_label
                 .cursor_pointer()

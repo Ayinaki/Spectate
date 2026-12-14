@@ -206,11 +206,13 @@ pub fn control_parts(delay: Option<u32>) -> (&'static str, String) {
     }
 }
 
-/// The live time label at the end of the bar.
-pub fn time_label(delay: Option<u32>) -> String {
+/// The live readout at the end of the bar in two parts: its word and the gap.
+/// The word never changes, and the gap sits in a fixed slot, so the button
+/// beside the readout stays put when the number appears or clears.
+pub fn time_parts(delay: Option<u32>) -> (&'static str, String) {
     match delay {
-        Some(seconds) => format!("LIVE -{seconds}s"),
-        None => "LIVE".to_string(),
+        Some(seconds) => ("LIVE", format!(" -{seconds}s")),
+        None => ("LIVE", String::new()),
     }
 }
 
@@ -220,7 +222,7 @@ mod tests {
         Resume::{Clamped, Kept},
         Step::{self, Edge, Target},
         behind, control_parts, delay, fraction, jump_reloads, position_at, relative_jump, resume,
-        span, step, target, time_label, window,
+        span, step, target, time_parts, window,
     };
     use spectate_player::SeekableRange;
 
@@ -362,7 +364,7 @@ mod tests {
         assert_eq!(step(window, 25.0, 10.0, MARGIN), Edge);
         assert_eq!(delay(range(0.0, 30.0), None, Some(29.0), MARGIN), None);
         assert_eq!(control_parts(None), ("Live", String::new()));
-        assert_eq!(time_label(None), "LIVE");
+        assert_eq!(time_parts(None), ("LIVE", String::new()));
     }
 
     #[test]
@@ -389,9 +391,22 @@ mod tests {
     #[test]
     fn the_labels_carry_the_measured_gap() {
         assert_eq!(control_parts(Some(12)), ("Live", " 12s".to_string()));
-        assert_eq!(time_label(Some(12)), "LIVE -12s");
+        assert_eq!(time_parts(Some(12)), ("LIVE", " -12s".to_string()));
         // A player with no range keeps the label the press count gives it.
-        assert_eq!(time_label(Some(30)), "LIVE -30s");
+        assert_eq!(time_parts(Some(30)), ("LIVE", " -30s".to_string()));
+    }
+
+    /// The readout keeps its word, so the slot the gap sits in is the only
+    /// part the number can change, and the line reads as it did before.
+    #[test]
+    fn the_time_readout_keeps_its_word_and_puts_the_gap_apart() {
+        let (word, gap) = time_parts(Some(45));
+        assert_eq!(word, "LIVE");
+        assert_eq!(format!("{word}{gap}"), "LIVE -45s");
+        assert_eq!(time_parts(None), ("LIVE", String::new()));
+        for seconds in [0, 2, 12, 999, 3600] {
+            assert_eq!(time_parts(Some(seconds)).0, "LIVE");
+        }
     }
 
     #[test]
