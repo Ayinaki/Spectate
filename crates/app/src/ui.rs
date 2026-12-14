@@ -1955,6 +1955,10 @@ struct SpectateApp {
     update_prompt: update::Prompt,
     /// The changelog dialog's stops: cancel, then continue.
     update_focus: Vec<FocusHandle>,
+    /// A debug preview of the dialog: the notes range and the offered version.
+    /// Set only by `SPECTATE_UPDATE_PROMPT=1`, and it never touches the update
+    /// state, so nothing can download from it.
+    update_preview: Option<(String, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -3751,6 +3755,7 @@ impl SpectateApp {
             update: UpdateState::Hidden,
             update_prompt: update::Prompt::new(),
             update_focus: (0..2).map(|_| cx.focus_handle()).collect(),
+            update_preview: None,
         };
 
         app.restore_auth(cx);
@@ -3759,6 +3764,14 @@ impl SpectateApp {
         app.start_update_check(cx, false);
         if release_notes::should_show(release_notes::VERSION, &app.settings.notes_version) {
             app.open_notes(window, cx);
+        }
+        // Debug hook: open the update dialog at launch on a made-up offer, so a
+        // headless run can see it. The update state stays Hidden, so Continue
+        // has nothing to start.
+        #[cfg(debug_assertions)]
+        if update::preview_requested(std::env::var("SPECTATE_UPDATE_PROMPT").as_deref().ok()) {
+            app.update_preview = Some(update::preview_offer());
+            app.open_update_prompt(window, cx);
         }
 
         app.bounds_subscription =
@@ -3991,10 +4004,13 @@ impl SpectateApp {
     /// Open the changelog dialog. Nothing starts here: the download waits for
     /// Continue.
     fn open_update_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.update_prompt.is_open() || self.update.pending().is_none() {
+        if self.update_prompt.is_open()
+            || (self.update.pending().is_none() && self.update_preview.is_none())
+        {
             return;
         }
         self.update_prompt.open();
+        tracing::info!("update dialog shown");
         // The dialog is drawn in the shell and the picture is its own window
         // above it, so the picture steps aside until the dialog closes.
         self.show_video(false);
@@ -4021,6 +4037,7 @@ impl SpectateApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        tracing::info!(?action, "update dialog settled");
         match action {
             PromptAction::Start => self.install_update(cx),
             PromptAction::Close => {}
@@ -5648,6 +5665,10 @@ impl SpectateApp {
             return;
         }
         self.notes_open = true;
+        // The card lives in the chat column, so the column opens for it. An
+        // idle app starts with chat closed, and the notes would have nowhere
+        // to draw.
+        self.chat_forced_open = true;
         self.notes_focus.focus(window);
         tracing::info!(version = release_notes::VERSION, "release notes shown");
         cx.notify();
@@ -21118,17 +21139,17 @@ impl SpectateApp {
     /// The changelog dialog: the new version, the release's changes as a list,
     /// and the two answers. Cancel holds the keyboard when it opens, and only
     /// Continue starts the download.
-    fn update_modal(&mut self, info: update::UpdateInfo, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn update_modal(&mut self, from: &str, offer: &str, cx: &mut Context<Self>) -> Stateful<Div> {
         // The notes come from the changelog compiled into this build, so the
         // dialog reads no network and shows the same text the build shipped.
-        let sections = release_notes::between(release_notes::VERSION, &info.version.to_string());
+        let sections = release_notes::between(from, offer);
         let notes = if sections.is_empty() {
             div()
                 .text_size(px(11.0))
                 .text_color(rgb(MUTED))
                 .child(SharedString::from(format!(
                     "This build has no notes for {}. The update can still continue.",
-                    info.version
+                    offer
                 )))
                 .into_any_element()
         } else {
@@ -21161,10 +21182,7 @@ impl SpectateApp {
                         div()
                             .text_size(px(16.0))
                             .font_weight(FontWeight::BOLD)
-                            .child(SharedString::from(format!(
-                                "Update to Spectate {}",
-                                info.version
-                            ))),
+                            .child(SharedString::from(format!("Update to Spectate {}", offer))),
                     )
                     .child(notes)
                     .child(
@@ -26146,11 +26164,14 @@ impl Render for SpectateApp {
             .then(|| self.settings_modal(window, cx));
 
         let pending_update = if self.update_prompt.is_open() {
-            self.update.pending().cloned()
+            match self.update.pending() {
+                Some(info) => Some((release_notes::VERSION.to_string(), info.version.to_string())),
+                None => self.update_preview.clone(),
+            }
         } else {
             None
         };
-        let update_modal = pending_update.map(|info| self.update_modal(info, cx));
+        let update_modal = pending_update.map(|(from, offer)| self.update_modal(&from, &offer, cx));
 
         // The confirm dialog takes the keyboard when it opens and gives it back
         // when it closes, so Escape and Tab always have a place to start.
