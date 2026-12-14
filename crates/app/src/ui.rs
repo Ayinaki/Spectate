@@ -5991,7 +5991,7 @@ impl SpectateApp {
         cx.notify();
     }
 
-        fn restore_video(&mut self) {
+    fn restore_video(&mut self) {
         let panel = self.login_open || self.shortcuts_open || self.switcher_open;
         if !self.video_started
             || overlay_hides_video(
