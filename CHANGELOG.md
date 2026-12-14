@@ -8,6 +8,7 @@ This is the first build since 0.1.27. No build shipped under 0.1.28 to 0.1.44, s
 
 ### Updates
 
+- The update dialog now fits a short window. The notes scroll inside the card, so the title and the answer row stay on screen and Continue can be pressed with the window only 480 pixels tall. Before, a long set of notes pushed the answer row past the window's bottom edge, where it could not be seen or clicked.
 - The first start on a new build shows a What's new panel with the newest changelog section and the older ones under it, scrolled in one card. It reads the changelog compiled into the exe, so it needs no network and no extra file. Escape, Enter, or Close puts it away, the version is then remembered, and it does not return until the next build. The card sits in the chat column and opens that column when it is closed, so the picture and playback are never covered.
 - The update dialog now shows the sections of the shipped changelog between the running build and the one on offer, not the release body fetched over the network, so it says what the download will bring and needs no network read for the notes. Continue to update starts the download as before, Cancel and Escape close it and change nothing, and an offered build with no section of its own says so. The start-up card and this dialog share one renderer for the notes.
 
