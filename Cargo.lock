@@ -4979,7 +4979,7 @@ dependencies = [
 
 [[package]]
 name = "spectate-app"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "gpui",
  "image",
@@ -5033,6 +5033,15 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "spectate-probe"
+version = "0.1.0"
+dependencies = [
+ "spectate-player",
+ "spectate-proxy",
+ "spectate-twitch",
 ]
 
 [[package]]

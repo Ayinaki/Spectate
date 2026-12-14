@@ -7,6 +7,11 @@ What changed in each Spectate build, newest first.
 ### Playback
 
 - A live load now starts one segment deeper than the Live delay margin, so the picture no longer stops at the edge while the next part of the stream arrives. Small keeps about 2 seconds of runway, Normal about 4 and Large about 8, and the measured delay and the jump to live are unchanged. Measured on a live channel: a load on the margin alone held 0 seconds of buffer and stopped for about 2 seconds, and one segment deeper held 1.1 to 2.6 seconds and did not stop.
+- A wait on the demuxer end now leaves one line in `phoenix.log` with how long it lasted and how far behind live the playhead was, so a stall seen in a session is a record and needs no probe run.
+
+### Tools
+
+- `cargo run --release --bin stall-probe -- <channel>` measures the live edge through the real proxy: segment length, how often a segment is published, the gap to the playable end, the buffer it holds, every wait over 300 ms with its place in the run, and one verdict line. It runs with no picture and no sound, so it measures the demuxer and not the window.
 
 ## 0.1.24 - 2026-12-14
 
