@@ -24,7 +24,11 @@ pub const USER_AGENT: &str = concat!("Spectate/", env!("CARGO_PKG_VERSION"));
 pub use bttv::Bttv;
 pub use client::{ChatConnection, ChatCredentials, ChatEvent};
 pub use compose::Composer;
-pub use emote_picker::{EmoteFragment, MAX_EMOTE_RESULTS, emote_fragment, emote_ranked};
+pub use emote_picker::{
+    EmoteFragment, EmoteSection, GridKey, MAX_EMOTE_RESULTS, PICKER_CELL, PICKER_GRID_MAX,
+    PICKER_RECENT_LABEL, emote_fragment, emote_ranked, emote_sections, grid_columns,
+    grid_first_row, grid_move,
+};
 pub use emotes::{Emote, EmoteSet, Fragment, merge_sets, resolve};
 /// FFZ channel and global emote sets. The app merges these with the 7TV
 /// and BTTV sets into one channel set and one global set, preferring 7TV,

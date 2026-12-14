@@ -15,6 +15,8 @@ What changed in each Spectate build, newest first.
 ### Chat
 
 - A failed chat connect and a dropped connection now read in full above the composer for 12 seconds, like a refused send. They used to stay in the header's short label, where they were cut to a fragment. Every chat status now comes from one string in `chat_notice`, so the text and the row cannot disagree.
+- The emote picker is a wrapping grid instead of one scrolling row. It lists the emotes picked most recently first, then the channel's 7TV, FFZ and BTTV emotes, then the channel's own Twitch emotes, then your own emotes and the ones from your subs. Arrow keys move, Enter picks, Escape closes, and the hovered or selected name shows under the grid.
+- Picker images arrive sooner. Every group is prefetched when a channel opens, Twitch emote images now stay on disk between sessions, and a failed image gets one immediate retry. A grid cell shows a name only when its image really failed.
 
 ## 0.1.22 - 2026-12-13
 

@@ -13,8 +13,14 @@ pub const OAUTH_TOKEN_URL: &str = "https://id.twitch.tv/oauth2/token";
 pub const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 /// The follows endpoint needs `user:read:follows`. Sending and reading chat
-/// need the chat scopes, so pairing asks for all three up front.
-pub const LOGIN_SCOPES: &[&str] = &["user:read:follows", "chat:edit", "chat:read"];
+/// need the chat scopes. The viewer's emote list, sub emotes included, needs
+/// `user:read:emotes`, so pairing asks for all four up front.
+pub const LOGIN_SCOPES: &[&str] = &[
+    "user:read:follows",
+    "user:read:emotes",
+    "chat:edit",
+    "chat:read",
+];
 
 /// Sending needs both chat scopes. A token without them can still read chat
 /// anonymously, but the composer must stay disabled.
@@ -29,6 +35,13 @@ pub fn has_chat_scope(scopes: &[String]) -> bool {
 /// it often lacks the scope.
 pub fn has_follow_scope(scopes: &[String]) -> bool {
     scopes.iter().any(|scope| scope == "user:read:follows")
+}
+
+/// The viewer's own emote list needs `user:read:emotes`. A pasted website
+/// token usually carries it, and an older pairing token does not, so the
+/// picker asks before it sends the request.
+pub fn has_emote_scope(scopes: &[String]) -> bool {
+    scopes.iter().any(|scope| scope == "user:read:emotes")
 }
 
 pub struct DeviceCode {
@@ -212,8 +225,8 @@ pub fn parse_device_poll(text: &str) -> Result<DevicePoll, Error> {
 mod tests {
     use super::{
         DEVICE_GRANT, DevicePoll, LOGIN_SCOPES, device_request, device_token_request,
-        has_chat_scope, has_follow_scope, parse_device_code, parse_device_poll, parse_device_token,
-        refresh_request,
+        has_chat_scope, has_emote_scope, has_follow_scope, parse_device_code, parse_device_poll,
+        parse_device_token, refresh_request,
     };
     use crate::AccessToken;
 
@@ -244,6 +257,14 @@ mod tests {
         assert!(has_follow_scope(&pairing));
         assert!(!has_follow_scope(&["chat:read".to_string()]));
         assert!(!has_follow_scope(&[]));
+    }
+
+    #[test]
+    fn the_viewer_emote_list_needs_the_emote_scope() {
+        let pairing: Vec<String> = LOGIN_SCOPES.iter().map(|scope| scope.to_string()).collect();
+        assert!(has_emote_scope(&pairing));
+        assert!(!has_emote_scope(&["user:read:follows".to_string()]));
+        assert!(!has_emote_scope(&[]));
     }
 
     #[test]

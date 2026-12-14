@@ -2,6 +2,7 @@ mod auth;
 mod channel;
 mod client;
 mod device;
+mod emotes;
 mod metadata;
 mod playlist;
 mod search;
@@ -20,9 +21,10 @@ pub use channel::normalize_channel;
 pub use client::{Client, Resolved};
 pub use device::{
     DEVICE_URL, DeviceCode, DevicePoll, DeviceToken, LOGIN_SCOPES, OAUTH_TOKEN_URL, device_request,
-    device_token_request, has_chat_scope, has_follow_scope, parse_device_code, parse_device_poll,
-    parse_device_token, refresh_request,
+    device_token_request, has_chat_scope, has_emote_scope, has_follow_scope, parse_device_code,
+    parse_device_poll, parse_device_token, refresh_request,
 };
+pub use emotes::{ChatEmote, parse_chat_emotes};
 pub use metadata::{StreamMetadata, metadata_request, parse_metadata};
 pub use playlist::{
     InitSection, MasterPlaylist, MediaPlaylist, NormalFailure, Segment, Variant, is_ad_title,
