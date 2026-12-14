@@ -8,9 +8,19 @@ What changed in each Spectate build, newest first.
 
 - A live load now starts one segment deeper than the Live delay margin, so the picture no longer stops at the edge while the next part of the stream arrives. Small keeps about 2 seconds of runway, Normal about 4 and Large about 8, and the measured delay and the jump to live are unchanged. Measured on a live channel: a load on the margin alone held 0 seconds of buffer and stopped for about 2 seconds, and one segment deeper held 1.1 to 2.6 seconds and did not stop.
 
+## 0.1.24 - 2026-12-14
+
+### Chat
+
+- The emote picker now explains an empty sub emote section instead of leaving it blank. A token saved before the emote scope gets one line and a Sign in again action, a failed read gets one line and Retry, and a channel with no sub emotes stays quiet.
+
+## 0.1.23 - 2026-12-14
+
 ### Chat
 
 - A failed chat connect and a dropped connection now read in full above the composer for 12 seconds, like a refused send. They used to stay in the header's short label, where they were cut to a fragment. Every chat status now comes from one string in `chat_notice`, so the text and the row cannot disagree.
+- The emote picker is a wrapping grid instead of one scrolling row. It lists the emotes picked most recently first, then the channel's 7TV, FFZ and BTTV emotes, then the channel's own Twitch emotes, then your own emotes and the ones from your subs. Arrow keys move, Enter picks, Escape closes, and the hovered or selected name shows under the grid.
+- Picker images arrive sooner. Every group is prefetched when a channel opens, Twitch emote images now stay on disk between sessions, and a failed image gets one immediate retry. A grid cell shows a name only when its image really failed.
 
 ## 0.1.22 - 2026-12-13
 

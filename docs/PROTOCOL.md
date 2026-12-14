@@ -4,7 +4,7 @@ Observed from SummaDiaboli's Chrome fork (`main`, checked 2026-11-29) and CoolCm
 
 This is a description of what the clients do, not a supported API. Treat every endpoint as private and every field as optional.
 
-Spectate's implementation covers steps 1 and 2, the master and media parsers, the two-list ad loop, the local HLS proxy for live playback (M4), the IRC reader, the 7TV, FFZ and BTTV set and image paths, the 7TV emote-owner lookup, the anonymous stream metadata and channel search queries, and the optional viewer identity path for followed channels. It sends nothing except the requests below.
+Spectate's implementation covers steps 1 and 2, the master and media parsers, the two-list ad loop, the local HLS proxy for live playback (M4), the IRC reader, the 7TV, FFZ and BTTV set and image paths, the two Helix chat emote lists, the 7TV emote-owner lookup, the anonymous stream metadata and channel search queries, and the optional viewer identity path for followed channels. It sends nothing except the requests below.
 
 ## What Twitch serves
 
@@ -102,6 +102,17 @@ Client-ID: <client_id from validate>
 ```
 
 The follows endpoint needs the `user:read:follows` scope. Pairing requests it; a pasted token may not include it, and the list then shows a pairing prompt. The app stops after five pages of 100 and renders every fetched channel in a scrolling column. `/helix/users` supplies avatars and display names for followed broadcaster ids; the viewer's own account row uses the public GQL profile below, so login does not depend on a second Helix lookup. `/helix/streams` supplies live state, game, title, viewers, and the preview thumbnail. The thumbnail URL carries `{width}` and `{height}` placeholders; the app fills them at 320x180 for the sidebar hover card. Merge by broadcaster id, then sort live first, by viewers, then by name.
+
+The emote picker reads two more Helix lists with the viewer token:
+
+```
+GET https://api.twitch.tv/helix/chat/emotes?broadcaster_id={id}&first=100&after={cursor}
+GET https://api.twitch.tv/helix/chat/emotes/user?user_id={id}&first=100&after={cursor}
+Authorization: Bearer <token>
+Client-ID: <client_id from validate>
+```
+
+`broadcaster_id` is the channel being watched and `user_id` is the signed-in viewer. Each page carries `data[]` with `id`, `name`, `images.url_2x`, and `pagination.cursor`; the app reads `id`, `name`, and `images.url_2x` and follows the cursor for at most ten pages of 100. `/helix/chat/emotes` needs only a user token. `/helix/chat/emotes/user` needs the `user:read:emotes` scope: pairing asks for it up front, and a token saved before that scope existed, or a pasted website token without it, gets `Unauthorized`, and the picker shows one line with a Sign in again action in place of that section. These emotes count as native Twitch emotes, not 7TV ones.
 
 Public channel profiles do not come from Helix. Anonymous Helix calls with the site `Client-ID` return 401 even for `GET /helix/users?login=`. Use GQL instead:
 
@@ -485,7 +496,9 @@ Third-party clients report a rate limit of roughly 10 requests per second. That 
 
 Spectate fetches the channel and global sets when playback resolves, using `channel_id` from the playback token for a stream, so its set load does not wait for chat, and the first replay page's `video.creator.id` for a VOD. A VOD token carries no channel id, and a VOD page carries `video.creator.id` even when it has no comments, so the replay starts the sets from its first page. The split fetch runs when the v3 user response has `emote_set: null`. The set endpoints carry `owner: null`, so the hover card's uploader comes from `GET https://7tv.io/v3/emotes/{id}`, fetched lazily for the open card.
 
-Images are fetched inside the app with `ureq`: 2x WebP for still emotes and the 1x GIF for animated chat rows. The `image` crate decodes the frames, and chat paints one frame from a shared epoch with `Window::paint_image`, not GPUI's `img`, so every copy of an emote shows the same frame and a slow paint skips ahead instead of slowing the animation. The memory cache is capped at 400 images and 96 MiB, with at most three decodes in flight. A failed download retries after 300 seconds, and a decoder-rejected disk copy retries at once; the emote name is drawn until an image arrives. The channel set also keeps downloads on disk under a 256 MiB cap and prefetches its first 64 images.
+Images are fetched inside the app with `ureq`: 2x WebP for still emotes and the 1x GIF for animated chat rows. The `image` crate decodes the frames, and chat paints one frame from a shared epoch with `Window::paint_image`, not GPUI's `img`, so every copy of an emote shows the same frame and a slow paint skips ahead instead of slowing the animation. The memory cache is capped at 400 images and 96 MiB, with at most three decodes in flight. A failed download gets one immediate retry, then waits 300 seconds, and a decoder-rejected disk copy is dropped and downloaded again; a chat row draws the emote name until an image arrives. The disk cache keeps 7TV images under their 7TV id and Twitch CDN images under their numeric id, in one folder under a 256 MiB cap.
+
+The composer picker is a wrapping grid above the field. Its sections run recently picked, the channel's 7TV set (which merges FFZ and BTTV), the channel's own Twitch emotes, then the viewer's own emotes including sub emotes. A name that appears twice shows once, in its first section, and the grid stops at 512 cells. A cell shows only the image, and the hovered or keyboard-selected name shows on one line under the grid. Arrow keys move, Enter picks, a click picks, and Escape closes. The picker prefetches every section's images when the sets arrive, so a cell usually paints from the cache instead of starting a download.
 
 ## Metadata
 
@@ -505,7 +518,7 @@ A term is trimmed, a leading `#` is dropped, and a term longer than 40 character
 
 The app shows the display name, live or offline state, title, game, and viewer count in the channel bar. The query runs independently of playback resolution, so a metadata failure only replaces the info block and never stops the video.
 
-Helix is used only for identity: validate, `/helix/users` for followed profiles, `/helix/channels/followed` for the list, and `/helix/streams` for live state. The viewer's own display name and avatar come from the public GQL profile, not a Helix lookup. The playback path never calls Helix. Anonymous Helix calls with the site client id are rejected, so public channel profiles come from GQL, not `/helix/users?login=`.
+Helix is used for identity and for the picker's Twitch emote sets: validate, `/helix/users` for followed profiles, `/helix/channels/followed` for the list, `/helix/streams` for live state, `/helix/chat/emotes` for the channel's emotes, and `/helix/chat/emotes/user` for the viewer's own. The viewer's own display name and avatar come from the public GQL profile, not a Helix lookup. The playback path never calls Helix. Anonymous Helix calls with the site client id are rejected, so public channel profiles come from GQL, not `/helix/users?login=`.
 
 ## Portable and browser-bound
 

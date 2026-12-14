@@ -138,6 +138,8 @@ fn default_record_history() -> bool {
 /// The longest login list the settings file will carry. The list is text the
 /// viewer typed, so a corrupt file must not make every write grow.
 const MAX_CHAT_HIDDEN_LOGINS: usize = 512;
+/// Emote names the picker keeps in its recent section.
+pub const RECENT_EMOTES_MAX: usize = 24;
 
 fn default_flash_live_follows() -> bool {
     DEFAULT_FLASH_LIVE_FOLLOWS
@@ -255,6 +257,10 @@ pub struct Settings {
     /// VODs the viewer has started, newest first. The app caps the list.
     #[serde(default)]
     pub vod_history: Vec<VodHistoryEntry>,
+    /// Emote names the viewer picked most recently, newest first. The picker
+    /// shows them as its first section.
+    #[serde(default)]
+    pub recent_emotes: Vec<String>,
     /// Ask before a VOD resumes at its saved position. Off always starts the
     /// VOD from the beginning.
     pub vod_resume: bool,
@@ -372,6 +378,18 @@ pub fn channel_key(channel: &str) -> String {
     channel.trim().trim_start_matches('#').to_ascii_lowercase()
 }
 
+/// Put `name` at the front of the recent emote list. A repeat moves up instead
+/// of appearing twice, and the oldest entry goes past the cap.
+pub fn remember_emote(recent: &mut Vec<String>, name: &str) {
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+    recent.retain(|existing| existing != name);
+    recent.insert(0, name.to_string());
+    recent.truncate(RECENT_EMOTES_MAX);
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -391,6 +409,7 @@ impl Default for Settings {
             vod_positions: HashMap::new(),
             vod_position_used: HashMap::new(),
             vod_history: Vec::new(),
+            recent_emotes: Vec::new(),
             vod_resume: true,
             vod_skip_muted: false,
             vod_chat: false,
@@ -457,6 +476,10 @@ impl Settings {
                     .is_none_or(|position| position.is_finite() && position >= 0.0)
         });
         self.watch_history.truncate(MAX_WATCH_HISTORY);
+        // A hand-edited list cannot grow without bound or carry a name the
+        // picker would show as an empty cell.
+        self.recent_emotes.retain(|name| !name.trim().is_empty());
+        self.recent_emotes.truncate(RECENT_EMOTES_MAX);
 
         for prefs in self.channel_prefs.values_mut() {
             if prefs
@@ -746,6 +769,7 @@ pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
     // The same bound on the copy, so a live list over the cap never grows the
     // file even if the write happens between a record and the next load.
     capped.watch_history.truncate(MAX_WATCH_HISTORY);
+    capped.recent_emotes.truncate(RECENT_EMOTES_MAX);
     let json = serde_json::to_vec_pretty(&capped).map_err(io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     let mut file = fs::File::create(&tmp)?;
@@ -820,6 +844,7 @@ mod tests {
                 thumbnail_url: "https://example.test/thumb.jpg".to_string(),
                 game: Some("Escape from Tarkov".to_string()),
             }],
+            recent_emotes: vec!["Kappa".to_string(), "Wave".to_string()],
             vod_resume: false,
             vod_skip_muted: true,
             vod_chat: true,
@@ -857,6 +882,49 @@ mod tests {
         save(&path, &settings).unwrap();
         assert_eq!(load(&path).unwrap(), settings);
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recent_emotes_survive_save_and_load() {
+        let dir = temp_dir("recent-emotes");
+        let path = dir.join("settings.json");
+        let settings = Settings {
+            recent_emotes: vec!["Kappa".to_string(), "Wave".to_string()],
+            ..Settings::default()
+        };
+
+        save(&path, &settings).unwrap();
+
+        assert_eq!(load(&path).unwrap().recent_emotes, settings.recent_emotes);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pick_moves_to_the_front_and_the_list_stays_capped() {
+        let mut recent = vec!["Wave".to_string(), "Kappa".to_string()];
+
+        remember_emote(&mut recent, "Kappa");
+        assert_eq!(recent, vec!["Kappa".to_string(), "Wave".to_string()]);
+
+        remember_emote(&mut recent, "  ");
+        assert_eq!(recent.len(), 2, "a blank name is ignored");
+
+        for index in 0..RECENT_EMOTES_MAX + 5 {
+            remember_emote(&mut recent, &format!("Emote{index}"));
+        }
+        assert_eq!(recent.len(), RECENT_EMOTES_MAX);
+        assert_eq!(recent[0], format!("Emote{}", RECENT_EMOTES_MAX + 4));
+    }
+
+    #[test]
+    fn a_settings_file_without_recent_emotes_loads_an_empty_list() {
+        let dir = temp_dir("no-recent");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"channel":"tarik"}"#).unwrap();
+
+        assert!(load(&path).unwrap().recent_emotes.is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1833,6 +1901,7 @@ mod tests {
                 thumbnail_url: "https://example.test/thumb.jpg".to_string(),
                 game: Some("Escape from Tarkov".to_string()),
             }],
+            recent_emotes: vec!["Kappa".to_string(), "Wave".to_string()],
             vod_resume: false,
             vod_skip_muted: true,
             vod_chat: true,
