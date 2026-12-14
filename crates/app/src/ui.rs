@@ -3201,7 +3201,7 @@ impl SpectateApp {
             chat_channel: None,
             chat_retry_at: None,
             chat_dropped: 0,
-            chat_status: SharedString::from("Chat offline"),
+            chat_status: SharedString::from(crate::chat_notice::OFFLINE),
             chat_modes: RoomModes::default(),
             chat_slow_at: None,
             chat_wait_seconds: 0,
@@ -6347,12 +6347,12 @@ impl SpectateApp {
             self.settings.chat_timestamps,
             self.local_utc_offset,
         )));
-        self.flash_chat_status("Message copied", cx);
+        self.flash_chat_status(crate::chat_notice::COPIED_MESSAGE, cx);
     }
 
     fn copy_chat_username(&mut self, message: &ChatMessage, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(chat_copy_username(message)));
-        self.flash_chat_status("Username copied", cx);
+        self.flash_chat_status(crate::chat_notice::COPIED_USERNAME, cx);
     }
 
     /// Shows a copy confirmation in the chat status line for two seconds. The
@@ -8474,7 +8474,7 @@ impl SpectateApp {
         self.stop_playback(cx);
         self.session = None;
         self.stop_chat(cx);
-        self.chat_status = SharedString::from("Loading VOD...");
+        self.chat_status = SharedString::from(crate::chat_notice::LOADING_VOD);
         self.set_vods_open(false);
         self.vods_loading = false;
         self.vods_generation += 1;
@@ -8517,7 +8517,7 @@ impl SpectateApp {
                         this.status =
                             SharedString::from("Could not start this VOD. Try another one.");
                         this.status_is_error = true;
-                        this.chat_status = SharedString::from("Chat offline");
+                        this.chat_status = SharedString::from(crate::chat_notice::OFFLINE);
                     }
                 }
 
@@ -10647,7 +10647,7 @@ impl SpectateApp {
             }
             Action::CopyName => {
                 cx.write_to_clipboard(ClipboardItem::new_string(card.name.clone()));
-                self.flash_chat_status("Name copied", cx);
+                self.flash_chat_status(crate::chat_notice::COPIED_NAME, cx);
                 self.close_person_card("copy name", cx);
             }
             Action::Reply => {
@@ -12376,7 +12376,7 @@ impl SpectateApp {
             if self.settings.vod_chat {
                 self.start_vod_replay(cx);
             } else {
-                self.chat_status = SharedString::from("VOD chat replay is off.");
+                self.chat_status = SharedString::from(crate::chat_notice::VOD_REPLAY_OFF);
             }
             self.set_vods_open(false);
             self.fit_video();
@@ -13793,7 +13793,7 @@ impl SpectateApp {
         self.reload_window = None;
         if self.vod_replay.take().is_some() {
             self.clear_chat_rows(cx);
-            self.chat_status = SharedString::from("Chat offline");
+            self.chat_status = SharedString::from(crate::chat_notice::OFFLINE);
             self.reset_chat_follow();
         }
 
@@ -14981,7 +14981,7 @@ impl SpectateApp {
             match event {
                 ChatEvent::Connected => {
                     tracing::info!(channel = ?self.chat_channel, "chat connected");
-                    self.chat_status = SharedString::from("Connected");
+                    self.chat_status = SharedString::from(crate::chat_notice::CONNECTED);
                     self.chat_retry_at = None;
                     self.chat_dropped = 0;
                     notify = true;
@@ -14990,12 +14990,9 @@ impl SpectateApp {
                     tracing::debug!(reason = %reason, "chat disconnected");
                     let dropped = std::mem::take(&mut self.chat_dropped);
                     self.chat_status = if dropped > 0 {
-                        SharedString::from(format!(
-                            "{dropped} message{} not sent. Reconnecting now.",
-                            if dropped == 1 { "" } else { "s" }
-                        ))
+                        SharedString::from(crate::chat_notice::dropped_send(dropped))
                     } else {
-                        SharedString::from("Chat disconnected. Reconnecting now.")
+                        SharedString::from(crate::chat_notice::DISCONNECTED)
                     };
                     notify = true;
                 }
@@ -15043,10 +15040,8 @@ impl SpectateApp {
                         self.remove_chat_message(&id, cx);
                     }
                     if count > 0 {
-                        self.chat_status = SharedString::from(format!(
-                            "{count} message{} not sent. Reconnecting now.",
-                            if count == 1 { "" } else { "s" }
-                        ));
+                        self.chat_status =
+                            SharedString::from(crate::chat_notice::dropped_send(count));
                     }
                     notify = true;
                 }
@@ -15092,7 +15087,8 @@ impl SpectateApp {
                             self.remove_chat_message(&id, cx);
                         }
                     }
-                    self.chat_status = SharedString::from(format!("Twitch: {text}"));
+                    self.chat_status =
+                        SharedString::from(crate::chat_notice::twitch_refusal(&text));
                     notify = true;
                 }
             }
@@ -15438,7 +15434,7 @@ impl SpectateApp {
             self.stop_chat(cx);
         }
         self.chat_channel = Some(channel.to_string());
-        self.chat_status = SharedString::from("Connecting...");
+        self.chat_status = SharedString::from(crate::chat_notice::CONNECTING);
 
         // The rows this channel had when it was last left come back through
         // the same append path as live ones, so they get the same fragments,
@@ -15498,10 +15494,8 @@ impl SpectateApp {
                 let delay = Duration::from_secs(5);
                 self.chat_retry_at = Some(Instant::now() + delay);
                 tracing::warn!(error = %err, "chat connect failed");
-                self.chat_status = SharedString::from(format!(
-                    "Chat did not connect. Retrying in {}s.",
-                    delay.as_secs()
-                ));
+                self.chat_status =
+                    SharedString::from(crate::chat_notice::connect_failed(delay.as_secs()));
             }
         }
 
@@ -15552,7 +15546,7 @@ impl SpectateApp {
         self.chat_channel = None;
         self.chat_retry_at = None;
         self.chat_dropped = 0;
-        self.chat_status = SharedString::from("Chat offline");
+        self.chat_status = SharedString::from(crate::chat_notice::OFFLINE);
         self.clear_chat_rows(cx);
         self.chat_room_id = None;
         self.chat_modes = RoomModes::default();
@@ -15833,10 +15827,7 @@ impl SpectateApp {
         // message comes back as the `msg_emoteonly` notice on `chat_status`.
         let now = Instant::now();
         if let Some(wait) = self.chat_send_wait(now) {
-            self.chat_status = SharedString::from(format!(
-                "Wait {}s before sending again.",
-                wait_seconds(wait)
-            ));
+            self.chat_status = SharedString::from(crate::chat_notice::wait(wait_seconds(wait)));
             cx.notify();
             return;
         }
@@ -15846,7 +15837,7 @@ impl SpectateApp {
             self.chat_slow_at = Some(now);
             self.chat_composer.clear();
             self.emote_picker_dismissed = None;
-            self.chat_status = SharedString::from("Connected");
+            self.chat_status = SharedString::from(crate::chat_notice::CONNECTED);
             let Some(auth) = self.auth.as_ref() else {
                 return;
             };
@@ -15874,8 +15865,7 @@ impl SpectateApp {
             }
             self.push_chat_message(message, cx);
         } else {
-            self.chat_status =
-                SharedString::from("Message not sent. Chat is offline and reconnecting.");
+            self.chat_status = SharedString::from(crate::chat_notice::SEND_OFFLINE);
         }
         cx.notify();
     }
@@ -15939,7 +15929,7 @@ impl SpectateApp {
         self.clear_chat_rows(cx);
         self.reset_chat_follow();
         self.scroll_chat_to_bottom();
-        self.chat_status = SharedString::from("Replay");
+        self.chat_status = SharedString::from(crate::chat_notice::REPLAY);
         self.vod_replay = Some(VodReplay {
             video_id,
             queue: VecDeque::new(),
