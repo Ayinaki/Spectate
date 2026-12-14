@@ -1635,6 +1635,9 @@ struct SpectateApp {
     /// Rows the scrollback cap dropped while the viewer was reading. Shown in
     /// Stats, so a capped session is visible in one place.
     chat_trimmed: u64,
+    /// Rows the chat connection's bounded queue dropped, so the log says when
+    /// a burst overran it.
+    chat_queue_dropped: u64,
     /// Virtualizes chat rows so only the visible rows and their overdraw are
     /// laid out, painted, and animated.
     chat_list: ListState,
@@ -3570,6 +3573,7 @@ impl SpectateApp {
             author_colors: AuthorColors::default(),
             chat_sequence: 0,
             chat_trimmed: 0,
+            chat_queue_dropped: 0,
             chat_list: ListState::new(0, ListAlignment::Bottom, px(CHAT_OVERDRAW)),
             chat_follow: true,
             chat_unread: 0,
@@ -15105,6 +15109,13 @@ impl SpectateApp {
         if let Some(chat) = self.chat.as_ref() {
             while let Some(event) = chat.try_recv() {
                 chat_events.push(event);
+            }
+            // The queue keeps the newest rows and drops the oldest when a
+            // burst outruns the UI. One line per change is the record.
+            let dropped = chat.dropped_rows();
+            if dropped > self.chat_queue_dropped {
+                self.chat_queue_dropped = dropped;
+                tracing::warn!(dropped, "chat queue full; dropped the oldest rows");
             }
         }
 
@@ -34353,6 +34364,137 @@ mod tests {
 
         let ids: Vec<&str> = ordered.iter().map(|(id, _, _)| id.as_str()).collect();
         assert_eq!(ids, vec!["01CCC", "01AAA"]);
+    }
+
+    /// What one chat row costs on the ingest path, on a set the size a busy
+    /// channel holds. Ignored: it is a measurement, not a check. Run:
+    /// cargo test --release -p spectate-app --bin spectate chat_ingest_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn chat_ingest_cost() {
+        use std::time::Instant;
+
+        const ROWS: usize = 6000;
+        fn emote(name: &str) -> spectate_chat::Emote {
+            spectate_chat::Emote {
+                id: name.to_string(),
+                name: name.to_string(),
+                url: format!("https://cdn.7tv.app/emote/{name}/1x.gif"),
+                preview_url: None,
+                preview_fallbacks: Vec::new(),
+                zero_width: false,
+                width: 28,
+                height: 28,
+                owner: None,
+                seven_tv: true,
+                global: false,
+            }
+        }
+
+        // 964 channel names and 132 globals: the sizes measured for a busy
+        // channel. The texts are the shape of a busy chat, with an emote in
+        // about half the rows.
+        let mut channel = spectate_chat::EmoteSet::default();
+        for index in 0..964 {
+            channel.insert(emote(&format!("E{index:04}")));
+        }
+        let mut global = spectate_chat::EmoteSet::default();
+        for index in 0..132 {
+            global.insert(emote(&format!("G{index:04}")));
+        }
+        let texts = [
+            "that was a nice play E0007",
+            "KEKW KEKW KEKW",
+            "bro is cooking E0311",
+            "GG",
+            "the chat is too fast G0012",
+            "lmao",
+            "this game is unreal E0777 E0777",
+            "what did I miss",
+        ];
+        let rows: Vec<&str> = (0..ROWS).map(|index| texts[index % texts.len()]).collect();
+        let viewer = "viewer";
+
+        // One tagged line as Twitch sends it, from the parser's own tests.
+        // The socket thread runs this, before the UI sees the message.
+        const LINE: &str = "@badge-info=subscriber/12;badges=moderator/1,subscriber/12;color=#FF0000;\
+            display-name=TheUser;emotes=25:0-4,12-16/1902:6-10;id=abc;mod=1;room-id=12345;\
+            tmi-sent-ts=1760000000000 :theuser!theuser@theuser.tmi.twitch.tv PRIVMSG #monstercat :Kappa Hello Keepo";
+        let started = Instant::now();
+        let mut parsed = 0usize;
+        for _ in 0..ROWS {
+            if let spectate_chat::ParsedLine::Message { message, .. } =
+                spectate_chat::parse_line(LINE)
+            {
+                parsed += message.text.len();
+            }
+        }
+        let parse_only = started.elapsed();
+
+        let started = Instant::now();
+        let mut parts = 0usize;
+        for text in &rows {
+            parts += spectate_chat::resolve(text, &[], &channel, &global).len();
+        }
+        let resolve_only = started.elapsed();
+
+        let started = Instant::now();
+        let mut counted = 0usize;
+        for text in &rows {
+            let fragments = spectate_chat::resolve(text, &[], &channel, &global);
+            counted += spectate_chat::split_links(text).len() - 1;
+            counted += usize::from(spectate_chat::mentions(text, viewer));
+            counted += fragments.len();
+        }
+        let with_link_and_mention = started.elapsed();
+
+        // The audit line the shell writes for every row, formatted but not
+        // written to the log sink.
+        let started = Instant::now();
+        let mut written = 0usize;
+        for (index, text) in rows.iter().enumerate() {
+            let line = format!(
+                "author={} id={index:08} text={text} emotes={} links={} moderator=false mentioned={}",
+                "viewer",
+                spectate_chat::resolve(text, &[], &channel, &global).len(),
+                spectate_chat::split_links(text).len() - 1,
+                spectate_chat::mentions(text, viewer),
+            );
+            written += line.len();
+        }
+        let with_log_line = started.elapsed();
+
+        // The row store: one push and one trim at the scrollback limit.
+        let started = Instant::now();
+        let mut store: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+        let mut trimmed = 0usize;
+        for row in 0..ROWS {
+            trimmed += super::trim_oldest(&mut store, super::CHAT_SCROLLBACK_LIMIT - 1).len();
+            store.push_back(row);
+        }
+        let store_only = started.elapsed();
+
+        let per_row =
+            |elapsed: std::time::Duration| elapsed.as_secs_f64() * 1_000_000.0 / ROWS as f64;
+        eprintln!(
+            "chat ingest, {ROWS} rows, {} parts, {written} chars of log line, {trimmed} rows trimmed, {parsed} chars parsed\n\
+             irc parse:         {:.2} us/row  {:.0} rows/s\n\
+             resolve:           {:.2} us/row  {:.0} rows/s\n\
+             link and mention:  {:.2} us/row  {:.0} rows/s  ({counted})\n\
+             with the log line: {:.2} us/row  {:.0} rows/s\n\
+             row store trim:    {:.2} us/row  {:.0} rows/s",
+            parts,
+            per_row(parse_only),
+            1.0 / (parse_only.as_secs_f64() / ROWS as f64),
+            per_row(resolve_only),
+            1.0 / (resolve_only.as_secs_f64() / ROWS as f64),
+            per_row(with_link_and_mention),
+            1.0 / (with_link_and_mention.as_secs_f64() / ROWS as f64),
+            per_row(with_log_line),
+            1.0 / (with_log_line.as_secs_f64() / ROWS as f64),
+            per_row(store_only),
+            1.0 / (store_only.as_secs_f64() / ROWS as f64),
+        );
     }
 
     #[test]

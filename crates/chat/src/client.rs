@@ -1,8 +1,9 @@
+use std::collections::VecDeque;
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -82,7 +83,7 @@ pub enum ChatEvent {
 }
 
 pub struct ChatConnection {
-    events: Receiver<ChatEvent>,
+    events: Arc<Mailbox>,
     commands: SyncSender<String>,
     channel: String,
     send_enabled: bool,
@@ -122,9 +123,10 @@ impl ChatConnection {
         }
         let send_enabled = credentials.is_some();
 
-        let (tx, events) = mpsc::sync_channel(EVENT_BACKLOG);
         let (commands, command_rx) = mpsc::sync_channel(COMMAND_BACKLOG);
         let stop = Arc::new(AtomicBool::new(false));
+        let events = Arc::new(Mailbox::new(stop.clone()));
+        let tx = events.clone();
         let joined = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         let thread_joined = joined.clone();
@@ -155,7 +157,13 @@ impl ChatConnection {
     }
 
     pub fn try_recv(&self) -> Option<ChatEvent> {
-        self.events.try_recv().ok()
+        self.events.try_recv()
+    }
+
+    /// How many chat rows the bounded queue dropped since this connection
+    /// opened. The newest rows are the ones kept.
+    pub fn dropped_rows(&self) -> u64 {
+        self.events.dropped()
     }
 
     /// Queue one chat message. The socket thread drops the command if the
@@ -183,9 +191,9 @@ impl Drop for ChatConnection {
 
         // A channel switch must not wait for the old socket: the reader can sit
         // in a 500 ms read or a write timeout. Join the thread on a reaper so
-        // it still cannot outlive the connection. The event receiver drops as
-        // soon as this returns, which unblocks a worker waiting on a full
-        // queue; the reaper then only waits for the socket to notice the stop.
+        // it still cannot outlive the connection. The queue is shared, so the
+        // stop flag is what closes it for the writer, and the reaper then only
+        // waits for the socket to notice the stop.
         if let Some(worker) = self.worker.take() {
             let _ = std::thread::Builder::new()
                 .name("spectate-chat-reaper".to_string())
@@ -234,24 +242,72 @@ fn link_action(idle: Duration, pinged: bool) -> LinkAction {
     }
 }
 
-fn send_event(tx: &SyncSender<ChatEvent>, event: ChatEvent) -> bool {
-    match event {
-        // Dropping a chat line under overload is better than building a
-        // backlog or blocking the socket reader. A full queue is not a
-        // disconnect; only a dropped receiver ends the connection.
-        ChatEvent::Message(_) => match tx.try_send(event) {
-            Ok(()) | Err(TrySendError::Full(_)) => true,
-            Err(TrySendError::Disconnected(_)) => false,
-        },
-        _ => tx.send(event).is_ok(),
+/// The socket thread's queue to the UI, bounded at `EVENT_BACKLOG`. A full
+/// queue drops its oldest message, so a viewer who falls behind sees the chat
+/// that just arrived instead of a stale wall, and memory stops at the bound.
+/// A control event is never dropped: it evicts a queued message.
+struct Mailbox {
+    /// Set by `ChatConnection::drop`. A write after that has no reader.
+    closed: Arc<AtomicBool>,
+    items: Mutex<VecDeque<ChatEvent>>,
+    dropped: AtomicU64,
+}
+
+impl Mailbox {
+    fn new(closed: Arc<AtomicBool>) -> Self {
+        Self {
+            closed,
+            items: Mutex::new(VecDeque::new()),
+            dropped: AtomicU64::new(0),
+        }
     }
+
+    fn push(&self, event: ChatEvent) -> bool {
+        if self.closed.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut items = self
+            .items
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if items.len() >= EVENT_BACKLOG {
+            let victim = items
+                .iter()
+                .position(|queued| matches!(queued, ChatEvent::Message(_)))
+                .unwrap_or(0);
+            if let Some(removed) = items.remove(victim)
+                && matches!(removed, ChatEvent::Message(_))
+            {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        items.push_back(event);
+        true
+    }
+
+    fn try_recv(&self) -> Option<ChatEvent> {
+        self.items
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
+    }
+
+    fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// Queue one event. False means the connection is closed, not that the queue
+/// was full: a full queue drops its oldest message and keeps going.
+fn send_event(tx: &Mailbox, event: ChatEvent) -> bool {
+    tx.push(event)
 }
 
 fn run(
     url: String,
     channel: String,
     credentials: Option<ChatCredentials>,
-    tx: SyncSender<ChatEvent>,
+    tx: Arc<Mailbox>,
     commands: Receiver<String>,
     joined: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -297,7 +353,7 @@ fn connect_once(
     url: &str,
     channel: &str,
     credentials: Option<&ChatCredentials>,
-    tx: &SyncSender<ChatEvent>,
+    tx: &Mailbox,
     commands: &Receiver<String>,
     link: LinkState<'_>,
 ) -> Result<(), Error> {
@@ -845,8 +901,83 @@ mod tests {
         assert_eq!(discard_commands(&receiver), 2);
         assert_eq!(discard_commands(&receiver), 0);
 
-        let (events, received) = mpsc::sync_channel(4);
-        assert!(send_event(&events, ChatEvent::SendDropped(2)));
-        assert!(matches!(received.try_recv(), Ok(ChatEvent::SendDropped(2))));
+        let mailbox = Mailbox::new(Arc::new(AtomicBool::new(false)));
+        assert!(send_event(&mailbox, ChatEvent::SendDropped(2)));
+        assert!(matches!(
+            mailbox.try_recv(),
+            Some(ChatEvent::SendDropped(2))
+        ));
+    }
+
+    fn message(index: usize) -> ChatMessage {
+        ChatMessage {
+            id: index.to_string(),
+            author: crate::Author {
+                name: "viewer".to_string(),
+                login: "viewer".to_string(),
+                color: None,
+                badges: Vec::new(),
+            },
+            text: "hello".to_string(),
+            emotes: Vec::new(),
+            sent_at: None,
+            reply: None,
+        }
+    }
+
+    /// A burst that outruns the UI stops at the bound and keeps the newest
+    /// rows: a viewer who falls behind wants the chat that just arrived.
+    #[test]
+    fn a_burst_keeps_the_newest_rows_and_a_fixed_bound() {
+        let mailbox = Mailbox::new(Arc::new(AtomicBool::new(false)));
+        let total = super::EVENT_BACKLOG + 88;
+        for index in 0..total {
+            assert!(send_event(&mailbox, ChatEvent::Message(message(index))));
+        }
+
+        let mut ids = Vec::new();
+        while let Some(event) = mailbox.try_recv() {
+            match event {
+                ChatEvent::Message(message) => ids.push(message.id),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        assert_eq!(ids.len(), super::EVENT_BACKLOG, "memory stops at the bound");
+        assert_eq!(ids.first().map(String::as_str), Some("88"));
+        assert_eq!(ids.last().cloned(), Some((total - 1).to_string()));
+        assert_eq!(mailbox.dropped(), 88);
+    }
+
+    /// A control event is not a row: it must survive a full queue.
+    #[test]
+    fn a_control_event_evicts_a_row_not_itself() {
+        let mailbox = Mailbox::new(Arc::new(AtomicBool::new(false)));
+        for index in 0..super::EVENT_BACKLOG {
+            assert!(send_event(&mailbox, ChatEvent::Message(message(index))));
+        }
+        assert!(send_event(
+            &mailbox,
+            ChatEvent::Disconnected("closed".to_string())
+        ));
+
+        let mut ids = Vec::new();
+        let mut disconnected = false;
+        while let Some(event) = mailbox.try_recv() {
+            match event {
+                ChatEvent::Message(message) => ids.push(message.id),
+                ChatEvent::Disconnected(_) => disconnected = true,
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        assert!(disconnected, "the control event stayed");
+        assert_eq!(ids.len(), super::EVENT_BACKLOG - 1, "one row made room");
+        assert_eq!(
+            ids.first().map(String::as_str),
+            Some("1"),
+            "the oldest row went"
+        );
+        assert_eq!(mailbox.dropped(), 1);
     }
 }
