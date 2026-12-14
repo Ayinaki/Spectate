@@ -2439,16 +2439,22 @@ fn emote_image_key(emote: &Emote) -> String {
 }
 
 /// The prefetch order: the grid's first page in the order it draws, then the
-/// rest in emote id order, capped. The page must never wait behind a channel
-/// set's tail. The tail is sorted by id because a set is a map, so the same
-/// emotes warm on every run.
+/// global set chat resolves but the grid never lists, then the rest in emote id
+/// order, capped. The page must never wait behind a channel set's tail, and a
+/// global emote is warmed before that tail because every channel uses it. Both
+/// tails are sorted by id because a set is a map, so the same emotes warm on
+/// every run.
 fn prefetch_order(
     mut wanted: Vec<(String, String, String)>,
+    mut globals: Vec<(String, String, String)>,
     page: usize,
     limit: usize,
 ) -> Vec<(String, String, String)> {
     let split = page.min(wanted.len()).min(limit);
     let mut head: Vec<(String, String, String)> = wanted.drain(..split).collect();
+    globals.sort_by(|left, right| left.0.cmp(&right.0));
+    let room = limit.saturating_sub(head.len());
+    head.extend(globals.into_iter().take(room));
     wanted.sort_by(|left, right| left.0.cmp(&right.0));
     head.append(&mut wanted);
     head.truncate(limit);
@@ -18562,7 +18568,16 @@ impl SpectateApp {
             .filter(|emote| !emote.url.is_empty())
             .map(|emote| (emote.id.clone(), emote_image_key(emote), emote.url.clone()))
             .collect();
-        let wanted = prefetch_order(wanted, PREFETCH_FIRST_PAGE, PREFETCH_EMOTES);
+        // Chat resolves against the global set too, and the grid never lists
+        // it, so a global emote used to draw its name on first sight. The
+        // globals warm after the grid's first page and before the set's tail.
+        let globals: Vec<(String, String, String)> = self
+            .seven_tv_global
+            .iter()
+            .filter(|emote| !emote.url.is_empty())
+            .map(|emote| (emote.id.clone(), emote_image_key(emote), emote.url.clone()))
+            .collect();
+        let wanted = prefetch_order(wanted, globals, PREFETCH_FIRST_PAGE, PREFETCH_EMOTES);
         for (_, key, url) in wanted {
             if self.images.peek(&key).is_some() || self.image_is_pending(&key) {
                 continue;
@@ -34289,7 +34304,7 @@ mod tests {
             ("01AAA".to_string(), "a".to_string(), "a".to_string()),
             ("01CCC".to_string(), "c".to_string(), "c".to_string()),
         ];
-        let ordered = super::prefetch_order(wanted, 3, 10);
+        let ordered = super::prefetch_order(wanted, Vec::new(), 3, 10);
         let ids: Vec<&str> = ordered.iter().map(|(id, _, _)| id.as_str()).collect();
         assert_eq!(&ids[..3], &["01ZZZ", "01MMM", "01AAA"]);
         assert_eq!(&ids[3..], &["01CCC"]);
@@ -34302,10 +34317,28 @@ mod tests {
             ("01AAA".to_string(), "a".to_string(), "a".to_string()),
             ("01BBB".to_string(), "b".to_string(), "b".to_string()),
         ];
-        let ordered = super::prefetch_order(wanted, 1, 2);
+        let ordered = super::prefetch_order(wanted, Vec::new(), 1, 2);
         assert_eq!(ordered.len(), 2);
         assert_eq!(ordered[0].0, "01CCC", "the page cell keeps its place");
         assert_eq!(ordered[1].0, "01AAA", "the tail takes the lowest id");
+    }
+
+    /// Chat resolves a global emote that the grid never lists, so the warm
+    /// list takes it after the grid's first page and before the set's tail.
+    #[test]
+    fn the_prefetch_warms_a_global_emote_before_the_channel_tail() {
+        let wanted = vec![
+            ("p1".to_string(), "p1".to_string(), "p1".to_string()),
+            ("p2".to_string(), "p2".to_string(), "p2".to_string()),
+            ("t1".to_string(), "t1".to_string(), "t1".to_string()),
+        ];
+        let globals = vec![
+            ("g2".to_string(), "g2".to_string(), "g2".to_string()),
+            ("g1".to_string(), "g1".to_string(), "g1".to_string()),
+        ];
+        let ordered = super::prefetch_order(wanted, globals, 2, 5);
+        let ids: Vec<&str> = ordered.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["p1", "p2", "g1", "g2", "t1"]);
     }
 
     #[test]

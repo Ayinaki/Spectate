@@ -2,6 +2,12 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.35 - 2026-12-14
+
+### Chat
+
+- Emote images warm when a channel opens for the global 7TV, FFZ and BTTV sets as well as the channel's own, so an emote chat uses from a global set usually draws its image on the first sight instead of its name.
+
 ## 0.1.34 - 2026-12-14
 
 ### Playback
