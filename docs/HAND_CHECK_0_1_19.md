@@ -119,7 +119,7 @@ Log: `chat disconnected` is `debug`, so it is absent at the default level, and a
 
 Two other statuses open the same row: a Twitch refusal sets `Twitch: <reason>` (send twice quickly in a slow-mode room), and a dropped socket with a queued send sets `1 message not sent. Reconnecting now.` Those write no log line either.
 
-Note: at 0.1.19 `Chat disconnected. Reconnecting now.` and `Chat did not connect. Retrying in 5s.` stayed in the header's label, so this check covered two of the four causes. 0.1.23 closed that gap, so expect the row for both and read the text back.
+Note: at 0.1.19 `Chat disconnected. Reconnecting now.` and `Chat did not connect. Retrying in 5s.` stayed in the header's label, so this check covered two of the four causes. 0.1.27 closed that gap, so expect the row for both and read the text back.
 
 ## 7. The failure line in fullscreen
 
@@ -163,6 +163,6 @@ A paused or rewound stream moves the handle slowly left by design, because the r
 
 The cause was one classifier behind one wording change. `chat_notice::is_fault` looked for `Chat unavailable: ` and `Reconnecting: `, and the shell had written neither since `Chat did not connect. Retrying in {}s.` and `Chat disconnected. Reconnecting now.` replaced them. Two of its three prefixes pointed at text nothing produces.
 
-0.1.23 gives every chat status one constant in `crates/app/src/chat_notice.rs`, and the shell builds its status from those constants. `is_fault` reads the same constants, so a wording change moves the writer and the classifier together. `every_status_the_shell_writes_is_classified` and `every_fault_lands_in_the_row_with_its_whole_text` cover every string the shell can set.
+0.1.27 gives every chat status one constant in `crates/app/src/chat_notice.rs`, and the shell builds its status from those constants. `is_fault` reads the same constants, so a wording change moves the writer and the classifier together. `every_status_the_shell_writes_is_classified` and `every_fault_lands_in_the_row_with_its_whole_text` cover every string the shell can set.
 
 The check in section 6 still applies, and it now expects the row for a failed connect and for a dropped connection, with the whole text.
