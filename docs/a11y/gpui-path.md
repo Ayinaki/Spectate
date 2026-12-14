@@ -89,7 +89,9 @@ Others worth naming: the fullscreen style mark (`win32.rs:306`) relies on GPUI d
 
 **mpv does not change.** Spectate creates the video window (`win32.rs:696`), not gpui. Neither an accesskit build of gpui nor a bump changes that. The video host stays a second top-level window and stays outside the shell's UIA fragment, because a fragment can only contain child windows.
 
-Two things follow. The video host has to answer `WM_GETOBJECT` itself, or it appears as a nameless pane in the reader's window list. mpv's own child window (class `mpv`) has no `WM_GETOBJECT` case and falls through to `DefWindowProcW`, so it has to be hidden from the tree rather than labelled.
+Two things follow. The video host has to answer `WM_GETOBJECT` itself, or the default proxy describes it as a pane named from its window text, with nothing under it. mpv's own child window (class `mpv`) has no `WM_GETOBJECT` case and falls through to `DefWindowProcW`, so it gets the default proxy for its class.
+
+Hiding either window through the message is not an option. A server that returns zero is still reported: MSAA supplies a proxied object for a window without an `IAccessible`, and UIA still builds the window element from the handle. Only a provider that leaves a node out of its fragment removes it, so the video window keeps its own element until it publishes one.
 
 **A gpui upgrade does not fix the video window.** It fixes the shell only. Anyone who expects the upgrade to make the whole app accessible is counting one window twice.
 
