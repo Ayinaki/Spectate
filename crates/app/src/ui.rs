@@ -1328,6 +1328,9 @@ struct SpectateApp {
     /// holds the keyboard while it is.
     notes_open: bool,
     notes_focus: FocusHandle,
+    /// The start-up card's scroll position, so a debug run can report how far
+    /// the card reaches and prove the oldest section is on the way.
+    notes_scroll: ScrollHandle,
     /// The quick switcher: whether it is up, its filter text, the rows built
     /// from memory, the highlighted row, and the handle that holds its keys.
     switcher_open: bool,
@@ -3417,6 +3420,7 @@ impl SpectateApp {
             shortcuts_focus: cx.focus_handle(),
             notes_open: false,
             notes_focus: cx.focus_handle(),
+            notes_scroll: ScrollHandle::new(),
             switcher_open: false,
             switcher_query: String::new(),
             switcher_rows: Vec::new(),
@@ -4010,6 +4014,8 @@ impl SpectateApp {
             return;
         }
         self.update_prompt.open();
+        #[cfg(debug_assertions)]
+        update::reset_continue_rect();
         tracing::info!("update dialog shown");
         // The dialog is drawn in the shell and the picture is its own window
         // above it, so the picture steps aside until the dialog closes.
@@ -5671,7 +5677,44 @@ impl SpectateApp {
         self.chat_forced_open = true;
         self.notes_focus.focus(window);
         tracing::info!(version = release_notes::VERSION, "release notes shown");
+        #[cfg(debug_assertions)]
+        if release_notes::probe_requested() {
+            self.start_notes_probe(cx);
+        }
         cx.notify();
+    }
+
+    /// Debug hook: report where the card opens, then scroll it to the end and
+    /// report that too, so a run can prove the newest section is at the top and
+    /// the oldest one at the bottom without reading a picture.
+    #[cfg(debug_assertions)]
+    fn start_notes_probe(&mut self, cx: &mut Context<Self>) {
+        let sections = release_notes::sections();
+        let newest = sections
+            .first()
+            .map(|section| section.version.clone())
+            .unwrap_or_default();
+        let oldest = sections
+            .last()
+            .map(|section| section.version.clone())
+            .unwrap_or_default();
+        let scroll = self.notes_scroll.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let max = f32::from(scroll.max_offset().height);
+            let opens = 0.0 - f32::from(scroll.offset().y);
+            tracing::info!(version = %newest, offset = opens, max, "notes card opens");
+            scroll.set_offset(Point::new(px(0.0), px(-max)));
+            let _ = this.update(cx, |_this, cx| cx.notify());
+            cx.background_executor()
+                .timer(Duration::from_millis(800))
+                .await;
+            let bottom = -f32::from(scroll.offset().y);
+            tracing::info!(version = %oldest, offset = bottom, max, "notes card bottom");
+        })
+        .detach();
     }
 
     /// Close the panel and remember this build, so it opens on the next one
@@ -5689,7 +5732,8 @@ impl SpectateApp {
     /// The card sits in the column, so chat rows, the picture and playback are
     /// untouched while it is up.
     fn notes_card(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let body = notes_body("notes-body", &release_notes::sections());
+        let body =
+            notes_body("notes-body", &release_notes::sections()).track_scroll(&self.notes_scroll);
         div()
             .id("notes-card")
             .flex()
@@ -21156,6 +21200,66 @@ impl SpectateApp {
             notes_body("update-body", &sections).into_any_element()
         };
 
+        // The answer row is built here so a debug run can measure the Continue
+        // button and put the pointer on it. A release build has no canvas.
+        let continue_button = div()
+            .id("update-continue")
+            .track_focus(&self.update_focus[1])
+            .focus(focus::style)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.answer_update_prompt(PromptAnswer::Continue, window, cx)
+            }))
+            .h(px(30.0))
+            .px(px(10.0))
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .bg(rgb(SELECTED))
+            .text_size(px(11.0))
+            .text_color(rgb(TEXT))
+            .hover(|style| style.bg(rgb(HOVER)))
+            .child("Continue to update");
+        #[cfg(debug_assertions)]
+        let continue_button = continue_button.child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .child(
+                    canvas(
+                        |bounds, _window, _cx| update::log_continue_rect(bounds),
+                        |_bounds, (), _window, _cx| {},
+                    )
+                    .size_full(),
+                ),
+        );
+        let answers = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .id("update-cancel")
+                    .track_focus(&self.update_focus[0])
+                    .focus(focus::style)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.answer_update_prompt(PromptAnswer::Cancel, window, cx)
+                    }))
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .bg(rgb(RAISED))
+                    .text_size(px(11.0))
+                    .text_color(rgb(MUTED))
+                    .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                    .child("Cancel"),
+            )
+            .child(continue_button);
+
         div()
             .id("update-backdrop")
             .occlude()
@@ -21196,64 +21300,7 @@ impl SpectateApp {
                                     .text_color(rgb(DIM))
                                     .child("Tab to switch. Esc cancels."),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .id("update-cancel")
-                                            .track_focus(&self.update_focus[0])
-                                            .focus(focus::style)
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, window, cx| {
-                                                    this.answer_update_prompt(
-                                                        PromptAnswer::Cancel,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                },
-                                            ))
-                                            .h(px(30.0))
-                                            .px(px(10.0))
-                                            .rounded(px(4.0))
-                                            .flex()
-                                            .items_center()
-                                            .bg(rgb(RAISED))
-                                            .text_size(px(11.0))
-                                            .text_color(rgb(MUTED))
-                                            .hover(|style| {
-                                                style.bg(rgb(HOVER)).text_color(rgb(TEXT))
-                                            })
-                                            .child("Cancel"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("update-continue")
-                                            .track_focus(&self.update_focus[1])
-                                            .focus(focus::style)
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, window, cx| {
-                                                    this.answer_update_prompt(
-                                                        PromptAnswer::Continue,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                },
-                                            ))
-                                            .h(px(30.0))
-                                            .px(px(10.0))
-                                            .rounded(px(4.0))
-                                            .flex()
-                                            .items_center()
-                                            .bg(rgb(SELECTED))
-                                            .text_size(px(11.0))
-                                            .text_color(rgb(TEXT))
-                                            .hover(|style| style.bg(rgb(HOVER)))
-                                            .child("Continue to update"),
-                                    ),
-                            ),
+                            .child(answers),
                     ),
             )
     }
