@@ -2,6 +2,13 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.45 - 2026-12-14
+
+### Tools
+
+- The smoke job now presses Continue for real. It waits until the update dialog is drawn over the start-up splash, presses the rect the dialog logged for the button at the size the dialog drew it, and fails unless the dialog settles on Start and nothing reaches the download path. Before, the press landed on the splash, and on the 640x480 run it landed outside the window, because the logged rect belongs to the layout the app drew and the run had already resized it.
+- The 640x480 picture of the What's new card is taken after the card scrolls to its end, so the oldest section sits in the picture the job keeps.
+
 ## 0.1.44 - 2026-12-14
 
 ### Tools
