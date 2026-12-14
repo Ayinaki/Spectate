@@ -169,6 +169,52 @@ pub fn relative_jump(behind: f64, margin: f64) -> f64 {
     (behind - margin).max(0.0)
 }
 
+/// What a settle to the live edge does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Settle {
+    /// The playhead already sits inside the reserve, so nothing moves.
+    Stay,
+    /// Seek to this position inside the range.
+    Seek(f64),
+    /// Step this far forward when the player reports no range.
+    Step(f64),
+    /// The player reports nothing to seek inside, so a reload is the only way.
+    Reload,
+}
+
+/// Where a settle to live lands, and whether it fires at all.
+///
+/// A settle leaves the Live delay margin plus one segment: the runway a stream
+/// load starts with, one segment deeper than the margin. A segment published
+/// late then costs that runway and not a stop. `segment` is the playlist's own
+/// segment length; zero, which is what no proxy measures, keeps the old
+/// margin-only landing.
+pub fn settle(
+    range: Option<SeekableRange>,
+    duration: Option<f64>,
+    time_pos: Option<f64>,
+    behind: Option<f64>,
+    margin: f64,
+    segment: f64,
+) -> Settle {
+    let reserve = margin + segment.max(0.0);
+    if delay(range, duration, time_pos, margin).is_none() && behind.is_none() {
+        // Measured, and the playhead is already inside the reserve.
+        return if window(range, time_pos, margin).is_some()
+            || (duration.is_some() && time_pos.is_some())
+        {
+            Settle::Stay
+        } else {
+            Settle::Reload
+        };
+    }
+    match (target(range, duration, reserve), behind) {
+        (Some(target), _) => Settle::Seek(target),
+        (None, Some(behind)) => Settle::Step(relative_jump(behind, reserve)),
+        (None, None) => Settle::Stay,
+    }
+}
+
 /// What a quality switch does with the gap the viewer had. A window that
 /// reaches back to it keeps the gap; one that does not starts at its oldest
 /// point instead.
@@ -220,9 +266,10 @@ pub fn time_parts(delay: Option<u32>) -> (&'static str, String) {
 mod tests {
     use super::{
         Resume::{Clamped, Kept},
+        Settle,
         Step::{self, Edge, Target},
         behind, control_parts, delay, fraction, jump_reloads, position_at, relative_jump, resume,
-        span, step, target, time_parts, window,
+        settle, span, step, target, time_parts, window,
     };
     use spectate_player::SeekableRange;
 
@@ -552,6 +599,53 @@ mod tests {
         // The target is a function of the range and the margin only, so a
         // rewound playhead changes nothing until a control asks for it.
         assert_eq!(target(Some(window), None, 4.0), Some(116.0));
+    }
+
+    /// A settle leaves the choice's margin plus one segment, the runway a load
+    /// starts with, for each of the three choices.
+    #[test]
+    fn a_settle_leaves_the_margin_and_one_segment_of_runway() {
+        let window = range(0.0, 120.0);
+        for (margin, landing) in [(2.0, 116.0), (4.0, 114.0), (8.0, 110.0)] {
+            assert_eq!(
+                settle(window, None, Some(60.0), None, margin, 2.0),
+                Settle::Seek(landing)
+            );
+        }
+    }
+
+    /// A player inside the reserve has room, so no correction fires.
+    #[test]
+    fn a_player_with_room_does_not_settle_again() {
+        assert_eq!(
+            settle(range(0.0, 120.0), None, Some(119.0), None, 4.0, 2.0),
+            Settle::Stay
+        );
+        assert_eq!(
+            settle(None, Some(120.0), Some(119.0), None, 4.0, 2.0),
+            Settle::Stay
+        );
+    }
+
+    /// The counted gap carries the same reserve, and a player with nothing to
+    /// seek inside reloads.
+    #[test]
+    fn a_counted_gap_steps_back_by_the_reserve() {
+        assert_eq!(
+            settle(None, None, Some(10.0), Some(30.0), 4.0, 2.0),
+            Settle::Step(24.0)
+        );
+        assert_eq!(settle(None, None, None, None, 4.0, 2.0), Settle::Reload);
+    }
+
+    /// A direct stream has no proxy to measure a segment, so the settle keeps
+    /// the margin alone.
+    #[test]
+    fn a_direct_stream_settles_on_the_margin_alone() {
+        assert_eq!(
+            settle(range(0.0, 120.0), None, Some(60.0), None, 4.0, 0.0),
+            Settle::Seek(116.0)
+        );
     }
 
     /// A jump to live lands the choice's margin before the edge, for each of
