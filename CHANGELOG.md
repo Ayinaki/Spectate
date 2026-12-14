@@ -2,6 +2,14 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.38 - 2026-12-14
+
+Docs: [docs/AUDIT_CHAT_RATE_2026-12-14.md](docs/AUDIT_CHAT_RATE_2026-12-14.md) records what one chat row costs on a 964 name channel set, 3.04 microseconds from the IRC line to the row store, against 7.5 rows a second delivered by a busy channel.
+
+### Chat
+
+- A burst of chat that outruns the wall now drops the oldest queued rows instead of the newest, so a slow frame does not cost the messages that just arrived. The queue stays at 512 events, a control event is never dropped, and the log gets one warn line when the count rises.
+
 ## 0.1.37 - 2026-12-14
 
 Docs: [docs/CHECK_0_1_36.md](docs/CHECK_0_1_36.md) is a ten minute pass on a live channel for the four changes since 0.1.27 that no test can settle: the live edge at each Live delay setting, the LIVE readout slot, the emote image repeats, and the player bar peek.
