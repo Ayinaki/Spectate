@@ -21197,7 +21197,10 @@ impl SpectateApp {
                 )))
                 .into_any_element()
         } else {
-            notes_body("update-body", &sections).into_any_element()
+            notes_body("update-body", &sections)
+                .flex_1()
+                .min_h(px(0.0))
+                .into_any_element()
         };
 
         // The answer row is built here so a debug run can measure the Continue
@@ -21260,6 +21263,8 @@ impl SpectateApp {
             )
             .child(continue_button);
 
+        // The card never grows past the window: a long set of notes scrolls
+        // inside it, so the answer row stays on screen in a short window.
         div()
             .id("update-backdrop")
             .occlude()
@@ -21274,6 +21279,7 @@ impl SpectateApp {
             .child(
                 div()
                     .w(px(440.0))
+                    .max_h_full()
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
