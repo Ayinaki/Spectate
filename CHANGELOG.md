@@ -2,6 +2,14 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.37 - 2026-12-14
+
+Docs: [docs/CHECK_0_1_36.md](docs/CHECK_0_1_36.md) is a ten minute pass on a live channel for the four changes since 0.1.27 that no test can settle: the live edge at each Live delay setting, the LIVE readout slot, the emote image repeats, and the player bar peek.
+
+### Tools
+
+- A debug run with `SPECTATE_FORCE_PLAYER_STOP=1` retires the player as if it had failed to start, so the failed playback line and its Retry button can be checked on demand. A release build ignores the variable.
+
 ## 0.1.36 - 2026-12-14
 
 ### Chat
