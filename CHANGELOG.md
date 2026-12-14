@@ -4,6 +4,12 @@ What changed in each Spectate build, newest first.
 
 ## Unreleased
 
+## 0.1.24 - 2026-12-14
+
+### Chat
+
+- The emote picker now explains an empty sub emote section instead of leaving it blank. A token saved before the emote scope gets one line and a Sign in again action, a failed read gets one line and Retry, and a channel with no sub emotes stays quiet.
+
 ## 0.1.23 - 2026-12-14
 
 ### Chat
