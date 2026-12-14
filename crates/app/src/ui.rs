@@ -1,5 +1,5 @@
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -251,6 +251,22 @@ const PREFETCH_EMOTES: usize = 256;
 /// scrolls instead of growing, so an open picker costs one page of cells.
 const PICKER_ROWS: usize = 6;
 const PICKER_PANEL_HEIGHT: f32 = PICKER_CELL * PICKER_ROWS as f32;
+/// The cells the picker shows before its first scroll, at the widest chat
+/// column (10 cells). Prefetch puts these ahead of the rest of a large channel
+/// set, so the first page is on its way while the channel is still starting.
+const PREFETCH_FIRST_PAGE: usize = PICKER_ROWS * 10;
+/// The wait before each retry of a failed emote image. The first is immediate,
+/// then one, four, and sixteen seconds. A fifth failure leaves the key to the
+/// cache's normal retry window, so a dead CDN cannot spin.
+const IMAGE_RETRY_DELAYS: [Duration; 4] = [
+    Duration::ZERO,
+    Duration::from_secs(1),
+    Duration::from_secs(4),
+    Duration::from_secs(16),
+];
+/// Failed keys waiting for a backoff retry. The attempt count bounds each key;
+/// this bounds the map when many distinct images fail.
+const IMAGE_RETRY_LIMIT: usize = 128;
 /// A section heading and the space after a section's grid.
 const PICKER_HEADER_HEIGHT: f32 = 16.0;
 const PICKER_SECTION_GAP: f32 = 4.0;
@@ -333,6 +349,9 @@ const FOLLOW_MENU_RESET_ROW: f32 = 22.0;
 /// The chat copy menu: a name line over two actions.
 const CHAT_MENU_WIDTH: f32 = 190.0;
 const CHAT_MENU_HEIGHT: f32 = 84.0;
+/// The chat search close control's name. A lone glyph gives a reader and a
+/// new viewer nothing to go on.
+const CHAT_SEARCH_CLOSE_LABEL: &str = "Close";
 
 // Warm graphite surfaces, a bone text ramp, and one accent. Every accent in the
 // shell reads ACCENT or a variant mixed from it, so the chrome moves as one
@@ -350,7 +369,7 @@ const BORDER: u32 = 0x27272b;
 /// control, which nothing else on the panel marks. It clears 3:1 on every
 /// surface one of those sits on, so the box stays visible without a fill of its
 /// own. Dividers keep BORDER.
-const EDGE: u32 = 0x767068;
+const EDGE: u32 = 0x7a7368;
 const TRACK: u32 = 0x2d2c29;
 const TEXT: u32 = 0xf4f1ea;
 const MUTED: u32 = 0xb5aea4;
@@ -1751,9 +1770,9 @@ struct SpectateApp {
     image_requests: RefCell<VecDeque<(String, String)>>,
     /// Images that arrived while the decode slots were full.
     deferred_images: VecDeque<(String, String)>,
-    /// Emote keys that already spent their one immediate retry. A second
-    /// failure waits for the normal retry window instead of looping.
-    image_retried: HashSet<String>,
+    /// Failed emote keys waiting for a backoff retry, with the URL the poll
+    /// needs when the wait ends.
+    image_retries: HashMap<String, ImageRetry>,
     /// The shipped titlebar art, decoded once at startup.
     brand_mark: Option<Arc<RenderImage>>,
     brand_wordmark: Option<Arc<RenderImage>>,
@@ -2017,6 +2036,7 @@ enum ShellControl {
     LoginSide,
     SettingsLink,
     SidebarToggle,
+    EmotePicker,
     ChatComposer,
     SendChat,
     Volume,
@@ -2116,7 +2136,7 @@ fn login_method_step(current: LoginMethod, key: &str) -> Option<LoginMethod> {
 }
 
 impl ShellControl {
-    const ALL: [ShellControl; 12] = [
+    const ALL: [ShellControl; 13] = [
         ShellControl::Watch,
         ShellControl::History,
         ShellControl::Update,
@@ -2125,6 +2145,7 @@ impl ShellControl {
         ShellControl::LoginSide,
         ShellControl::SettingsLink,
         ShellControl::SidebarToggle,
+        ShellControl::EmotePicker,
         ShellControl::ChatComposer,
         ShellControl::SendChat,
         ShellControl::Volume,
@@ -2150,7 +2171,12 @@ fn focus_order(
     if followed {
         stops.push(FocusStop::Followed);
     }
-    stops.extend(shell.iter().map(|control| FocusStop::Shell(*control)));
+    // The composer's stop is its own field handle. A shell handle for it
+    // would be a stop nothing paints, and Tab would land on nothing.
+    stops.extend(shell.iter().map(|control| match *control {
+        ShellControl::ChatComposer => FocusStop::Chat,
+        control => FocusStop::Shell(control),
+    }));
     stops
 }
 
@@ -2387,15 +2413,47 @@ fn emote_image_key(emote: &Emote) -> String {
     format!("emote:{}", emote.url)
 }
 
-/// The prefetch order: sorted by emote id, then capped. A set is a map, so its
-/// order changes between runs; sorting warms the same emotes every time.
+/// The prefetch order: the grid's first page in the order it draws, then the
+/// rest in emote id order, capped. The page must never wait behind a channel
+/// set's tail. The tail is sorted by id because a set is a map, so the same
+/// emotes warm on every run.
 fn prefetch_order(
     mut wanted: Vec<(String, String, String)>,
+    page: usize,
     limit: usize,
 ) -> Vec<(String, String, String)> {
+    let split = page.min(wanted.len()).min(limit);
+    let mut head: Vec<(String, String, String)> = wanted.drain(..split).collect();
     wanted.sort_by(|left, right| left.0.cmp(&right.0));
-    wanted.truncate(limit);
-    wanted
+    head.append(&mut wanted);
+    head.truncate(limit);
+    head
+}
+
+/// The wait before a retry, from the number of failures so far. None means the
+/// key has spent its attempts.
+fn image_retry_delay(failures: u8) -> Option<Duration> {
+    let index = usize::from(failures).checked_sub(1)?;
+    IMAGE_RETRY_DELAYS.get(index).copied()
+}
+
+/// What a picker cell draws: its image, an empty placeholder while the load is
+/// in flight, or the emote's name once the load settled as a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmoteCellFace {
+    Image,
+    Pending,
+    Name,
+}
+
+fn emote_cell_face(has_image: bool, settled: bool) -> EmoteCellFace {
+    if has_image {
+        EmoteCellFace::Image
+    } else if settled {
+        EmoteCellFace::Name
+    } else {
+        EmoteCellFace::Pending
+    }
 }
 
 /// The viewed channel's or the viewer's Helix emotes as a set the picker draws.
@@ -2427,6 +2485,15 @@ struct PickerCache {
     recent: Vec<String>,
     sets_version: u64,
     sections: Rc<Vec<PickerSection>>,
+}
+
+/// One failed emote image waiting to be asked for again.
+struct ImageRetry {
+    url: String,
+    failures: u8,
+    due: Instant,
+    /// A retry is queued or loading, so the poll must not queue a second one.
+    queued: bool,
 }
 
 /// How the viewer's own emote list stands. The picker names a missing scope or
@@ -2481,6 +2548,51 @@ fn viewer_emote_notice(state: ViewerEmotesState) -> Option<ViewerEmoteNotice> {
             action: ViewerEmoteAction::Retry,
         }),
         ViewerEmotesState::Unknown | ViewerEmotesState::Loading | ViewerEmotesState::Ready => None,
+    }
+}
+
+/// What Enter does while the picker row is open. A grid with cells picks one;
+/// an empty grid with a notice runs the notice's action, so a sign-in or a
+/// retry does not need the pointer; anything else is the composer's Send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerEnter {
+    Pick,
+    Notice(ViewerEmoteAction),
+    Send,
+}
+
+fn picker_enter(total: usize, notice: Option<ViewerEmoteNotice>) -> PickerEnter {
+    if total > 0 {
+        PickerEnter::Pick
+    } else if let Some(notice) = notice {
+        PickerEnter::Notice(notice.action)
+    } else {
+        PickerEnter::Send
+    }
+}
+
+/// A picker cell's mark. The accent border alone says the selection by colour,
+/// so the selected cell also draws the focus mark's 2px bottom bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PickerCellMark {
+    fill: u32,
+    outline: u32,
+    bottom_bar: bool,
+}
+
+fn picker_cell_mark(selected: bool) -> PickerCellMark {
+    if selected {
+        PickerCellMark {
+            fill: RAISED,
+            outline: ACCENT,
+            bottom_bar: true,
+        }
+    } else {
+        PickerCellMark {
+            fill: 0,
+            outline: 0,
+            bottom_bar: false,
+        }
     }
 }
 
@@ -3493,7 +3605,7 @@ impl SpectateApp {
             image_loads: crate::image_cache::DecodeSlots::new(IMAGE_LOADS),
             image_requests: RefCell::new(VecDeque::new()),
             deferred_images: VecDeque::new(),
-            image_retried: HashSet::new(),
+            image_retries: HashMap::new(),
             brand_mark,
             brand_wordmark,
             dropped_images: Vec::new(),
@@ -6715,6 +6827,7 @@ impl SpectateApp {
         }
         controls.push(ShellControl::SidebarToggle);
         if self.chat_composer_visible() {
+            controls.push(ShellControl::EmotePicker);
             controls.push(ShellControl::ChatComposer);
             controls.push(ShellControl::SendChat);
         }
@@ -7180,6 +7293,18 @@ impl SpectateApp {
                 }
                 _ => {}
             }
+        }
+
+        // The Emotes control is a Tab stop, so Enter or Space on it opens the
+        // picker the same way a click does.
+        if matches!(event.keystroke.key.as_str(), "enter" | "space")
+            && self
+                .shell_handle(ShellControl::EmotePicker)
+                .is_focused(window)
+        {
+            self.open_emote_picker(window, cx);
+            cx.stop_propagation();
+            return;
         }
 
         if self.vod_resume_prompt.is_some() {
@@ -10632,7 +10757,7 @@ impl SpectateApp {
                     .text_size(px(11.0))
                     .text_color(rgb(MUTED))
                     .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-                    .child("x")
+                    .child(CHAT_SEARCH_CLOSE_LABEL)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.close_chat_search("close button", Some(window), cx)
                     })),
@@ -14828,6 +14953,7 @@ impl SpectateApp {
         notify |= self.adaptive_quality(cx);
         notify |= self.close_pointer_previews(cx);
         notify |= std::mem::take(&mut self.chat_images_dirty);
+        self.retry_due_images();
         self.load_requested_images(cx);
         #[cfg(debug_assertions)]
         proxy_check::tick(self, cx);
@@ -15726,6 +15852,7 @@ impl SpectateApp {
             .retain(|(key, _)| !key.starts_with("emote:"));
         let removed = self.images.remove_prefix("emote:");
         self.release_images(removed);
+        self.image_retries.clear();
         self.deferred_images
             .retain(|(key, _)| !key.starts_with("emote:"));
     }
@@ -15834,6 +15961,40 @@ impl SpectateApp {
 
     /// Enter while the grid is open picks the selected cell instead of sending.
     /// Returns whether a pick happened.
+    /// The notice's action, from a click or from Enter on an empty grid.
+    fn run_viewer_emote_action(
+        &mut self,
+        action: ViewerEmoteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ViewerEmoteAction::SignIn => self.open_login(window, cx, LoginReason::SwitchAccount),
+            ViewerEmoteAction::Retry => self.retry_viewer_emotes(cx),
+        }
+    }
+
+    /// Enter with the picker row open: pick a cell, run the notice's action, or
+    /// leave the key to the composer. Returns whether the picker used the key.
+    fn picker_enter_action(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(query) = self
+            .emote_picker_fragment()
+            .map(|fragment| fragment.query.to_owned())
+        else {
+            return false;
+        };
+        let sections = self.emote_picker_sections(&query);
+        let total: usize = sections.iter().map(|section| section.emotes.len()).sum();
+        match picker_enter(total, viewer_emote_notice(self.viewer_emotes_state)) {
+            PickerEnter::Pick => self.pick_selected_emote(window, cx),
+            PickerEnter::Notice(action) => {
+                self.run_viewer_emote_action(action, window, cx);
+                true
+            }
+            PickerEnter::Send => false,
+        }
+    }
+
     fn pick_selected_emote(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(query) = self
             .emote_picker_fragment()
@@ -15979,7 +16140,7 @@ impl SpectateApp {
                 let key = emote_image_key(emote);
                 self.request_chat_image(key.clone(), emote.url.clone());
                 let image = self.images.peek(&key).cloned();
-                let failed = image.is_none() && self.images.settled(&key);
+                let face = emote_cell_face(image.is_some(), self.images.settled(&key));
                 let is_selected = index == selected;
                 if is_selected {
                     selected_name = emote.name.clone();
@@ -16011,8 +16172,15 @@ impl SpectateApp {
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.pick_emote(picked.clone(), window, cx);
                     }));
-                if is_selected {
-                    cell = cell.bg(rgb(RAISED)).border_1().border_color(rgb(ACCENT));
+                let mark = picker_cell_mark(is_selected);
+                if mark.bottom_bar {
+                    // The accent border alone is colour only, so the selected
+                    // cell also draws the focus mark's 2px bottom bar.
+                    cell = cell
+                        .bg(rgb(mark.fill))
+                        .border_1()
+                        .border_color(rgb(mark.outline))
+                        .border_b_2();
                 }
                 cell = cell.child(match image {
                     Some(image) => div()
@@ -16025,7 +16193,7 @@ impl SpectateApp {
                                 .h_full(),
                         )
                         .into_any_element(),
-                    None if failed => div()
+                    None if face == EmoteCellFace::Name => div()
                         .w_full()
                         .h_full()
                         .flex()
@@ -16100,12 +16268,7 @@ impl SpectateApp {
                             .hover(|style| style.text_color(rgb(TEXT)))
                             .child(SharedString::from(action.label()))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                match action {
-                                    ViewerEmoteAction::SignIn => {
-                                        this.open_login(window, cx, LoginReason::SwitchAccount)
-                                    }
-                                    ViewerEmoteAction::Retry => this.retry_viewer_emotes(cx),
-                                }
+                                this.run_viewer_emote_action(action, window, cx);
                             })),
                     ),
             );
@@ -16184,7 +16347,7 @@ impl SpectateApp {
             return;
         }
         if keystroke.key.eq_ignore_ascii_case("enter") {
-            if self.pick_selected_emote(window, cx) {
+            if self.picker_enter_action(window, cx) {
                 cx.stop_propagation();
                 return;
             }
@@ -17614,6 +17777,7 @@ impl SpectateApp {
     fn queue_all_emote_images(&mut self, cx: &mut Context<Self>) {
         let removed = self.images.remove_prefix("emote:");
         self.release_images(removed);
+        self.image_retries.clear();
         self.image_requests
             .borrow_mut()
             .retain(|(key, _)| !key.starts_with("emote:"));
@@ -18223,7 +18387,7 @@ impl SpectateApp {
             .filter(|emote| !emote.url.is_empty())
             .map(|emote| (emote.id.clone(), emote_image_key(emote), emote.url.clone()))
             .collect();
-        let wanted = prefetch_order(wanted, PREFETCH_EMOTES);
+        let wanted = prefetch_order(wanted, PREFETCH_FIRST_PAGE, PREFETCH_EMOTES);
         for (_, key, url) in wanted {
             if self.images.peek(&key).is_some() || self.image_is_pending(&key) {
                 continue;
@@ -18259,6 +18423,67 @@ impl SpectateApp {
         // bottom requests last. Push it to the front to load what the user is
         // watching before older visible rows above it.
         requests.push_front((key, url));
+    }
+
+    /// Put a failed emote image back in the queue after its backoff delay. The
+    /// attempt count stops a dead CDN from spinning.
+    fn schedule_image_retry(&mut self, key: String, url: String) {
+        let now = Instant::now();
+        let entry = self
+            .image_retries
+            .entry(key.clone())
+            .or_insert_with(|| ImageRetry {
+                url: url.clone(),
+                failures: 0,
+                due: now,
+                queued: false,
+            });
+        entry.url = url;
+        entry.failures = entry.failures.saturating_add(1);
+        entry.queued = false;
+        match image_retry_delay(entry.failures) {
+            Some(delay) => entry.due = now + delay,
+            None => {
+                self.image_retries.remove(&key);
+                return;
+            }
+        }
+        // Keep the map small: drop the wait that ends first.
+        while self.image_retries.len() > IMAGE_RETRY_LIMIT {
+            let Some(oldest) = self
+                .image_retries
+                .iter()
+                .min_by_key(|(_, retry)| retry.due)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.image_retries.remove(&oldest);
+        }
+        self.retry_due_images();
+    }
+
+    /// Queue every failed image whose wait has ended, once. A retry that fails
+    /// again goes back through `schedule_image_retry` with the next wait.
+    fn retry_due_images(&mut self) {
+        let now = Instant::now();
+        let due: Vec<(String, String)> = self
+            .image_retries
+            .iter()
+            .filter(|(_, retry)| !retry.queued && retry.due <= now)
+            .map(|(key, retry)| (key.clone(), retry.url.clone()))
+            .collect();
+        for (key, url) in due {
+            if self.images.peek(&key).is_some() {
+                self.image_retries.remove(&key);
+                continue;
+            }
+            if let Some(retry) = self.image_retries.get_mut(&key) {
+                retry.queued = true;
+            }
+            self.images.retry_failure(&key);
+            self.image_requests.borrow_mut().push_back((key, url));
+        }
     }
 
     fn load_requested_images(&mut self, cx: &mut Context<Self>) {
@@ -18405,7 +18630,7 @@ impl SpectateApp {
                             this.images
                                 .finish_load_weighted(key, decoded.image, decoded.bytes);
                         this.release_images(removed);
-                        this.image_retried.remove(&card_key);
+                        this.image_retries.remove(&card_key);
                         if let Some(card_id) = card_id.as_ref() {
                             // The cache can still reject the decoded image
                             // when every cached frame is visible. In that
@@ -18423,14 +18648,11 @@ impl SpectateApp {
                         this.images.fail_load(key.clone());
                         if let Some(card_id) = card_id.as_ref() {
                             this.retry_emote_card_fallback(key, card_id, cx);
-                        } else if key.starts_with("emote:")
-                            && this.image_retried.insert(key.clone())
-                        {
-                            // One immediate retry: a dropped connection must
-                            // not cost this emote the full retry window while
-                            // its row is on screen. A second failure waits.
-                            this.images.retry_failure(&key);
-                            this.image_requests.borrow_mut().push_back((key, retry_url));
+                        } else if key.starts_with("emote:") {
+                            // One immediate retry, then waits of 1, 4 and 16
+                            // seconds. A dead CDN spends four attempts and
+                            // stops, so no visible cell spins on it.
+                            this.schedule_image_retry(key, retry_url);
                         }
                     }
                 }
@@ -24321,6 +24543,15 @@ impl Render for SpectateApp {
 
             let emote_button = div()
                 .id("emote-picker-open")
+                .track_focus(self.shell_handle(ShellControl::EmotePicker))
+                .focus(focus::style)
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    drop_press_focus(
+                        self.shell_handle(ShellControl::EmotePicker).clone(),
+                        self.focus_handle.clone(),
+                    ),
+                )
                 .flex_none()
                 .px(px(6.0))
                 .py(px(3.0))
@@ -29740,6 +29971,8 @@ mod tests {
             ("a panel", super::PANEL),
             ("a raised panel", super::RAISED),
             ("a hovered row", super::HOVER),
+            // A secondary button keeps its EDGE outline on a selected fill.
+            ("a selected row", super::SELECTED),
         ] {
             check(
                 &format!("a text field outline on {surface_label}"),
@@ -29782,7 +30015,7 @@ mod tests {
     }
 
     /// The Reset and the other secondary bar buttons outline with EDGE, not
-    /// the divider BORDER: 3.82:1 on the sheet, where BORDER is 1.26:1. BORDER
+    /// the divider BORDER: 3.99:1 on the sheet, where BORDER is 1.26:1. BORDER
     /// stays for dividers, which mark no boundary a pointer has to find.
     #[test]
     fn the_secondary_button_outline_is_the_readable_edge() {
@@ -32402,6 +32635,9 @@ mod tests {
             1 + player.len() + 1 + 3 + 1 + ShellControl::ALL.len()
         );
         for control in ShellControl::ALL {
+            if control == ShellControl::ChatComposer {
+                continue;
+            }
             assert_eq!(
                 stops
                     .iter()
@@ -32411,6 +32647,25 @@ mod tests {
                 "{control:?} is missing or repeated"
             );
         }
+        // The composer's stop is the field's own handle. A shell handle for it
+        // would be a stop nothing paints, and Tab would land on nothing.
+        assert_eq!(
+            stops
+                .iter()
+                .filter(|stop| **stop == FocusStop::Chat)
+                .count(),
+            1,
+            "the composer is not a stop"
+        );
+        assert!(!stops.contains(&FocusStop::Shell(ShellControl::ChatComposer)));
+        assert_eq!(
+            stops
+                .iter()
+                .filter(|stop| **stop == FocusStop::Shell(ShellControl::EmotePicker))
+                .count(),
+            1,
+            "the Emotes control is not a stop"
+        );
 
         // Nothing painted means nothing to stop on.
         assert_eq!(
@@ -33523,33 +33778,90 @@ mod tests {
     }
 
     #[test]
-    fn the_prefetch_takes_the_same_emotes_every_run() {
-        // A set is a map, so the input order changes between runs.
+    fn the_prefetch_puts_the_grid_page_before_the_tail() {
+        // The grid draws these in this order. The first page keeps it even
+        // when its ids sort after the tail's.
+        let wanted = vec![
+            ("01ZZZ".to_string(), "z".to_string(), "z".to_string()),
+            ("01MMM".to_string(), "m".to_string(), "m".to_string()),
+            ("01AAA".to_string(), "a".to_string(), "a".to_string()),
+            ("01CCC".to_string(), "c".to_string(), "c".to_string()),
+        ];
+        let ordered = super::prefetch_order(wanted, 3, 10);
+        let ids: Vec<&str> = ordered.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(&ids[..3], &["01ZZZ", "01MMM", "01AAA"]);
+        assert_eq!(&ids[3..], &["01CCC"]);
+    }
+
+    #[test]
+    fn the_prefetch_tail_is_stable_and_capped() {
         let wanted = vec![
             ("01CCC".to_string(), "c".to_string(), "c".to_string()),
             ("01AAA".to_string(), "a".to_string(), "a".to_string()),
             ("01BBB".to_string(), "b".to_string(), "b".to_string()),
         ];
-        let ordered = super::prefetch_order(wanted, super::PREFETCH_EMOTES);
+        let ordered = super::prefetch_order(wanted, 1, 2);
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].0, "01CCC", "the page cell keeps its place");
+        assert_eq!(ordered[1].0, "01AAA", "the tail takes the lowest id");
+    }
+
+    #[test]
+    fn a_failed_image_retries_four_times_then_stops() {
+        use std::time::Duration;
+        assert_eq!(super::image_retry_delay(1), Some(Duration::ZERO));
+        assert_eq!(super::image_retry_delay(2), Some(Duration::from_secs(1)));
+        assert_eq!(super::image_retry_delay(3), Some(Duration::from_secs(4)));
+        assert_eq!(super::image_retry_delay(4), Some(Duration::from_secs(16)));
+        assert_eq!(super::image_retry_delay(5), None);
+        assert_eq!(super::image_retry_delay(200), None);
+    }
+
+    #[test]
+    fn enter_on_an_empty_picker_runs_its_notice() {
+        use super::{
+            PickerEnter, ViewerEmoteAction, ViewerEmotesState, picker_enter, viewer_emote_notice,
+        };
+        assert_eq!(picker_enter(3, None), PickerEnter::Pick);
+        assert_eq!(picker_enter(0, None), PickerEnter::Send);
         assert_eq!(
-            ordered
-                .iter()
-                .map(|(id, _, _)| id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["01AAA", "01BBB", "01CCC"]
+            picker_enter(0, viewer_emote_notice(ViewerEmotesState::MissingScope)),
+            PickerEnter::Notice(ViewerEmoteAction::SignIn)
         );
-        // The cap keeps the lowest ids, which are the same on every run.
-        let capped = super::prefetch_order(
-            vec![
-                ("01CCC".to_string(), "c".to_string(), "c".to_string()),
-                ("01AAA".to_string(), "a".to_string(), "a".to_string()),
-                ("01BBB".to_string(), "b".to_string(), "b".to_string()),
-            ],
-            2,
+        assert_eq!(
+            picker_enter(0, viewer_emote_notice(ViewerEmotesState::Failed)),
+            PickerEnter::Notice(ViewerEmoteAction::Retry)
         );
-        assert_eq!(capped.len(), 2);
-        assert_eq!(capped[0].0, "01AAA");
-        assert_eq!(capped[1].0, "01BBB");
+    }
+
+    #[test]
+    fn the_selected_cell_has_a_shape_mark() {
+        use super::{ACCENT, PickerCellMark, RAISED, picker_cell_mark};
+        assert_eq!(
+            picker_cell_mark(true),
+            PickerCellMark {
+                fill: RAISED,
+                outline: ACCENT,
+                bottom_bar: true,
+            }
+        );
+        assert!(!picker_cell_mark(false).bottom_bar);
+    }
+
+    #[test]
+    fn the_search_close_is_a_word_not_a_glyph() {
+        let label = super::CHAT_SEARCH_CLOSE_LABEL;
+        assert!(label.len() > 1);
+        assert!(label.chars().all(|ch| ch.is_ascii_alphabetic()));
+    }
+
+    #[test]
+    fn a_cell_names_an_emote_only_after_the_load_failed() {
+        use super::EmoteCellFace;
+        assert_eq!(super::emote_cell_face(true, false), EmoteCellFace::Image);
+        assert_eq!(super::emote_cell_face(true, true), EmoteCellFace::Image);
+        assert_eq!(super::emote_cell_face(false, false), EmoteCellFace::Pending);
+        assert_eq!(super::emote_cell_face(false, true), EmoteCellFace::Name);
     }
 
     #[test]
