@@ -6,6 +6,7 @@ The dated records below describe the state on their own date and may not match `
 
 - [README.md](../README.md): the live front page, with install steps, a quick start, the keyboard shortcut and settings tables, the files and data paths, troubleshooting, the performance numbers and the build steps.
 - [CHANGELOG.md](../CHANGELOG.md): the live release record, newest first, with one section per release.
+- [release-0.1.45.md](release-0.1.45.md): the 0.1.45 release notes, the tag and publish commands, the three asset names and sizes, the checksum, and the checks only the owner can do in an installed build.
 - [release-0.1.27.md](release-0.1.27.md): the 0.1.27 release notes, the tag and publish commands, the three asset names, and the checks only the owner can do in an installed build.
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md): the live guide to the failures a viewer can meet, from a frozen picture and missing emotes to a 502 from the local proxy and a window that does not open, with what each one means and what to do next.
 
