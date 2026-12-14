@@ -18,8 +18,10 @@ What changed in each Spectate build, newest first.
 - An empty sub emote section now explains itself instead of staying blank. A token saved before the emote scope gets one line and a Sign in again action, a failed read gets one line and Retry, and a channel with no sub emotes stays quiet.
 - A failed chat connect and a dropped connection now read in full above the composer for 12 seconds, like a refused send. They used to stay in the header's short label, where they were cut to a fragment.
 - Tab lands on the chat composer itself instead of an unpainted handle, and the Emotes control is a Tab stop that opens the picker with Enter or Space.
+- With the emote picker open, Tab enters the grid on its first cell. The arrows walk the cells, Enter picks, Shift+Tab returns to the draft, and Escape closes the row and puts the keyboard back where it came from.
+- Chat rows keep their identity from the message store, so a trim, an edit or a delete above cannot move focus or the selection to a different message.
 - With the picker open on an empty grid, Enter runs the notice action, Sign in again or Retry, instead of sending the draft.
-- The selected picker cell draws a 2px bar as well as its accent border, so the selection does not rest on colour alone, and the chat search close control says Close instead of x.
+- The selected picker cell draws a 2px bottom bar as well as its accent border, so the selection does not rest on colour alone, and the chat search close control says Close instead of x.
 - The outline on a secondary button now clears 3:1 against the selected fill it can sit on.
 
 ## 0.1.22 - 2026-12-13

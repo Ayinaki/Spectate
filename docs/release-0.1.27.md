@@ -1,11 +1,14 @@
 # Release 0.1.27
 
-State when this was written: `main` at `919a688`, `crates/app/Cargo.toml` and
+State when this was written: `main` at `36370c8`, `crates/app/Cargo.toml` and
 `Cargo.lock` at 0.1.27, no tag yet, last published release v0.1.22. Read
 `docs/RELEASE_CHECKLIST.md` for the general order.
 
-No release blocker. One open pull request, #250, is not on `main`; 0.1.27 ships
-without it.
+No release blocker. Pull request #250 merged while this branch was open and
+bumped the tree to 0.1.28. No build shipped under that number, so the release
+stays 0.1.27: this branch sets the manifest and the lock back to 0.1.27 and
+carries #250's two changes in the notes. Do not merge another version bump
+before the tag.
 
 ## Notes
 
@@ -24,8 +27,10 @@ without it.
 - An empty sub emote section now explains itself instead of staying blank. A token saved before the emote scope gets one line and a Sign in again action, a failed read gets one line and Retry, and a channel with no sub emotes stays quiet.
 - A failed chat connect and a dropped connection now read in full above the composer for 12 seconds, like a refused send. They used to stay in the header's short label, where they were cut to a fragment.
 - Tab lands on the chat composer itself instead of an unpainted handle, and the Emotes control is a Tab stop that opens the picker with Enter or Space.
+- With the emote picker open, Tab enters the grid on its first cell. The arrows walk the cells, Enter picks, Shift+Tab returns to the draft, and Escape closes the row and puts the keyboard back where it came from.
+- Chat rows keep their identity from the message store, so a trim, an edit or a delete above cannot move focus or the selection to a different message.
 - With the picker open on an empty grid, Enter runs the notice action, Sign in again or Retry, instead of sending the draft.
-- The selected picker cell draws a 2px bar as well as its accent border, so the selection does not rest on colour alone, and the chat search close control says Close instead of x.
+- The selected picker cell draws a 2px bottom bar as well as its accent border, so the selection does not rest on colour alone, and the chat search close control says Close instead of x.
 - The outline on a secondary button now clears 3:1 against the selected fill it can sit on.
 ```
 
@@ -34,7 +39,7 @@ the release page.
 
 0.1.23 to 0.1.26 were version bumps from single feature pull requests and no
 build shipped under them. 0.1.27 is the first build since v0.1.22, so its notes
-carry every change merged on 14 December.
+carry every change merged on 14 December, #250 included.
 
 ## Publish
 
@@ -104,8 +109,9 @@ sha256sum -c Spectate-Setup-0.1.27.exe.sha256
 3. Start a live channel. Look for: picture and chat arrive, and the Live control
    sits still while the delay number changes.
 4. Press Emotes. Look for: the wrapping grid, the recent emotes first, arrows
-   move, Enter picks, and the name shows under the grid. No display run was done
-   on this grid before release.
+   move, Enter picks, and the name shows under the grid. Tab from the draft must
+   enter the grid on its first cell and Shift+Tab must come back. No display run
+   was done on this grid before release.
 5. With a pairing login, open the picker's sub emote section. Look for: your own
    emotes and your sub emotes, or the one line and Sign in again for a token
    saved before the emote scope.
