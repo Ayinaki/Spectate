@@ -115,15 +115,17 @@ pub fn emote_ranked<'a>(sets: &[&'a EmoteSet], query: &str) -> Vec<&'a Emote> {
 /// the caller gives, which is the channel set, the viewer's own channel emotes,
 /// then the sub emotes. A name appears once, in the first group that holds it.
 /// Matching and sorting inside a group follow `emote_ranked`: prefix matches
-/// before substring matches, each in case-insensitive name order.
+/// before substring matches, each in case-insensitive name order. `budget` caps
+/// the whole list: the picker passes `PICKER_GRID_MAX`, and the image warm list
+/// passes a size that keeps every emote, because it has a cap of its own.
 pub fn emote_sections<'a>(
     query: &str,
     recent: &[String],
     groups: &[(&'static str, &'a EmoteSet)],
+    mut budget: usize,
 ) -> Vec<EmoteSection<'a>> {
     let mut seen: HashSet<&'a str> = HashSet::new();
     let mut sections = Vec::new();
-    let mut budget = PICKER_GRID_MAX;
 
     // A recent name resolves through the same sets the grid lists, so it can
     // never offer an emote this channel does not have. A name that is not in
@@ -453,7 +455,8 @@ mod tests {
         // The grid's Enter takes the cell the arrow keys are on. This pins the
         // splice it makes when that cell is not the first one.
         let channel = set(&[("1", "Kappa"), ("2", "Keepo")]);
-        let sections = super::emote_sections("", &[], &[("Channel", &channel)]);
+        let sections =
+            super::emote_sections("", &[], &[("Channel", &channel)], super::PICKER_GRID_MAX);
         let second = sections[0].emotes[1].clone();
         assert_eq!(second.name, "Keepo");
 
@@ -494,7 +497,7 @@ mod tests {
         ];
         let recent = vec!["SubWave".to_string()];
 
-        let sections = emote_sections("", &recent, &groups);
+        let sections = emote_sections("", &recent, &groups, PICKER_GRID_MAX);
 
         assert_eq!(
             labels(&sections),
@@ -519,7 +522,7 @@ mod tests {
             "Wave".to_string(),
         ];
 
-        let sections = emote_sections("", &recent, &groups);
+        let sections = emote_sections("", &recent, &groups, PICKER_GRID_MAX);
 
         // The channel section is now empty and is dropped, so the next heading
         // is the viewer's own set. The unknown recent name adds no cell.
@@ -536,7 +539,7 @@ mod tests {
         let own = set(&[("4", "MyKappa"), ("5", "Other")]);
         let groups = [("Channel", &channel), ("Your channel", &own)];
 
-        let sections = emote_sections("kap", &[], &groups);
+        let sections = emote_sections("kap", &[], &groups, PICKER_GRID_MAX);
 
         let channel_names: Vec<&str> = sections[0]
             .emotes
@@ -577,7 +580,7 @@ mod tests {
             ("Sub emotes", &subs),
         ];
 
-        let sections = emote_sections("", &[], &groups);
+        let sections = emote_sections("", &[], &groups, PICKER_GRID_MAX);
         let total: usize = sections.iter().map(|section| section.emotes.len()).sum();
 
         assert_eq!(total, PICKER_GRID_MAX);
@@ -674,7 +677,7 @@ mod tests {
         let start = std::time::Instant::now();
         let mut total = 0;
         for _ in 0..200 {
-            let sections = emote_sections("", &recent, &groups);
+            let sections = emote_sections("", &recent, &groups, PICKER_GRID_MAX);
             total = sections.iter().map(|section| section.emotes.len()).sum();
             let mut selected = 0;
             for key in [GridKey::Right, GridKey::Down, GridKey::Left, GridKey::Up] {

@@ -2,6 +2,12 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.36 - 2026-12-14
+
+### Chat
+
+- Emote images warm in the order the viewer uses them: the images already in the disk cache first, then the channel's own set, then the global set. A busy channel's set holds about a thousand names, so a name-order budget spent itself on emotes nobody typed.
+
 ## 0.1.35 - 2026-12-14
 
 ### Chat
