@@ -8,6 +8,7 @@ What changed in each Spectate build, newest first.
 
 ### Chat
 
+- A failed chat connect and a dropped connection now read in full above the composer for 12 seconds, like a refused send. They used to stay in the header's short label, where they were cut to a fragment. Every chat status now comes from one string in `chat_notice`, so the text and the row cannot disagree.
 - The emote picker is a wrapping grid instead of one scrolling row. It lists the emotes picked most recently first, then the channel's 7TV, FFZ and BTTV emotes, then the channel's own Twitch emotes, then your own emotes and the ones from your subs. Arrow keys move, Enter picks, Escape closes, and the hovered or selected name shows under the grid.
 - Picker images arrive sooner. Every group is prefetched when a channel opens, Twitch emote images now stay on disk between sessions, and a failed image gets one immediate retry. A grid cell shows a name only when its image really failed.
 
@@ -47,7 +48,7 @@ What changed in each Spectate build, newest first.
 
 ### Chat
 
-- A chat error reads in full above the composer: a refused send, a Twitch refusal, or a dropped send shows its whole text on two lines for 12 seconds, then the chat rows get the space back. Connected, Connecting, and Chat offline stay in the header's short label. [A failed connect and a dropped connection still sit in that label.]
+- A chat error reads in full above the composer: a refused send, a Twitch refusal, or a dropped send shows its whole text on two lines for 12 seconds, then the chat rows get the space back. Connected, Connecting, and Chat offline stay in the header's short label. (A failed connect and a dropped connection stayed in that label until 0.1.23.)
 - Subs, resubs, gifts, and announcements show as system rows, with the notice text and login.
 - Typing a colon in the composer, or pressing Emotes, opens one scrolling row of matching channel and global emotes with image and name. Enter picks the first, a click picks any, Escape closes the row, and a pick replaces the typed fragment with the emote name.
 - A reply carries one dim line above it with the parent's name and the parent's text cut to 80 characters.

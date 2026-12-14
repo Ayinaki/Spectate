@@ -3,8 +3,9 @@
 //! The header label is 70 px wide, so a refused send or a refused connect is
 //! cut to a fragment there. The row above the composer is where the cause is
 //! read in full, and it gives the chat rows their space back after a few
-//! seconds. The choice and the wrap live here, away from the shell, so a test
-//! can cover both without a window.
+//! seconds. The status strings and the choice live here, away from the shell,
+//! so the writer and the classifier read the same text, and a test can cover
+//! both without a window.
 
 use std::time::{Duration, Instant};
 
@@ -13,13 +14,75 @@ use std::time::{Duration, Instant};
 /// again.
 pub const LINGER: Duration = Duration::from_secs(12);
 
-/// The statuses that begin with a cause, built in the shell from a socket
-/// error or a Twitch notice.
-const FAULT_PREFIXES: [&str; 3] = ["Chat unavailable: ", "Twitch: ", "Reconnecting: "];
+// Every chat status the shell writes. The shell builds each one from these, so
+// a cause cannot end up in the header's short label by a wording change.
+
+/// The socket is up and the room is joined.
+pub const CONNECTED: &str = "Connected";
+/// The socket is opening for a channel or a retry.
+pub const CONNECTING: &str = "Connecting...";
+/// No chat is running: a channel switch, a stopped chat, or an ended stream.
+pub const OFFLINE: &str = "Chat offline";
+/// A VOD is open and its replay is still loading.
+pub const LOADING_VOD: &str = "Loading VOD...";
+/// A VOD is open with chat replay switched off.
+pub const VOD_REPLAY_OFF: &str = "VOD chat replay is off.";
+/// A VOD replay is running.
+pub const REPLAY: &str = "Replay";
+/// The two copy confirmations and the name copy on the person card.
+pub const COPIED_MESSAGE: &str = "Message copied";
+pub const COPIED_USERNAME: &str = "Username copied";
+pub const COPIED_NAME: &str = "Name copied";
+/// A send that has to wait for slow mode or the local send budget.
+pub const WAIT: &str = "Wait {}s before sending again.";
+
+/// A connect that failed, with the delay before the next try.
+pub const CONNECT_FAILED: &str = "Chat did not connect. Retrying in {}s.";
+/// The socket dropped with nothing queued.
+pub const DISCONNECTED: &str = "Chat disconnected. Reconnecting now.";
+/// The socket dropped with queued sends, and the count comes first.
+pub const DROPPED_SEND: &str = "{} message{} not sent. Reconnecting now.";
+/// A send attempted while chat is not connected.
+pub const SEND_OFFLINE: &str = "Message not sent. Chat is offline and reconnecting.";
+/// A refusal Twitch wrote, with its reason.
+pub const TWITCH_REFUSAL: &str = "Twitch: {}";
+
+/// The status for a refused connect at `seconds` before the next try.
+pub fn connect_failed(seconds: u64) -> String {
+    CONNECT_FAILED.replacen("{}", &seconds.to_string(), 1)
+}
+
+/// The status for `count` queued sends the dropped socket never carried.
+pub fn dropped_send(count: usize) -> String {
+    DROPPED_SEND.replacen("{}", &count.to_string(), 1).replacen(
+        "{}",
+        if count == 1 { "" } else { "s" },
+        1,
+    )
+}
+
+/// The status for a refusal Twitch wrote.
+pub fn twitch_refusal(reason: &str) -> String {
+    TWITCH_REFUSAL.replacen("{}", reason, 1)
+}
+
+/// The status for a send that has to wait `seconds`.
+pub fn wait(seconds: u64) -> String {
+    WAIT.replacen("{}", &seconds.to_string(), 1)
+}
+
+/// The statuses that open the row, in the shell's own words. `DROPPED_SEND`
+/// is found by its phrase instead, because its first words are a count.
+const FAULT_TEMPLATES: [&str; 4] = [CONNECT_FAILED, DISCONNECTED, SEND_OFFLINE, TWITCH_REFUSAL];
 
 /// A dropped send names its count first, so it is found by this phrase rather
 /// than by a prefix.
-const DROPPED_SEND: &str = "not sent";
+const NOT_SENT: &str = "not sent";
+
+/// The head of a status the shell fills in, up to its first slot.
+fn head(template: &str) -> &str {
+    template.split('{').next().unwrap_or(template)
+}
 
 /// The notice's padding on each side, in pixels.
 const ROW_PADDING: f32 = 12.0;
@@ -32,14 +95,15 @@ const CHAR_WIDTH: f32 = 5.5;
 const MIN_CHARS: usize = 24;
 const MAX_CHARS: usize = 80;
 
-/// True when the status names a cause the viewer has to read: a refused
-/// connect, a refused or dropped send, or a Twitch refusal. The ordinary
-/// states (connected, connecting, offline) stay in the header's short label.
+/// True when the status names a cause the viewer has to read: a refused or
+/// dropped connect, a refused or dropped send, or a Twitch refusal. The
+/// ordinary states (connected, loading, offline) stay in the header's short
+/// label.
 pub fn is_fault(status: &str) -> bool {
-    FAULT_PREFIXES
+    FAULT_TEMPLATES
         .iter()
-        .any(|prefix| status.starts_with(prefix))
-        || status.contains(DROPPED_SEND)
+        .any(|template| status.starts_with(head(template)))
+        || status.contains(NOT_SENT)
 }
 
 /// Characters per notice line for a chat column `width` pixels wide. A
@@ -165,7 +229,11 @@ impl Notice {
 
 #[cfg(test)]
 mod tests {
-    use super::{LINGER, Notice, chars_per_line, is_fault, lines};
+    use super::{
+        CONNECTED, CONNECTING, COPIED_MESSAGE, COPIED_NAME, COPIED_USERNAME, DISCONNECTED, LINGER,
+        LOADING_VOD, Notice, OFFLINE, REPLAY, SEND_OFFLINE, VOD_REPLAY_OFF, chars_per_line,
+        connect_failed, dropped_send, is_fault, lines, twitch_refusal, wait,
+    };
     use std::time::{Duration, Instant};
 
     fn at(seconds: u64) -> Instant {
@@ -174,29 +242,54 @@ mod tests {
 
     const REFUSAL: &str = "Twitch: You are sending messages too quickly. Take a break, then try again in a few seconds.";
 
+    /// Every fault status the shell can write, built the way the shell builds
+    /// it.
+    fn shell_faults() -> Vec<String> {
+        vec![
+            connect_failed(5),
+            DISCONNECTED.to_string(),
+            dropped_send(1),
+            dropped_send(3),
+            SEND_OFFLINE.to_string(),
+            twitch_refusal("Login authentication failed"),
+        ]
+    }
+
     #[test]
-    fn every_real_status_is_classified() {
-        for fault in [
-            "Chat unavailable: connection refused. Retrying in 5s.",
-            "Twitch: Login authentication failed",
-            "Reconnecting: the socket closed",
-            "3 messages not sent. Reconnecting now.",
-            "1 message not sent. Reconnecting: the socket closed",
-            "Message not sent. Chat is offline and reconnecting.",
-        ] {
-            assert!(is_fault(fault), "a cause: {fault}");
+    fn every_status_the_shell_writes_is_classified() {
+        for fault in shell_faults() {
+            assert!(is_fault(&fault), "a cause: {fault}");
         }
-        for plain in [
-            "Connected",
-            "Connecting...",
-            "Chat offline",
-            "Loading VOD...",
-            "VOD chat replay is off.",
-            "Message copied",
-            "Username copied",
-            "Wait 12s before sending again.",
-        ] {
-            assert!(!is_fault(plain), "a plain state: {plain}");
+        let mut plain = vec![
+            CONNECTED.to_string(),
+            CONNECTING.to_string(),
+            OFFLINE.to_string(),
+            LOADING_VOD.to_string(),
+            VOD_REPLAY_OFF.to_string(),
+            REPLAY.to_string(),
+            COPIED_MESSAGE.to_string(),
+            COPIED_USERNAME.to_string(),
+            COPIED_NAME.to_string(),
+        ];
+        plain.push(wait(12));
+        for plain in plain {
+            assert!(!is_fault(&plain), "a plain state: {plain}");
+        }
+    }
+
+    #[test]
+    fn every_fault_lands_in_the_row_with_its_whole_text() {
+        for status in shell_faults() {
+            let mut notice = Notice::default();
+            assert!(notice.follow(&status, at(0)), "the row came on: {status}");
+            assert_eq!(notice.text(at(0)), Some(status.as_str()));
+            // A wide column shows the whole cause, not a fragment of it.
+            assert_eq!(lines(&status, chars_per_line(420.0)).join(" "), status);
+            assert!(
+                notice.follow(&status, at(LINGER.as_secs())),
+                "the row went off: {status}"
+            );
+            assert_eq!(notice.text(at(LINGER.as_secs())), None);
         }
     }
 
@@ -281,11 +374,11 @@ mod tests {
         let mut notice = Notice::default();
         notice.follow(REFUSAL, at(0));
 
-        let other = "Chat unavailable: host timed out. Retrying in 5s.";
-        assert!(notice.follow(other, at(8)), "the row stays on");
-        assert_eq!(notice.text(at(8)), Some(other));
-        assert_eq!(notice.text(at(19)), Some(other));
-        assert!(notice.follow(other, at(20)));
+        let other = dropped_send(2);
+        assert!(notice.follow(&other, at(8)), "the row stays on");
+        assert_eq!(notice.text(at(8)), Some(other.as_str()));
+        assert_eq!(notice.text(at(19)), Some(other.as_str()));
+        assert!(notice.follow(&other, at(20)));
         assert_eq!(notice.text(at(20)), None);
     }
 
