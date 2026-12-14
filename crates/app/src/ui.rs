@@ -14094,6 +14094,21 @@ impl SpectateApp {
             return;
         }
 
+        // A check needs the failed playback line on demand, and no live fault
+        // can be summoned. Debug builds only, and only with the variable set,
+        // so a normal run never reaches this: the player starts and is retired
+        // as if it had failed to start.
+        #[cfg(debug_assertions)]
+        let result = match result {
+            Ok(mpv) if std::env::var_os("SPECTATE_FORCE_PLAYER_STOP").is_some() => {
+                self.retire_mpv(mpv, cx);
+                Err(spectate_player::Error::Spawn(std::io::Error::other(
+                    "forced by SPECTATE_FORCE_PLAYER_STOP",
+                )))
+            }
+            other => other,
+        };
+
         match result {
             Ok(mpv) => {
                 self.mpv = Some(mpv);
