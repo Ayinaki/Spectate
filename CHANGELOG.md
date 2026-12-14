@@ -2,6 +2,16 @@
 
 What changed in each Spectate build, newest first.
 
+## Unreleased
+
+### Playback
+
+- A wait on the demuxer end now leaves one line in `phoenix.log` with how long it lasted and how far behind live the playhead was, so a stall seen in a session is a record and needs no probe run.
+
+### Tools
+
+- `cargo run --release --bin stall-probe -- <channel>` measures the live edge through the real proxy: segment length, how often a segment is published, the gap to the playable end, the buffer it holds, every wait over 300 ms with its place in the run, and one verdict line. It runs with no picture and no sound, so it measures the demuxer and not the window.
+
 ## 0.1.27 - 2026-12-14
 
 ### Playback

@@ -1,0 +1,13 @@
+[package]
+name = "spectate-probe"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "stall-probe"
+path = "src/main.rs"
+
+[dependencies]
+spectate-player = { path = "../player" }
+spectate-proxy = { path = "../proxy" }
+spectate-twitch = { path = "../twitch" }
