@@ -246,6 +246,10 @@ pub struct Settings {
     pub sidebar_collapsed: bool,
     /// The one-time space-to-pause hint has been shown.
     pub space_pause_hint_seen: bool,
+    /// The build whose release notes were last shown. The notes open once
+    /// when this differs from the running version.
+    #[serde(default)]
+    pub notes_version: String,
     /// Saved playback positions for VODs, keyed by video id.
     #[serde(default)]
     pub vod_positions: HashMap<String, f64>,
@@ -406,6 +410,7 @@ impl Default for Settings {
             last_identity: None,
             sidebar_collapsed: false,
             space_pause_hint_seen: false,
+            notes_version: String::new(),
             vod_positions: HashMap::new(),
             vod_position_used: HashMap::new(),
             vod_history: Vec::new(),
@@ -833,6 +838,7 @@ mod tests {
             }),
             sidebar_collapsed: true,
             space_pause_hint_seen: true,
+            notes_version: "0.1.40".to_string(),
             vod_positions: HashMap::from([("2943617316".to_string(), 1800.0)]),
             vod_position_used: HashMap::from([("2943617316".to_string(), 1)]),
             vod_history: vec![VodHistoryEntry {
@@ -940,6 +946,21 @@ mod tests {
         let settings = load(&path).unwrap();
         assert_eq!(settings.last_identity, None);
         assert_eq!(settings.channel, "tarik");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A settings file written before the release notes existed loads with an
+    /// empty version, so the first start after the update shows the notes.
+    #[test]
+    fn old_settings_files_load_with_no_notes_version() {
+        let dir = temp_dir("no-notes-version");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"channel":"tarik","volume":40.0}"#).unwrap();
+
+        let settings = load(&path).unwrap();
+        assert!(settings.notes_version.is_empty());
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1890,6 +1911,7 @@ mod tests {
             }),
             sidebar_collapsed: true,
             space_pause_hint_seen: true,
+            notes_version: "0.1.40".to_string(),
             vod_positions: HashMap::from([("2943617316".to_string(), 1800.0)]),
             vod_position_used: HashMap::from([("2943617316".to_string(), 1)]),
             vod_history: vec![VodHistoryEntry {

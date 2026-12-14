@@ -33,6 +33,7 @@ mod person_avatar;
 mod person_card;
 mod placement;
 mod playback_wait;
+mod release_notes;
 mod resume;
 mod shortcuts;
 mod sleep_timer;

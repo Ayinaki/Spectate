@@ -2,6 +2,12 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.41 - 2026-12-14
+
+### Updates
+
+- The first start on a new build shows a What's new panel with the newest changelog section and the older ones under it, scrolled in one card. It reads the changelog compiled into the exe, so it needs no network and no extra file. Escape, Enter, or Close puts it away, the version is then remembered, and it does not return until the next build. The picture steps aside while it is up, as every panel in the shell does, and playback keeps running.
+
 ## 0.1.40 - 2026-12-14
 
 Docs: [docs/AUDIT_CHAT_RATE_2026-12-14.md](docs/AUDIT_CHAT_RATE_2026-12-14.md) settles the last two numbers on the chat path: the audit line's write against a buffered one, and the two row caps the store switches between.
