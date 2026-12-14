@@ -34,6 +34,7 @@ The dated records below describe the state on their own date and may not match `
 - [manual-check-2026-12-09.md](manual-check-2026-12-09.md): a dated checklist from 9 December 2026, 20 steps in five groups for login, keys and focus, sleep and network, launch, and quality and chat, written against that day's build.
 - [STALL_PROBE_2026-12-14.md](STALL_PROBE_2026-12-14.md): a dated record from 14 December 2026, seven 150 second runs through the proxy on four live channels at two renditions, with the tool that measures them, the table, and what the segment length says about the runway behind the live edge.
 - [a11y/gpui-path.md](a11y/gpui-path.md): a dated study from 9 December 2026 on giving Spectate a screen reader, comparing a gpui upgrade that carries accesskit with a Windows provider on the existing window, with line numbers tied to `d9c0808`.
+- [a11y/fixes-2026-12-14.md](a11y/fixes-2026-12-14.md): a dated record from 14 December 2026, nine findings with their severity and disposition, and the five keyboard, focus, contrast and naming fixes that shipped.
 
 ## Evidence
 

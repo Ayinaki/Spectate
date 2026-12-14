@@ -8,6 +8,19 @@ What changed in each Spectate build, newest first.
 
 - A live load now starts one segment deeper than the Live delay margin, so the picture no longer stops at the edge while the next part of the stream arrives. Small keeps about 2 seconds of runway, Normal about 4 and Large about 8, and the measured delay and the jump to live are unchanged. Measured on a live channel: a load on the margin alone held 0 seconds of buffer and stopped for about 2 seconds, and one segment deeper held 1.1 to 2.6 seconds and did not stop.
 - A wait on the demuxer end now leaves one line in `phoenix.log` with how long it lasted and how far behind live the playhead was, so a stall seen in a session is a record and needs no probe run.
+- The Live control keeps its width while its delay number changes. The seconds sit in a reserved slot, so the buttons and the volume slider beside it stay where they are.
+- A press on Live stops the Live delay before the newest segment: 2 seconds on Small, 4 on Normal, and 8 on Large. A player that reports no seek range stepped the whole gap and landed on the newest segment.
+- The live seek rail measures from the live edge over the DVR window, so a new segment no longer moves the handle. A press holds its place until the release, and no seek happens while the pointer is down.
+
+### Chat
+
+- With the emote picker open, Tab now enters the grid on its first cell. The arrows walk the cells, Enter picks, Shift+Tab returns to the draft, and Escape closes the row and puts the keyboard back where it came from.
+- Chat rows keep their identity from the message store, so a trim, an edit or a delete above cannot move focus or the selection to a different message.
+- Tab now lands on the chat composer itself instead of an unpainted handle, and the Emotes control is a Tab stop that opens the picker with Enter or Space.
+- With the picker open on an empty grid, Enter runs the notice action (Sign in again or Retry) instead of sending the draft.
+- The selected picker cell draws a 2px bottom bar as well as its accent border, so the selection no longer rests on colour alone, and the chat search close control says Close instead of x.
+- The outline on a secondary button is lifted to clear 3:1 against the selected fill it can sit on.
+- Emote images now start with the picker's first page, so a warm cache has the visible grid ready before the picker opens. A failed image retries four times with growing waits instead of once, and a cell shows its name only after the load has failed.
 
 ### Tools
 

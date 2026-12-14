@@ -1,5 +1,5 @@
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -117,10 +117,10 @@ const HISTORY_ROW_STEP: f32 = 25.0;
 /// from filling the field.
 const HISTORY_FILTER_MAX: usize = 24;
 const PLAYER_BAR_PADDING: f32 = 12.0;
-/// The live control holds one width, the measure of "Live 9999s" at this text
-/// size, so the delay ticking down cannot widen the button and shift the
-/// controls beside it.
-const PLAYER_BAR_LIVE_WIDTH: f32 = 64.0;
+/// The slot the live control's gap sits in, the measure of " 9999s" at this
+/// text size. The slot keeps its width when the playhead is at the edge, so the
+/// seconds appearing cannot widen the button and shift the controls beside it.
+const PLAYER_BAR_LIVE_SECONDS_WIDTH: f32 = 34.0;
 /// The control row keeps every labelled action above this width.
 const PLAYER_BAR_FULL_WIDTH: f32 = 980.0;
 /// Below the full width, labels shorten before any action is hidden.
@@ -252,6 +252,22 @@ const PREFETCH_EMOTES: usize = 256;
 /// scrolls instead of growing, so an open picker costs one page of cells.
 const PICKER_ROWS: usize = 6;
 const PICKER_PANEL_HEIGHT: f32 = PICKER_CELL * PICKER_ROWS as f32;
+/// The cells the picker shows before its first scroll, at the widest chat
+/// column (10 cells). Prefetch puts these ahead of the rest of a large channel
+/// set, so the first page is on its way while the channel is still starting.
+const PREFETCH_FIRST_PAGE: usize = PICKER_ROWS * 10;
+/// The wait before each retry of a failed emote image. The first is immediate,
+/// then one, four, and sixteen seconds. A fifth failure leaves the key to the
+/// cache's normal retry window, so a dead CDN cannot spin.
+const IMAGE_RETRY_DELAYS: [Duration; 4] = [
+    Duration::ZERO,
+    Duration::from_secs(1),
+    Duration::from_secs(4),
+    Duration::from_secs(16),
+];
+/// Failed keys waiting for a backoff retry. The attempt count bounds each key;
+/// this bounds the map when many distinct images fail.
+const IMAGE_RETRY_LIMIT: usize = 128;
 /// A section heading and the space after a section's grid.
 const PICKER_HEADER_HEIGHT: f32 = 16.0;
 const PICKER_SECTION_GAP: f32 = 4.0;
@@ -334,6 +350,9 @@ const FOLLOW_MENU_RESET_ROW: f32 = 22.0;
 /// The chat copy menu: a name line over two actions.
 const CHAT_MENU_WIDTH: f32 = 190.0;
 const CHAT_MENU_HEIGHT: f32 = 84.0;
+/// The chat search close control's name. A lone glyph gives a reader and a
+/// new viewer nothing to go on.
+const CHAT_SEARCH_CLOSE_LABEL: &str = "Close";
 
 // Warm graphite surfaces, a bone text ramp, and one accent. Every accent in the
 // shell reads ACCENT or a variant mixed from it, so the chrome moves as one
@@ -351,7 +370,7 @@ const BORDER: u32 = 0x27272b;
 /// control, which nothing else on the panel marks. It clears 3:1 on every
 /// surface one of those sits on, so the box stays visible without a fill of its
 /// own. Dividers keep BORDER.
-const EDGE: u32 = 0x767068;
+const EDGE: u32 = 0x7a7368;
 const TRACK: u32 = 0x2d2c29;
 const TEXT: u32 = 0xf4f1ea;
 const MUTED: u32 = 0xb5aea4;
@@ -1475,6 +1494,10 @@ struct SpectateApp {
     controls_amount: f32,
     controls_anim: Option<(Instant, f32)>,
     seek_preview: Option<f64>,
+    /// A live rail press: the pointer's fraction along the track and the span
+    /// it maps through, both fixed until the release. The handle stays under
+    /// the pointer while the range updates, and nothing seeks before it.
+    seek_drag: Option<(f32, f64)>,
     pending_seek: Option<f64>,
     last_vod_save: Instant,
     /// Rate limit for automatic muted-range skips.
@@ -1551,6 +1574,10 @@ struct SpectateApp {
     /// moves by the row the viewer sees.
     emote_picker_scroll: ScrollHandle,
     emote_picker_columns: Cell<usize>,
+    /// The grid's own focus, so Tab can walk its cells.
+    emote_picker_focus: FocusHandle,
+    /// The stop Escape returns to when the grid closes.
+    emote_picker_return: Option<FocusStop>,
     /// The viewed channel's own Twitch emotes, and the viewer's own emotes,
     /// which include the ones from their subs.
     channel_twitch_emotes: EmoteSet,
@@ -1750,9 +1777,9 @@ struct SpectateApp {
     image_requests: RefCell<VecDeque<(String, String)>>,
     /// Images that arrived while the decode slots were full.
     deferred_images: VecDeque<(String, String)>,
-    /// Emote keys that already spent their one immediate retry. A second
-    /// failure waits for the normal retry window instead of looping.
-    image_retried: HashSet<String>,
+    /// Failed emote keys waiting for a backoff retry, with the URL the poll
+    /// needs when the wait ends.
+    image_retries: HashMap<String, ImageRetry>,
     /// The shipped titlebar art, decoded once at startup.
     brand_mark: Option<Arc<RenderImage>>,
     brand_wordmark: Option<Arc<RenderImage>>,
@@ -1996,6 +2023,8 @@ enum FocusStop {
     Chat,
     /// The shell itself: the root element that runs the shortcut keys.
     Screen,
+    /// The open picker's grid, so Tab can walk its cells.
+    PickerGrid,
     Player(PlayerBarControl),
     QualityToggle,
     Chip(usize),
@@ -2016,6 +2045,7 @@ enum ShellControl {
     LoginSide,
     SettingsLink,
     SidebarToggle,
+    EmotePicker,
     ChatComposer,
     SendChat,
     Volume,
@@ -2115,7 +2145,7 @@ fn login_method_step(current: LoginMethod, key: &str) -> Option<LoginMethod> {
 }
 
 impl ShellControl {
-    const ALL: [ShellControl; 12] = [
+    const ALL: [ShellControl; 13] = [
         ShellControl::Watch,
         ShellControl::History,
         ShellControl::Update,
@@ -2124,6 +2154,7 @@ impl ShellControl {
         ShellControl::LoginSide,
         ShellControl::SettingsLink,
         ShellControl::SidebarToggle,
+        ShellControl::EmotePicker,
         ShellControl::ChatComposer,
         ShellControl::SendChat,
         ShellControl::Volume,
@@ -2139,6 +2170,7 @@ fn focus_order(
     chips: usize,
     followed: bool,
     shell: &[ShellControl],
+    picker: bool,
 ) -> Vec<FocusStop> {
     let mut stops = vec![FocusStop::Field];
     stops.extend(player.iter().map(|control| FocusStop::Player(*control)));
@@ -2149,7 +2181,22 @@ fn focus_order(
     if followed {
         stops.push(FocusStop::Followed);
     }
-    stops.extend(shell.iter().map(|control| FocusStop::Shell(*control)));
+    // The composer's stop is its own field handle. A shell handle for it
+    // would be a stop nothing paints, and Tab would land on nothing.
+    stops.extend(shell.iter().map(|control| match *control {
+        ShellControl::ChatComposer => FocusStop::Chat,
+        control => FocusStop::Shell(control),
+    }));
+    if picker {
+        // The grid comes right after the draft: Tab from the composer enters
+        // it on the first cell, and Shift+Tab leaves it back to the draft.
+        let at = stops
+            .iter()
+            .position(|stop| *stop == FocusStop::Chat)
+            .map(|index| index + 1)
+            .unwrap_or(stops.len());
+        stops.insert(at, FocusStop::PickerGrid);
+    }
     stops
 }
 
@@ -2386,15 +2433,47 @@ fn emote_image_key(emote: &Emote) -> String {
     format!("emote:{}", emote.url)
 }
 
-/// The prefetch order: sorted by emote id, then capped. A set is a map, so its
-/// order changes between runs; sorting warms the same emotes every time.
+/// The prefetch order: the grid's first page in the order it draws, then the
+/// rest in emote id order, capped. The page must never wait behind a channel
+/// set's tail. The tail is sorted by id because a set is a map, so the same
+/// emotes warm on every run.
 fn prefetch_order(
     mut wanted: Vec<(String, String, String)>,
+    page: usize,
     limit: usize,
 ) -> Vec<(String, String, String)> {
+    let split = page.min(wanted.len()).min(limit);
+    let mut head: Vec<(String, String, String)> = wanted.drain(..split).collect();
     wanted.sort_by(|left, right| left.0.cmp(&right.0));
-    wanted.truncate(limit);
-    wanted
+    head.append(&mut wanted);
+    head.truncate(limit);
+    head
+}
+
+/// The wait before a retry, from the number of failures so far. None means the
+/// key has spent its attempts.
+fn image_retry_delay(failures: u8) -> Option<Duration> {
+    let index = usize::from(failures).checked_sub(1)?;
+    IMAGE_RETRY_DELAYS.get(index).copied()
+}
+
+/// What a picker cell draws: its image, an empty placeholder while the load is
+/// in flight, or the emote's name once the load settled as a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmoteCellFace {
+    Image,
+    Pending,
+    Name,
+}
+
+fn emote_cell_face(has_image: bool, settled: bool) -> EmoteCellFace {
+    if has_image {
+        EmoteCellFace::Image
+    } else if settled {
+        EmoteCellFace::Name
+    } else {
+        EmoteCellFace::Pending
+    }
 }
 
 /// The viewed channel's or the viewer's Helix emotes as a set the picker draws.
@@ -2426,6 +2505,15 @@ struct PickerCache {
     recent: Vec<String>,
     sets_version: u64,
     sections: Rc<Vec<PickerSection>>,
+}
+
+/// One failed emote image waiting to be asked for again.
+struct ImageRetry {
+    url: String,
+    failures: u8,
+    due: Instant,
+    /// A retry is queued or loading, so the poll must not queue a second one.
+    queued: bool,
 }
 
 /// How the viewer's own emote list stands. The picker names a missing scope or
@@ -2480,6 +2568,57 @@ fn viewer_emote_notice(state: ViewerEmotesState) -> Option<ViewerEmoteNotice> {
             action: ViewerEmoteAction::Retry,
         }),
         ViewerEmotesState::Unknown | ViewerEmotesState::Loading | ViewerEmotesState::Ready => None,
+    }
+}
+
+/// What Enter does while the picker row is open. A grid with cells picks one;
+/// an empty grid with a notice runs the notice's action, so a sign-in or a
+/// retry does not need the pointer; anything else is the composer's Send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerEnter {
+    Pick,
+    Notice(ViewerEmoteAction),
+    Send,
+}
+
+/// Where Escape on the picker grid puts the keyboard. The grid is entered by
+/// Tab from the draft, and the draft is the fallback if that record is gone.
+fn picker_escape_target(returned: Option<FocusStop>) -> FocusStop {
+    returned.unwrap_or(FocusStop::Chat)
+}
+
+fn picker_enter(total: usize, notice: Option<ViewerEmoteNotice>) -> PickerEnter {
+    if total > 0 {
+        PickerEnter::Pick
+    } else if let Some(notice) = notice {
+        PickerEnter::Notice(notice.action)
+    } else {
+        PickerEnter::Send
+    }
+}
+
+/// A picker cell's mark. The accent border alone says the selection by colour,
+/// so the selected cell also draws the focus mark's 2px bottom bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PickerCellMark {
+    fill: u32,
+    outline: u32,
+    bottom_bar: bool,
+}
+
+fn picker_cell_mark(selected: bool) -> PickerCellMark {
+    if selected {
+        PickerCellMark {
+            fill: RAISED,
+            outline: ACCENT,
+            bottom_bar: true,
+        }
+    } else {
+        PickerCellMark {
+            fill: 0,
+            outline: 0,
+            bottom_bar: false,
+        }
     }
 }
 
@@ -3347,6 +3486,7 @@ impl SpectateApp {
             controls_amount: 1.0,
             controls_anim: None,
             seek_preview: None,
+            seek_drag: None,
             pending_seek: None,
             last_vod_save: Instant::now(),
             muted_skip_at: None,
@@ -3393,6 +3533,8 @@ impl SpectateApp {
             emote_picker_hover: None,
             emote_picker_scroll: ScrollHandle::new(),
             emote_picker_columns: Cell::new(1),
+            emote_picker_focus: cx.focus_handle(),
+            emote_picker_return: None,
             channel_twitch_emotes: EmoteSet::default(),
             viewer_twitch_emotes: EmoteSet::default(),
             viewer_emotes_state: ViewerEmotesState::Unknown,
@@ -3492,7 +3634,7 @@ impl SpectateApp {
             image_loads: crate::image_cache::DecodeSlots::new(IMAGE_LOADS),
             image_requests: RefCell::new(VecDeque::new()),
             deferred_images: VecDeque::new(),
-            image_retried: HashSet::new(),
+            image_retries: HashMap::new(),
             brand_mark,
             brand_wordmark,
             dropped_images: Vec::new(),
@@ -6657,6 +6799,7 @@ impl SpectateApp {
             chips,
             followed,
             &self.visible_shell_controls(window),
+            self.emote_picker_fragment().is_some(),
         )
         .into_iter()
         .map(|stop| (stop, self.stop_handle(stop).clone()))
@@ -6672,6 +6815,7 @@ impl SpectateApp {
             FocusStop::QualityToggle => &self.quality_toggle_focus,
             FocusStop::Chip(index) => self.quality_focus.get(index).unwrap_or(&self.screen_focus),
             FocusStop::Followed => &self.follow_focus,
+            FocusStop::PickerGrid => &self.emote_picker_focus,
             FocusStop::Shell(control) => self.shell_handle(control),
         }
     }
@@ -6714,6 +6858,7 @@ impl SpectateApp {
         }
         controls.push(ShellControl::SidebarToggle);
         if self.chat_composer_visible() {
+            controls.push(ShellControl::EmotePicker);
             controls.push(ShellControl::ChatComposer);
             controls.push(ShellControl::SendChat);
         }
@@ -6756,6 +6901,7 @@ impl SpectateApp {
         let current = stops
             .iter()
             .position(|(_, handle)| handle.is_focused(window));
+        let previous = current.map(|index| stops[index].0);
         let next = match current {
             Some(index) if back => (index + stops.len() - 1) % stops.len(),
             Some(index) => (index + 1) % stops.len(),
@@ -6773,6 +6919,16 @@ impl SpectateApp {
                 cx.notify();
             }
             FocusStop::Followed => self.focus_followed(window, cx),
+            FocusStop::PickerGrid => {
+                // Tab enters the grid on its first cell, and Escape comes back
+                // to the stop the viewer left.
+                self.emote_picker_return = previous;
+                self.emote_picker_selected = 0;
+                self.emote_picker_hover = None;
+                self.emote_picker_scroll.set_offset(point(px(0.0), px(0.0)));
+                handle.focus(window);
+                cx.notify();
+            }
             _ => handle.focus(window),
         }
         // Tab into the list opens the card on its row, and Tab out hides it.
@@ -6843,7 +6999,8 @@ impl SpectateApp {
             | FocusStop::Chat
             | FocusStop::Screen
             | FocusStop::Chip(_)
-            | FocusStop::Followed => &self.screen_focus,
+            | FocusStop::Followed
+            | FocusStop::PickerGrid => &self.screen_focus,
         };
         target.focus(window);
         tracing::debug!(stop = ?stop, "panel focus returned");
@@ -7179,6 +7336,18 @@ impl SpectateApp {
                 }
                 _ => {}
             }
+        }
+
+        // The Emotes control is a Tab stop, so Enter or Space on it opens the
+        // picker the same way a click does.
+        if matches!(event.keystroke.key.as_str(), "enter" | "space")
+            && self
+                .shell_handle(ShellControl::EmotePicker)
+                .is_focused(window)
+        {
+            self.open_emote_picker(window, cx);
+            cx.stop_propagation();
+            return;
         }
 
         if self.vod_resume_prompt.is_some() {
@@ -10631,7 +10800,7 @@ impl SpectateApp {
                     .text_size(px(11.0))
                     .text_color(rgb(MUTED))
                     .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-                    .child("x")
+                    .child(CHAT_SEARCH_CLOSE_LABEL)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.close_chat_search("close button", Some(window), cx)
                     })),
@@ -11932,7 +12101,11 @@ impl SpectateApp {
         let result = match self.focused_mpv_mut() {
             Some(mpv) => match (live_edge::target(range, stats.duration, margin), behind) {
                 (Some(target), _) => Some(mpv.seek(target)),
-                (None, Some(behind)) => Some(mpv.seek_relative(behind)),
+                // A counted gap has no range to stop the margin before the
+                // edge, so the step carries the margin itself.
+                (None, Some(behind)) => {
+                    Some(mpv.seek_relative(live_edge::relative_jump(behind, margin)))
+                }
                 (None, None) => None,
             },
             None => None,
@@ -14853,6 +15026,7 @@ impl SpectateApp {
         notify |= self.adaptive_quality(cx);
         notify |= self.close_pointer_previews(cx);
         notify |= std::mem::take(&mut self.chat_images_dirty);
+        self.retry_due_images();
         self.load_requested_images(cx);
         #[cfg(debug_assertions)]
         proxy_check::tick(self, cx);
@@ -15752,6 +15926,7 @@ impl SpectateApp {
             .retain(|(key, _)| !key.starts_with("emote:"));
         let removed = self.images.remove_prefix("emote:");
         self.release_images(removed);
+        self.image_retries.clear();
         self.deferred_images
             .retain(|(key, _)| !key.starts_with("emote:"));
     }
@@ -15860,6 +16035,40 @@ impl SpectateApp {
 
     /// Enter while the grid is open picks the selected cell instead of sending.
     /// Returns whether a pick happened.
+    /// The notice's action, from a click or from Enter on an empty grid.
+    fn run_viewer_emote_action(
+        &mut self,
+        action: ViewerEmoteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ViewerEmoteAction::SignIn => self.open_login(window, cx, LoginReason::SwitchAccount),
+            ViewerEmoteAction::Retry => self.retry_viewer_emotes(cx),
+        }
+    }
+
+    /// Enter with the picker row open: pick a cell, run the notice's action, or
+    /// leave the key to the composer. Returns whether the picker used the key.
+    fn picker_enter_action(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(query) = self
+            .emote_picker_fragment()
+            .map(|fragment| fragment.query.to_owned())
+        else {
+            return false;
+        };
+        let sections = self.emote_picker_sections(&query);
+        let total: usize = sections.iter().map(|section| section.emotes.len()).sum();
+        match picker_enter(total, viewer_emote_notice(self.viewer_emotes_state)) {
+            PickerEnter::Pick => self.pick_selected_emote(window, cx),
+            PickerEnter::Notice(action) => {
+                self.run_viewer_emote_action(action, window, cx);
+                true
+            }
+            PickerEnter::Send => false,
+        }
+    }
+
     fn pick_selected_emote(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(query) = self
             .emote_picker_fragment()
@@ -15936,6 +16145,7 @@ impl SpectateApp {
             self.emote_picker_selected = 0;
             self.emote_picker_hover = None;
             self.emote_picker_scroll.set_offset(point(px(0.0), px(0.0)));
+            self.emote_picker_return = None;
             self.keep_chat_composer_in_view();
             self.chat_focus.focus(window);
             cx.notify();
@@ -15961,9 +16171,69 @@ impl SpectateApp {
         self.emote_picker_dismissed = None;
         self.emote_picker_selected = 0;
         self.emote_picker_hover = None;
+        self.emote_picker_return = None;
         self.emote_picker_scroll.set_offset(point(px(0.0), px(0.0)));
         self.keep_chat_composer_in_view();
         self.chat_focus.focus(window);
+        cx.notify();
+    }
+
+    /// The keys the grid owns once Tab has entered it. The arrows move its
+    /// cells, Enter picks one, and Escape closes the row and gives the keyboard
+    /// back to the stop the viewer came from. Tab itself is left to the shell,
+    /// so Shift+Tab leaves upward to the draft.
+    fn on_emote_picker_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let grid_key = match key {
+            "left" => Some(GridKey::Left),
+            "right" => Some(GridKey::Right),
+            "up" => Some(GridKey::Up),
+            "down" => Some(GridKey::Down),
+            _ => None,
+        };
+        if let Some(grid_key) = grid_key {
+            self.move_emote_picker(grid_key, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key.eq_ignore_ascii_case("enter") {
+            if self.picker_enter_action(window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if key.eq_ignore_ascii_case("tab") {
+            // Shift+Tab leaves the grid upward to the draft, and Tab carries
+            // on down the shell order. Without this the shell's Tab shortcut
+            // would send the keyboard to the followed list.
+            self.step_keyboard_focus(event.keystroke.modifiers.shift, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key.eq_ignore_ascii_case("escape") {
+            self.close_emote_picker_from_keyboard(window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    /// Escape on the grid closes the row and puts the keyboard back where the
+    /// viewer came from.
+    fn close_emote_picker_from_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(fragment) = self.emote_picker_fragment() else {
+            return;
+        };
+        let start = fragment.start;
+        let target = picker_escape_target(self.emote_picker_return.take());
+        self.emote_picker_dismissed = Some(start);
+        self.emote_picker_selected = 0;
+        self.emote_picker_hover = None;
+        let handle = self.stop_handle(target).clone();
+        handle.focus(window);
         cx.notify();
     }
 
@@ -16005,7 +16275,7 @@ impl SpectateApp {
                 let key = emote_image_key(emote);
                 self.request_chat_image(key.clone(), emote.url.clone());
                 let image = self.images.peek(&key).cloned();
-                let failed = image.is_none() && self.images.settled(&key);
+                let face = emote_cell_face(image.is_some(), self.images.settled(&key));
                 let is_selected = index == selected;
                 if is_selected {
                     selected_name = emote.name.clone();
@@ -16037,8 +16307,15 @@ impl SpectateApp {
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.pick_emote(picked.clone(), window, cx);
                     }));
-                if is_selected {
-                    cell = cell.bg(rgb(RAISED)).border_1().border_color(rgb(ACCENT));
+                let mark = picker_cell_mark(is_selected);
+                if mark.bottom_bar {
+                    // The accent border alone is colour only, so the selected
+                    // cell also draws the focus mark's 2px bottom bar.
+                    cell = cell
+                        .bg(rgb(mark.fill))
+                        .border_1()
+                        .border_color(rgb(mark.outline))
+                        .border_b_2();
                 }
                 cell = cell.child(match image {
                     Some(image) => div()
@@ -16051,7 +16328,7 @@ impl SpectateApp {
                                 .h_full(),
                         )
                         .into_any_element(),
-                    None if failed => div()
+                    None if face == EmoteCellFace::Name => div()
                         .w_full()
                         .h_full()
                         .flex()
@@ -16092,6 +16369,9 @@ impl SpectateApp {
                         .h(px(PICKER_PANEL_HEIGHT))
                         .overflow_y_scroll()
                         .track_scroll(&self.emote_picker_scroll)
+                        .track_focus(&self.emote_picker_focus)
+                        .focus(focus::style)
+                        .on_key_down(cx.listener(Self::on_emote_picker_key))
                         .child(content),
                 )
                 .child(
@@ -16126,12 +16406,7 @@ impl SpectateApp {
                             .hover(|style| style.text_color(rgb(TEXT)))
                             .child(SharedString::from(action.label()))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                match action {
-                                    ViewerEmoteAction::SignIn => {
-                                        this.open_login(window, cx, LoginReason::SwitchAccount)
-                                    }
-                                    ViewerEmoteAction::Retry => this.retry_viewer_emotes(cx),
-                                }
+                                this.run_viewer_emote_action(action, window, cx);
                             })),
                     ),
             );
@@ -16174,6 +16449,14 @@ impl SpectateApp {
                 return;
             }
         }
+        if keystroke.key.eq_ignore_ascii_case("tab") {
+            // Tab leaves the draft for the next stop, which is the picker grid
+            // when it is open and Send when it is not. Without this the field
+            // swallowed Tab and a viewer could not walk the grid.
+            self.step_keyboard_focus(keystroke.modifiers.shift, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if keystroke.key.eq_ignore_ascii_case("f3") {
             self.open_chat_search(window, cx);
             cx.stop_propagation();
@@ -16210,7 +16493,7 @@ impl SpectateApp {
             return;
         }
         if keystroke.key.eq_ignore_ascii_case("enter") {
-            if self.pick_selected_emote(window, cx) {
+            if self.picker_enter_action(window, cx) {
                 cx.stop_propagation();
                 return;
             }
@@ -17640,6 +17923,7 @@ impl SpectateApp {
     fn queue_all_emote_images(&mut self, cx: &mut Context<Self>) {
         let removed = self.images.remove_prefix("emote:");
         self.release_images(removed);
+        self.image_retries.clear();
         self.image_requests
             .borrow_mut()
             .retain(|(key, _)| !key.starts_with("emote:"));
@@ -17676,15 +17960,16 @@ impl SpectateApp {
             .chat_sequence
             .saturating_sub(self.chat_rows.len() as u64)
             .saturating_add(index as u64);
+        let row_id = row.id(sequence);
         let message = match row {
             ChatRow::Message(message) => message,
-            ChatRow::Raid(raid) => return self.render_raid_row(raid, sequence, chat_width, cx),
-            ChatRow::System(notice) => return self.render_system_row(notice, sequence, chat_width),
+            ChatRow::Raid(raid) => return self.render_raid_row(raid, &row_id, chat_width, cx),
+            ChatRow::System(notice) => return self.render_system_row(notice, &row_id, chat_width),
         };
         let mut emote_ordinal = 0usize;
         let density = self.chat_density;
         let mut row = div()
-            .id(SharedString::from(format!("chat-row:{sequence}")))
+            .id(SharedString::from(format!("chat-row:{row_id}")))
             .flex()
             .flex_none()
             .flex_wrap()
@@ -17802,7 +18087,7 @@ impl SpectateApp {
         let card_message = message.clone();
         row = row.child(
             div()
-                .id(SharedString::from(format!("chat-author:{sequence}")))
+                .id(SharedString::from(format!("chat-author:{row_id}")))
                 .cursor_pointer()
                 .text_color(rgb(color))
                 .font_weight(FontWeight::BOLD)
@@ -17905,7 +18190,7 @@ impl SpectateApp {
                                 row = row.child(
                                     text_span(url, LINK)
                                         .id(SharedString::from(format!(
-                                            "chat-link:{sequence}:{ordinal}"
+                                            "chat-link:{row_id}:{ordinal}"
                                         )))
                                         .cursor_pointer()
                                         .underline()
@@ -18081,7 +18366,7 @@ impl SpectateApp {
     fn render_raid_row(
         &self,
         raid: &RaidNotice,
-        sequence: u64,
+        row_id: &str,
         chat_width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -18095,7 +18380,7 @@ impl SpectateApp {
         let login = raid.login.clone();
 
         div()
-            .id(SharedString::from(format!("chat-raid:{sequence}")))
+            .id(SharedString::from(format!("chat-raid:{row_id}")))
             .flex()
             .flex_none()
             .flex_wrap()
@@ -18128,7 +18413,7 @@ impl SpectateApp {
             )
             .child(
                 div()
-                    .id(SharedString::from(format!("chat-raid-open:{sequence}")))
+                    .id(SharedString::from(format!("chat-raid-open:{row_id}")))
                     .flex_none()
                     .cursor_pointer()
                     .text_color(rgb(ACCENT_ON_DARK))
@@ -18144,11 +18429,11 @@ impl SpectateApp {
     /// One sub, resub, gift, or announcement line. Twitch's `system-msg` already
     /// names the user and the tier, so the row shows that sentence and nothing
     /// else.
-    fn render_system_row(&self, notice: &UserNotice, sequence: u64, chat_width: f32) -> AnyElement {
+    fn render_system_row(&self, notice: &UserNotice, row_id: &str, chat_width: f32) -> AnyElement {
         let density = self.chat_density;
 
         div()
-            .id(SharedString::from(format!("chat-system:{sequence}")))
+            .id(SharedString::from(format!("chat-system:{row_id}")))
             .flex()
             .flex_none()
             .flex_wrap()
@@ -18249,7 +18534,7 @@ impl SpectateApp {
             .filter(|emote| !emote.url.is_empty())
             .map(|emote| (emote.id.clone(), emote_image_key(emote), emote.url.clone()))
             .collect();
-        let wanted = prefetch_order(wanted, PREFETCH_EMOTES);
+        let wanted = prefetch_order(wanted, PREFETCH_FIRST_PAGE, PREFETCH_EMOTES);
         for (_, key, url) in wanted {
             if self.images.peek(&key).is_some() || self.image_is_pending(&key) {
                 continue;
@@ -18285,6 +18570,67 @@ impl SpectateApp {
         // bottom requests last. Push it to the front to load what the user is
         // watching before older visible rows above it.
         requests.push_front((key, url));
+    }
+
+    /// Put a failed emote image back in the queue after its backoff delay. The
+    /// attempt count stops a dead CDN from spinning.
+    fn schedule_image_retry(&mut self, key: String, url: String) {
+        let now = Instant::now();
+        let entry = self
+            .image_retries
+            .entry(key.clone())
+            .or_insert_with(|| ImageRetry {
+                url: url.clone(),
+                failures: 0,
+                due: now,
+                queued: false,
+            });
+        entry.url = url;
+        entry.failures = entry.failures.saturating_add(1);
+        entry.queued = false;
+        match image_retry_delay(entry.failures) {
+            Some(delay) => entry.due = now + delay,
+            None => {
+                self.image_retries.remove(&key);
+                return;
+            }
+        }
+        // Keep the map small: drop the wait that ends first.
+        while self.image_retries.len() > IMAGE_RETRY_LIMIT {
+            let Some(oldest) = self
+                .image_retries
+                .iter()
+                .min_by_key(|(_, retry)| retry.due)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.image_retries.remove(&oldest);
+        }
+        self.retry_due_images();
+    }
+
+    /// Queue every failed image whose wait has ended, once. A retry that fails
+    /// again goes back through `schedule_image_retry` with the next wait.
+    fn retry_due_images(&mut self) {
+        let now = Instant::now();
+        let due: Vec<(String, String)> = self
+            .image_retries
+            .iter()
+            .filter(|(_, retry)| !retry.queued && retry.due <= now)
+            .map(|(key, retry)| (key.clone(), retry.url.clone()))
+            .collect();
+        for (key, url) in due {
+            if self.images.peek(&key).is_some() {
+                self.image_retries.remove(&key);
+                continue;
+            }
+            if let Some(retry) = self.image_retries.get_mut(&key) {
+                retry.queued = true;
+            }
+            self.images.retry_failure(&key);
+            self.image_requests.borrow_mut().push_back((key, url));
+        }
     }
 
     fn load_requested_images(&mut self, cx: &mut Context<Self>) {
@@ -18431,7 +18777,7 @@ impl SpectateApp {
                             this.images
                                 .finish_load_weighted(key, decoded.image, decoded.bytes);
                         this.release_images(removed);
-                        this.image_retried.remove(&card_key);
+                        this.image_retries.remove(&card_key);
                         if let Some(card_id) = card_id.as_ref() {
                             // The cache can still reject the decoded image
                             // when every cached frame is visible. In that
@@ -18449,14 +18795,11 @@ impl SpectateApp {
                         this.images.fail_load(key.clone());
                         if let Some(card_id) = card_id.as_ref() {
                             this.retry_emote_card_fallback(key, card_id, cx);
-                        } else if key.starts_with("emote:")
-                            && this.image_retried.insert(key.clone())
-                        {
-                            // One immediate retry: a dropped connection must
-                            // not cost this emote the full retry window while
-                            // its row is on screen. A second failure waits.
-                            this.images.retry_failure(&key);
-                            this.image_requests.borrow_mut().push_back((key, retry_url));
+                        } else if key.starts_with("emote:") {
+                            // One immediate retry, then waits of 1, 4 and 16
+                            // seconds. A dead CDN spends four attempts and
+                            // stops, so no visible cell spins on it.
+                            this.schedule_image_retry(key, retry_url);
                         }
                     }
                 }
@@ -19812,14 +20155,30 @@ impl SpectateApp {
             .unwrap_or(0.0)
     }
 
-    fn seek_preview_at(&self, pointer_x: f32, window: &Window) -> Option<f64> {
+    /// Where a pointer at `pointer_x` sits along the seek track, from 0 at its
+    /// left end to 1 at its right one.
+    fn seek_fraction_at(&self, pointer_x: f32, window: &Window) -> f32 {
         let pane_left = if self.video_fills_window() {
             0.0
         } else {
             self.sidebar_width_for(f32::from(window.bounds().size.width))
         };
         let track_width = (self.video_pane_width(window) - PLAYER_BAR_PADDING * 2.0).max(1.0);
-        let fraction = seek_fraction(pointer_x, pane_left + PLAYER_BAR_PADDING, track_width);
+        seek_fraction(pointer_x, pane_left + PLAYER_BAR_PADDING, track_width)
+    }
+
+    /// The rail's length on live: the focused pane's DVR window. It stays the
+    /// same as segments arrive, so the handle keeps its place.
+    fn seek_span(&self) -> f64 {
+        let stats = self.focused_stats();
+        let margin = self.settings.live_delay.edge_margin_seconds();
+        live_edge::window(stats.seekable, stats.time_pos, margin).map_or(0.0, |range| {
+            live_edge::span(self.focused_dvr_window_seconds(), range)
+        })
+    }
+
+    fn seek_preview_at(&self, pointer_x: f32, window: &Window) -> Option<f64> {
+        let fraction = self.seek_fraction_at(pointer_x, window);
         if self.current_vod.is_some() {
             let duration = self.duration_seconds();
             if duration <= 0.0 {
@@ -19832,7 +20191,13 @@ impl SpectateApp {
         let stats = self.focused_stats();
         let margin = self.settings.live_delay.edge_margin_seconds();
         let range = live_edge::window(stats.seekable, stats.time_pos, margin)?;
-        Some(live_edge::position_at(range, fraction, margin))
+        // A press maps through the span it started with, so a window that
+        // grows mid-drag cannot move the target under the pointer.
+        let span = match self.seek_drag {
+            Some((_, span)) => span,
+            None => live_edge::span(self.focused_dvr_window_seconds(), range),
+        };
+        Some(live_edge::position_at(range, fraction, span, margin))
     }
 
     fn commit_seek(&mut self, target: f64, cx: &mut Context<Self>) {
@@ -19952,10 +20317,20 @@ impl SpectateApp {
             .unwrap_or(0.0)
             .clamp(0.0, position_limit);
         let track_width = (pane_width - PLAYER_BAR_PADDING * 2.0).max(1.0);
+        // The live rail stands for the focused pane's DVR window. That length
+        // stays the same as segments arrive, so the handle keeps its place.
+        let live_span = live_range.map_or(0.0, |range| {
+            live_edge::span(self.focused_dvr_window_seconds(), range)
+        });
+        let held_fraction = self.seek_drag.map(|(fraction, _)| fraction);
         let progress = if is_vod && duration > 0.0 {
             (position / duration) as f32
+        } else if let Some(fraction) = held_fraction {
+            // A press owns the handle, so a range that moves under the pointer
+            // does not shift it.
+            fraction.clamp(0.0, 1.0)
         } else if let Some(range) = live_range {
-            live_edge::fraction(range, position)
+            live_edge::fraction(range, position, live_span)
         } else if duration > 0.0 {
             (position / duration) as f32
         } else {
@@ -20042,12 +20417,26 @@ impl SpectateApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.seek_preview = this.seek_preview_at(f32::from(event.position.x), window);
+                    let x = f32::from(event.position.x);
+                    let fraction = this.seek_fraction_at(x, window);
+                    this.seek_drag = None;
+                    let preview = this.seek_preview_at(x, window);
+                    // A press owns the handle and the span it maps through
+                    // until the release. Only the release seeks.
+                    if preview.is_some() && this.current_vod.is_none() {
+                        this.seek_drag = Some((fraction, this.seek_span()));
+                    }
+                    this.seek_preview = preview;
                     cx.notify();
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 let x = f32::from(event.position.x);
+                if !event.dragging() {
+                    // A release outside the window arrives as a move with the
+                    // button up, so a held press cannot outlive its button.
+                    this.seek_drag = None;
+                }
                 let seeking = this.seek_preview.is_some();
                 if !scrub_preview_on_move(event.dragging(), seeking) {
                     this.close_scrub_preview(cx);
@@ -20096,6 +20485,9 @@ impl SpectateApp {
                         .seek_preview
                         .take()
                         .or_else(|| this.seek_preview_at(f32::from(event.position.x), window));
+                    // The release ends the press, so the next frame follows the
+                    // playhead again.
+                    this.seek_drag = None;
                     if let Some(target) = target {
                         this.commit_seek(target, cx);
                     } else {
@@ -20143,8 +20535,18 @@ impl SpectateApp {
                 && (measured_delay.is_some()
                     || (primary && self.live_behind.is_some())
                     || !range_known);
-            let mut live = player_button(live_edge::control_label(shown_delay))
-                .w(px(PLAYER_BAR_LIVE_WIDTH))
+            // The gap sits in a fixed slot, so the seconds appearing cannot
+            // widen the button and shift the row beside it.
+            let (word, seconds) = live_edge::control_parts(shown_delay);
+            let mut live = player_control()
+                .px(px(6.0))
+                .child(word)
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(PLAYER_BAR_LIVE_SECONDS_WIDTH))
+                        .child(seconds),
+                )
                 .id("go-live")
                 .track_focus(self.player_bar_handle(PlayerBarControl::GoLive))
                 .focus(focus::style);
@@ -24288,6 +24690,15 @@ impl Render for SpectateApp {
 
             let emote_button = div()
                 .id("emote-picker-open")
+                .track_focus(self.shell_handle(ShellControl::EmotePicker))
+                .focus(focus::style)
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    drop_press_focus(
+                        self.shell_handle(ShellControl::EmotePicker).clone(),
+                        self.focus_handle.clone(),
+                    ),
+                )
                 .flex_none()
                 .px(px(6.0))
                 .py(px(3.0))
@@ -26661,6 +27072,18 @@ impl ChatRow {
         match self {
             ChatRow::Message(message) => Some(message),
             ChatRow::Raid(_) | ChatRow::System(_) => None,
+        }
+    }
+
+    /// The store identity of this row. The paint reads it instead of the row's
+    /// position, so a trim or a delete above cannot rename a row and move its
+    /// focus or selection. A raid carries no id of its own, so it keeps the
+    /// paint position.
+    fn id(&self, sequence: u64) -> String {
+        match self {
+            ChatRow::Message(message) => message.id.clone(),
+            ChatRow::System(notice) => notice.message_id.clone(),
+            ChatRow::Raid(_) => format!("raid:{sequence}"),
         }
     }
 }
@@ -29707,6 +30130,8 @@ mod tests {
             ("a panel", super::PANEL),
             ("a raised panel", super::RAISED),
             ("a hovered row", super::HOVER),
+            // A secondary button keeps its EDGE outline on a selected fill.
+            ("a selected row", super::SELECTED),
         ] {
             check(
                 &format!("a text field outline on {surface_label}"),
@@ -29749,7 +30174,7 @@ mod tests {
     }
 
     /// The Reset and the other secondary bar buttons outline with EDGE, not
-    /// the divider BORDER: 3.82:1 on the sheet, where BORDER is 1.26:1. BORDER
+    /// the divider BORDER: 3.99:1 on the sheet, where BORDER is 1.26:1. BORDER
     /// stays for dividers, which mark no boundary a pointer has to find.
     #[test]
     fn the_secondary_button_outline_is_the_readable_edge() {
@@ -32357,7 +32782,7 @@ mod tests {
         use super::{FocusStop, ShellControl, focus_order};
 
         let player = super::player_bar_keys::ALL;
-        let stops = focus_order(&player, true, 3, true, &ShellControl::ALL);
+        let stops = focus_order(&player, true, 3, true, &ShellControl::ALL, false);
 
         let mut seen = Vec::new();
         for stop in &stops {
@@ -32369,6 +32794,9 @@ mod tests {
             1 + player.len() + 1 + 3 + 1 + ShellControl::ALL.len()
         );
         for control in ShellControl::ALL {
+            if control == ShellControl::ChatComposer {
+                continue;
+            }
             assert_eq!(
                 stops
                     .iter()
@@ -32378,12 +32806,95 @@ mod tests {
                 "{control:?} is missing or repeated"
             );
         }
+        // The composer's stop is the field's own handle. A shell handle for it
+        // would be a stop nothing paints, and Tab would land on nothing.
+        assert_eq!(
+            stops
+                .iter()
+                .filter(|stop| **stop == FocusStop::Chat)
+                .count(),
+            1,
+            "the composer is not a stop"
+        );
+        assert!(!stops.contains(&FocusStop::Shell(ShellControl::ChatComposer)));
+        assert_eq!(
+            stops
+                .iter()
+                .filter(|stop| **stop == FocusStop::Shell(ShellControl::EmotePicker))
+                .count(),
+            1,
+            "the Emotes control is not a stop"
+        );
+
+        // With the picker open the grid follows the draft, so Tab from the
+        // composer enters it on the first cell and Shift+Tab leaves upward.
+        let open = focus_order(&player, true, 3, true, &ShellControl::ALL, true);
+        let draft = open
+            .iter()
+            .position(|stop| *stop == FocusStop::Chat)
+            .expect("the draft is a stop");
+        assert_eq!(open[draft + 1], FocusStop::PickerGrid);
+        assert_eq!(open[draft - 1], FocusStop::Shell(ShellControl::EmotePicker));
 
         // Nothing painted means nothing to stop on.
         assert_eq!(
-            focus_order(&[], false, 0, false, &[]),
+            focus_order(&[], false, 0, false, &[], false),
             vec![FocusStop::Field]
         );
+    }
+
+    #[test]
+    fn tab_enters_the_grid_and_shift_tab_leaves_it_to_the_draft() {
+        use super::{FocusStop, ShellControl, focus_order};
+        let stops = focus_order(
+            &super::player_bar_keys::ALL,
+            true,
+            0,
+            false,
+            &ShellControl::ALL,
+            true,
+        );
+        let draft = stops
+            .iter()
+            .position(|stop| *stop == FocusStop::Chat)
+            .expect("the draft is a stop");
+        // Tab from the draft enters the grid, and Shift+Tab from the grid
+        // returns to the draft because it sits directly before it.
+        assert_eq!(stops[draft + 1], FocusStop::PickerGrid);
+        assert_eq!(stops[draft], FocusStop::Chat);
+    }
+
+    #[test]
+    fn escape_returns_the_picker_to_where_it_came_from() {
+        use super::{FocusStop, ShellControl, picker_escape_target};
+        assert_eq!(picker_escape_target(Some(FocusStop::Chat)), FocusStop::Chat);
+        assert_eq!(
+            picker_escape_target(Some(FocusStop::Shell(ShellControl::SendChat))),
+            FocusStop::Shell(ShellControl::SendChat)
+        );
+        assert_eq!(picker_escape_target(None), FocusStop::Chat);
+    }
+
+    /// A delete above the focused row moves its position but not its identity,
+    /// so the same element stays on the same message.
+    #[test]
+    fn a_delete_above_keeps_the_focused_row_identity() {
+        let mut rows = VecDeque::from([seek_row("m-1"), seek_row("m-2")]);
+        let focused = "m-2";
+        // Remove the row above, the way CLEARMSG does.
+        rows.remove(0);
+        let row = &rows[0];
+        assert_eq!(row.id(1), focused);
+        assert_eq!(format!("chat-row:{}", row.id(1)), "chat-row:m-2");
+        assert!(rows.iter().any(|row| row.id(0) == focused));
+
+        // A system row names itself from the store too.
+        let system = super::ChatRow::System(super::UserNotice {
+            message_id: "notice-1".to_string(),
+            login: String::new(),
+            text: "a sub".to_string(),
+        });
+        assert_eq!(system.id(9), "notice-1");
     }
 
     /// Every branch of the login card has its own controls, and each branch's
@@ -33490,33 +34001,90 @@ mod tests {
     }
 
     #[test]
-    fn the_prefetch_takes_the_same_emotes_every_run() {
-        // A set is a map, so the input order changes between runs.
+    fn the_prefetch_puts_the_grid_page_before_the_tail() {
+        // The grid draws these in this order. The first page keeps it even
+        // when its ids sort after the tail's.
+        let wanted = vec![
+            ("01ZZZ".to_string(), "z".to_string(), "z".to_string()),
+            ("01MMM".to_string(), "m".to_string(), "m".to_string()),
+            ("01AAA".to_string(), "a".to_string(), "a".to_string()),
+            ("01CCC".to_string(), "c".to_string(), "c".to_string()),
+        ];
+        let ordered = super::prefetch_order(wanted, 3, 10);
+        let ids: Vec<&str> = ordered.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(&ids[..3], &["01ZZZ", "01MMM", "01AAA"]);
+        assert_eq!(&ids[3..], &["01CCC"]);
+    }
+
+    #[test]
+    fn the_prefetch_tail_is_stable_and_capped() {
         let wanted = vec![
             ("01CCC".to_string(), "c".to_string(), "c".to_string()),
             ("01AAA".to_string(), "a".to_string(), "a".to_string()),
             ("01BBB".to_string(), "b".to_string(), "b".to_string()),
         ];
-        let ordered = super::prefetch_order(wanted, super::PREFETCH_EMOTES);
+        let ordered = super::prefetch_order(wanted, 1, 2);
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].0, "01CCC", "the page cell keeps its place");
+        assert_eq!(ordered[1].0, "01AAA", "the tail takes the lowest id");
+    }
+
+    #[test]
+    fn a_failed_image_retries_four_times_then_stops() {
+        use std::time::Duration;
+        assert_eq!(super::image_retry_delay(1), Some(Duration::ZERO));
+        assert_eq!(super::image_retry_delay(2), Some(Duration::from_secs(1)));
+        assert_eq!(super::image_retry_delay(3), Some(Duration::from_secs(4)));
+        assert_eq!(super::image_retry_delay(4), Some(Duration::from_secs(16)));
+        assert_eq!(super::image_retry_delay(5), None);
+        assert_eq!(super::image_retry_delay(200), None);
+    }
+
+    #[test]
+    fn enter_on_an_empty_picker_runs_its_notice() {
+        use super::{
+            PickerEnter, ViewerEmoteAction, ViewerEmotesState, picker_enter, viewer_emote_notice,
+        };
+        assert_eq!(picker_enter(3, None), PickerEnter::Pick);
+        assert_eq!(picker_enter(0, None), PickerEnter::Send);
         assert_eq!(
-            ordered
-                .iter()
-                .map(|(id, _, _)| id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["01AAA", "01BBB", "01CCC"]
+            picker_enter(0, viewer_emote_notice(ViewerEmotesState::MissingScope)),
+            PickerEnter::Notice(ViewerEmoteAction::SignIn)
         );
-        // The cap keeps the lowest ids, which are the same on every run.
-        let capped = super::prefetch_order(
-            vec![
-                ("01CCC".to_string(), "c".to_string(), "c".to_string()),
-                ("01AAA".to_string(), "a".to_string(), "a".to_string()),
-                ("01BBB".to_string(), "b".to_string(), "b".to_string()),
-            ],
-            2,
+        assert_eq!(
+            picker_enter(0, viewer_emote_notice(ViewerEmotesState::Failed)),
+            PickerEnter::Notice(ViewerEmoteAction::Retry)
         );
-        assert_eq!(capped.len(), 2);
-        assert_eq!(capped[0].0, "01AAA");
-        assert_eq!(capped[1].0, "01BBB");
+    }
+
+    #[test]
+    fn the_selected_cell_has_a_shape_mark() {
+        use super::{ACCENT, PickerCellMark, RAISED, picker_cell_mark};
+        assert_eq!(
+            picker_cell_mark(true),
+            PickerCellMark {
+                fill: RAISED,
+                outline: ACCENT,
+                bottom_bar: true,
+            }
+        );
+        assert!(!picker_cell_mark(false).bottom_bar);
+    }
+
+    #[test]
+    fn the_search_close_is_a_word_not_a_glyph() {
+        let label = super::CHAT_SEARCH_CLOSE_LABEL;
+        assert!(label.len() > 1);
+        assert!(label.chars().all(|ch| ch.is_ascii_alphabetic()));
+    }
+
+    #[test]
+    fn a_cell_names_an_emote_only_after_the_load_failed() {
+        use super::EmoteCellFace;
+        assert_eq!(super::emote_cell_face(true, false), EmoteCellFace::Image);
+        assert_eq!(super::emote_cell_face(true, true), EmoteCellFace::Image);
+        assert_eq!(super::emote_cell_face(false, false), EmoteCellFace::Pending);
+        assert_eq!(super::emote_cell_face(false, true), EmoteCellFace::Name);
     }
 
     #[test]
