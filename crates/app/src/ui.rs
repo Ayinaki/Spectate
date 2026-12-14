@@ -5641,15 +5641,13 @@ impl SpectateApp {
             .into_any_element()
     }
 
-    /// Open the release notes. The picture is its own window above the shell,
-    /// so it steps aside while the panel is up, as the shortcut panel does;
-    /// playback keeps running.
+    /// Open the release notes beside the chat. They never cover the picture,
+    /// so playback and the video keep running while they are up.
     fn open_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.notes_open {
             return;
         }
         self.notes_open = true;
-        self.show_video(false);
         self.notes_focus.focus(window);
         tracing::info!(version = release_notes::VERSION, "release notes shown");
         cx.notify();
@@ -5662,20 +5660,21 @@ impl SpectateApp {
         self.settings.notes_version = release_notes::VERSION.to_string();
         mark_settings_dirty(&mut self.settings_dirty, &mut self.settings_dirty_at);
         self.screen_focus.focus(window);
-        self.restore_video();
         cx.notify();
     }
 
     /// The release notes: every shipped section, newest first, in one card
-    /// with a Close button that holds the keyboard.
-    fn notes_modal(&mut self, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
-        let body_height = (window_height - 200.0).max(200.0);
+    /// beside the chat with a Close button that holds the keyboard. It stays
+    /// in the chat column, so the picture is never covered and playback keeps
+    /// running.
+    fn notes_modal(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let mut body = div()
             .id("notes-body")
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .max_h(px(body_height))
+            .flex_1()
+            .min_h(px(0.0))
             .overflow_y_scroll();
         for section in release_notes::sections() {
             let mut block = div().flex().flex_col().gap(px(6.0)).child(
@@ -5711,23 +5710,21 @@ impl SpectateApp {
         }
 
         div()
-            .id("notes-backdrop")
+            .id("notes-column")
             .occlude()
             .absolute()
             .top(px(0.0))
-            .left(px(0.0))
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgb(BG))
+            .right(px(0.0))
+            .h_full()
+            .w(px(width))
+            .p(px(10.0))
             .child(
                 div()
-                    .w(px(460.0))
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
-                    .p(px(20.0))
+                    .gap(px(10.0))
+                    .h_full()
+                    .p(px(14.0))
                     .rounded(px(6.0))
                     .bg(rgb(PANEL))
                     .border_1()
@@ -5994,8 +5991,8 @@ impl SpectateApp {
         cx.notify();
     }
 
-    fn restore_video(&mut self) {
-        let panel = self.login_open || self.shortcuts_open || self.switcher_open || self.notes_open;
+        fn restore_video(&mut self) {
+        let panel = self.login_open || self.shortcuts_open || self.switcher_open;
         if !self.video_started
             || overlay_hides_video(
                 panel,
@@ -14515,11 +14512,8 @@ impl SpectateApp {
         // its own window above it. A load that finishes behind one of them
         // stays hidden; its close path restores the frame, and that needs
         // video_started, which the first-frame path sets first.
-        let panel = self.settings_open
-            || self.login_open
-            || self.shortcuts_open
-            || self.switcher_open
-            || self.notes_open;
+        let panel =
+            self.settings_open || self.login_open || self.shortcuts_open || self.switcher_open;
         if show
             && overlay_hides_video(
                 panel,
@@ -26201,7 +26195,9 @@ impl Render for SpectateApp {
         let shortcuts_modal = self
             .shortcuts_open
             .then(|| self.shortcuts_modal(window_height, cx));
-        let notes_modal = self.notes_open.then(|| self.notes_modal(window_height, cx));
+        let notes_modal = self
+            .notes_open
+            .then(|| self.notes_modal(right_visible_width.max(300.0), cx));
         let switcher_modal = self.switcher_open.then(|| self.switcher_modal(cx));
 
         // The sheet stays in the tree while it animates out, so the closing

@@ -6,7 +6,7 @@ What changed in each Spectate build, newest first.
 
 ### Updates
 
-- The first start on a new build shows a What's new panel with the newest changelog section and the older ones under it, scrolled in one card. It reads the changelog compiled into the exe, so it needs no network and no extra file. Escape, Enter, or Close puts it away, the version is then remembered, and it does not return until the next build. The picture steps aside while it is up, as every panel in the shell does, and playback keeps running.
+- The first start on a new build shows a What's new panel with the newest changelog section and the older ones under it, scrolled in one card. It reads the changelog compiled into the exe, so it needs no network and no extra file. Escape, Enter, or Close puts it away, the version is then remembered, and it does not return until the next build. The card sits in the chat column, so the picture and playback are never covered.
 
 ## 0.1.40 - 2026-12-14
 
