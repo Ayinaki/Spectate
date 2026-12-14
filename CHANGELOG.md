@@ -4,6 +4,10 @@ What changed in each Spectate build, newest first.
 
 ## Unreleased
 
+### Chat
+
+- Chat keeps its scrollback bounded: 200 rows while it follows the newest message, and 2,000 while you read or pause. The oldest leave first, and when the reading cap drops rows, Stats shows `Chat: N older rows dropped`. Measured at 10,000 and 50,000 messages: 3.61 MB retained either way, about 1.9 KB per row.
+
 ### Playback
 
 - A wait on the demuxer end now leaves one line in `phoenix.log` with how long it lasted and how far behind live the playhead was, so a stall seen in a session is a record and needs no probe run.
