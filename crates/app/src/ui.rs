@@ -116,10 +116,10 @@ const HISTORY_ROW_STEP: f32 = 25.0;
 /// from filling the field.
 const HISTORY_FILTER_MAX: usize = 24;
 const PLAYER_BAR_PADDING: f32 = 12.0;
-/// The live control holds one width, the measure of "Live 9999s" at this text
-/// size, so the delay ticking down cannot widen the button and shift the
-/// controls beside it.
-const PLAYER_BAR_LIVE_WIDTH: f32 = 64.0;
+/// The slot the live control's gap sits in, the measure of " 9999s" at this
+/// text size. The slot keeps its width when the playhead is at the edge, so the
+/// seconds appearing cannot widen the button and shift the controls beside it.
+const PLAYER_BAR_LIVE_SECONDS_WIDTH: f32 = 34.0;
 /// The control row keeps every labelled action above this width.
 const PLAYER_BAR_FULL_WIDTH: f32 = 980.0;
 /// Below the full width, labels shorten before any action is hidden.
@@ -1491,6 +1491,10 @@ struct SpectateApp {
     controls_amount: f32,
     controls_anim: Option<(Instant, f32)>,
     seek_preview: Option<f64>,
+    /// A live rail press: the pointer's fraction along the track and the span
+    /// it maps through, both fixed until the release. The handle stays under
+    /// the pointer while the range updates, and nothing seeks before it.
+    seek_drag: Option<(f32, f64)>,
     pending_seek: Option<f64>,
     last_vod_save: Instant,
     /// Rate limit for automatic muted-range skips.
@@ -3478,6 +3482,7 @@ impl SpectateApp {
             controls_amount: 1.0,
             controls_anim: None,
             seek_preview: None,
+            seek_drag: None,
             pending_seek: None,
             last_vod_save: Instant::now(),
             muted_skip_at: None,
@@ -12092,7 +12097,11 @@ impl SpectateApp {
         let result = match self.focused_mpv_mut() {
             Some(mpv) => match (live_edge::target(range, stats.duration, margin), behind) {
                 (Some(target), _) => Some(mpv.seek(target)),
-                (None, Some(behind)) => Some(mpv.seek_relative(behind)),
+                // A counted gap has no range to stop the margin before the
+                // edge, so the step carries the margin itself.
+                (None, Some(behind)) => {
+                    Some(mpv.seek_relative(live_edge::relative_jump(behind, margin)))
+                }
                 (None, None) => None,
             },
             None => None,
@@ -20111,14 +20120,30 @@ impl SpectateApp {
             .unwrap_or(0.0)
     }
 
-    fn seek_preview_at(&self, pointer_x: f32, window: &Window) -> Option<f64> {
+    /// Where a pointer at `pointer_x` sits along the seek track, from 0 at its
+    /// left end to 1 at its right one.
+    fn seek_fraction_at(&self, pointer_x: f32, window: &Window) -> f32 {
         let pane_left = if self.video_fills_window() {
             0.0
         } else {
             self.sidebar_width_for(f32::from(window.bounds().size.width))
         };
         let track_width = (self.video_pane_width(window) - PLAYER_BAR_PADDING * 2.0).max(1.0);
-        let fraction = seek_fraction(pointer_x, pane_left + PLAYER_BAR_PADDING, track_width);
+        seek_fraction(pointer_x, pane_left + PLAYER_BAR_PADDING, track_width)
+    }
+
+    /// The rail's length on live: the focused pane's DVR window. It stays the
+    /// same as segments arrive, so the handle keeps its place.
+    fn seek_span(&self) -> f64 {
+        let stats = self.focused_stats();
+        let margin = self.settings.live_delay.edge_margin_seconds();
+        live_edge::window(stats.seekable, stats.time_pos, margin).map_or(0.0, |range| {
+            live_edge::span(self.focused_dvr_window_seconds(), range)
+        })
+    }
+
+    fn seek_preview_at(&self, pointer_x: f32, window: &Window) -> Option<f64> {
+        let fraction = self.seek_fraction_at(pointer_x, window);
         if self.current_vod.is_some() {
             let duration = self.duration_seconds();
             if duration <= 0.0 {
@@ -20131,7 +20156,13 @@ impl SpectateApp {
         let stats = self.focused_stats();
         let margin = self.settings.live_delay.edge_margin_seconds();
         let range = live_edge::window(stats.seekable, stats.time_pos, margin)?;
-        Some(live_edge::position_at(range, fraction, margin))
+        // A press maps through the span it started with, so a window that
+        // grows mid-drag cannot move the target under the pointer.
+        let span = match self.seek_drag {
+            Some((_, span)) => span,
+            None => live_edge::span(self.focused_dvr_window_seconds(), range),
+        };
+        Some(live_edge::position_at(range, fraction, span, margin))
     }
 
     fn commit_seek(&mut self, target: f64, cx: &mut Context<Self>) {
@@ -20251,10 +20282,20 @@ impl SpectateApp {
             .unwrap_or(0.0)
             .clamp(0.0, position_limit);
         let track_width = (pane_width - PLAYER_BAR_PADDING * 2.0).max(1.0);
+        // The live rail stands for the focused pane's DVR window. That length
+        // stays the same as segments arrive, so the handle keeps its place.
+        let live_span = live_range.map_or(0.0, |range| {
+            live_edge::span(self.focused_dvr_window_seconds(), range)
+        });
+        let held_fraction = self.seek_drag.map(|(fraction, _)| fraction);
         let progress = if is_vod && duration > 0.0 {
             (position / duration) as f32
+        } else if let Some(fraction) = held_fraction {
+            // A press owns the handle, so a range that moves under the pointer
+            // does not shift it.
+            fraction.clamp(0.0, 1.0)
         } else if let Some(range) = live_range {
-            live_edge::fraction(range, position)
+            live_edge::fraction(range, position, live_span)
         } else if duration > 0.0 {
             (position / duration) as f32
         } else {
@@ -20341,12 +20382,26 @@ impl SpectateApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.seek_preview = this.seek_preview_at(f32::from(event.position.x), window);
+                    let x = f32::from(event.position.x);
+                    let fraction = this.seek_fraction_at(x, window);
+                    this.seek_drag = None;
+                    let preview = this.seek_preview_at(x, window);
+                    // A press owns the handle and the span it maps through
+                    // until the release. Only the release seeks.
+                    if preview.is_some() && this.current_vod.is_none() {
+                        this.seek_drag = Some((fraction, this.seek_span()));
+                    }
+                    this.seek_preview = preview;
                     cx.notify();
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 let x = f32::from(event.position.x);
+                if !event.dragging() {
+                    // A release outside the window arrives as a move with the
+                    // button up, so a held press cannot outlive its button.
+                    this.seek_drag = None;
+                }
                 let seeking = this.seek_preview.is_some();
                 if !scrub_preview_on_move(event.dragging(), seeking) {
                     this.close_scrub_preview(cx);
@@ -20395,6 +20450,9 @@ impl SpectateApp {
                         .seek_preview
                         .take()
                         .or_else(|| this.seek_preview_at(f32::from(event.position.x), window));
+                    // The release ends the press, so the next frame follows the
+                    // playhead again.
+                    this.seek_drag = None;
                     if let Some(target) = target {
                         this.commit_seek(target, cx);
                     } else {
@@ -20442,8 +20500,18 @@ impl SpectateApp {
                 && (measured_delay.is_some()
                     || (primary && self.live_behind.is_some())
                     || !range_known);
-            let mut live = player_button(live_edge::control_label(shown_delay))
-                .w(px(PLAYER_BAR_LIVE_WIDTH))
+            // The gap sits in a fixed slot, so the seconds appearing cannot
+            // widen the button and shift the row beside it.
+            let (word, seconds) = live_edge::control_parts(shown_delay);
+            let mut live = player_control()
+                .px(px(6.0))
+                .child(word)
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(PLAYER_BAR_LIVE_SECONDS_WIDTH))
+                        .child(seconds),
+                )
                 .id("go-live")
                 .track_focus(self.player_bar_handle(PlayerBarControl::GoLive))
                 .focus(focus::style);
