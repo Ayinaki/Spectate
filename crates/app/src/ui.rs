@@ -62,6 +62,7 @@ use crate::person_actions::{self, Action};
 use crate::person_avatar::{self, AvatarState};
 use crate::person_card::{self, PersonCard};
 use crate::placement::{self, PlacementMode};
+use crate::playback_wait;
 use crate::resume::{self, LaunchCheck};
 use crate::shortcuts::{PanelAction, TransportAction, live_neighbour, toggled_pause};
 use crate::sleep_timer;
@@ -1412,6 +1413,8 @@ struct SpectateApp {
     debug_split_opened: bool,
     /// Set when file-loaded arrived before mpv reported a frame rate.
     fps_log_pending: bool,
+    /// Waits on the demuxer end, logged once each as they end.
+    waits: playback_wait::Waits,
     stream_info: Option<StreamMetadata>,
     stream_info_error: Option<SharedString>,
     stream_info_generation: u64,
@@ -3439,6 +3442,7 @@ impl SpectateApp {
             #[cfg(debug_assertions)]
             debug_split_opened: false,
             fps_log_pending: false,
+            waits: playback_wait::Waits::default(),
             stream_info: None,
             stream_info_error: None,
             stream_info_generation: 0,
@@ -14705,6 +14709,24 @@ impl SpectateApp {
         changed
     }
 
+    /// Watch the primary playhead for a wait on the demuxer end. A pause, a
+    /// seek back and a load all hold the playhead without the stream having
+    /// stopped reading, so the detector drops them.
+    fn note_demuxer_wait(&mut self, now: Instant) -> Option<playback_wait::Waited> {
+        if self.current_vod.is_some() || !self.video_ready {
+            return None;
+        }
+        let stats = self.mpv.as_ref().map(|mpv| mpv.stats())?;
+        self.waits.observe(
+            now,
+            playback_wait::Sample {
+                time_pos: stats.time_pos,
+                paused: stats.paused,
+                range_end: stats.seekable.map(|range| range.end),
+            },
+        )
+    }
+
     fn poll_background(&mut self, cx: &mut Context<Self>) {
         // Debug hook for the quit path: start a channel with SPECTATE_AUTOPLAY
         // and set SPECTATE_DEBUG_QUIT_MS to quit mid-playback, then check that
@@ -14801,6 +14823,18 @@ impl SpectateApp {
                 "playback frame rate"
             );
             self.fps_log_pending = false;
+        }
+
+        // A wait on the demuxer end is the stall a viewer does not report.
+        // Each one leaves a line with its length and its distance from live.
+        if let Some(waited) = self.note_demuxer_wait(Instant::now()) {
+            tracing::warn!(
+                channel = self.playing_channel.as_deref().unwrap_or("?"),
+                waited_seconds = waited.seconds,
+                behind_live_seconds = waited.behind_live,
+                "{}",
+                waited.line()
+            );
         }
 
         if self.recover_at.is_some_and(|at| Instant::now() >= at) {
@@ -15218,6 +15252,7 @@ impl SpectateApp {
                     self.note_watch_start();
                     let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
                     self.fps_log_pending = stats.fps.is_none();
+                    self.waits = playback_wait::Waits::default();
                     // A successful load clears the identity block's status line;
                     // the player bar and Stats carry the decoded resolution.
                     let preview = self
