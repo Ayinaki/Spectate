@@ -29,6 +29,12 @@ pub struct ImageCache<T> {
     /// Chat images painted in this frame. Eviction takes these last, so a
     /// visible GIF is not dropped and immediately requested again.
     protected: RefCell<HashSet<String>>,
+    /// Keys that stay in the cache for the session. Sidebar avatars are small
+    /// and keyed by URL; evicting one would put its row back on a letter even
+    /// though the image already loaded. Pinned keys still count toward the
+    /// byte budget, but not toward the entry limit, so a long follow list
+    /// cannot crowd out emote slots.
+    pinned: HashSet<String>,
 }
 
 impl<T> ImageCache<T> {
@@ -48,7 +54,18 @@ impl<T> ImageCache<T> {
             loading: HashMap::new(),
             failed: HashMap::new(),
             protected: RefCell::new(HashSet::new()),
+            pinned: HashSet::new(),
         }
+    }
+
+    /// Keep a key in the cache until it is removed explicitly.
+    pub fn pin(&mut self, key: &str) {
+        self.pinned.insert(key.to_string());
+    }
+
+    /// Undo a pin, for a key the cache refused after all.
+    pub fn unpin(&mut self, key: &str) {
+        self.pinned.remove(key);
     }
 
     pub fn clear_protected(&self) {
@@ -62,21 +79,17 @@ impl<T> ImageCache<T> {
         }
     }
 
-    /// Whether a visible image can load without evicting another visible one.
-    /// When the budget is full of on-screen frames, the row keeps its text
-    /// fallback instead of cycling the same images through the cache.
     /// Whether this image was painted in the current frame. A completion for
     /// one can repaint immediately instead of waiting for the poll.
     pub fn is_protected(&self, key: &str) -> bool {
         self.protected.borrow().contains(key)
     }
 
-    pub fn can_accept_visible(&self) -> bool {
-        if self.entries.len() < self.limit && self.total_bytes < self.max_bytes {
-            return true;
-        }
-        let protected = self.protected.borrow();
-        self.entries.keys().any(|key| !protected.contains(key))
+    fn evictable_count(&self) -> usize {
+        self.entries
+            .keys()
+            .filter(|key| !self.pinned.contains(*key))
+            .count()
     }
 
     fn tick(&mut self) -> u64 {
@@ -140,13 +153,18 @@ impl<T> ImageCache<T> {
             removed.push(old.value);
         }
 
-        while self.entries.len() >= self.limit
-            || self.total_bytes.saturating_add(bytes) > self.max_bytes
-        {
+        let pinned_key = self.pinned.contains(&key);
+        loop {
+            let too_many = !pinned_key && self.evictable_count() >= self.limit;
+            let too_large = self.total_bytes.saturating_add(bytes) > self.max_bytes;
+            if !too_many && !too_large {
+                break;
+            }
             let Some(oldest) = self.evict_candidate() else {
-                // Every cached frame is on screen. Dropping this completion
-                // keeps the visible set stable instead of evicting one visible
-                // frame so the row can request it again in a cycle.
+                // Every cached frame is on screen or pinned. Dropping this
+                // completion keeps the visible set stable instead of evicting
+                // one visible frame so the row can request it again in a
+                // cycle.
                 self.remember_failure(key);
                 return removed;
             };
@@ -163,28 +181,14 @@ impl<T> ImageCache<T> {
         removed
     }
 
-    /// Prefer an offscreen entry. A protected entry is a last resort only when
-    /// an unprotected one exists; `finish_load_weighted` rejects the load when
-    /// the cache has no unprotected victim.
+    /// The least recently used entry that may be evicted. Protected frames
+    /// and pinned keys are never victims; `finish_load_weighted` rejects the
+    /// load when none is left.
     fn evict_candidate(&self) -> Option<String> {
         let protected = self.protected.borrow();
-        let unprotected = self
-            .entries
-            .iter()
-            .filter(|(key, _)| !protected.contains(*key))
-            .min_by_key(|(_, entry)| entry.used)
-            .map(|(key, _)| key.clone());
-        if unprotected.is_some() {
-            return unprotected;
-        }
-        // Protected keys without a cached entry do not block evicting avatars
-        // or other non-chat images. Only a cached visible frame is a reason
-        // to reject the new load.
-        if self.entries.keys().any(|key| protected.contains(key)) {
-            return None;
-        }
         self.entries
             .iter()
+            .filter(|(key, _)| !protected.contains(*key) && !self.pinned.contains(*key))
             .min_by_key(|(_, entry)| entry.used)
             .map(|(key, _)| key.clone())
     }
@@ -197,6 +201,7 @@ impl<T> ImageCache<T> {
         self.loading.remove(key);
         self.failed.remove(key);
         self.protected.borrow_mut().remove(key);
+        self.pinned.remove(key);
         let entry = self.entries.remove(key)?;
         self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
         Some(entry.value)
@@ -270,6 +275,7 @@ impl<T> ImageCache<T> {
         self.protected
             .borrow_mut()
             .retain(|key| !key.starts_with(prefix));
+        self.pinned.retain(|key| !key.starts_with(prefix));
         values
     }
 
@@ -486,6 +492,58 @@ mod tests {
         assert_eq!(cache.get("visible"), Some(&1));
         assert_eq!(cache.get("offscreen"), None);
         assert_eq!(cache.get("new"), Some(&3));
+    }
+
+    #[test]
+    fn a_pinned_avatar_survives_eviction_pressure() {
+        let mut cache = cache();
+        load(&mut cache, "avatar:viewer", 1);
+        cache.pin("avatar:viewer");
+        load(&mut cache, "emote:visible", 2);
+        cache.protect("emote:visible");
+        load(&mut cache, "emote:offscreen", 3);
+
+        load(&mut cache, "emote:new", 4);
+
+        assert_eq!(cache.get("avatar:viewer"), Some(&1));
+        assert_eq!(cache.get("emote:visible"), Some(&2));
+        assert_eq!(cache.get("emote:offscreen"), None);
+        assert_eq!(cache.get("emote:new"), Some(&4));
+    }
+
+    #[test]
+    fn pinned_entries_do_not_take_emote_slots() {
+        let mut cache = ImageCache::new_with_budget(3, usize::MAX, Duration::ZERO);
+        for index in 0..3 {
+            let key = format!("avatar:{index}");
+            load(&mut cache, &key, index + 1);
+            cache.pin(&key);
+        }
+        load(&mut cache, "emote:a", 10);
+        load(&mut cache, "emote:b", 11);
+        load(&mut cache, "emote:c", 12);
+        load(&mut cache, "emote:d", 13);
+
+        for index in 0..3 {
+            assert!(cache.get(&format!("avatar:{index}")).is_some());
+        }
+        assert_eq!(cache.get("emote:a"), None);
+        assert_eq!(cache.get("emote:b"), Some(&11));
+        assert_eq!(cache.get("emote:c"), Some(&12));
+        assert_eq!(cache.get("emote:d"), Some(&13));
+    }
+
+    #[test]
+    fn removing_a_prefixed_key_clears_its_pin() {
+        let mut cache = cache();
+        load(&mut cache, "avatar:x", 1);
+        cache.pin("avatar:x");
+        let _ = cache.remove("avatar:x");
+
+        load(&mut cache, "emote:a", 2);
+        load(&mut cache, "emote:b", 3);
+        assert_eq!(cache.get("emote:a"), Some(&2));
+        assert_eq!(cache.get("emote:b"), Some(&3));
     }
 
     #[test]
