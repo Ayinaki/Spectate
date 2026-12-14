@@ -13,6 +13,7 @@ What changed in each Spectate build, newest first.
 
 ### Chat
 
+- Chat keeps its scrollback bounded: 200 rows while it follows the newest message, and 2,000 while you read or pause. The oldest leave first, and when the reading cap drops rows, Stats shows `Chat: N older rows dropped`. Measured at 10,000 and 50,000 messages: 3.61 MB retained either way, about 1.9 KB per row.
 - With the emote picker open, Tab now enters the grid on its first cell. The arrows walk the cells, Enter picks, Shift+Tab returns to the draft, and Escape closes the row and puts the keyboard back where it came from.
 - Chat rows keep their identity from the message store, so a trim, an edit or a delete above cannot move focus or the selection to a different message.
 - Tab now lands on the chat composer itself instead of an unpainted handle, and the Emotes control is a Tab stop that opens the picker with Enter or Space.

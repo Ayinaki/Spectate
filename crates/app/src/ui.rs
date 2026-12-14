@@ -1630,6 +1630,9 @@ struct SpectateApp {
     author_colors: AuthorColors,
     /// Messages received since the last clear, used for stable row stripes.
     chat_sequence: u64,
+    /// Rows the scrollback cap dropped while the viewer was reading. Shown in
+    /// Stats, so a capped session is visible in one place.
+    chat_trimmed: u64,
     /// Virtualizes chat rows so only the visible rows and their overdraw are
     /// laid out, painted, and animated.
     chat_list: ListState,
@@ -3557,6 +3560,7 @@ impl SpectateApp {
             chat_frame_timings: HashMap::new(),
             author_colors: AuthorColors::default(),
             chat_sequence: 0,
+            chat_trimmed: 0,
             chat_list: ListState::new(0, ListAlignment::Bottom, px(CHAT_OVERDRAW)),
             chat_follow: true,
             chat_unread: 0,
@@ -17533,17 +17537,20 @@ impl SpectateApp {
     }
 
     fn trim_chat_to(&mut self, limit: usize, _cx: &mut Context<Self>) {
-        let mut removed = 0;
-        while self.chat_rows.len() > limit {
-            let Some(row) = self.chat_rows.pop_front() else {
-                break;
-            };
+        let dropped = trim_oldest(&mut self.chat_rows, limit);
+        let removed = dropped.len();
+        for row in &dropped {
             if let Some(message) = row.message() {
                 self.release_chat_message(message);
             }
-            removed += 1;
         }
         if removed > 0 {
+            // Only the scrollback cap loses rows a reader could still reach,
+            // so only that trim is counted. The bottom cap drops rows nobody
+            // can scroll to.
+            if limit == CHAT_SCROLLBACK_LIMIT {
+                self.chat_trimmed = self.chat_trimmed.saturating_add(removed as u64);
+            }
             let count = self.chat_list.item_count();
             self.chat_list.splice(0..removed.min(count), 0);
         }
@@ -24413,6 +24420,12 @@ impl Render for SpectateApp {
             let mut stats_panel = stats_panel
                 .child(stat_row("Decode", hwdec))
                 .child(stat_row("Speed", speed));
+            if self.chat_trimmed > 0 {
+                stats_panel = stats_panel.child(stat_row(
+                    "Chat",
+                    format!("{} older rows dropped", self.chat_trimmed),
+                ));
+            }
             // One block per pane, each starting with the pane and its port.
             let primary_stats = self.mpv.as_ref().map(Mpv::stats).unwrap_or_default();
             let second_stats = self
@@ -28655,6 +28668,19 @@ fn chat_keep_limit(scrolled_up: bool, paused: bool) -> usize {
     } else {
         CHAT_LIMIT
     }
+}
+
+/// Remove rows from the front of a buffer until it holds `limit`, oldest
+/// first, and return them. A trim under the limit does nothing.
+fn trim_oldest<T>(rows: &mut VecDeque<T>, limit: usize) -> Vec<T> {
+    let mut dropped = Vec::new();
+    while rows.len() > limit {
+        let Some(row) = rows.pop_front() else {
+            break;
+        };
+        dropped.push(row);
+    }
+    dropped
 }
 
 /// Pick the frame for one animated emote from the app's single clock. Every
@@ -33632,6 +33658,226 @@ mod tests {
         assert_eq!(
             super::chat_keep_limit(true, true),
             super::CHAT_SCROLLBACK_LIMIT
+        );
+    }
+
+    /// A message built the way the live path builds one: a store id, an author
+    /// with badges, and native emotes that resolve into real parts.
+    fn measured_message(index: usize) -> (super::ChatMessage, Vec<super::ChatPart>) {
+        let text = format!("hello catJAM and xqcL, message {index}");
+        let cat = text.find("catJAM").expect("the emote is in the text");
+        let xqc = text.find("xqcL").expect("the emote is in the text");
+        let message = super::ChatMessage {
+            id: format!("m{index}"),
+            author: spectate_chat::Author {
+                name: "Crayon".to_string(),
+                login: "crayon_fps".to_string(),
+                color: Some("#ff0000".to_string()),
+                badges: vec![
+                    spectate_chat::Badge {
+                        name: "subscriber".to_string(),
+                        version: "12".to_string(),
+                    },
+                    spectate_chat::Badge {
+                        name: "moderator".to_string(),
+                        version: "1".to_string(),
+                    },
+                ],
+            },
+            text: text.clone(),
+            emotes: vec![
+                spectate_chat::NativeEmote {
+                    id: "cat".to_string(),
+                    name: "catJAM".to_string(),
+                    start: cat,
+                    end: cat + "catJAM".len() - 1,
+                },
+                spectate_chat::NativeEmote {
+                    id: "xqc".to_string(),
+                    name: "xqcL".to_string(),
+                    start: xqc,
+                    end: xqc + "xqcL".len() - 1,
+                },
+            ],
+            sent_at: Some(1_700_000_000_000 + index as u64),
+            reply: None,
+        };
+        let empty = spectate_chat::EmoteSet::default();
+        let parts = super::resolve(&message.text, &message.emotes, &empty, &empty)
+            .into_iter()
+            .map(super::chat_part)
+            .collect();
+        (message, parts)
+    }
+
+    /// The bytes a retained row owns: the struct plus every heap string it
+    /// holds. An estimate, not an allocator measurement.
+    fn measured_row_bytes(row: &super::ChatRow) -> usize {
+        use std::mem::size_of;
+        let super::ChatRow::Message(message) = row else {
+            return size_of::<super::ChatRow>();
+        };
+        let mut bytes = size_of::<super::ChatRow>()
+            + message.id.capacity()
+            + message.author.name.capacity()
+            + message.author.login.capacity()
+            + message.author.color.as_ref().map_or(0, |c| c.capacity())
+            + message.text.capacity()
+            + message.author.badges.capacity() * size_of::<spectate_chat::Badge>()
+            + message.emotes.capacity() * size_of::<spectate_chat::NativeEmote>();
+        for badge in &message.author.badges {
+            bytes += badge.name.capacity() + badge.version.capacity();
+        }
+        for emote in &message.emotes {
+            bytes += emote.id.capacity() + emote.name.capacity();
+        }
+        bytes
+    }
+
+    /// The bytes the resolved fragments own for one message.
+    fn measured_fragment_bytes(parts: &[super::ChatPart]) -> usize {
+        use std::mem::size_of;
+        let mut bytes = size_of::<Vec<super::ChatPart>>() + std::mem::size_of_val(parts);
+        for part in parts {
+            match part {
+                super::ChatPart::Text(text) => bytes += text.capacity(),
+                super::ChatPart::Emote { emote, key } => {
+                    bytes += key.len()
+                        + emote.id.capacity()
+                        + emote.name.capacity()
+                        + emote.url.capacity();
+                    if let Some(preview) = &emote.preview_url {
+                        bytes += preview.capacity();
+                    }
+                    bytes += emote.preview_fallbacks.capacity() * size_of::<String>();
+                    for fallback in &emote.preview_fallbacks {
+                        bytes += fallback.capacity();
+                    }
+                }
+            }
+        }
+        bytes
+    }
+
+    /// Feed `count` messages through the store pieces the app keeps: the row
+    /// buffer with its scrollback trim, and one fragment list per retained row.
+    /// Returns retained bytes, mean append time (build, resolve, push, trim),
+    /// and the time to walk the last visible page of rows.
+    fn measure_chat_store(count: usize) -> (usize, u128, u128) {
+        let limit = super::CHAT_SCROLLBACK_LIMIT;
+        let mut rows: VecDeque<super::ChatRow> = VecDeque::new();
+        let mut fragments: std::collections::HashMap<String, Vec<super::ChatPart>> =
+            std::collections::HashMap::new();
+        let mut order: VecDeque<String> = VecDeque::new();
+        let mut append_ns = 0u128;
+        for index in 0..count {
+            let started = std::time::Instant::now();
+            let (message, parts) = measured_message(index);
+            order.push_back(message.id.clone());
+            fragments.insert(message.id.clone(), parts);
+            rows.push_back(super::ChatRow::Message(message));
+            let dropped = super::trim_oldest(&mut rows, limit);
+            for _ in 0..dropped.len() {
+                if let Some(id) = order.pop_front() {
+                    fragments.remove(&id);
+                }
+            }
+            append_ns += started.elapsed().as_nanos();
+        }
+        let retained: usize = rows.iter().map(measured_row_bytes).sum::<usize>()
+            + fragments
+                .iter()
+                .map(|(id, parts)| id.capacity() + measured_fragment_bytes(parts))
+                .sum::<usize>();
+
+        let page = rows.len().min(40);
+        let started = std::time::Instant::now();
+        let mut page_bytes = 0usize;
+        for row in rows.iter().skip(rows.len() - page) {
+            page_bytes += measured_row_bytes(row);
+            if let Some(message) = row.message()
+                && let Some(parts) = fragments.get(&message.id)
+            {
+                page_bytes += measured_fragment_bytes(parts);
+            }
+        }
+        let page_ns = started.elapsed().as_nanos();
+        assert!(page_bytes > 0);
+        (retained, append_ns / count.max(1) as u128, page_ns)
+    }
+
+    /// 10,000 messages, then 50,000, through the same build, resolve and trim
+    /// path. Printed, not asserted: run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement pass; run with --ignored --nocapture"]
+    fn eight_hours_of_chat_numbers() {
+        for count in [10_000usize, 50_000] {
+            let (bytes, append_ns, page_ns) = measure_chat_store(count);
+            let rows = super::CHAT_SCROLLBACK_LIMIT;
+            eprintln!(
+                "{count} messages: {:.2} MB retained in {rows} rows, {} B per row, {append_ns} ns append, {:.1} us tail page",
+                bytes as f64 / 1_048_576.0,
+                bytes / rows,
+                page_ns as f64 / 1_000.0
+            );
+        }
+    }
+
+    #[test]
+    fn under_the_cap_nothing_changes() {
+        let mut rows: VecDeque<super::ChatRow> = (0..super::CHAT_LIMIT)
+            .map(|index| seek_row(&format!("m{index}")))
+            .collect();
+        let dropped = super::trim_oldest(&mut rows, super::CHAT_LIMIT);
+        assert!(dropped.is_empty());
+        assert_eq!(rows.len(), super::CHAT_LIMIT);
+        assert_eq!(rows.front().map(|row| row.id(0)), Some("m0".to_string()));
+    }
+
+    #[test]
+    fn over_the_cap_the_oldest_go_first() {
+        let mut rows: VecDeque<super::ChatRow> = (0..super::CHAT_SCROLLBACK_LIMIT + 3)
+            .map(|index| seek_row(&format!("m{index}")))
+            .collect();
+        let dropped = super::trim_oldest(&mut rows, super::CHAT_SCROLLBACK_LIMIT);
+        let ids: Vec<String> = dropped.iter().map(|row| row.id(0)).collect();
+        assert_eq!(ids, vec!["m0", "m1", "m2"]);
+        assert_eq!(rows.len(), super::CHAT_SCROLLBACK_LIMIT);
+        assert_eq!(rows.front().map(|row| row.id(0)), Some("m3".to_string()));
+        assert_eq!(
+            rows.back().map(|row| row.id(0)),
+            Some(format!("m{}", super::CHAT_SCROLLBACK_LIMIT + 2))
+        );
+    }
+
+    #[test]
+    fn a_row_arriving_while_scrolled_up_does_not_move_the_view() {
+        let list = gpui::ListState::new(40, gpui::ListAlignment::Bottom, gpui::px(320.0));
+        list.scroll_to(gpui::ListOffset {
+            item_ix: 10,
+            offset_in_item: gpui::px(0.0),
+        });
+        let before = list.logical_scroll_top();
+        // A message arrives below the viewport.
+        list.splice(40..40, 1);
+        let after = list.logical_scroll_top();
+        assert_eq!(after.item_ix, before.item_ix);
+        assert_eq!(
+            f32::from(after.offset_in_item),
+            f32::from(before.offset_in_item)
+        );
+    }
+
+    #[test]
+    fn chat_memory_stays_flat_under_the_cap() {
+        let (ten_thousand, _, _) = measure_chat_store(10_000);
+        let (fifty_thousand, _, _) = measure_chat_store(50_000);
+        // The trend is flat: both runs keep the same newest rows, so five
+        // times the messages must not cost five times the memory. Allocator
+        // slack of five percent is allowed; the figures are estimates.
+        assert!(
+            fifty_thousand <= ten_thousand + ten_thousand / 20,
+            "retained bytes grew from {ten_thousand} to {fifty_thousand}"
         );
     }
 
