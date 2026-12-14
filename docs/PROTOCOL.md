@@ -112,7 +112,7 @@ Authorization: Bearer <token>
 Client-ID: <client_id from validate>
 ```
 
-`broadcaster_id` is the channel being watched and `user_id` is the signed-in viewer. Each page carries `data[]` with `id`, `name`, `images.url_2x`, and `pagination.cursor`; the app reads `id`, `name`, and `images.url_2x` and follows the cursor for at most ten pages of 100. `/helix/chat/emotes` needs only a user token. `/helix/chat/emotes/user` needs the `user:read:emotes` scope: pairing asks for it up front, and a token saved before that scope existed, or a pasted website token without it, gets `Unauthorized` and leaves that section of the picker empty. These emotes count as native Twitch emotes, not 7TV ones.
+`broadcaster_id` is the channel being watched and `user_id` is the signed-in viewer. Each page carries `data[]` with `id`, `name`, `images.url_2x`, and `pagination.cursor`; the app reads `id`, `name`, and `images.url_2x` and follows the cursor for at most ten pages of 100. `/helix/chat/emotes` needs only a user token. `/helix/chat/emotes/user` needs the `user:read:emotes` scope: pairing asks for it up front, and a token saved before that scope existed, or a pasted website token without it, gets `Unauthorized`, and the picker shows one line with a Sign in again action in place of that section. These emotes count as native Twitch emotes, not 7TV ones.
 
 Public channel profiles do not come from Helix. Anonymous Helix calls with the site `Client-ID` return 401 even for `GET /helix/users?login=`. Use GQL instead:
 
