@@ -352,6 +352,99 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Cold and warm timing for the picker's first page and a full grid, on
+    /// the public 7TV global set. Ignored because it needs the network.
+    /// Run: cargo test --release -p spectate-app --bin spectate emote_images_cold_and_warm -- --ignored --nocapture
+    #[test]
+    #[ignore = "needs the network and a real 7TV set"]
+    fn emote_images_cold_and_warm() {
+        const FIRST_PAGE: usize = 60;
+        const FULL_GRID: usize = 256;
+        const WORKERS: usize = 3;
+
+        // A large channel set, so the first page and the tail are the sizes a
+        // viewer sees. Override the channel id with the environment variable.
+        let channel = std::env::var("SPECTATE_EMOTE_TIMING_CHANNEL")
+            .unwrap_or_else(|_| "71092938".to_string());
+        let started = std::time::Instant::now();
+        let set = spectate_chat::SevenTv::new()
+            .channel_set(&channel)
+            .expect("a 7TV channel set")
+            .set;
+        let set_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let mut emotes: Vec<spectate_chat::Emote> = set.iter().cloned().collect();
+        emotes.sort_by(|left, right| left.name.cmp(&right.name));
+        let wanted: Vec<(String, String)> = emotes
+            .iter()
+            .filter_map(|emote| Some((cache_id(&emote.url)?.to_string(), emote.url.clone())))
+            .take(FULL_GRID)
+            .collect();
+        assert!(
+            wanted.len() >= FIRST_PAGE,
+            "the set is too small: {}",
+            wanted.len()
+        );
+
+        let page_dir = temp_dir("timing-page");
+        let page_cold = time_images(&page_dir, &wanted[..FIRST_PAGE], WORKERS);
+        let page_warm = time_images(&page_dir, &wanted[..FIRST_PAGE], WORKERS);
+        let grid_dir = temp_dir("timing-grid");
+        let grid_cold = time_images(&grid_dir, &wanted, WORKERS);
+        let grid_warm = time_images(&grid_dir, &wanted, WORKERS);
+
+        eprintln!(
+            "7TV set fetch: {set_ms:.0} ms; {} emotes\n\
+             first page ({FIRST_PAGE}): cold {:.0} ms, warm {:.0} ms\n\
+             full grid ({}): cold {:.0} ms, warm {:.0} ms",
+            wanted.len(),
+            page_cold.as_secs_f64() * 1000.0,
+            page_warm.as_secs_f64() * 1000.0,
+            wanted.len(),
+            grid_cold.as_secs_f64() * 1000.0,
+            grid_warm.as_secs_f64() * 1000.0,
+        );
+
+        fs::remove_dir_all(&page_dir).unwrap();
+        fs::remove_dir_all(&grid_dir).unwrap();
+    }
+
+    /// Download and decode `items` with `workers` at once, through the app's
+    /// disk cache. A warm file is read instead of downloaded. Returns the wall
+    /// time for the whole list.
+    fn time_images(dir: &Path, items: &[(String, String)], workers: usize) -> std::time::Duration {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let next = AtomicUsize::new(0);
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((id, url)) = items.get(index) else {
+                            break;
+                        };
+                        let bytes = load_from(dir, id).unwrap_or_else(|| {
+                            let bytes = spectate_chat::download_limited(
+                                url,
+                                crate::image_decode::MAX_INPUT_BYTES,
+                            )
+                            .expect("download");
+                            let _ = save_to(dir, id, &bytes);
+                            bytes
+                        });
+                        let _ = crate::image_decode::decode_image_with_dimension(
+                            &bytes,
+                            crate::image_decode::MAX_DIMENSION,
+                        )
+                        .expect("decode");
+                    }
+                });
+            }
+        });
+        started.elapsed()
+    }
+
     #[test]
     fn remove_ignores_a_bad_id_and_a_missing_file() {
         let dir = temp_dir("remove");
