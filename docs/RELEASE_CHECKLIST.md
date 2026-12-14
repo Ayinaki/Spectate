@@ -11,13 +11,13 @@
 3. Update `Cargo.lock` by running a cargo command that resolves the workspace, for example `cargo check`. The `spectate-app` entry carries the number at line 4982 today. The release build uses `--locked`, so a stale lock stops the workflow.
    Check: `grep -n -A1 'name = "spectate-app"' Cargo.lock` shows the new number.
 
-4. Replace the four 0.1.19 strings in `README.md`: the tag link on line 6, the installer name on line 21, the `certutil` line on line 22 and the portable zip name on line 25.
-   Check: `grep -n '0.1.19' README.md` prints nothing.
+4. Replace the four old version strings in `README.md` with the new number: the tag link on line 6, the installer name on line 21, the `certutil` line on line 22 and the portable zip name on line 25.
+   Check: `grep -n '<old number>' README.md` prints nothing.
 
 ## Changelog
 
-5. Add `## <version> - <date>` directly under `## Unreleased`, with the day of the release, then `###` area headings and one bullet per change. 0.1.19 uses Playback and ads, Sidebar, Chat, Window and controls, Settings, Under the hood. 0.1.18 adds Reliability.
-   Check: `grep -n '^## ' CHANGELOG.md | head -3` lists Unreleased, the new version, then the previous one.
+5. Replace the `## Unreleased` heading with `## <version> - <date>`, the day of the release, and keep its `###` area headings and one bullet per change. 0.1.19 uses Playback and ads, Sidebar, Chat, Window and controls, Settings, Under the hood. 0.1.18 adds Reliability. A version that a feature pull request bumped without a heading folds into this section, so a build nobody can download never keeps a heading.
+   Check: `grep -n '^## ' CHANGELOG.md | head -3` lists the new version, then the previous released version, then the one before it.
 
 6. Write the entry as the release notes, because the same text goes on the release page. State each change as a viewer sees it, with the numbers the release measured.
    Check: the new entry has no empty section, no placeholder and no unmeasured figure.

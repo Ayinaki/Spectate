@@ -5,7 +5,8 @@ The dated records below describe the state on their own date and may not match `
 ## Getting started
 
 - [README.md](../README.md): the live front page, with install steps, a quick start, the keyboard shortcut and settings tables, the files and data paths, troubleshooting, the performance numbers and the build steps.
-- [CHANGELOG.md](../CHANGELOG.md): the live release record, newest first, from 0.1.17 to 0.1.19, with an open Unreleased section.
+- [CHANGELOG.md](../CHANGELOG.md): the live release record, newest first, with one section per release.
+- [release-0.1.27.md](release-0.1.27.md): the 0.1.27 release notes, the tag and publish commands, the three asset names, and the checks only the owner can do in an installed build.
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md): the live guide to the failures a viewer can meet, from a frozen picture and missing emotes to a 502 from the local proxy and a window that does not open, with what each one means and what to do next.
 
 ## Design
@@ -30,7 +31,7 @@ The dated records below describe the state on their own date and may not match `
 
 - [DOCS_TRUTH_2026-12-11.md](DOCS_TRUTH_2026-12-11.md): a dated check from 11 December 2026 of `PLAN.md`, `PROTOCOL.md` and `RESEARCH.md` against the code at release 0.1.19, with 55 findings and their proof.
 - [README_TRUTH_2026-12-11.md](README_TRUTH_2026-12-11.md): a dated check from 11 December 2026 of the root README against the code and the changelog, with 11 corrections and their proof.
-- [HAND_CHECK_0_1_19.md](HAND_CHECK_0_1_19.md): a dated record, the hand check list for build 0.1.19, with eight numbered groups for a live seek, the step buttons, a long pause, an ad break, a chat quote, the chat error row, the failure line in fullscreen and the rail handle, the failed-connect gap that 0.1.23 closed, and none of the checks tried yet.
+- [HAND_CHECK_0_1_19.md](HAND_CHECK_0_1_19.md): a dated record, the hand check list for build 0.1.19, with eight numbered groups for a live seek, the step buttons, a long pause, an ad break, a chat quote, the chat error row, the failure line in fullscreen and the rail handle, the failed-connect gap that 0.1.27 closed, and none of the checks tried yet.
 - [manual-check-2026-12-09.md](manual-check-2026-12-09.md): a dated checklist from 9 December 2026, 20 steps in five groups for login, keys and focus, sleep and network, launch, and quality and chat, written against that day's build.
 - [STALL_PROBE_2026-12-14.md](STALL_PROBE_2026-12-14.md): a dated record from 14 December 2026, seven 150 second runs through the proxy on four live channels at two renditions, with the tool that measures them, the table, and what the segment length says about the runway behind the live edge.
 - [a11y/gpui-path.md](a11y/gpui-path.md): a dated study from 9 December 2026 on giving Spectate a screen reader, comparing a gpui upgrade that carries accesskit with a Windows provider on the existing window, with line numbers tied to `d9c0808`.
