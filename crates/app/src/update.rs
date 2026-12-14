@@ -256,6 +256,33 @@ pub fn preview_offer() -> (String, String) {
     (from.to_string(), offer.to_string())
 }
 
+/// Whether the Continue button's rect was logged for the open dialog, so a
+/// paint pass does not write it again every frame.
+#[cfg(debug_assertions)]
+static CONTINUE_RECT_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Forget the last rect, so the next dialog logs its own.
+#[cfg(debug_assertions)]
+pub fn reset_continue_rect() {
+    CONTINUE_RECT_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Log the Continue button's rect in window pixels, once per dialog. A run
+/// with no one at the window reads it and puts the pointer on the middle of
+/// that rect.
+#[cfg(debug_assertions)]
+pub fn log_continue_rect(bounds: gpui::Bounds<gpui::Pixels>) {
+    if CONTINUE_RECT_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let x = f32::from(bounds.origin.x).round() as i32;
+    let y = f32::from(bounds.origin.y).round() as i32;
+    let width = f32::from(bounds.size.width).round() as i32;
+    let height = f32::from(bounds.size.height).round() as i32;
+    tracing::info!(x, y, width, height, "update continue rect");
+}
+
 /// Download the installer to a temporary file and verify its hash before it is
 /// ever allowed to run.
 pub fn download(info: &UpdateInfo) -> Result<PathBuf, String> {

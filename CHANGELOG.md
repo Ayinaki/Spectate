@@ -2,6 +2,13 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.44 - 2026-12-14
+
+### Tools
+
+- A debug run with `SPECTATE_NOTES_PROBE=1` logs where the What's new card opens and where it ends, so the newest section at the top and the bottom of the oldest one are two numbers in the log, read without a picture.
+- The update dialog logs the rect of its Continue button once per open, so a run can put the pointer on it. The smoke job moves the pointer there and presses. A synthesized press is delivered to the window and the app records no click, on a desktop session and on a runner alike, so the job reports the miss, and the unit test stays the cover for the answer. Nothing downloads either way.
+
 ## 0.1.43 - 2026-12-14
 
 ### Updates
