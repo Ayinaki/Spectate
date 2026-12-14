@@ -349,6 +349,9 @@ const FOLLOW_MENU_RESET_ROW: f32 = 22.0;
 /// The chat copy menu: a name line over two actions.
 const CHAT_MENU_WIDTH: f32 = 190.0;
 const CHAT_MENU_HEIGHT: f32 = 84.0;
+/// The chat search close control's name. A lone glyph gives a reader and a
+/// new viewer nothing to go on.
+const CHAT_SEARCH_CLOSE_LABEL: &str = "Close";
 
 // Warm graphite surfaces, a bone text ramp, and one accent. Every accent in the
 // shell reads ACCENT or a variant mixed from it, so the chrome moves as one
@@ -366,7 +369,7 @@ const BORDER: u32 = 0x27272b;
 /// control, which nothing else on the panel marks. It clears 3:1 on every
 /// surface one of those sits on, so the box stays visible without a fill of its
 /// own. Dividers keep BORDER.
-const EDGE: u32 = 0x767068;
+const EDGE: u32 = 0x7a7368;
 const TRACK: u32 = 0x2d2c29;
 const TEXT: u32 = 0xf4f1ea;
 const MUTED: u32 = 0xb5aea4;
@@ -2029,6 +2032,7 @@ enum ShellControl {
     LoginSide,
     SettingsLink,
     SidebarToggle,
+    EmotePicker,
     ChatComposer,
     SendChat,
     Volume,
@@ -2128,7 +2132,7 @@ fn login_method_step(current: LoginMethod, key: &str) -> Option<LoginMethod> {
 }
 
 impl ShellControl {
-    const ALL: [ShellControl; 12] = [
+    const ALL: [ShellControl; 13] = [
         ShellControl::Watch,
         ShellControl::History,
         ShellControl::Update,
@@ -2137,6 +2141,7 @@ impl ShellControl {
         ShellControl::LoginSide,
         ShellControl::SettingsLink,
         ShellControl::SidebarToggle,
+        ShellControl::EmotePicker,
         ShellControl::ChatComposer,
         ShellControl::SendChat,
         ShellControl::Volume,
@@ -2162,7 +2167,12 @@ fn focus_order(
     if followed {
         stops.push(FocusStop::Followed);
     }
-    stops.extend(shell.iter().map(|control| FocusStop::Shell(*control)));
+    // The composer's stop is its own field handle. A shell handle for it
+    // would be a stop nothing paints, and Tab would land on nothing.
+    stops.extend(shell.iter().map(|control| match *control {
+        ShellControl::ChatComposer => FocusStop::Chat,
+        control => FocusStop::Shell(control),
+    }));
     stops
 }
 
@@ -2534,6 +2544,51 @@ fn viewer_emote_notice(state: ViewerEmotesState) -> Option<ViewerEmoteNotice> {
             action: ViewerEmoteAction::Retry,
         }),
         ViewerEmotesState::Unknown | ViewerEmotesState::Loading | ViewerEmotesState::Ready => None,
+    }
+}
+
+/// What Enter does while the picker row is open. A grid with cells picks one;
+/// an empty grid with a notice runs the notice's action, so a sign-in or a
+/// retry does not need the pointer; anything else is the composer's Send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerEnter {
+    Pick,
+    Notice(ViewerEmoteAction),
+    Send,
+}
+
+fn picker_enter(total: usize, notice: Option<ViewerEmoteNotice>) -> PickerEnter {
+    if total > 0 {
+        PickerEnter::Pick
+    } else if let Some(notice) = notice {
+        PickerEnter::Notice(notice.action)
+    } else {
+        PickerEnter::Send
+    }
+}
+
+/// A picker cell's mark. The accent border alone says the selection by colour,
+/// so the selected cell also draws the focus mark's 2px bottom bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PickerCellMark {
+    fill: u32,
+    outline: u32,
+    bottom_bar: bool,
+}
+
+fn picker_cell_mark(selected: bool) -> PickerCellMark {
+    if selected {
+        PickerCellMark {
+            fill: RAISED,
+            outline: ACCENT,
+            bottom_bar: true,
+        }
+    } else {
+        PickerCellMark {
+            fill: 0,
+            outline: 0,
+            bottom_bar: false,
+        }
     }
 }
 
@@ -6767,6 +6822,7 @@ impl SpectateApp {
         }
         controls.push(ShellControl::SidebarToggle);
         if self.chat_composer_visible() {
+            controls.push(ShellControl::EmotePicker);
             controls.push(ShellControl::ChatComposer);
             controls.push(ShellControl::SendChat);
         }
@@ -7232,6 +7288,18 @@ impl SpectateApp {
                 }
                 _ => {}
             }
+        }
+
+        // The Emotes control is a Tab stop, so Enter or Space on it opens the
+        // picker the same way a click does.
+        if matches!(event.keystroke.key.as_str(), "enter" | "space")
+            && self
+                .shell_handle(ShellControl::EmotePicker)
+                .is_focused(window)
+        {
+            self.open_emote_picker(window, cx);
+            cx.stop_propagation();
+            return;
         }
 
         if self.vod_resume_prompt.is_some() {
@@ -10684,7 +10752,7 @@ impl SpectateApp {
                     .text_size(px(11.0))
                     .text_color(rgb(MUTED))
                     .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-                    .child("x")
+                    .child(CHAT_SEARCH_CLOSE_LABEL)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.close_chat_search("close button", Some(window), cx)
                     })),
@@ -15884,6 +15952,40 @@ impl SpectateApp {
 
     /// Enter while the grid is open picks the selected cell instead of sending.
     /// Returns whether a pick happened.
+    /// The notice's action, from a click or from Enter on an empty grid.
+    fn run_viewer_emote_action(
+        &mut self,
+        action: ViewerEmoteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ViewerEmoteAction::SignIn => self.open_login(window, cx, LoginReason::SwitchAccount),
+            ViewerEmoteAction::Retry => self.retry_viewer_emotes(cx),
+        }
+    }
+
+    /// Enter with the picker row open: pick a cell, run the notice's action, or
+    /// leave the key to the composer. Returns whether the picker used the key.
+    fn picker_enter_action(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(query) = self
+            .emote_picker_fragment()
+            .map(|fragment| fragment.query.to_owned())
+        else {
+            return false;
+        };
+        let sections = self.emote_picker_sections(&query);
+        let total: usize = sections.iter().map(|section| section.emotes.len()).sum();
+        match picker_enter(total, viewer_emote_notice(self.viewer_emotes_state)) {
+            PickerEnter::Pick => self.pick_selected_emote(window, cx),
+            PickerEnter::Notice(action) => {
+                self.run_viewer_emote_action(action, window, cx);
+                true
+            }
+            PickerEnter::Send => false,
+        }
+    }
+
     fn pick_selected_emote(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(query) = self
             .emote_picker_fragment()
@@ -16061,8 +16163,15 @@ impl SpectateApp {
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.pick_emote(picked.clone(), window, cx);
                     }));
-                if is_selected {
-                    cell = cell.bg(rgb(RAISED)).border_1().border_color(rgb(ACCENT));
+                let mark = picker_cell_mark(is_selected);
+                if mark.bottom_bar {
+                    // The accent border alone is colour only, so the selected
+                    // cell also draws the focus mark's 2px bottom bar.
+                    cell = cell
+                        .bg(rgb(mark.fill))
+                        .border_1()
+                        .border_color(rgb(mark.outline))
+                        .border_b_2();
                 }
                 cell = cell.child(match image {
                     Some(image) => div()
@@ -16150,12 +16259,7 @@ impl SpectateApp {
                             .hover(|style| style.text_color(rgb(TEXT)))
                             .child(SharedString::from(action.label()))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                match action {
-                                    ViewerEmoteAction::SignIn => {
-                                        this.open_login(window, cx, LoginReason::SwitchAccount)
-                                    }
-                                    ViewerEmoteAction::Retry => this.retry_viewer_emotes(cx),
-                                }
+                                this.run_viewer_emote_action(action, window, cx);
                             })),
                     ),
             );
@@ -16234,7 +16338,7 @@ impl SpectateApp {
             return;
         }
         if keystroke.key.eq_ignore_ascii_case("enter") {
-            if self.pick_selected_emote(window, cx) {
+            if self.picker_enter_action(window, cx) {
                 cx.stop_propagation();
                 return;
             }
@@ -24371,6 +24475,15 @@ impl Render for SpectateApp {
 
             let emote_button = div()
                 .id("emote-picker-open")
+                .track_focus(self.shell_handle(ShellControl::EmotePicker))
+                .focus(focus::style)
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    drop_press_focus(
+                        self.shell_handle(ShellControl::EmotePicker).clone(),
+                        self.focus_handle.clone(),
+                    ),
+                )
                 .flex_none()
                 .px(px(6.0))
                 .py(px(3.0))
@@ -29790,6 +29903,8 @@ mod tests {
             ("a panel", super::PANEL),
             ("a raised panel", super::RAISED),
             ("a hovered row", super::HOVER),
+            // A secondary button keeps its EDGE outline on a selected fill.
+            ("a selected row", super::SELECTED),
         ] {
             check(
                 &format!("a text field outline on {surface_label}"),
@@ -29832,7 +29947,7 @@ mod tests {
     }
 
     /// The Reset and the other secondary bar buttons outline with EDGE, not
-    /// the divider BORDER: 3.82:1 on the sheet, where BORDER is 1.26:1. BORDER
+    /// the divider BORDER: 3.99:1 on the sheet, where BORDER is 1.26:1. BORDER
     /// stays for dividers, which mark no boundary a pointer has to find.
     #[test]
     fn the_secondary_button_outline_is_the_readable_edge() {
@@ -32452,6 +32567,9 @@ mod tests {
             1 + player.len() + 1 + 3 + 1 + ShellControl::ALL.len()
         );
         for control in ShellControl::ALL {
+            if control == ShellControl::ChatComposer {
+                continue;
+            }
             assert_eq!(
                 stops
                     .iter()
@@ -32461,6 +32579,25 @@ mod tests {
                 "{control:?} is missing or repeated"
             );
         }
+        // The composer's stop is the field's own handle. A shell handle for it
+        // would be a stop nothing paints, and Tab would land on nothing.
+        assert_eq!(
+            stops
+                .iter()
+                .filter(|stop| **stop == FocusStop::Chat)
+                .count(),
+            1,
+            "the composer is not a stop"
+        );
+        assert!(!stops.contains(&FocusStop::Shell(ShellControl::ChatComposer)));
+        assert_eq!(
+            stops
+                .iter()
+                .filter(|stop| **stop == FocusStop::Shell(ShellControl::EmotePicker))
+                .count(),
+            1,
+            "the Emotes control is not a stop"
+        );
 
         // Nothing painted means nothing to stop on.
         assert_eq!(
@@ -33610,6 +33747,44 @@ mod tests {
         assert_eq!(super::image_retry_delay(4), Some(Duration::from_secs(16)));
         assert_eq!(super::image_retry_delay(5), None);
         assert_eq!(super::image_retry_delay(200), None);
+    }
+
+    #[test]
+    fn enter_on_an_empty_picker_runs_its_notice() {
+        use super::{
+            PickerEnter, ViewerEmoteAction, ViewerEmotesState, picker_enter, viewer_emote_notice,
+        };
+        assert_eq!(picker_enter(3, None), PickerEnter::Pick);
+        assert_eq!(picker_enter(0, None), PickerEnter::Send);
+        assert_eq!(
+            picker_enter(0, viewer_emote_notice(ViewerEmotesState::MissingScope)),
+            PickerEnter::Notice(ViewerEmoteAction::SignIn)
+        );
+        assert_eq!(
+            picker_enter(0, viewer_emote_notice(ViewerEmotesState::Failed)),
+            PickerEnter::Notice(ViewerEmoteAction::Retry)
+        );
+    }
+
+    #[test]
+    fn the_selected_cell_has_a_shape_mark() {
+        use super::{ACCENT, PickerCellMark, RAISED, picker_cell_mark};
+        assert_eq!(
+            picker_cell_mark(true),
+            PickerCellMark {
+                fill: RAISED,
+                outline: ACCENT,
+                bottom_bar: true,
+            }
+        );
+        assert!(!picker_cell_mark(false).bottom_bar);
+    }
+
+    #[test]
+    fn the_search_close_is_a_word_not_a_glyph() {
+        let label = super::CHAT_SEARCH_CLOSE_LABEL;
+        assert!(label.len() > 1);
+        assert!(label.chars().all(|ch| ch.is_ascii_alphabetic()));
     }
 
     #[test]
