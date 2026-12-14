@@ -36,6 +36,7 @@ The dated records below describe the state on their own date and may not match `
 - [STALL_PROBE_2026-12-14.md](STALL_PROBE_2026-12-14.md): a dated record from 14 December 2026, seven 150 second runs through the proxy on four live channels at two renditions, with the tool that measures them, the table, and what the segment length says about the runway behind the live edge.
 - [a11y/gpui-path.md](a11y/gpui-path.md): a dated study from 9 December 2026 on giving Spectate a screen reader, comparing a gpui upgrade that carries accesskit with a Windows provider on the existing window, with line numbers tied to `d9c0808`.
 - [a11y/fixes-2026-12-14.md](a11y/fixes-2026-12-14.md): a dated record from 14 December 2026, nine findings with their severity and disposition, and the five keyboard, focus, contrast and naming fixes that shipped.
+- [a11y/provider-plan.md](a11y/provider-plan.md): a build plan from 14 December 2026 for the Windows provider the last item needs, with the objects to offer, the order to build them so a wrong table cannot hang a reader, the Narrator steps that prove each one, and what no test here can show; nothing in it is built.
 
 ## Evidence
 
