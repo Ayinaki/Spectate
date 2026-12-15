@@ -57,12 +57,14 @@ use crate::live_edge;
 use crate::live_notice::newly_live;
 use crate::login_warning::{self, TokenConsent};
 use crate::notify::LiveNotifications;
+use crate::onboarding;
 use crate::pause_hold;
 use crate::person_actions::{self, Action};
 use crate::person_avatar::{self, AvatarState};
 use crate::person_card::{self, PersonCard};
 use crate::placement::{self, PlacementMode};
 use crate::playback_wait;
+use crate::profiles;
 use crate::release_notes;
 use crate::resume::{self, LaunchCheck};
 use crate::shortcuts::{PanelAction, TransportAction, live_neighbour, toggled_pause};
@@ -117,6 +119,8 @@ const HISTORY_ROW_STEP: f32 = 25.0;
 /// Letters the filter takes. A login is short, and a bound keeps one stuck key
 /// from filling the field.
 const HISTORY_FILTER_MAX: usize = 24;
+/// Streamers the Profiles page lists before its Show all toggle.
+const PROFILES_TOP: usize = 8;
 const PLAYER_BAR_PADDING: f32 = 12.0;
 /// The slot the live gap sits in, in the player bar's button and in the readout
 /// at its end: the measure of " 9999s" at the button's text size and of
@@ -741,6 +745,16 @@ struct WatchStart {
     started_at: u64,
 }
 
+/// The last poll's playhead for watch-time totals. Seconds that advanced but
+/// have not yet made a whole second stay in `pending`, so a 250 ms poll still
+/// records every second that played.
+struct WatchTicker {
+    channel: String,
+    at: Instant,
+    time_pos: f64,
+    pending: f64,
+}
+
 #[derive(Debug, Clone)]
 struct PlaybackSession {
     channel: String,
@@ -964,6 +978,8 @@ enum Confirmation {
     ClearHistory,
     /// Remove every entry from the sidebar history. Saved playheads stay.
     ClearWatchHistory,
+    /// Remove the Profiles totals: the activity days and streamer times.
+    ClearProfileStats,
     /// A pasted session token, waiting for the viewer to accept the access it
     /// gives. Shown once per token.
     SessionToken(AccessToken),
@@ -1158,15 +1174,17 @@ struct VodResumePrompt {
 enum SettingsSection {
     Account,
     Playback,
+    Profiles,
     Chat,
     Keys,
     Diagnostics,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Account,
         Self::Playback,
+        Self::Profiles,
         Self::Chat,
         Self::Keys,
         Self::Diagnostics,
@@ -1176,6 +1194,7 @@ impl SettingsSection {
         match self {
             Self::Account => "Account",
             Self::Playback => "Playback",
+            Self::Profiles => "Profiles",
             Self::Chat => "Chat",
             Self::Keys => "Keys",
             Self::Diagnostics => "Diagnostics",
@@ -1188,6 +1207,9 @@ impl SettingsSection {
             Self::Playback => {
                 "Quality, decoding, startup, the local proxy, taskbar alerts, live notifications, and what happens when a stream ends."
             }
+            Self::Profiles => {
+                "Watch activity by day and time per streamer. Stored on this PC, with a switch to turn tracking off or clear it."
+            }
             Self::Chat => "Text size, column width, send times, and filters.",
             Self::Keys => "The chords the player and the shell answer to.",
             Self::Diagnostics => "Build, updates, and log files.",
@@ -1198,6 +1220,7 @@ impl SettingsSection {
         match self {
             Self::Account => "settings-nav-account",
             Self::Playback => "settings-nav-playback",
+            Self::Profiles => "settings-nav-profiles",
             Self::Chat => "settings-nav-chat",
             Self::Keys => "settings-nav-keys",
             Self::Diagnostics => "settings-nav-diagnostics",
@@ -1270,6 +1293,18 @@ fn settings_control_slots(
             slots.push(11);
             slots
         }
+        SettingsSection::Profiles => {
+            // Painted top to bottom: the tracking switch, the Show all toggle
+            // when the streamer list is cut short, Clear stats, and the tour
+            // replay button.
+            let mut slots = vec![0];
+            if settings.watch_stats.sorted_channels().len() > PROFILES_TOP {
+                slots.push(1);
+            }
+            slots.push(2);
+            slots.push(3);
+            slots
+        }
         SettingsSection::Chat => {
             let mut slots = vec![0];
             if SettingReset::ChatText.changes(settings) {
@@ -1296,12 +1331,12 @@ fn settings_control_slots(
     }
 }
 
-/// The tab stops the sheet puts before a section's body controls: the five
-/// section entries, then the close button. `SpectateApp::settings_focus`
-/// counts them first, so this is the offset from a body position to its focus
-/// index. `the_keyboard_cursor_is_the_only_thing_that_rings_a_row_control`
-/// keeps it equal to the list it describes.
-const SETTINGS_LEADING_TARGETS: usize = 6;
+/// The tab stops the sheet puts before a section's body controls: the section
+/// entries, then the close button. `SpectateApp::settings_focus` counts them
+/// first, so this is the offset from a body position to its focus index.
+/// `the_keyboard_cursor_is_the_only_thing_that_rings_a_row_control` keeps it
+/// equal to the list it describes.
+const SETTINGS_LEADING_TARGETS: usize = 7;
 
 /// Whether the sheet's keyboard cursor is on the body control in `slot`. Only
 /// Tab, Shift+Tab, opening the sheet, and picking a section move the cursor, so
@@ -1878,6 +1913,15 @@ struct SpectateApp {
     /// frame. A session that passes the record threshold lands in the sidebar
     /// history when it stops.
     watch_started: Option<WatchStart>,
+    /// The last poll's playhead for the Profiles watch-time totals. Only
+    /// playback that actually advanced between polls counts.
+    watch_ticker: Option<WatchTicker>,
+    /// Whether the Profiles page lists every streamer instead of the top few.
+    profiles_show_all: bool,
+    /// The first-launch tour and its current step. It sits above the shell
+    /// until Skip or Finish writes `settings.onboarding_done`.
+    onboarding_open: bool,
+    onboarding_step: usize,
     /// The sidebar history section is open. Off by default, and not saved.
     history_open: bool,
     /// The sidebar history list's scroll position. Keeping it across renders
@@ -3439,6 +3483,7 @@ impl SpectateApp {
         let sidebar_collapsed = settings.sidebar_collapsed;
         let chat_density = ChatDensity::new(settings.chat_density);
         let time_display = TimeDisplay::from_remaining(settings.time_remaining);
+        let onboarding_open = !settings.onboarding_done;
 
         let mut app = Self {
             settings,
@@ -3751,6 +3796,10 @@ impl SpectateApp {
             live_pause: None,
             move_notice: None,
             watch_started: None,
+            watch_ticker: None,
+            profiles_show_all: false,
+            onboarding_open,
+            onboarding_step: 0,
             history_open: false,
             history_scroll: ScrollHandle::new(),
             history_filter: String::new(),
@@ -6062,7 +6111,8 @@ impl SpectateApp {
     }
 
     fn restore_video(&mut self) {
-        let panel = self.login_open || self.shortcuts_open || self.switcher_open;
+        let panel =
+            self.login_open || self.shortcuts_open || self.switcher_open || self.onboarding_open;
         if !self.video_started
             || overlay_hides_video(
                 panel,
@@ -7353,6 +7403,11 @@ impl SpectateApp {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.onboarding_open {
+            self.on_tour_key(&event.keystroke.key, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         // The card is over the field, so its two keys are answered before the
         // field's own Tab route. Without this, Tab leaves the field and the
         // card can never take the keyboard.
@@ -7537,6 +7592,14 @@ impl SpectateApp {
     }
 
     fn on_global_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The tour holds the keyboard while it is up, so no key behind it
+        // acts and Skip or Finish is always one press away.
+        if self.onboarding_open {
+            self.on_tour_key(event.keystroke.key.as_str(), window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         // The history filter takes every key while it is being edited: a
         // letter belongs in the field, and a bound shortcut like m or F1 must
         // not reach the player under it. It sits above the person card so a
@@ -9409,6 +9472,83 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// Add the playback that really ran since the last poll to the Profiles
+    /// totals, per local day and per streamer. A paused player, a stalled
+    /// buffer, or a missing player counts nothing. Returns true when seconds
+    /// landed and the settings need a save.
+    fn tick_watch_time(&mut self) -> bool {
+        let now = Instant::now();
+        let Some(channel) = self.playing_channel.clone() else {
+            self.watch_ticker = None;
+            return false;
+        };
+        let Some(stats) = self.mpv.as_ref().map(|mpv| mpv.stats()) else {
+            self.watch_ticker = None;
+            return false;
+        };
+        if stats.paused.unwrap_or(false) {
+            self.watch_ticker = None;
+            return false;
+        }
+        let Some(time_pos) = stats.time_pos else {
+            self.watch_ticker = None;
+            return false;
+        };
+        let Some(previous) = self.watch_ticker.take() else {
+            self.watch_ticker = Some(WatchTicker {
+                channel,
+                at: now,
+                time_pos,
+                pending: 0.0,
+            });
+            return false;
+        };
+        if previous.channel != channel {
+            self.watch_ticker = Some(WatchTicker {
+                channel,
+                at: now,
+                time_pos,
+                pending: 0.0,
+            });
+            return false;
+        }
+        let wall = now.saturating_duration_since(previous.at).as_secs_f64();
+        let added = played_seconds(
+            time_pos - previous.time_pos,
+            wall,
+            stats.speed.unwrap_or(1.0),
+        );
+        let pending = previous.pending + added;
+        let seconds = pending.floor() as u64;
+        self.watch_ticker = Some(WatchTicker {
+            channel: channel.clone(),
+            at: now,
+            time_pos,
+            pending: pending - seconds as f64,
+        });
+        if seconds == 0 {
+            return false;
+        }
+        let Some(at) = unix_now() else {
+            return false;
+        };
+        let day = crate::profiles::day_key(at, self.local_utc_offset);
+        self.settings.add_watch_time(&day, &channel, seconds)
+    }
+
+    /// Drop the Profiles totals after the confirmation. Watch history and
+    /// saved VOD positions stay.
+    fn apply_clear_watch_stats(&mut self, cx: &mut Context<Self>) {
+        let total = self.settings.watch_stats.total_seconds();
+        self.settings.clear_watch_stats();
+        self.profiles_show_all = false;
+        self.persist_settings("watch stats");
+        tracing::info!(seconds = total, "cleared the watch stats");
+        self.status = SharedString::from("Watch stats cleared.");
+        self.status_is_error = false;
+        cx.notify();
+    }
+
     /// Start the watch clock on the first frame of a session. A reload of the
     /// same channel keeps the clock it already has, so a reconnect does not
     /// lose the seconds before it.
@@ -9604,8 +9744,12 @@ impl SpectateApp {
 
     fn apply_import(&mut self, path: PathBuf, mut imported: Settings, cx: &mut Context<Self>) {
         // An import carries settings, not the record of what was watched, so
-        // the sidebar history survives one.
+        // the sidebar history and the Profiles totals survive one. The tour
+        // state belongs to this profile too, so a fresh file never brings the
+        // first-launch tour back.
         imported.watch_history = self.settings.watch_history.clone();
+        imported.watch_stats = self.settings.watch_stats.clone();
+        imported.onboarding_done = self.settings.onboarding_done || imported.onboarding_done;
         // The copy and the write are disk work, and the running settings change
         // only once both succeed.
         let settings_path = self.settings_path.clone();
@@ -9734,6 +9878,7 @@ impl SpectateApp {
         match self.confirm.take() {
             Some(Confirmation::ClearHistory) => self.apply_clear_history(cx),
             Some(Confirmation::ClearWatchHistory) => self.apply_clear_watch_history(cx),
+            Some(Confirmation::ClearProfileStats) => self.apply_clear_watch_stats(cx),
             Some(Confirmation::Import { path, settings, .. }) => {
                 self.apply_import(path, *settings, cx)
             }
@@ -14582,8 +14727,11 @@ impl SpectateApp {
         // its own window above it. A load that finishes behind one of them
         // stays hidden; its close path restores the frame, and that needs
         // video_started, which the first-frame path sets first.
-        let panel =
-            self.settings_open || self.login_open || self.shortcuts_open || self.switcher_open;
+        let panel = self.settings_open
+            || self.login_open
+            || self.shortcuts_open
+            || self.switcher_open
+            || self.onboarding_open;
         if show
             && overlay_hides_video(
                 panel,
@@ -15894,6 +16042,9 @@ impl SpectateApp {
 
         self.sync_muted_badge();
         self.sync_scrub_preview(cx);
+        if self.tick_watch_time() {
+            self.persist_settings("watch stats");
+        }
         self.flush_settings_if_idle(cx);
 
         if notify {
@@ -21633,6 +21784,7 @@ impl SpectateApp {
         let content = match section {
             SettingsSection::Account => self.settings_account(cx),
             SettingsSection::Playback => self.settings_playback(cx),
+            SettingsSection::Profiles => self.settings_profiles(cx),
             SettingsSection::Chat => self.settings_chat(cx),
             SettingsSection::Keys => self.settings_keys(cx),
             SettingsSection::Diagnostics => self.settings_diagnostics(cx),
@@ -22297,6 +22449,485 @@ impl SpectateApp {
                     .into_any_element(),
                 ],
             ))
+    }
+
+    /// The Profiles page: the per-day activity grid with a tooltip on each
+    /// day, the per-streamer totals, the tracking switch, and Clear stats.
+    fn settings_profiles(&mut self, cx: &mut Context<Self>) -> Div {
+        let tracking = self.settings.watch_tracking;
+        let show_all = self.profiles_show_all;
+        let tracking_focus = self.settings_body_focus[0].clone();
+        let show_all_focus = self.settings_body_focus[1].clone();
+        let clear_focus = self.settings_body_focus[2].clone();
+        let replay_focus = self.settings_body_focus[3].clone();
+
+        let stats = self.settings.watch_stats.clone();
+        let ranked = stats.sorted_channels();
+        let total = stats.total_seconds();
+        let today = unix_now().unwrap_or(0);
+        let columns =
+            profiles::activity_grid(&stats, today, self.local_utc_offset, profiles::WEEKS);
+
+        let tracking_row = settings_focusable(
+            setting_row(
+                "Watch tracking",
+                Some(
+                    "Counts the video that actually played, per day and per streamer, and lets the sidebar history record channels. Off records nothing new; totals you already have stay until you clear them.",
+                ),
+                settings_control(None, settings_switch(tracking)),
+            )
+            .id("settings-profiles-tracking")
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(RAISED)))
+            .active(|style| style.bg(rgb(HOVER)))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.settings.watch_tracking = !this.settings.watch_tracking;
+                this.persist_settings("watch tracking");
+                cx.notify();
+            })),
+            &tracking_focus,
+        )
+        .into_any_element();
+
+        let mut tracking_rows = vec![tracking_row];
+        if !tracking {
+            tracking_rows.push(
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(MUTED))
+                            .child("Watch tracking is off. Nothing new is recorded."),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let level_color = |level: u8| match level {
+            0 => 0x1a1a1c,
+            1 => over(ACCENT, PANEL, 40),
+            2 => over(ACCENT, PANEL, 90),
+            3 => over(ACCENT, PANEL, 160),
+            _ => ACCENT,
+        };
+        let mut grid = div().flex().gap(px(3.0));
+        for column in columns {
+            let mut day_column = div().flex().flex_col().gap(px(3.0));
+            for cell in column {
+                if cell.empty {
+                    day_column = day_column.child(
+                        div()
+                            .w(px(13.0))
+                            .h(px(13.0))
+                            .rounded(px(2.0))
+                            .bg(rgb(0x18181a)),
+                    );
+                    continue;
+                }
+                let tooltip = profiles::tooltip_text(&cell);
+                let fill = level_color(cell.level);
+                day_column = day_column.child(
+                    div()
+                        .id(SharedString::from(format!("profile-day-{}", cell.key)))
+                        .w(px(13.0))
+                        .h(px(13.0))
+                        .rounded(px(2.0))
+                        .bg(rgb(fill))
+                        .tooltip({
+                            let tooltip = tooltip.clone();
+                            move |_, cx| {
+                                cx.new(|_| TitleTooltip {
+                                    text: SharedString::from(tooltip.clone()),
+                                })
+                                .into()
+                            }
+                        }),
+                );
+            }
+            grid = grid.child(day_column);
+        }
+
+        let mut legend = div().flex().items_center().gap(px(4.0));
+        for level in 0..=4u8 {
+            legend = legend.child(
+                div()
+                    .w(px(10.0))
+                    .h(px(10.0))
+                    .rounded(px(2.0))
+                    .bg(rgb(level_color(level))),
+            );
+        }
+        let chart_note = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(8.0))
+            .pb(px(8.0))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(MUTED))
+                    .child(SharedString::from(format!(
+                        "{} watched in total",
+                        profiles::format_watch_time(total)
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(div().text_size(px(9.0)).text_color(rgb(DIM)).child("Less"))
+                    .child(legend)
+                    .child(div().text_size(px(9.0)).text_color(rgb(DIM)).child("More")),
+            );
+        let chart_rows = vec![
+            chart_note.into_any_element(),
+            div()
+                .w_full()
+                .px(px(8.0))
+                .pb(px(10.0))
+                .child(grid)
+                .into_any_element(),
+        ];
+
+        let visible = if show_all {
+            ranked.len()
+        } else {
+            ranked.len().min(PROFILES_TOP)
+        };
+        let max_seconds = ranked
+            .first()
+            .map(|(_, seconds)| *seconds)
+            .unwrap_or(1)
+            .max(1);
+        let mut streamer_rows: Vec<AnyElement> = Vec::new();
+        if ranked.is_empty() {
+            streamer_rows.push(
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(8.0))
+                    .child(div().text_size(px(10.5)).text_color(rgb(DIM)).child(
+                        "No streamer watch time yet. Play a channel and its time lands here.",
+                    ))
+                    .into_any_element(),
+            );
+        }
+        for (channel, seconds) in ranked.iter().take(visible) {
+            let width = (*seconds as f32 / max_seconds as f32 * 140.0).max(2.0);
+            streamer_rows.push(
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w(px(110.0))
+                            .flex_none()
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(rgb(TEXT))
+                            .child(SharedString::from(channel.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h(px(6.0))
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(width))
+                                    .h(px(6.0))
+                                    .rounded(px(3.0))
+                                    .bg(rgb(ACCENT)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(78.0))
+                            .flex_none()
+                            .text_size(px(10.5))
+                            .text_color(rgb(MUTED))
+                            .child(SharedString::from(profiles::format_watch_time(*seconds))),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if ranked.len() > PROFILES_TOP {
+            let label = if show_all {
+                format!("Show top {PROFILES_TOP}")
+            } else {
+                format!("Show all {}", ranked.len())
+            };
+            let toggle = settings_focusable(
+                bar_button(label, false)
+                    .id("settings-profiles-show-all")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.profiles_show_all = !this.profiles_show_all;
+                        cx.notify();
+                    })),
+                &show_all_focus,
+            );
+            streamer_rows.push(
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(8.0))
+                    .child(toggle)
+                    .into_any_element(),
+            );
+        }
+
+        let clear_empty = stats.is_empty();
+        let clear_row = settings_focusable(
+            setting_row(
+                "Clear watch stats",
+                Some("Removes the activity chart and every streamer total. Watch history and saved VOD positions stay."),
+                settings_control(
+                    None,
+                    bar_button("Clear", false)
+                        .id("settings-profiles-clear-button")
+                        .opacity(if clear_empty { 0.4 } else { 1.0 })
+                        .when(!clear_empty, |button| {
+                            button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.confirm = Some(Confirmation::ClearProfileStats);
+                                cx.notify();
+                            }))
+                        }),
+                ),
+            )
+            .id("settings-profiles-clear"),
+            &clear_focus,
+        )
+        .into_any_element();
+
+        let replay_row = settings_focusable(
+            setting_row(
+                "Show the tour again",
+                Some("Replays the four-step tour of the main parts of the app."),
+                settings_control(
+                    None,
+                    bar_button("Replay", false)
+                        .id("settings-profiles-replay-button")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.close_settings(window, cx);
+                            this.start_tour(window, cx);
+                        })),
+                ),
+            )
+            .id("settings-profiles-replay"),
+            &replay_focus,
+        )
+        .into_any_element();
+
+        div()
+            .flex()
+            .flex_col()
+            .child(settings_group("WATCH TRACKING", tracking_rows))
+            .child(settings_group("ACTIVITY", chart_rows))
+            .child(settings_group("STREAMERS", streamer_rows))
+            .child(settings_group("WATCH STATS", vec![clear_row]))
+            .child(settings_group("TOUR", vec![replay_row]))
+    }
+
+    /// Begin the first-launch tour from step one. It takes the keyboard until
+    /// Skip or Finish.
+    fn start_tour(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.onboarding_step = 0;
+        self.onboarding_open = true;
+        self.show_video(false);
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Close the tour and remember this profile has seen it. Skip and Finish
+    /// both land here.
+    fn finish_tour(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.onboarding_open = false;
+        self.onboarding_step = 0;
+        if !self.settings.onboarding_done {
+            self.settings.onboarding_done = true;
+            self.persist_settings("tour");
+        }
+        self.screen_focus.focus(window);
+        self.restore_video();
+        cx.notify();
+    }
+
+    /// One key step of the tour: Enter, Right, and Space move forward, Left
+    /// moves back, and Escape skips.
+    fn on_tour_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match onboarding::on_key(key) {
+            onboarding::Key::Next => {
+                if let Some(next) = onboarding::next_step(self.onboarding_step) {
+                    self.onboarding_step = next;
+                    cx.notify();
+                } else {
+                    self.finish_tour(window, cx);
+                }
+            }
+            onboarding::Key::Back => {
+                self.onboarding_step = onboarding::back_step(self.onboarding_step);
+                cx.notify();
+            }
+            onboarding::Key::Skip => self.finish_tour(window, cx),
+            onboarding::Key::Other => {}
+        }
+    }
+
+    /// The tour overlay: a dimmed shell behind one card with the step, the
+    /// progress bars, Skip on every step, and Back and Next or Finish.
+    fn onboarding_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let step = self.onboarding_step.min(onboarding::LAST);
+        let current = &onboarding::STEPS[step];
+        let last = step == onboarding::LAST;
+        let mut progress = div().flex().items_center().gap(px(4.0));
+        for index in 0..onboarding::STEPS.len() {
+            progress = progress.child(
+                div()
+                    .w(px(18.0))
+                    .h(px(3.0))
+                    .rounded(px(1.5))
+                    .bg(rgb(if index <= step { ACCENT } else { TRACK })),
+            );
+        }
+        let mut buttons = div().flex().items_center().gap(px(8.0));
+        if step > 0 {
+            buttons = buttons.child(
+                div()
+                    .id("onboarding-back")
+                    .cursor_pointer()
+                    .h(px(30.0))
+                    .px(px(12.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(rgb(EDGE))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(MUTED))
+                    .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.onboarding_step = onboarding::back_step(this.onboarding_step);
+                        cx.notify();
+                    }))
+                    .child("Back"),
+            );
+        }
+        buttons = buttons.child(
+            div()
+                .id("onboarding-next")
+                .cursor_pointer()
+                .h(px(30.0))
+                .px(px(14.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .bg(rgb(TEXT))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(INK))
+                .hover(|style| style.bg(rgb(0xffffff)))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    if let Some(next) = onboarding::next_step(this.onboarding_step) {
+                        this.onboarding_step = next;
+                        cx.notify();
+                    } else {
+                        this.finish_tour(window, cx);
+                    }
+                }))
+                .child(if last { "Finish" } else { "Next" }),
+        );
+        let skip = div()
+            .id("onboarding-skip")
+            .cursor_pointer()
+            .h(px(30.0))
+            .px(px(10.0))
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .text_size(px(11.0))
+            .text_color(rgb(MUTED))
+            .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.finish_tour(window, cx)))
+            .child("Skip");
+
+        div()
+            .id("onboarding-backdrop")
+            .occlude()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x000000b8))
+            .on_click(cx.listener(|_, _: &ClickEvent, _, _| {}))
+            .child(
+                div()
+                    .id("onboarding-card")
+                    .w(px(440.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .p(px(24.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(MUTED))
+                                    .child(SharedString::from(format!(
+                                        "Step {} of {}",
+                                        step + 1,
+                                        onboarding::STEPS.len()
+                                    ))),
+                            )
+                            .child(progress),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(17.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT))
+                            .child(current.title),
+                    )
+                    .child(
+                        div()
+                            .min_h(px(44.0))
+                            .text_size(px(12.0))
+                            .text_color(rgb(MUTED))
+                            .child(current.body),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(skip)
+                            .child(buttons),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn settings_chat(&mut self, cx: &mut Context<Self>) -> Div {
@@ -26440,6 +27071,8 @@ impl Render for SpectateApp {
         let shortcuts_modal = self
             .shortcuts_open
             .then(|| self.shortcuts_modal(window_height, cx));
+        // The first-launch tour sits above the shell until Skip or Finish.
+        let onboarding_modal = self.onboarding_open.then(|| self.onboarding_modal(cx));
         let switcher_modal = self.switcher_open.then(|| self.switcher_modal(cx));
 
         // The sheet stays in the tree while it animates out, so the closing
@@ -26503,6 +27136,15 @@ impl Render for SpectateApp {
                     ),
                     "Cancel",
                     "Clear history",
+                ),
+                Confirmation::ClearProfileStats => (
+                    "Clear watch stats",
+                    format!(
+                        "Remove {} of watch time from the activity chart and the streamer list? Watch history and saved VOD positions stay.",
+                        profiles::format_watch_time(self.settings.watch_stats.total_seconds())
+                    ),
+                    "Cancel",
+                    "Clear stats",
                 ),
                 Confirmation::Import { path, replaced, .. } => (
                     "Import settings",
@@ -26837,6 +27479,9 @@ impl Render for SpectateApp {
             root = root.child(modal);
         }
         if let Some(modal) = resume_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = onboarding_modal {
             root = root.child(modal);
         }
         if let Some(splash) = boot_splash {
@@ -27852,6 +28497,9 @@ fn import_label(key: &str, value: &serde_json::Value) -> String {
         "auto_next" => "auto next".to_string(),
         "record_history" => "Record watch history".to_string(),
         "watch_history" => counted(count, "sidebar history entry"),
+        "watch_tracking" => "Watch tracking".to_string(),
+        "watch_stats" => "watch stats".to_string(),
+        "onboarding_done" => "tour".to_string(),
         "favorite_channels" => counted(count, "favourite"),
         "keys" => "shortcuts".to_string(),
         // A field a later version adds still gets named, so it cannot change
@@ -30064,6 +30712,45 @@ fn decoded_resolution(stats: &BackendStats) -> Option<String> {
 }
 
 /// Seconds since the Unix epoch, or nothing if the clock is before it.
+/// Media seconds that count between two polls. A paused player or a stalled
+/// buffer has not moved the playhead, so it counts nothing. A seek or a jump
+/// cannot claim more than the wall time that passed at the playback speed.
+fn played_seconds(advanced: f64, wall: f64, speed: f64) -> f64 {
+    if !advanced.is_finite() || !wall.is_finite() || advanced <= 0.0 || wall <= 0.0 {
+        return 0.0;
+    }
+    let speed = if speed.is_finite() && speed > 0.0 {
+        speed
+    } else {
+        1.0
+    };
+    advanced.min(wall * speed * 1.5 + 0.5)
+}
+
+#[cfg(test)]
+mod watch_time_tests {
+    use super::played_seconds;
+
+    #[test]
+    fn a_stall_or_a_seek_back_counts_nothing() {
+        assert_eq!(played_seconds(0.0, 0.25, 1.0), 0.0);
+        assert_eq!(played_seconds(-2.0, 0.25, 1.0), 0.0);
+        assert_eq!(played_seconds(0.25, 0.0, 1.0), 0.0);
+        assert_eq!(played_seconds(f64::NAN, 0.25, 1.0), 0.0);
+    }
+
+    #[test]
+    fn real_playback_counts_its_advance_and_a_jump_is_clamped() {
+        assert!((played_seconds(0.25, 0.25, 1.0) - 0.25).abs() < 1e-9);
+        // A forward seek cannot claim more than the wall time that passed.
+        assert!((played_seconds(300.0, 0.25, 1.0) - (0.25 * 1.5 + 0.5)).abs() < 1e-9);
+        // Double speed advances media twice as fast as the wall clock.
+        assert!((played_seconds(0.5, 0.25, 2.0) - 0.5).abs() < 1e-9);
+        // A junk speed falls back to 1x.
+        assert!((played_seconds(0.25, 0.25, 0.0) - 0.25).abs() < 1e-9);
+    }
+}
+
 fn unix_now() -> Option<u64> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -32427,7 +33114,14 @@ mod tests {
             .collect();
         assert_eq!(
             labels,
-            ["Account", "Playback", "Chat", "Keys", "Diagnostics"]
+            [
+                "Account",
+                "Playback",
+                "Profiles",
+                "Chat",
+                "Keys",
+                "Diagnostics"
+            ]
         );
         let ids: std::collections::BTreeSet<&str> = SettingsSection::ALL
             .iter()
@@ -32451,6 +33145,7 @@ mod tests {
             match section {
                 SettingsSection::Account => "fn settings_account",
                 SettingsSection::Playback => "fn settings_playback",
+                SettingsSection::Profiles => "fn settings_profiles",
                 SettingsSection::Chat => "fn settings_chat",
                 SettingsSection::Keys => "fn settings_keys",
                 SettingsSection::Diagnostics => "fn settings_diagnostics",
@@ -32695,6 +33390,55 @@ mod tests {
             &playback_rows,
         );
 
+        // Profiles paints the tracking switch, then the streamer list and its
+        // Show all toggle only while the list is cut short, then Clear stats,
+        // then the tour replay button.
+        assert_painted_in_order(
+            SettingsSection::Profiles,
+            &[
+                "settings-profiles-tracking",
+                "settings-profiles-show-all",
+                "settings-profiles-clear",
+                "settings-profiles-replay",
+            ],
+        );
+        assert_eq!(
+            settings_control_slots(SettingsSection::Profiles, &settings, signed_in),
+            [0, 2, 3]
+        );
+        assert_tab_order_matches_paint(
+            SettingsSection::Profiles,
+            &settings,
+            signed_in,
+            &[
+                "settings-profiles-tracking",
+                "settings-profiles-clear",
+                "settings-profiles-replay",
+            ],
+        );
+        let mut long_profile = settings.clone();
+        for index in 0..10 {
+            long_profile
+                .watch_stats
+                .channels
+                .insert(format!("channel{index}"), 60 + index as u64);
+        }
+        assert_eq!(
+            settings_control_slots(SettingsSection::Profiles, &long_profile, signed_in),
+            [0, 1, 2, 3]
+        );
+        assert_tab_order_matches_paint(
+            SettingsSection::Profiles,
+            &long_profile,
+            signed_in,
+            &[
+                "settings-profiles-tracking",
+                "settings-profiles-show-all",
+                "settings-profiles-clear",
+                "settings-profiles-replay",
+            ],
+        );
+
         // Chat paints text, then width, then the timestamps switch, then the
         // three filters and the login list.
         assert_painted_in_order(
@@ -32845,8 +33589,8 @@ mod tests {
             settings_slot_keyboard_focus,
         };
 
-        // Four section entries and the close button come first in the tab
-        // order, so the body's first control is the sixth target.
+        // The section entries and the close button come first in the tab
+        // order, so the body's first control is one past them.
         assert_eq!(
             SETTINGS_LEADING_TARGETS,
             SettingsSection::ALL.len() + 1,

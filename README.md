@@ -66,7 +66,8 @@ The build is unsigned, so SmartScreen may warn. Choose More info, then Run anywa
 - Clip management is not supported. Ctrl+K or Ctrl+F opens the quick switcher over the saved channel, followed channels, an open archive, and watch history. Type to filter; when nothing local matches, it searches Twitch. Enter plays the row and Esc closes it.
 
 ### Settings and updates
-- The settings sheet opens from the sidebar's account button; its pages are Account, Playback, Chat, Keys, and Diagnostics. Settings survive restarts, including sidebar state, per-channel quality and volume, saved VOD positions, and the window. Export settings and Import settings move the file to another PC.
+- The settings sheet opens from the sidebar's account button; its pages are Account, Playback, Profiles, Chat, Keys, and Diagnostics. Settings survive restarts, including sidebar state, per-channel quality and volume, saved VOD positions, and the window. Export settings and Import settings move the file to another PC.
+- Profiles shows a day-by-day activity chart with a tooltip on each day, the total watch time for each streamer sorted highest first, and a Show all toggle for the full list. Watch time counts only real playback, not a paused or stalled window. Tracking is on by default; the same page has the switch to turn it off, says when tracking is off, and clears the stats after a confirm. A fresh profile sees a four-step tour with Skip on every step; Profiles has Show the tour again.
 - Release builds check for updates on launch, and the dialog shows what the new build changes before anything downloads. Starting an update stops playback, then runs the installer; Cancel or Escape changes nothing.
 - The first start on a new build opens a What's new card beside the chat with that build's changes and the older ones under them. Escape, Enter, or Close puts it away, and it does not return for that build.
 
@@ -146,6 +147,14 @@ A change to the local proxy or live delay restarts live playback; the DVR window
 | Flash the taskbar and Windows notification | Alerts for a followed channel going live while the window is in the background; the notification shows the channel, game, and viewers. |
 | Move to the next live channel and Record watch history | Plays the next live followed channel when the current one goes offline; adds a channel to History after 30 seconds. |
 
+### Profiles
+
+| Setting | What it does |
+| --- | --- |
+| Watch tracking | Counts watch time per day and per streamer in `settings.json`. Off records nothing new and keeps existing totals. |
+| Clear watch stats | Removes the activity chart and every streamer total. Watch history and saved VOD positions stay. |
+| Show the tour again | Replays the four-step first-launch tour. Skip or Finish ends it for good. |
+
 ### Chat
 
 | Setting | What it does |
@@ -183,7 +192,7 @@ A change to the local proxy or live delay restarts live playback; the DVR window
 
 | Path | Contents |
 | --- | --- |
-| `%APPDATA%\Spectate\settings.json` | Settings, favourites, watch history, and saved VOD positions. |
+| `%APPDATA%\Spectate\settings.json` | Settings, favourites, watch history, watch stats, and saved VOD positions. |
 | `%APPDATA%\Spectate\auth.bin` | Login tokens, sealed with Windows DPAPI. Logging out deletes it. |
 | `%APPDATA%\Spectate\spectate.log` | Current log. It rotates at 4 MiB to `spectate.log.1`. |
 | `%APPDATA%\Spectate\emote-cache\` | 7TV emote images, capped at 256 MiB. |
