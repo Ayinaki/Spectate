@@ -56,22 +56,6 @@ player's recovery path without lowering quality.
 
 Still needs a real window: the live adaptive quality step. See section 3.
 
-### 2.3 The installer check reads the app's own `--version`
-
-Open.
-
-`--version` still works with no window: `crates/app/src/cli.rs` maps it to
-`Parsed::Version`, and `crates/app/src/main.rs` prints the version and returns.
-The installer workflow does not use it. The `Read the install back` step in
-`.github/workflows/installer.yml` (lines 155 to 181) reads `DisplayVersion` from
-the uninstall key and compares that with the version input (lines 176 to 181). A
-build that reports a different version, or nothing, still passes.
-
-What is left: run the installed `spectate.exe --version` in that step and compare
-its first word with the version input. The release binary is a GUI subsystem
-program, so the run needs a redirect to capture the text. Rename the step for
-what it now checks.
-
 ## 3. Checks that need a real window
 
 No code change can close these. Each needs one run on Ayin's machine.
