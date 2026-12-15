@@ -55,8 +55,9 @@ The build is unsigned, so SmartScreen may warn. Choose More info, then Run anywa
 - Typing a colon or pressing Emotes opens a matching emote row. Sending needs a login with both chat scopes: Enter sends, Esc closes the emote row or clears the draft and leaves the field, and a message is capped at 500 characters. Spectate echoes it at once and allows 20 sends in 30 seconds.
 
 ### Followed channels
-- A pairing login lists followed channels with avatar, live state, game, and viewers. Offline channels are dimmed and a click opens their VODs.
-- Right-click for favourites or Open VODs; favourites sort first with a purple star, and History lists channels watched for 30 seconds or more. A live channel can flash the taskbar or raise a Windows notification.
+- A pairing login lists followed channels with avatar, live state, game, and viewers. Offline channels sit under a fold-out Offline header, are dimmed, and a click opens their VODs.
+- The sidebar search box filters the list as you type. Enter opens the first match and Esc clears the text. On the collapsed rail, Find expands the sidebar and starts the search, and resting on a rail avatar shows the channel name and viewer count.
+- The star button on a row pins or unpins the channel at the top of the list, and the order is saved in `settings.json` like the other settings. Right-click also offers pinning and Open VODs, and History lists channels watched for 30 seconds or more. A live channel can flash the taskbar or raise a Windows notification.
 
 ### VODs and DVR
 - History shows the last 50 started VODs; the channel bar's VODs button opens an archive, and Previous VOD and Next VOD step through it. Seek previews name the muted stretch under the pointer, and speed runs from 0.5x to 2x.
@@ -64,6 +65,10 @@ The build is unsigned, so SmartScreen may warn. Choose More info, then Run anywa
 
 ### Clips and the quick switcher
 - Clip management is not supported. Ctrl+K or Ctrl+F opens the quick switcher over the saved channel, followed channels, an open archive, and watch history. Type to filter; when nothing local matches, it searches Twitch. Enter plays the row and Esc closes it.
+
+### Top bar and empty states
+- The top bar names where you are (Home, Live with the channel, VOD, VODs, History, Settings and its section) and shows the connection state: Live, Connecting, Paused, Reconnecting, VOD, Offline, or Stopped. Its controls keep one order, and the update and account slots keep a fixed width so a number or a label change never moves them.
+- Empty and broken states use one plain line and one action: nothing followed (Find channels), offline channel (Open on Twitch), chat not connected (Reconnect), stream ended (Open VODs), no VODs for the channel (Open on Twitch), and a failed image (Retry on VOD thumbnails and the hover preview).
 
 ### Settings and updates
 - The settings sheet opens from the sidebar's account button; its pages are Account, Playback, Profiles, Chat, Keys, and Diagnostics. Settings survive restarts, including sidebar state, per-channel quality and volume, saved VOD positions, and the window. Export settings and Import settings move the file to another PC.
