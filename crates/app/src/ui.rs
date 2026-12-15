@@ -31680,6 +31680,42 @@ enum FollowRowAvatar {
     Failed,
 }
 
+/// The name and game lines of a followed row. The name sits in a horizontal
+/// flex row so its truncating label gets the row's width; a truncating child
+/// of the vertical stack gets measured at zero width by the uniform list's
+/// min-content pass, and GPUI keeps that lone ellipsis for the row.
+fn follow_row_lines(name: impl IntoElement, detail: impl IntoElement, live: bool) -> Div {
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(1.0))
+        .child(
+            div().flex().items_center().gap(px(3.0)).child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(12.0))
+                    .text_color(rgb(if live { TEXT } else { DIM }))
+                    .font_weight(if live {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .truncate()
+                    .child(name),
+            ),
+        )
+        .child(
+            div()
+                .text_size(px(10.0))
+                .text_color(rgb(MUTED))
+                .truncate()
+                .child(detail),
+        )
+}
+
 /// One row of the followed list. The uniform list renders only the visible rows,
 /// so a long follow list no longer lays out every row on each frame.
 fn follow_row(
@@ -31917,37 +31953,11 @@ fn follow_row(
                 round_avatar(image, initial(&name), 30.0).opacity(if live { 1.0 } else { 0.4 })
             }
         })
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .gap(px(1.0))
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .text_size(px(12.0))
-                        .text_color(rgb(if live { TEXT } else { DIM }))
-                        .font_weight(if live {
-                            FontWeight::BOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .truncate()
-                        .child(SharedString::from(name.clone())),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .text_size(px(10.0))
-                        .text_color(rgb(MUTED))
-                        .truncate()
-                        .child(SharedString::from(detail)),
-                ),
-        )
+        .child(follow_row_lines(
+            SharedString::from(name.clone()),
+            SharedString::from(detail),
+            live,
+        ))
         .child(if live {
             div()
                 .flex()
@@ -38717,6 +38727,69 @@ mod login_open_tests {
         assert_eq!(
             AuthFailure::ExpiredNoRefresh.to_string(),
             "Twitch session expired. Log in again."
+        );
+    }
+}
+
+#[cfg(test)]
+mod follow_row_layout_tests {
+    use gpui::prelude::*;
+    use gpui::{AvailableSpace, StyledText, TestAppContext, div, point, px, size};
+
+    use super::follow_row_lines;
+
+    /// The uniform list measures and lays out each row with the sidebar's real
+    /// width. A truncating label inside the vertical column must keep its text
+    /// there, not cache the lone ellipsis GPUI produces at zero width.
+    #[gpui::test]
+    fn followed_row_labels_do_not_collapse_to_an_ellipsis(cx: &mut TestAppContext) {
+        let vcx = cx.add_empty_window();
+        let name = StyledText::new("tarik");
+        let name_layout = name.layout().clone();
+        let detail = StyledText::new("Just Chatting");
+        let detail_layout = detail.layout().clone();
+
+        vcx.draw(
+            point(px(0.0), px(0.0)),
+            size(
+                AvailableSpace::Definite(px(206.0)),
+                AvailableSpace::Definite(px(40.0)),
+            ),
+            |_, _| {
+                div()
+                    .w_full()
+                    .h(px(40.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .border_1()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .child(div().flex_none().w(px(30.0)).h(px(30.0)))
+                    .child(follow_row_lines(name, detail, true))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(div().text_size(px(10.0)).child("29.8K"))
+                            .child(div().w(px(6.0)).h(px(6.0))),
+                    )
+                    .child(div().flex_none().w(px(22.0)).h(px(22.0)))
+            },
+        );
+
+        assert_eq!(
+            name_layout.text(),
+            "tarik",
+            "the channel name rendered as a lone ellipsis"
+        );
+        assert_eq!(
+            detail_layout.text(),
+            "Just Chatting",
+            "the game line rendered as a lone ellipsis"
         );
     }
 }
