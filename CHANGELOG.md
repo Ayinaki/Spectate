@@ -2,6 +2,17 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.46 - 2026-12-15
+
+### Sidebar
+
+- A sidebar avatar stays loaded once its image arrives. Loaded avatars are held in the image cache, a failed avatar retries on a growing wait and then every 30 seconds, and a row whose avatar is missing asks for it again when it paints, so the row no longer falls back to a letter for the rest of the session.
+
+### Chat
+
+- Emote picker cells keep their images. The picker asks for and holds only the cells on screen plus one row beyond, and a visible cell moves ahead of the images waiting to load, so cells scrolled out of view no longer push a shown image out of the cache. The 512 cell grid budget is shared across the sections, so a large channel's 7TV set still leaves room for Twitch channel and sub emotes, and a cell whose image fails shows its name instead of a placeholder.
+- The composer has a smiley icon inside the left edge of the field, and Send sits beside the field with no overlap. The draft wraps and grows to four lines, then scrolls inside the field. Enter, Escape, the 500 character cap, the colon-based picker, and the emote row are unchanged.
+
 ## 0.1.45 - 2026-12-14
 
 This is the first build since 0.1.27. No build shipped under 0.1.28 to 0.1.44, so their changes are in this section.
