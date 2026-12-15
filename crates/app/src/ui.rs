@@ -31696,6 +31696,7 @@ fn follow_row(
     } else {
         "Offline".to_string()
     };
+    let name = sidebar::row_name(channel).to_string();
     let login = channel.login.clone();
     let live = channel.live;
     if collapsed {
@@ -31715,8 +31716,9 @@ fn follow_row(
                     }),
                 ))
             }
-            FollowRowAvatar::Image(image) => round_avatar(image, initial(&channel.name), 36.0)
-                .opacity(if live { 1.0 } else { 0.4 }),
+            FollowRowAvatar::Image(image) => {
+                round_avatar(image, initial(&name), 36.0).opacity(if live { 1.0 } else { 0.4 })
+            }
         };
         let mut avatar = div().relative().child(avatar_face);
         if favorite {
@@ -31749,7 +31751,7 @@ fn follow_row(
         let hover_login = channel.login.clone();
         let move_login = hover_login.clone();
         let menu_login = channel.login.clone();
-        let menu_name = channel.name.clone();
+        let menu_name = name.clone();
         let tip = sidebar::rail_tooltip(channel, &format_viewers(channel.viewers));
         let mut button = div()
             .id(SharedString::from(format!("followed-{}", channel.id)))
@@ -31830,7 +31832,7 @@ fn follow_row(
     let hover_login = channel.login.clone();
     let move_login = hover_login.clone();
     let menu_login = channel.login.clone();
-    let menu_name = channel.name.clone();
+    let menu_name = name.clone();
     let pin_login = channel.login.clone();
     let mut row = div()
         .id(SharedString::from(format!("followed-{}", channel.id)))
@@ -31911,8 +31913,9 @@ fn follow_row(
                     }),
                 ))
             }
-            FollowRowAvatar::Image(image) => round_avatar(image, initial(&channel.name), 30.0)
-                .opacity(if live { 1.0 } else { 0.4 }),
+            FollowRowAvatar::Image(image) => {
+                round_avatar(image, initial(&name), 30.0).opacity(if live { 1.0 } else { 0.4 })
+            }
         })
         .child(
             div()
@@ -31923,7 +31926,7 @@ fn follow_row(
                 .gap(px(1.0))
                 .child(
                     div()
-                        .flex_1()
+                        .w_full()
                         .min_w(px(0.0))
                         .text_size(px(12.0))
                         .text_color(rgb(if live { TEXT } else { DIM }))
@@ -31933,10 +31936,12 @@ fn follow_row(
                             FontWeight::NORMAL
                         })
                         .truncate()
-                        .child(SharedString::from(channel.name.clone())),
+                        .child(SharedString::from(name.clone())),
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w(px(0.0))
                         .text_size(px(10.0))
                         .text_color(rgb(MUTED))
                         .truncate()
@@ -32192,7 +32197,7 @@ fn follow_card(
     let title = channel
         .title
         .clone()
-        .unwrap_or_else(|| channel.name.clone());
+        .unwrap_or_else(|| sidebar::row_name(channel).to_string());
     let game = channel
         .game
         .clone()
