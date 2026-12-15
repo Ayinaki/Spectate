@@ -67,3 +67,20 @@ Keep the channel, output size, and machine load the same between runs. The
 README numbers use one live channel, a 1280x720 window, five minutes of samples
 per run, and the median of three runs. A 60 second run is enough to check that
 the script works; it is not enough to publish a number.
+
+## Chat list in headless Chromium
+
+`chat-browser.mjs` generates the same 10,000 mixed IRC lines as the Rust
+`chat_column_stream_numbers` measurement, parses them into rows, inserts one
+plain `div` per row in headless Chromium, and prints parse, render, total time,
+JS heap and DOM node count:
+
+```
+node tools/perf/chat-browser.mjs --lines 10000 --runs 3
+```
+
+`SPECTATE_CHROMIUM` points at a Chromium or Chrome executable when the default
+search finds none. This case has no emote images, link or mention work, virtual
+list or GPU. It is a separate case, not a comparison with the Twitch site or the
+app. `node --test tools/perf/chat-browser.test.mjs` checks that it exits cleanly
+on a short run and on `--help`.

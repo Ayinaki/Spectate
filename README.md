@@ -240,6 +240,8 @@ These numbers come from one machine on 10 December 2026: the same live channel, 
 
 The browser column includes its own chat rendering, and Spectate strips ads.
 
+The chat, proxy and Chromium measurements, with their commands and dates, are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+
 ## Build from source
 You need Windows, Git, Rust 1.89 from https://rustup.rs, and 7-Zip. `scripts/fetch-mpv.sh` downloads the pinned mpv build into `tools/mpv` and checks its SHA-256.
 
@@ -261,5 +263,6 @@ Run `cargo fmt --check`, `cargo clippy --locked --workspace --all-targets -- -D 
 | `docs/PLAN.md` | Scope, architecture, milestones, and risks. |
 | `docs/PROTOCOL.md` | The Twitch playback pipeline and port notes. |
 | `docs/RESEARCH.md` | What was inspected, the options, and the spikes. |
+| `docs/PERFORMANCE.md` | Measured chat, proxy, browser and playback numbers, with commands and dates. |
 | `docs/FEATURE_IDEAS_2026-12.md` | Proposed features and their costs. |
 | `CHANGELOG.md` | What changed in each build. |
