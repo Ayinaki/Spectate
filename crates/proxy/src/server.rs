@@ -1997,6 +1997,8 @@ struct BreakState {
     normal_retry_at: Option<Instant>,
     upgrade_at: Option<Instant>,
     clean_playing: bool,
+    /// The last clean playlist poll returned an empty playlist.
+    clean_was_empty: bool,
     failures: u32,
     pending: Option<PendingResolve>,
     normal_fetch: Option<PendingPlaylist>,
@@ -2024,6 +2026,7 @@ impl Default for BreakState {
             normal_retry_at: None,
             upgrade_at: None,
             clean_playing: false,
+            clean_was_empty: false,
             failures: 0,
             pending: None,
             normal_fetch: None,
@@ -2488,16 +2491,24 @@ impl BreakState {
                     }
                 }
             }
+            Ok(media) if media.segments.is_empty() => {
+                tracing::warn!("the clean playlist was empty; opening another");
+                self.clean_was_empty = true;
+                self.drop_clean_session(shared, now);
+            }
             Ok(_) => {
+                self.clean_was_empty = false;
                 tracing::info!("the clean session caught the break; opening another");
                 self.drop_clean_session(shared, now);
             }
             Err(err) if is_rate_limited(&err) => {
+                self.clean_was_empty = false;
                 tracing::warn!(error = %err, "clean playlist is rate limited");
                 self.retry_at = Some(now + retry_delay(self.retry_attempt));
                 self.retry_attempt = self.retry_attempt.saturating_add(1);
             }
             Err(err) => {
+                self.clean_was_empty = false;
                 tracing::warn!(error = %err, "clean playlist poll failed");
                 self.drop_clean_session(shared, now);
             }
@@ -2606,6 +2617,12 @@ impl BreakState {
                 set_status(shared, |status| status.preview = preview);
             }
             (ResolveKind::Break, Err(err)) => {
+                if stream_ended_during_break(&err) {
+                    tracing::warn!("the stream ended during the ad break");
+                    stop_with_fatal(shared, "the stream ended during the ad break");
+                    return;
+                }
+                self.clean_was_empty = clean_playlist_was_empty(&err);
                 tracing::warn!(error = %err, "no clean session for the break");
                 self.retry_at = Some(now + retry_delay(self.retry_attempt));
                 self.retry_attempt = self.retry_attempt.saturating_add(1);
@@ -2705,6 +2722,7 @@ impl BreakState {
         self.clean_fetch = None;
         self.playlist_generation = self.playlist_generation.wrapping_add(1);
         self.clean_playing = false;
+        self.clean_was_empty = false;
         self.break_started = Some(now);
         self.no_clean_since = Some(now);
         self.retry_at = None;
@@ -2781,9 +2799,17 @@ impl BreakState {
     }
 
     fn give_up(&mut self, shared: &Shared) {
-        tracing::warn!("no clean session during the ad break; falling back to the direct stream");
+        let reason = if self.clean_was_empty {
+            "the clean playlist was empty"
+        } else {
+            "no clean stream during the ad break"
+        };
+        tracing::warn!(
+            reason,
+            "no clean session during the ad break; falling back to the direct stream"
+        );
         self.cancel_pending();
-        stop_with_fatal(shared, "no clean stream during the ad break");
+        stop_with_fatal(shared, reason);
     }
 
     fn end_break(&mut self, shared: &Shared) {
@@ -2796,6 +2822,7 @@ impl BreakState {
         self.upgrade_at = None;
         self.retry_attempt = 0;
         self.clean_playing = false;
+        self.clean_was_empty = false;
         self.cancel_pending();
         tracing::info!("ad break over");
         set_status(shared, |status| {
@@ -2825,6 +2852,11 @@ impl BreakState {
         // During a break with no clean session yet, the break timeout decides;
         // the normal list failing is what the timeout exists for.
         if self.in_break {
+            if stream_ended_during_break(&err) {
+                tracing::warn!("the stream ended during the ad break");
+                stop_with_fatal(shared, "the stream ended during the ad break");
+                return;
+            }
             // A rate limit still deserves a pause while the break timeout runs
             // its own clock.
             if is_rate_limited(&err) {
@@ -2924,6 +2956,19 @@ impl BreakState {
 
 fn is_rate_limited(err: &Error) -> bool {
     matches!(err, Error::Status { status: 429, .. })
+}
+
+fn stream_ended_during_break(err: &Error) -> bool {
+    matches!(err, Error::Status { status: 404, .. })
+        || matches!(
+            err,
+            Error::Upstream(message)
+                if message.contains("not live") || message.contains("offline")
+        )
+}
+
+fn clean_playlist_was_empty(err: &Error) -> bool {
+    matches!(err, Error::Upstream(message) if message.contains("clean playlist was empty"))
 }
 
 /// The playlist errors that mean the session itself is gone. The proxy gives

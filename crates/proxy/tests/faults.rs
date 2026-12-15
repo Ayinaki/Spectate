@@ -177,7 +177,7 @@ fn variant() -> Variant {
     }
 }
 
-fn start(upstream: Arc<FakeUpstream>, break_timeout: Duration) -> Proxy {
+fn start_upstream(upstream: Arc<dyn Upstream>, break_timeout: Duration) -> Proxy {
     Proxy::start(ProxyConfig {
         channel: "faults".to_string(),
         index: 0,
@@ -192,6 +192,128 @@ fn start(upstream: Arc<FakeUpstream>, break_timeout: Duration) -> Proxy {
         fault_after: None,
     })
     .expect("the proxy starts")
+}
+
+fn start(upstream: Arc<FakeUpstream>, break_timeout: Duration) -> Proxy {
+    start_upstream(upstream, break_timeout)
+}
+
+/// A normal playlist that enters an ad break, then answers every clean poll
+/// with a valid but empty playlist.
+struct EmptyCleanUpstream;
+
+impl Upstream for EmptyCleanUpstream {
+    fn media_playlist(&self, url: &Url) -> Result<MediaPlaylist, Error> {
+        let text = if url.path().contains("/clean/") {
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:20\n"
+        } else {
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:2.000,live\nhttps://video-edge.test/live/part-10.ts\n#EXTINF:2.000,1234567890\nhttps://video-edge.test/live/ad-11.ts\n"
+        };
+        parse_media(text, url).map_err(|err| Error::Upstream(err.to_string()))
+    }
+
+    fn bytes(&self, _url: &Url) -> Result<Vec<u8>, Error> {
+        Ok(vec![0x47; 188])
+    }
+
+    fn clean_session(
+        &self,
+        _channel: &str,
+        wanted: &Variant,
+        _cancel: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<CleanSession, Error> {
+        Ok(CleanSession {
+            variant: wanted.clone(),
+            url: Url::parse("https://video-edge.test/clean/index.m3u8").unwrap(),
+        })
+    }
+
+    fn preview_session(
+        &self,
+        _channel: &str,
+        _wanted: &Variant,
+        _cancel: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<CleanSession, Error> {
+        Err(Error::Upstream("no preview in this test".to_string()))
+    }
+}
+
+/// The clean-session resolve itself says its playlist was empty.
+struct EmptyCleanResolveUpstream;
+
+impl Upstream for EmptyCleanResolveUpstream {
+    fn media_playlist(&self, url: &Url) -> Result<MediaPlaylist, Error> {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:2.000,live\nhttps://video-edge.test/live/part-10.ts\n#EXTINF:2.000,1234567890\nhttps://video-edge.test/live/ad-11.ts\n";
+        parse_media(text, url).map_err(|err| Error::Upstream(err.to_string()))
+    }
+
+    fn bytes(&self, _url: &Url) -> Result<Vec<u8>, Error> {
+        Ok(vec![0x47; 188])
+    }
+
+    fn clean_session(
+        &self,
+        _channel: &str,
+        _wanted: &Variant,
+        _cancel: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<CleanSession, Error> {
+        Err(Error::Upstream("the clean playlist was empty".to_string()))
+    }
+
+    fn preview_session(
+        &self,
+        _channel: &str,
+        _wanted: &Variant,
+        _cancel: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<CleanSession, Error> {
+        Err(Error::Upstream("the clean playlist was empty".to_string()))
+    }
+}
+
+/// A stream that starts in an ad break and then answers the normal playlist
+/// with the usher's 404.
+struct EndsInBreakUpstream {
+    calls: Mutex<usize>,
+}
+
+impl Upstream for EndsInBreakUpstream {
+    fn media_playlist(&self, url: &Url) -> Result<MediaPlaylist, Error> {
+        let call = {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            *calls
+        };
+        if call == 1 {
+            let text = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:2.000,live\nhttps://video-edge.test/live/part-10.ts\n#EXTINF:2.000,1234567890\nhttps://video-edge.test/live/ad-11.ts\n";
+            return parse_media(text, url).map_err(|err| Error::Upstream(err.to_string()));
+        }
+        Err(Error::Status {
+            status: 404,
+            message: "Can not find channel".to_string(),
+        })
+    }
+
+    fn bytes(&self, _url: &Url) -> Result<Vec<u8>, Error> {
+        Ok(vec![0x47; 188])
+    }
+
+    fn clean_session(
+        &self,
+        _channel: &str,
+        _wanted: &Variant,
+        _cancel: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<CleanSession, Error> {
+        Err(Error::Upstream("no clean session".to_string()))
+    }
+
+    fn preview_session(
+        &self,
+        _channel: &str,
+        _wanted: &Variant,
+        _cancel: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<CleanSession, Error> {
+        Err(Error::Upstream("no preview".to_string()))
+    }
 }
 
 fn media_url(proxy: &Proxy) -> Url {
@@ -570,10 +692,51 @@ fn an_empty_playlist_is_not_reported_as_an_ad_break() {
         "an empty playlist was reported as an ad break: {fatal}"
     );
     assert!(
-        fatal.contains("empty") || fatal.contains("stopped advancing"),
+        fatal.contains("empty"),
         "the empty playlist failure did not name the cause: {fatal}"
     );
     println!("empty playlist: stopped with fatal reason {fatal:?}");
+}
+
+#[test]
+fn an_empty_clean_playlist_is_named_in_the_break_failure() {
+    let upstream: Arc<dyn Upstream> = Arc::new(EmptyCleanUpstream);
+    let proxy = start_upstream(upstream, Duration::from_millis(300));
+    let fatal = wait_for_fatal(&proxy, Duration::from_secs(2))
+        .expect("an empty clean playlist never ended in a fatal");
+    assert_eq!(
+        fatal, "the clean playlist was empty",
+        "the empty clean playlist was reported as another break failure"
+    );
+    println!("empty clean playlist: stopped with fatal reason {fatal:?}");
+}
+
+#[test]
+fn an_empty_clean_resolve_is_named_in_the_break_failure() {
+    let upstream: Arc<dyn Upstream> = Arc::new(EmptyCleanResolveUpstream);
+    let proxy = start_upstream(upstream, Duration::from_millis(300));
+    let fatal = wait_for_fatal(&proxy, Duration::from_secs(2))
+        .expect("an empty clean resolve never ended in a fatal");
+    assert_eq!(
+        fatal, "the clean playlist was empty",
+        "the empty clean resolve was reported as another break failure"
+    );
+    println!("empty clean resolve: stopped with fatal reason {fatal:?}");
+}
+
+#[test]
+fn a_stream_that_ends_during_an_ad_break_names_the_end() {
+    let upstream: Arc<dyn Upstream> = Arc::new(EndsInBreakUpstream {
+        calls: Mutex::new(0),
+    });
+    let proxy = start_upstream(upstream, Duration::from_secs(2));
+    let fatal = wait_for_fatal(&proxy, Duration::from_secs(2))
+        .expect("a stream that ended during a break never ended in a fatal");
+    assert_eq!(
+        fatal, "the stream ended during the ad break",
+        "a stream end during a break was reported as a clean-session failure"
+    );
+    println!("stream ended in break: stopped with fatal reason {fatal:?}");
 }
 
 #[test]

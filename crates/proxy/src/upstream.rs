@@ -157,6 +157,10 @@ impl Upstream for TwitchUpstream {
                         variant: resolved.selected,
                     });
                 }
+                Ok(media) if media.segments.is_empty() => {
+                    last_status = None;
+                    last = "the clean playlist was empty".to_string();
+                }
                 Ok(_) => last = format!("the {player_type:?} session has an ad at its tail"),
                 Err(err) => last = err.to_string(),
             }
@@ -186,6 +190,9 @@ impl Upstream for TwitchUpstream {
             .media_playlist_once(&resolved.selected.url)
             .map_err(upstream_error)?;
 
+        if playlist.segments.is_empty() {
+            return Err(Error::Upstream("the clean playlist was empty".to_string()));
+        }
         if !playlist.has_clean_tail() {
             return Err(Error::Upstream(
                 "the preview list has an ad at its tail".to_string(),
