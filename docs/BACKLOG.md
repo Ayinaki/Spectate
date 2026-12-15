@@ -1,50 +1,91 @@
 # Spectate backlog
 
-The open work, in the order it should be done, with the cause in the code and the test that would prove a fix.
+Current state of the work from the 11 December report, plus the checks that need
+a real window. Fixed items keep the commit that fixed them and the file and line
+that holds the behaviour. Open items say what is left.
 
 ## 1. The DVR rail handle jumps backward as new parts arrive
 
-The thumb is placed from `live_edge::fraction`, which is `(position - start) / (end - start)` (`crates/app/src/live_edge.rs`), in `SpectateApp::render_player_bar` (`crates/app/src/ui.rs`). The `start` and `end` are mpv's seekable range, and the proxy keeps the playlist to the DVR window by pruning it in `Splicer::append` (`crates/proxy/src/splice.rs`), so both ends of that range move forward as the stream grows. With a playhead that holds still, a range that steps forward lowers the fraction in one frame, and playback then walks it back up. When `live_edge::window` rejects a reading, the rail falls back to `position / duration`, which is a different mapping.
+Fixed by `e57e8bd` and `ca96c6c`.
 
-**Fix:** measure the gap to the edge over a fixed span, such as the proxy window the app already mirrors in `update_proxy`, instead of a position inside a moving span.
+The rail measures the gap to the edge over a fixed span: `live_edge::span` at
+`crates/app/src/live_edge.rs:116`, `position_at` at `:127`, and `fraction` at
+`:136`. The span comes from the proxy window, not from the moving seekable range.
+A drag follows the pointer, keeps the press span, and seeks only on release
+(`crates/app/src/ui.rs:21750`, `:21758`, and the rail handlers in
+`render_player_bar`).
 
-**Test:** a `live_edge` test beside `fraction` with a fixed playhead and a range shifted forward by one segment, asserting the fraction does not fall.
+Tests: `a_new_segment_does_not_move_the_handle` (`live_edge.rs:551`),
+`a_held_press_does_not_move_when_the_window_slides` (`:571`), and
+`a_live_seek_drag_follows_the_pointer_and_keeps_its_span` (`ui.rs:34287`).
 
-Whether mpv moves both ends of the range in the same update is not established from the code. A short log of the range each tick would settle it.
+The old report: the thumb was placed from `fraction` over mpv's moving seekable
+range, so a new segment lowered the fraction in one frame. When `live_edge::window`
+rejected a reading, the rail fell back to `position / duration`, a different
+mapping.
+
+Still needs a real window: the rail under a real pointer. See section 3.
 
 ## 2. The partly done ideas
 
 ### 2.1 Followers-only and subs-only chat notes
 
-`RoomModes` (`crates/chat/src/irc.rs`) already carries `followers_only` and `subs_only`, and `room_state_from_tags` fills them from each `ROOMSTATE`. The app keeps them in `chat_modes` and uses them in one place only: the composer's emote-only note at `crates/app/src/ui.rs:23400`. A refusal does name the case, through `rejected_send_notice`, but the viewer learns nothing before a send. The follow age is dropped on the way in: `RoomStateUpdate::followers_only` is an `Option<bool>`, so a minimum follow age cannot appear without widening that field.
+Fixed by `bda6aff`.
 
-**Fix:** one `composer_hint(&RoomModes)` beside `rejected_send_notice`, naming a subs-only room, then a followers-only room, then the emote-only note, then the plain prompt.
+`composer_hint` at `crates/app/src/ui.rs:30046` names a subs-only room, then a
+followers-only room, then an emote-only room, then the plain prompt. It is used
+in the composer at `ui.rs:27074`. Test: `a_room_mode_names_itself_in_the_composer`
+at `ui.rs:32740`.
 
-**Test:** a `composer_hint` test for the four cases and for the order when both flags are set. The parser side is covered already by the `roomstate` tests in `crates/chat/src/irc.rs`.
+The old report: the app read `followers_only` and `subs_only` but only the
+emote-only note appeared before a send, and a follow age was dropped on the way in.
 
 ### 2.2 A stalled-window trigger
 
-The adaptive quality step reads frame drops only: `AdaptiveQuality::sample` (`crates/app/src/adaptive.rs`) sums the drop counters over `ASSESS` and steps on that. A picture that freezes is caught later and only as a recovery trigger, by `STALL_LIMIT_MS` in `crates/player/src/mpv.rs` through `Mpv::is_healthy`, which the poll loop uses to schedule recovery. So a decoder that holds one frame steps nothing down while the recovery is being armed.
+Fixed by `a91de8f`.
 
-**Fix:** give `sample` the playhead, step down when `time_pos` has not moved for a short window, and record the cause on the step, as a `Cause` beside the drop count.
+`AdaptiveQuality::sample` in `crates/app/src/adaptive.rs` now takes the playhead
+and steps down after `STALL` (`adaptive.rs:34`), with `Cause::Stall` at `:45`.
+The UI passes `time_pos` and names the step in Stats (`crates/app/src/ui.rs:21303`).
 
-**Test:** `a_frozen_picture_steps_down_before_the_recovery` in `crates/app/src/adaptive.rs`, one sample per second at a fixed position with no drops, expecting one step down before the recovery limit, and `a_moving_picture_is_not_a_stall`.
+Tests: `a_frozen_picture_steps_down_before_the_recovery` (`adaptive.rs:586`) and
+`a_moving_picture_is_not_a_stall` (`:623`).
+
+The old report: the step read frame drops only, so a frozen picture reached the
+player's recovery path without lowering quality.
+
+Still needs a real window: the live adaptive quality step. See section 3.
 
 ### 2.3 The installer check reads the app's own `--version`
 
-`--version` works with no window: `crates/app/src/cli.rs` maps it to `Parsed::Version`, and `main.rs` prints the version and returns before the log, the settings and the single-instance check. The installer workflow does not use it. The `Read the install back` step in `.github/workflows/installer.yml` reads `DisplayVersion` from the uninstall key and compares that with the version input, so a build that reports something else, or nothing, still passes.
+Open.
 
-**Fix:** in that step, run the installed `spectate.exe --version` and compare its first word with the version input. The release binary is a GUI subsystem program, so the run needs a redirect to capture the text.
+`--version` still works with no window: `crates/app/src/cli.rs` maps it to
+`Parsed::Version`, and `crates/app/src/main.rs` prints the version and returns.
+The installer workflow does not use it. The `Read the install back` step in
+`.github/workflows/installer.yml` (lines 155 to 181) reads `DisplayVersion` from
+the uninstall key and compares that with the version input (lines 176 to 181). A
+build that reports a different version, or nothing, still passes.
 
-**Test:** the step itself, renamed for what it now checks. `version_still_short_circuits_everything_after_it` in `crates/app/src/cli.rs` already covers the flag.
+What is left: run the installed `spectate.exe --version` in that step and compare
+its first word with the version input. The release binary is a GUI subsystem
+program, so the run needs a redirect to capture the text. Rename the step for
+what it now checks.
 
-## 3. The items that need his eyes
+## 3. Checks that need a real window
 
-These have no cause to fix. The code path exists and the result is unknown until it runs, so each one is a check rather than a change. The steps are already written.
+No code change can close these. Each needs one run on Ayin's machine.
+
+- Fullscreen failed-playback line and Retry: force the stop with `SPECTATE_FORCE_PLAYER_STOP`, or cut the network while live, then read the bar in fullscreen. Proves it when the bar shows `The video player did not start. Retry the stream. Retrying in Ns.` with a `Retry` button that reads `Trying...` on press. Steps in `docs/CHECK_0_1_36.md` step 7.
+- Live delay runway and adaptive quality step: jump to live at Small, Normal and Large, and freeze the picture. Proves it when the picture does not stop at the edge, the log has no demuxer wait under 0.4 seconds, and Stats shows `stepped down to <quality>: stalled picture` before the reconnect. Steps in `docs/CHECK_0_1_36.md` steps 1 to 3.
+- Drag rail under a real pointer: press the rail, drag across the window while new segments arrive, and release. Proves it when the handle follows the pointer without jumping, keeps its span during the drag, and seeks once on release.
+- Emote images over a real 7TV channel: open a busy channel with 7TV emotes, watch chat, open the picker, and look at images seen before and images seen for the first time. Proves it when repeats draw at once, new emotes show a loading cell and then their image, and `%APPDATA%\Spectate\emote-cache` grows by well under a hundred files in two minutes. Steps in `docs/CHECK_0_1_36.md` step 6.
+
+## 4. Other checks that still need eyes
 
 - The eight hand checks in `docs/HAND_CHECK_0_1_19.md`: a seek while live and a quality switch while rewound, the step buttons, a long live pause then Live, an ad break with the proxy on, a reply quote, the chat error row, the failure line in fullscreen, and the rail handle.
 - The grey screen questions in `docs/PLAN_GRAY_SCREEN_2026-12-12.md`, which that page lists as unsettled without a run, with a suggested order that starts with no product change.
 - The five lines the changelog records as unverified: a pairing login, the login card keyboard, Copy diagnostics, F1 over a live stream, and a panic in a release build.
 - The status lines in `docs/PLAN.md`: chat sending and its local echo, the 20 sends in 30 seconds, the pairing login against a real account, and the three-channel run, monitor movement and token-expiry recovery.
 
-**Test:** each check is its own test. Record the result in the document that holds the steps, and open an item here for anything that fails.
+Each check is its own test. Record the result in the document that holds the steps, and open an item here for anything that fails.

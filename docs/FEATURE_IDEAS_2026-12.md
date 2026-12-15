@@ -1,7 +1,7 @@
 # Feature menu, December 2026
 
-A menu, not a plan. Status checked on 2026-12-11 against 0.1.19. Each idea keeps its original
-text and cost; a status line says what shipped.
+A menu, not a plan. Status checked on 2026-12-11 against 0.1.19 and updated on 2026-12-15 for the
+backlog rows since fixed. Each idea keeps its original text and cost; a status line says what shipped.
 
 Written against 0.1.3 and checked against 0.1.19 on 2026-12-11. Every idea below cites the code or
 doc line it came from. The changelog starts at 0.1.17 and does not name every older feature, so
@@ -36,11 +36,9 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 1. Room-mode aware composer
 
-- Status: partly shipped. Room modes, the emote-only hint, and the slow-mode countdown are present by
-  0.1.17, and 0.1.19 let the composer send in an emote-only room. Missing: a note for followers-only
-  and subs-only rooms. Proof: `RoomModes` in `crates/chat/src/irc.rs`, `SpectateApp::chat_send_wait`
-  and the composer hint in `crates/app/src/ui.rs`; the two missing notes have no use of
-  `followers_only` or `subs_only` in the app.
+- Status on 2026-12-15: shipped. Room modes, the emote-only hint, the slow-mode countdown, and the
+  followers-only and subs-only notes are in (`bda6aff`). Proof: `RoomModes` in `crates/chat/src/irc.rs`,
+  `composer_hint` at `crates/app/src/ui.rs:30046`, and its test at `ui.rs:32740`.
 - What: read emote-only, slow, and followers-only from `ROOMSTATE` and use them in the composer:
   a countdown for slow mode, a note for followers-only and subs-only, and the room's emote-only
   flag on the input hint. Emote-only text stays sendable. Twitch judges that room, and its
@@ -131,10 +129,11 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 8. `spectate --version` and an installer smoke job
 
-- Status: partly shipped. `spectate --version` ships by 0.1.18, and `.github/workflows/installer.yml`
-  installs over the previous release. The smoke reads `DisplayVersion` from the uninstall registry,
-  not `--version`. Missing: call the executable's version in the smoke. Proof: `crates/app/src/cli.rs`
-  and `.github/workflows/installer.yml`.
+- Status on 2026-12-15: partly shipped, still open. `spectate --version` ships by 0.1.18, and
+  `.github/workflows/installer.yml` installs over the previous release. The `Read the install back`
+  step (line 155) still reads `DisplayVersion` from the uninstall registry (line 176), not `--version`.
+  Missing: call the executable's version in the smoke. Proof: `crates/app/src/cli.rs` and
+  `.github/workflows/installer.yml`.
 - What: print the build version from the executable, then let CI install over the previous release on
   a `windows-latest` runner and read the version back.
 - Where: `crates/app/src/main.rs:23` parses no arguments, and `scripts/package-windows.sh` plus the
@@ -157,9 +156,9 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 10. Adaptive quality step-down
 
-- Status: partly shipped. `crates/app/src/adaptive.rs` steps down on the measured frame drop and
-  names the step in Stats by 0.1.17; 0.1.19 reset the sample window on every rendition load.
-  Missing: a stalled-window trigger. The decision reads the drop counters only.
+- Status on 2026-12-15: shipped. The adaptive step reads frame drops and a stalled playhead
+  (`a91de8f`): `STALL` at `crates/app/src/adaptive.rs:34`, `Cause::Stall` at `:45`, the decision at
+  `ui.rs:21303`, and tests at `adaptive.rs:586` and `:623`.
 - What: drop one rendition when frame drops or a stalled window pass a threshold, and note the switch
   in Stats.
 - Where: playback stats already carry `dropped_frames` and `decoder_dropped_frames`
