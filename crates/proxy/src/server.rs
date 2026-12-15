@@ -1892,7 +1892,15 @@ fn init(shared: &Shared, id: &str) -> Response {
     // section and slice it here, so an upstream that ignores a `Range` request
     // cannot hand mpv the wrong bytes.
     let started = Instant::now();
-    let result = shared.upstream.bytes(&url);
+    let mut result = shared.upstream.bytes(&url);
+    if retryable_segment(&result) {
+        std::thread::sleep(SEGMENT_RETRY_DELAY);
+        result = shared.upstream.bytes(&url);
+        tracing::warn!(
+            retry_ok = result.as_ref().is_ok_and(|bytes| !bytes.is_empty()),
+            "init fetch failed; retried once"
+        );
+    }
     let waited = started.elapsed();
     note_slow_fetch(
         shared,
