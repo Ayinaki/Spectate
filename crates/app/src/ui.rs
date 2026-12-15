@@ -14496,6 +14496,11 @@ impl SpectateApp {
                 }
             })
             .unwrap_or(0.0);
+        // Hide the pane's host before the old player is retired, so a reload
+        // cannot show its empty window or the primary's held frame.
+        if let Some(owner) = self.hwnd {
+            win32::show_video_window(owner, video, false);
+        }
         // The second player's start costs the primary frames too, so the
         // sampled window starts clean rather than counting them.
         self.adaptive.reload();
@@ -14833,8 +14838,14 @@ impl SpectateApp {
             }
         }
         for event in events {
-            match event {
-                Event::FileLoaded => {
+            match second_pane_event(&event) {
+                SecondPaneEvent::Loaded => {
+                    pane.ready = false;
+                    if let (Some(owner), Some(video)) = (self.hwnd, pane.video) {
+                        win32::show_video_window(owner, video, false);
+                    }
+                }
+                SecondPaneEvent::FirstFrame => {
                     if !pane.ready {
                         pane.ready = true;
                         pane.retry_at = None;
@@ -14847,12 +14858,14 @@ impl SpectateApp {
                         notify = true;
                     }
                 }
-                Event::EndFile { reason } => {
-                    tracing::warn!(reason = %reason, channel = %pane.channel, pane = 2, "second pane ended the file");
-                    pane.ready = false;
-                    stopped = true;
+                SecondPaneEvent::Ended => {
+                    if let Event::EndFile { reason } = event {
+                        tracing::warn!(reason = %reason, channel = %pane.channel, pane = 2, "second pane ended the file");
+                        pane.ready = false;
+                        stopped = true;
+                    }
                 }
-                _ => {}
+                SecondPaneEvent::Other => {}
             }
         }
         // A player that stopped reporting holds its last frame and sends
@@ -32654,6 +32667,26 @@ fn host_change(event: &Event) -> HostChange {
     }
 }
 
+/// What a second-pane player event means for its host and readiness. A file
+/// that loads hides the host before the first frame; only a playback restart
+/// marks the pane ready to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecondPaneEvent {
+    Loaded,
+    FirstFrame,
+    Ended,
+    Other,
+}
+
+fn second_pane_event(event: &Event) -> SecondPaneEvent {
+    match event {
+        Event::FileLoaded => SecondPaneEvent::Loaded,
+        Event::PlaybackRestart => SecondPaneEvent::FirstFrame,
+        Event::EndFile { .. } => SecondPaneEvent::Ended,
+        _ => SecondPaneEvent::Other,
+    }
+}
+
 /// A unique PNG in the temp folder for the held frame. The process id keeps two
 /// Spectate runs apart, the counter two reconnects in the same run.
 fn hold_frame_path() -> PathBuf {
@@ -37838,6 +37871,30 @@ mod tests {
         assert_eq!(
             super::host_change(&super::Event::Other("seek".to_string())),
             super::HostChange::Keep
+        );
+    }
+
+    /// The second pane hides its host on a new file and shows it only on the
+    /// first rendered frame, the same rule the primary host follows.
+    #[test]
+    fn the_second_host_waits_for_playback_restart() {
+        assert_eq!(
+            super::second_pane_event(&super::Event::FileLoaded),
+            super::SecondPaneEvent::Loaded
+        );
+        assert_eq!(
+            super::second_pane_event(&super::Event::PlaybackRestart),
+            super::SecondPaneEvent::FirstFrame
+        );
+        assert_eq!(
+            super::second_pane_event(&super::Event::EndFile {
+                reason: "eof".to_string()
+            }),
+            super::SecondPaneEvent::Ended
+        );
+        assert_eq!(
+            super::second_pane_event(&super::Event::Other("seek".to_string())),
+            super::SecondPaneEvent::Other
         );
     }
 
