@@ -39,27 +39,30 @@ pub const DEFAULT_CHAT_HIDE_COMMANDS: bool = true;
 pub const DVR_WINDOW_SECONDS: [u32; 3] = [60, 180, 300];
 pub const DEFAULT_DVR_WINDOW: u32 = 180;
 
-/// How far before the live edge a jump to live lands, and how much runway a
-/// live load keeps. A load starts one segment deeper than the jump margin,
-/// because the demuxer's playable end trails the playlist tail by about one
-/// segment: on the margin alone the picture waits at the edge for the next
-/// segment.
+/// The public client id of Spectate's own Twitch app. It is not a secret. A
+/// viewer's own id in `settings.json` overrides it.
+pub const DEFAULT_TWITCH_CLIENT_ID: &str = "a6jp285pto55pvdx3e9fpntlen29s1";
+
+/// How far before the live edge playback runs. A load starts one segment
+/// deeper than the margin, because the demuxer's playable end trails the
+/// playlist tail by about one segment, so the picture lands on the margin. A
+/// jump to live lands on the same margin.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LiveDelay {
-    /// Two segments in, with 2 s of runway.
+    /// Two segments in, about 2 s behind the edge.
     Small,
-    /// Three segments in, with 4 s of runway. This is the default.
+    /// Three segments in, about 4 s behind the edge. This is the default.
     #[default]
     Normal,
-    /// Five segments in, with 8 s of runway.
+    /// Five segments in, about 8 s behind the edge.
     Large,
 }
 
 impl LiveDelay {
     /// The demuxer start index, counted back from the newest segment. One
-    /// segment deeper than `edge_margin_seconds`, so a load keeps the margin
-    /// as runway instead of sitting on the edge.
+    /// segment deeper than `edge_margin_seconds`, so a load lands the margin
+    /// before the demuxer's playable end.
     pub fn start_index(self) -> i32 {
         match self {
             Self::Small => -2,
@@ -68,7 +71,8 @@ impl LiveDelay {
         }
     }
 
-    /// The gap in seconds between the playhead and the live edge.
+    /// The gap in seconds between the playhead and the playable live edge.
+    /// A load and a jump to live both land on this margin.
     pub fn edge_margin_seconds(self) -> f64 {
         match self {
             Self::Small => 2.0,
@@ -247,7 +251,8 @@ pub struct Settings {
     pub live_delay: LiveDelay,
     /// Hide the video window and decode audio only, keeping chat visible.
     pub audio_only: bool,
-    /// The public client id of the viewer's Twitch app. Not a secret.
+    /// The viewer's own Twitch app client id. It is not a secret. Empty uses
+    /// the built-in Spectate app id.
     #[serde(default)]
     pub twitch_client_id: String,
     /// The last account that logged in, kept after sign-out so the Account row
@@ -573,6 +578,17 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The client id Twitch sign-in uses: the viewer's own saved id when one
+    /// is set, else the built-in Spectate app id.
+    pub fn client_id(&self) -> &str {
+        let saved = self.twitch_client_id.trim();
+        if saved.is_empty() {
+            DEFAULT_TWITCH_CLIENT_ID
+        } else {
+            saved
+        }
+    }
+
     /// The player accepts 0..=MAX_VOLUME. A corrupt settings file must not silence playback.
     pub fn sane_volume(&self) -> f32 {
         if self.volume.is_finite() && (0.0..=MAX_VOLUME).contains(&self.volume) {
@@ -1271,6 +1287,7 @@ mod tests {
         assert!(settings.hardware_decode);
         assert_eq!(settings.dvr_window, DEFAULT_DVR_WINDOW);
         assert!(settings.twitch_client_id.is_empty());
+        assert_eq!(settings.client_id(), DEFAULT_TWITCH_CLIENT_ID);
         assert!(!settings.sidebar_collapsed);
         assert!(settings.vod_positions.is_empty());
         assert!(settings.vod_position_used.is_empty());
@@ -1297,8 +1314,8 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Each live delay choice names its seconds of runway and starts the load
-    /// one segment deeper, so the player never sits on the edge.
+    /// Each live delay choice names its seconds behind the edge and starts the
+    /// load one segment deeper, so the player never sits on the edge.
     #[test]
     fn live_delay_choices_keep_their_runway_and_their_margin() {
         assert_eq!(LiveDelay::Small.start_index(), -2);
@@ -1309,21 +1326,30 @@ mod tests {
         assert_eq!(LiveDelay::Large.edge_margin_seconds(), 8.0);
     }
 
-    /// A load starts one 2 s segment deeper than the margin the control
-    /// measures. Measured on a live channel: a load on the margin itself held
-    /// 0 s of buffer and stopped for about 2 s once a minute, while one
-    /// segment deeper held 1.1 to 2.6 s and never stopped.
+    /// A fresh load lands on the jump margin. The start index counts from the
+    /// playlist tail, and the demuxer's playable end trails that tail by one
+    /// 2 s segment, so a load sits `-start_index - 1` segments behind the end
+    /// mpv reports, which is the margin a jump to live seeks to.
     #[test]
-    fn a_load_keeps_one_segment_more_than_the_jump_margin() {
+    fn a_load_lands_on_the_jump_margin() {
         const SEGMENT_SECONDS: f64 = 2.0;
         for choice in [LiveDelay::Small, LiveDelay::Normal, LiveDelay::Large] {
-            let offset = -f64::from(choice.start_index()) * SEGMENT_SECONDS;
-            assert_eq!(
-                offset,
-                choice.edge_margin_seconds() + SEGMENT_SECONDS,
-                "{choice:?}"
-            );
+            let load_gap = (-f64::from(choice.start_index()) - 1.0) * SEGMENT_SECONDS;
+            assert_eq!(load_gap, choice.edge_margin_seconds(), "{choice:?}");
         }
+    }
+
+    #[test]
+    fn a_saved_client_id_wins_over_the_built_in_one() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.client_id(), DEFAULT_TWITCH_CLIENT_ID);
+        settings.twitch_client_id = "myownclientid".to_string();
+        assert_eq!(settings.client_id(), "myownclientid");
+        // Whitespace around a saved id is ignored, and a blank id falls back.
+        settings.twitch_client_id = "  myownclientid  ".to_string();
+        assert_eq!(settings.client_id(), "myownclientid");
+        settings.twitch_client_id = "  ".to_string();
+        assert_eq!(settings.client_id(), DEFAULT_TWITCH_CLIENT_ID);
     }
 
     /// A settings file written before the choice existed keeps today's 4 s.
@@ -2455,6 +2481,7 @@ mod tests {
 
         assert_eq!(loaded.last_identity, identity);
         assert_eq!(loaded.twitch_client_id, client_id);
+        assert_eq!(loaded.client_id(), client_id);
 
         fs::remove_dir_all(&dir).unwrap();
     }

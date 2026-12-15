@@ -29,7 +29,7 @@ The build is unsigned, so SmartScreen may warn. Choose More info, then Run anywa
 ## Quick start
 1. Start Spectate.
 2. Type a Twitch login in the top bar and press Enter. A pasted Twitch URL or `#name` is reduced to the login. Playback needs no account.
-3. For followed channels and chat sending, open Settings, Account, Log in with Twitch. Create a Public app with the Application Integration category and the redirect URL `http://localhost` at https://dev.twitch.tv/console/apps, then paste its Client ID. Enter the code at https://www.twitch.tv/activate.
+3. For followed channels and chat sending, open Settings, Account, Log in with Twitch. Pairing code is the default: enter the code at https://www.twitch.tv/activate. Spectate uses its own Twitch app id; to use your own app instead, create a Public app with the Application Integration category and the redirect URL `http://localhost` at https://dev.twitch.tv/console/apps and set `twitch_client_id` to its Client ID in `settings.json`.
 4. Press C for the chat column. Enter sends once a chat-scoped login is active.
 5. Press F1 for the shortcut list. Settings holds playback, chat, key, account, and update controls.
 
@@ -147,7 +147,7 @@ A change to the local proxy or live delay restarts live playback; the DVR window
 | Hardware decode | Uses the graphics card to decode video. Off uses the CPU. |
 | Local proxy | Runs live video through a local copy with the DVR window and ad splicing. |
 | DVR window | Short 60 s, Normal 180 s (default), Long 300 s. Cache sizes are 64, 192, and 320 MiB. |
-| Live delay | Small 2 s, Normal 4 s (default), Large 8 s. |
+| Live delay | Small 2 s, Normal 4 s (default), Large 8 s behind the live edge. A load and a jump to live land on the same margin. |
 | Reopen the last channel and Resume VODs | Starts the last watched channel when it is live; asks whether to continue a VOD from its saved position. |
 | Flash the taskbar and Windows notification | Alerts for a followed channel going live while the window is in the background; the notification shows the channel, game, and viewers. |
 | Move to the next live channel and Record watch history | Plays the next live followed channel when the current one goes offline; adds a channel to History after 30 seconds. |

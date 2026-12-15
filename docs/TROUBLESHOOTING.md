@@ -58,7 +58,7 @@ What to do:
 
 ## The followed channel list is empty, or the app asks for a sign-in again
 
-What you see: the sidebar has no channels and says `Followed channels need the full login` and `This login cannot read your follows, so the list stays empty. Use a pairing code to grant access.`, with a `Use a pairing code` button. Or it says `No followed channels yet. Follow some on Twitch to see them here.` Or the app says `Twitch session expired. Log in again.` or `Twitch session expired. Paste a new session token.` A playback failure line can offer `Sign in again`.
+What you see: the sidebar has no channels and says `Followed channels need the full login` and `This login cannot read your follows, so the list stays empty. Use a pairing code to grant access.`, with a `Use a pairing code` button. Or it says `No followed channels yet. Follow some on Twitch to see them here.` Or the app says `Twitch session expired. Log in again.` A playback failure line can offer `Sign in again`.
 
 What it means:
 
