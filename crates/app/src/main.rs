@@ -27,12 +27,14 @@ mod live_notice;
 mod logging;
 mod login_warning;
 mod notify;
+mod onboarding;
 mod pause_hold;
 mod person_actions;
 mod person_avatar;
 mod person_card;
 mod placement;
 mod playback_wait;
+mod profiles;
 mod release_notes;
 mod resume;
 mod shortcuts;
@@ -160,7 +162,12 @@ fn main() {
         }
         Err(LoadError::Missing) => {
             tracing::info!("no settings file yet, starting with defaults");
-            Settings::default()
+            // A fresh profile sees the first-launch tour once. Existing files
+            // load `onboarding_done` as true from the default.
+            Settings {
+                onboarding_done: false,
+                ..Settings::default()
+            }
         }
         Err(err) => {
             // Keep the broken file instead of letting the first save overwrite
