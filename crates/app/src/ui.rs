@@ -21499,8 +21499,9 @@ impl SpectateApp {
             return false;
         };
         // A paused player decodes nothing, so its clean counters say nothing
-        // about a stream nobody is watching.
+        // about a stream nobody is watching, and a pause is not a stall.
         if stats.paused.unwrap_or(false) {
+            self.adaptive.pause();
             return false;
         }
         // The rendition this playback started on is the highest a step up may
@@ -21518,9 +21519,16 @@ impl SpectateApp {
             at_floor: self.quality_step_target(adaptive::Step::Down).is_none(),
             at_ceiling: self.quality_step_target(adaptive::Step::Up).is_none(),
         };
-        let Some(step) = self
-            .adaptive
-            .sample(self.adaptive_clock.elapsed(), dropped, limits)
+        // Before the first frame there is no picture to freeze, so a stalled
+        // load is not a stalled stream.
+        let position = if self.video_ready {
+            stats.time_pos
+        } else {
+            None
+        };
+        let Some((step, cause)) =
+            self.adaptive
+                .sample(self.adaptive_clock.elapsed(), dropped, position, limits)
         else {
             return false;
         };
@@ -21539,11 +21547,16 @@ impl SpectateApp {
             })
             .map(variant_short_label)
             .unwrap_or_else(|| target.clone());
-        self.adaptive_note = Some(SharedString::from(match step {
-            adaptive::Step::Down => format!("stepped down to {label}: dropped frames"),
-            adaptive::Step::Up => format!("stepped up to {label}: stream recovered"),
+        self.adaptive_note = Some(SharedString::from(match (step, cause) {
+            (adaptive::Step::Down, adaptive::Cause::Stall) => {
+                format!("stepped down to {label}: stalled picture")
+            }
+            (adaptive::Step::Down, adaptive::Cause::Drops) => {
+                format!("stepped down to {label}: dropped frames")
+            }
+            (adaptive::Step::Up, _) => format!("stepped up to {label}: stream recovered"),
         }));
-        tracing::info!(step = ?step, variant = %target, "adaptive quality step");
+        tracing::info!(step = ?step, cause = ?cause, variant = %target, "adaptive quality step");
         self.apply_quality(target, false, cx);
         true
     }
