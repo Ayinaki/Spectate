@@ -2,6 +2,12 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.49 - 2026-12-15
+
+### Sidebar
+
+- Followed-channel rows show the channel name and game line again instead of a lone ellipsis. The expanded sidebar measured both labels at zero width; they now take the width left beside the avatar and viewer count. When a display name is missing, the row still uses the channel login.
+
 ## 0.1.48 - 2026-12-15
 
 ### Sidebar
