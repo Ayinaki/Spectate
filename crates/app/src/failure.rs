@@ -185,6 +185,23 @@ pub fn age_gate() -> Notice {
     )
 }
 
+/// The channel is private or needs a Twitch account. Signing in is the one
+/// action in the app that can change that; Twitch itself is the other way in.
+pub fn private_channel() -> Notice {
+    Notice::new(
+        "This channel is private or needs a Twitch login. Sign in or open it on Twitch.",
+        [Action::SignIn, Action::OpenInBrowser],
+    )
+}
+
+/// Twitch is throttling requests. Waiting and asking again is the way back.
+pub fn rate_limited() -> Notice {
+    Notice::new(
+        "Twitch is limiting requests right now. Wait a moment, then retry.",
+        [Action::Retry],
+    )
+}
+
 /// Twitch answered with an error of its own.
 pub fn twitch_error(message: &str) -> Notice {
     let message = message.trim().trim_end_matches(['.', '!', '?']);
@@ -199,6 +216,48 @@ pub fn twitch_status(status: u16) -> Notice {
     Notice::new(
         format!("Twitch answered with HTTP {status} for this stream."),
         [Action::Retry],
+    )
+}
+
+/// Twitch returned a normal playlist with no segments.
+pub fn empty_normal_playlist() -> Notice {
+    Notice::new(
+        "Twitch sent an empty stream playlist. Retry in a moment.",
+        [Action::Retry],
+    )
+}
+
+/// The clean session returned an empty playlist during a break.
+pub fn empty_clean_playlist(direct_available: bool) -> Notice {
+    let actions: &[Action] = if direct_available {
+        &[Action::DirectPath]
+    } else {
+        &[]
+    };
+    Notice::new(
+        if direct_available {
+            "The clean playlist for the ad break was empty. Use the direct stream to keep watching."
+        } else {
+            "The clean playlist for the ad break was empty and there is no direct stream to fall back to."
+        },
+        actions.iter().copied(),
+    )
+}
+
+/// No clean session was found before the break deadline.
+pub fn clean_break_unavailable(direct_available: bool) -> Notice {
+    let actions: &[Action] = if direct_available {
+        &[Action::DirectPath]
+    } else {
+        &[]
+    };
+    Notice::new(
+        if direct_available {
+            "No clean stream was available during the ad break. Use the direct stream to keep watching."
+        } else {
+            "No clean stream was available during the ad break and there is no direct stream to fall back to."
+        },
+        actions.iter().copied(),
     )
 }
 
@@ -221,6 +280,16 @@ pub fn invalid_channel() -> Notice {
         "That channel name is not valid. Check the name in the field.",
         [],
     )
+}
+
+/// A VOD link must carry a numeric video id.
+pub fn invalid_video() -> Notice {
+    Notice::new("That video link is not valid.", [])
+}
+
+/// A search query must fit Twitch's limit.
+pub fn invalid_search() -> Notice {
+    Notice::new("That search needs 1 to 40 characters.", [])
 }
 
 /// mpv did not start, or it exited before the first frame.
@@ -257,6 +326,47 @@ pub fn proxy_stopped(direct_available: bool) -> Notice {
     )
 }
 
+/// Read a proxy fatal reason. Each cause the proxy records gets its own line
+/// and the actions that can still work.
+pub fn from_proxy_fatal(fatal: &str, direct_available: bool, channel: &str) -> Notice {
+    let lower = fatal.to_ascii_lowercase();
+    if lower.contains("normal playlist was empty") {
+        return empty_normal_playlist();
+    }
+    if lower.contains("clean playlist was empty") {
+        return empty_clean_playlist(direct_available);
+    }
+    if lower.contains("stream ended during the ad break") {
+        return stream_ended_in_break(channel);
+    }
+    if lower.contains("rate limit") {
+        return rate_limited();
+    }
+    if lower.contains("no clean stream during the ad break") {
+        return clean_break_unavailable(direct_available);
+    }
+    if lower.contains("http request failed") {
+        return offline();
+    }
+    if let Some((status, message)) = proxy_status(fatal) {
+        if status == 404 {
+            return stream_ended(channel);
+        }
+        if status == 401 {
+            return login_refused();
+        }
+        return from_twitch(&Error::Status(status, message.to_string()), channel);
+    }
+    proxy_stopped(direct_available)
+}
+
+fn proxy_status(fatal: &str) -> Option<(u16, &str)> {
+    let (_, rest) = fatal.split_once("upstream HTTP ")?;
+    let (status, message) = rest.split_once(": ").unwrap_or((rest, ""));
+    let status = status.trim().parse().ok()?;
+    Some((status, message))
+}
+
 /// Read a failed resolve. The channel name goes into the lines that name it,
 /// so an offline channel reads as its own answer.
 pub fn from_twitch(err: &Error, channel: &str) -> Notice {
@@ -266,8 +376,12 @@ pub fn from_twitch(err: &Error, channel: &str) -> Notice {
         Error::Twitch(message) => {
             if is_offline(message) {
                 not_live(channel)
+            } else if is_login_required(message) {
+                private_channel()
             } else if is_age_gate(message) {
                 age_gate()
+            } else if is_rate_limit_message(message) {
+                rate_limited()
             } else {
                 twitch_error(message)
             }
@@ -275,6 +389,14 @@ pub fn from_twitch(err: &Error, channel: &str) -> Notice {
         Error::Status(status, message) => {
             if is_offline(message) {
                 not_live(channel)
+            } else if is_login_required(message) {
+                private_channel()
+            } else if *status == 429 || is_rate_limit_message(message) {
+                rate_limited()
+            } else if *status == 404 {
+                stream_ended(channel)
+            } else if *status == 401 {
+                login_refused()
             } else if is_age_gate(message) || *status == 403 {
                 age_gate()
             } else {
@@ -285,7 +407,9 @@ pub fn from_twitch(err: &Error, channel: &str) -> Notice {
         Error::NotFound => no_such_channel(channel),
         Error::Cancelled => cancelled(),
         Error::InvalidChannel => invalid_channel(),
-        Error::InvalidSearch | Error::InvalidVideo | Error::Url(_) => invalid_channel(),
+        Error::InvalidSearch => invalid_search(),
+        Error::InvalidVideo => invalid_video(),
+        Error::Url(_) => unreadable_stream(),
         Error::Json(_) | Error::Playlist(_) | Error::NoVariants => unreadable_stream(),
     }
 }
@@ -299,6 +423,15 @@ fn is_offline(message: &str) -> bool {
 pub fn stream_ended(channel: &str) -> Notice {
     Notice::new(
         crate::empty_states::State::StreamEnded { channel }.line(),
+        [Action::Retry, Action::OpenVods],
+    )
+}
+
+/// The stream ended while the ad break was running. It is an end of stream,
+/// not an ad-free path problem.
+pub fn stream_ended_in_break(channel: &str) -> Notice {
+    Notice::new(
+        format!("{channel} ended the stream during an ad break."),
         [Action::Retry, Action::OpenVods],
     )
 }
@@ -319,6 +452,67 @@ pub fn live_end_notice(channel: &str, reason: &str) -> Notice {
         stream_ended(channel)
     } else {
         load_failed(channel)
+    }
+}
+
+/// A working VOD is gone from Twitch. Another VOD on the channel can still play.
+pub fn vod_gone() -> Notice {
+    Notice::new(
+        "This VOD is no longer available on Twitch. Open the channel VODs for another one.",
+        [Action::OpenVods],
+    )
+}
+
+/// A VOD stopped before its end. The viewer can retry it or pick another one.
+pub fn vod_stopped() -> Notice {
+    Notice::new(
+        "The VOD stopped playing. Retry it or open the channel VODs.",
+        [Action::Retry, Action::OpenVods],
+    )
+}
+
+/// Read a failed VOD resolve. A removed VOD is not a live stream error and
+/// points at the channel's other VODs rather than at the stream field.
+pub fn vod_error(err: &Error) -> Notice {
+    match err {
+        Error::Http(_) => offline(),
+        Error::Unauthorized | Error::RefreshRejected => login_refused(),
+        Error::Cancelled => cancelled(),
+        Error::InvalidChannel => invalid_channel(),
+        Error::InvalidVideo => invalid_video(),
+        Error::Status(404, _) => vod_gone(),
+        Error::Twitch(message) | Error::Status(_, message) if is_vod_gone_message(message) => {
+            vod_gone()
+        }
+        Error::Twitch(message) if is_login_required(message) => private_channel(),
+        Error::Twitch(message) if is_rate_limit_message(message) => rate_limited(),
+        Error::Twitch(message) => {
+            let message = message.trim().trim_end_matches(['.', '!', '?']);
+            Notice::new(
+                format!("Twitch could not open this VOD: {message}."),
+                [Action::Retry],
+            )
+        }
+        Error::Status(status, message) if *status == 429 || is_rate_limit_message(message) => {
+            rate_limited()
+        }
+        Error::Status(status, message) if *status == 403 => {
+            if is_age_gate(message) || message.trim().is_empty() {
+                age_gate()
+            } else {
+                private_channel()
+            }
+        }
+        Error::Status(status, _) => Notice::new(
+            format!("Twitch answered with HTTP {status} for this VOD."),
+            [Action::Retry],
+        ),
+        Error::Offline | Error::NotFound => vod_gone(),
+        Error::Json(_)
+        | Error::Playlist(_)
+        | Error::NoVariants
+        | Error::InvalidSearch
+        | Error::Url(_) => unreadable_stream(),
     }
 }
 
@@ -344,6 +538,48 @@ fn plain(text: String) -> String {
 fn is_age_gate(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     message.contains("restricted") || message.contains("mature") || message.contains("age gate")
+}
+
+fn is_login_required(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "private",
+        "login",
+        "log in",
+        "sign in",
+        "signed in",
+        "subscriber",
+        "sub-only",
+        "sub only",
+        "subscription",
+        "entitlement",
+        "not entitled",
+        "manifest_restricted",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+fn is_rate_limit_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("rate limit")
+        || message.contains("too many requests")
+        || message.contains("429")
+}
+
+fn is_vod_gone_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "not found",
+        "does not exist",
+        "deleted",
+        "no longer available",
+        "video is unavailable",
+        "vod is unavailable",
+        "no vod playback token",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
 #[cfg(test)]
@@ -552,18 +788,30 @@ mod tests {
             super::no_other_live("tarik"),
             super::no_such_channel("nosuchlogin4zz"),
             super::age_gate(),
+            super::private_channel(),
+            super::rate_limited(),
             twitch_error("service unavailable"),
             super::twitch_status(503),
+            super::empty_normal_playlist(),
+            super::empty_clean_playlist(true),
+            super::empty_clean_playlist(false),
+            super::clean_break_unavailable(true),
+            super::clean_break_unavailable(false),
             unreadable_stream(),
             super::cancelled(),
             super::invalid_channel(),
+            super::invalid_video(),
+            super::invalid_search(),
             player_stopped(),
             super::stream_did_not_start(),
             proxy_stopped(true),
             proxy_stopped(false),
             super::stream_ended("tarik"),
+            super::stream_ended_in_break("tarik"),
             super::load_failed("tarik"),
             super::live_end_notice("tarik", "eof"),
+            super::vod_gone(),
+            super::vod_stopped(),
             super::live_end_notice("tarik", "error"),
             super::wake_failed(true, "Twitch refused the saved login.".to_string()),
             super::wake_failed(
@@ -577,13 +825,19 @@ mod tests {
             Error::RefreshRejected,
             Error::Twitch("channel is offline".to_string()),
             Error::Twitch("this stream is restricted".to_string()),
+            Error::Twitch("this channel is private".to_string()),
             Error::Twitch("service unavailable".to_string()),
             Error::Status(403, String::new()),
+            Error::Status(403, "channel requires login".to_string()),
+            Error::Status(404, "Can not find channel".to_string()),
+            Error::Status(429, "Too Many Requests".to_string()),
             Error::Status(503, String::new()),
             Error::Offline,
             Error::NotFound,
             Error::Cancelled,
             Error::InvalidChannel,
+            Error::InvalidVideo,
+            Error::InvalidSearch,
             Error::NoVariants,
         ] {
             all.push(from_twitch(&error, "tarik"));
@@ -642,5 +896,216 @@ mod tests {
         let loud = twitch_error("service unavailable! try later!");
         assert!(!loud.display().contains('!'), "{}", loud.display());
         assert!(loud.display().ends_with('.'), "{}", loud.display());
+    }
+
+    #[test]
+    fn a_transport_error_names_the_network_and_offers_retry() {
+        let notice = from_twitch(&Error::Http("dns error".to_string()), "tarik");
+
+        assert_eq!(notice.actions(), [Action::Retry]);
+        assert!(notice.display().contains("network"));
+    }
+
+    #[test]
+    fn a_5xx_that_keeps_failing_names_the_status_and_offers_retry() {
+        let notice = from_twitch(
+            &Error::Status(503, "service unavailable".to_string()),
+            "tarik",
+        );
+
+        assert_eq!(notice.actions(), [Action::Retry]);
+        assert!(notice.display().contains("503"));
+        assert_ne!(notice.display(), super::rate_limited().display());
+    }
+
+    #[test]
+    fn an_empty_normal_playlist_is_named_and_offers_retry() {
+        let notice =
+            super::from_proxy_fatal("upstream: the normal playlist was empty", true, "tarik");
+
+        assert_eq!(notice.actions(), [Action::Retry]);
+        assert!(notice.display().contains("empty"));
+        assert!(notice.display().contains("playlist"));
+        assert!(!notice.display().contains("ad-free path"));
+    }
+
+    #[test]
+    fn an_empty_clean_playlist_is_named_and_offers_the_direct_stream() {
+        let with_direct = super::from_proxy_fatal("the clean playlist was empty", true, "tarik");
+
+        assert_eq!(with_direct.actions(), [Action::DirectPath]);
+        assert!(with_direct.display().contains("clean playlist"));
+        assert!(with_direct.display().contains("empty"));
+        assert!(!with_direct.display().contains("no clean stream"));
+
+        let without_direct =
+            super::from_proxy_fatal("the clean playlist was empty", false, "tarik");
+        assert!(without_direct.actions().is_empty());
+        assert!(without_direct.display().contains("empty"));
+    }
+
+    #[test]
+    fn a_stream_that_ends_names_the_channel_and_offers_vods() {
+        let live = super::live_end_notice("tarik", "eof");
+
+        assert_eq!(live.actions(), [Action::Retry, Action::OpenVods]);
+        assert_eq!(live.display(), "tarik ended the stream.");
+
+        let proxy =
+            super::from_proxy_fatal("upstream HTTP 404: Can not find channel", true, "tarik");
+        assert_eq!(proxy.display(), live.display());
+        assert_eq!(proxy.actions(), live.actions());
+    }
+
+    #[test]
+    fn a_stream_that_ends_during_an_ad_break_has_its_own_message() {
+        let notice = super::from_proxy_fatal("the stream ended during the ad break", true, "tarik");
+
+        assert_eq!(notice.actions(), [Action::Retry, Action::OpenVods]);
+        assert!(notice.display().contains("during an ad break"));
+        assert_ne!(notice.display(), super::stream_ended("tarik").display());
+        assert_ne!(
+            notice.display(),
+            super::empty_clean_playlist(true).display()
+        );
+    }
+
+    #[test]
+    fn a_vod_that_is_gone_says_so_and_offers_the_vods() {
+        let missing = super::vod_error(&Error::Status(404, "video not found".to_string()));
+
+        assert_eq!(missing.actions(), [Action::OpenVods]);
+        assert!(missing.display().contains("VOD"));
+        assert!(missing.display().contains("no longer available"));
+
+        let removed = super::vod_error(&Error::Twitch("VOD not found".to_string()));
+        assert_eq!(removed.display(), missing.display());
+        assert_eq!(removed.actions(), missing.actions());
+
+        let stopped = super::vod_stopped();
+        assert_eq!(stopped.actions(), [Action::Retry, Action::OpenVods]);
+        assert_ne!(stopped.display(), missing.display());
+    }
+
+    #[test]
+    fn a_private_or_login_required_channel_offers_sign_in() {
+        let private = from_twitch(
+            &Error::Twitch("this channel is private".to_string()),
+            "tarik",
+        );
+
+        assert_eq!(private.actions(), [Action::SignIn, Action::OpenInBrowser]);
+        assert!(private.display().contains("private"));
+        assert!(private.display().contains("login"));
+
+        let login = from_twitch(
+            &Error::Status(403, "channel requires login".to_string()),
+            "tarik",
+        );
+        assert_eq!(login.display(), private.display());
+        assert_eq!(login.actions(), private.actions());
+        assert_ne!(private.display(), super::age_gate().display());
+    }
+
+    #[test]
+    fn a_bad_channel_name_points_at_the_field_and_offers_no_action() {
+        let invalid = from_twitch(&Error::InvalidChannel, "bad name");
+        assert!(invalid.actions().is_empty());
+        assert!(invalid.display().contains("channel name"));
+        assert!(invalid.display().contains("field"));
+
+        let missing = from_twitch(&Error::NotFound, "nosuchlogin4zz");
+        assert!(missing.actions().is_empty());
+        assert!(missing.display().contains("field"));
+
+        let video = from_twitch(&Error::InvalidVideo, "bad name");
+        assert!(video.actions().is_empty());
+        assert!(!video.display().contains("channel"));
+    }
+
+    #[test]
+    fn a_rate_limit_says_twitch_is_limiting_requests() {
+        let direct = from_twitch(
+            &Error::Status(429, "Too Many Requests".to_string()),
+            "tarik",
+        );
+
+        assert_eq!(direct.actions(), [Action::Retry]);
+        assert!(direct.display().contains("limiting requests"));
+
+        let proxy =
+            super::from_proxy_fatal("the normal playlist stayed rate limited", true, "tarik");
+        assert_eq!(proxy.display(), direct.display());
+        assert_eq!(proxy.actions(), direct.actions());
+        assert_ne!(direct.display(), super::twitch_status(429).display());
+    }
+
+    #[test]
+    fn every_cause_in_the_list_has_one_unique_message() {
+        let causes: Vec<(&str, super::Notice)> = vec![
+            (
+                "transport error",
+                from_twitch(&Error::Http("dns error".to_string()), "tarik"),
+            ),
+            (
+                "5xx that keeps failing",
+                from_twitch(
+                    &Error::Status(503, "service unavailable".to_string()),
+                    "tarik",
+                ),
+            ),
+            (
+                "empty normal playlist",
+                super::from_proxy_fatal("upstream: the normal playlist was empty", true, "tarik"),
+            ),
+            (
+                "empty clean playlist",
+                super::from_proxy_fatal("the clean playlist was empty", true, "tarik"),
+            ),
+            ("stream ends", super::live_end_notice("tarik", "eof")),
+            (
+                "stream ends during an ad break",
+                super::from_proxy_fatal("the stream ended during the ad break", true, "tarik"),
+            ),
+            (
+                "working VOD is gone",
+                super::vod_error(&Error::Status(404, "VOD not found".to_string())),
+            ),
+            (
+                "private or login-required channel",
+                from_twitch(
+                    &Error::Twitch("this channel is private".to_string()),
+                    "tarik",
+                ),
+            ),
+            (
+                "bad channel name",
+                from_twitch(&Error::InvalidChannel, "bad name"),
+            ),
+            (
+                "bad channel name (missing)",
+                from_twitch(&Error::NotFound, "nosuchlogin4zz"),
+            ),
+            (
+                "rate limit",
+                from_twitch(
+                    &Error::Status(429, "Too Many Requests".to_string()),
+                    "tarik",
+                ),
+            ),
+        ];
+
+        let mut seen: std::collections::BTreeMap<String, &str> = std::collections::BTreeMap::new();
+        for (cause, notice) in causes {
+            let text = notice.text().trim();
+            assert!(!text.is_empty(), "{cause} has no message");
+            assert!(
+                text.ends_with('.'),
+                "{cause} message is not a sentence: {text}"
+            );
+            if let Some(other) = seen.insert(text.to_string(), cause) {
+                panic!("{cause} and {other} share the message {text:?}");
+            }
+        }
     }
 }

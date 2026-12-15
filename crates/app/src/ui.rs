@@ -9641,6 +9641,8 @@ impl SpectateApp {
             .as_ref()
             .is_some_and(|auth| is_web_login(&auth.client_id));
         let video_id = vod.id.clone();
+        let retry_vod = vod.clone();
+        let notice_channel = channel.clone();
 
         self.set_channel_input(channel.clone());
         self.settings.channel = channel.clone();
@@ -9656,6 +9658,7 @@ impl SpectateApp {
         self.stats_open = false;
         self.status = SharedString::from("Resolving VOD...");
         self.status_is_error = false;
+        self.failure = None;
         self.start_metadata(channel.clone(), cx);
         self.load_vod_sequence(&channel, &video_id, cx);
         self.fit_video();
@@ -9688,9 +9691,16 @@ impl SpectateApp {
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "could not resolve VOD");
-                        this.status =
-                            SharedString::from("Could not start this VOD. Try another one.");
+                        let notice = failure::vod_error(&err);
+                        this.playing_channel = Some(notice_channel.clone());
+                        this.current_vod = if notice.actions().contains(&failure::Action::Retry) {
+                            Some(retry_vod)
+                        } else {
+                            None
+                        };
+                        this.status = SharedString::from(notice.display());
                         this.status_is_error = true;
+                        this.failure = Some(notice);
                         this.chat_status = SharedString::from(crate::chat_notice::OFFLINE);
                     }
                 }
@@ -14042,7 +14052,7 @@ impl SpectateApp {
             self.watch_ads(cx);
             // The switch runs here so a playing stream is not left on a dead
             // proxy. The action stays up for a picture that did not follow it.
-            let notice = failure::proxy_stopped(true);
+            let notice = failure::from_proxy_fatal(&fatal, true, &channel);
             let note = format!("The local proxy stopped ({fatal}); streaming directly.");
             self.status = SharedString::from(format!("DVR off: {note}"));
             self.status_is_error = false;
@@ -16346,7 +16356,8 @@ impl SpectateApp {
                         tracing::warn!(reason = %reason, "mpv ended the file");
                         if self.session.as_ref().is_some_and(|session| session.vod) {
                             self.show_video(false);
-                            if reason == "eof"
+                            let ended = reason == "eof";
+                            if ended
                                 && let Some(vod) = self.current_vod.as_ref()
                                 && self.settings.vod_positions.remove(&vod.id).is_some()
                             {
@@ -16355,8 +16366,15 @@ impl SpectateApp {
                             self.session = None;
                             self.stop_playback(cx);
                             self.stop_chat(cx);
-                            self.status = SharedString::from("VOD ended.");
-                            self.status_is_error = false;
+                            if ended {
+                                self.status = SharedString::from("VOD ended.");
+                                self.status_is_error = false;
+                            } else {
+                                let notice = failure::vod_stopped();
+                                self.status = SharedString::from(notice.display());
+                                self.status_is_error = true;
+                                self.failure = Some(notice);
+                            }
                         } else {
                             self.live_end(&reason, cx);
                         }
@@ -20591,6 +20609,27 @@ impl SpectateApp {
                     .session
                     .as_ref()
                     .is_some_and(|session| session.clean_backup);
+                let in_break = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.in_break);
+                if in_break
+                    && !clean_backup
+                    && matches!(&err, spectate_twitch::Error::Status(404, _))
+                {
+                    let channel = self
+                        .session
+                        .as_ref()
+                        .map(|session| session.channel.clone())
+                        .unwrap_or_else(|| self.settings.channel.clone());
+                    self.stop_offline(cx);
+                    let notice = failure::stream_ended_in_break(&channel);
+                    self.status = SharedString::from(notice.display());
+                    self.status_is_error = true;
+                    self.failure = Some(notice);
+                    cx.notify();
+                    return false;
+                }
                 // A clean backup has its own token, so a normal-list failure
                 // does not count against the ladder that decides recovery.
                 let errors = if clean_backup {
@@ -20708,6 +20747,12 @@ impl SpectateApp {
                                 );
                                 return Ok((resolved, false));
                             }
+                            Ok(media) if media.segments.is_empty() => {
+                                tracing::info!(?player_type, "backup session playlist was empty");
+                                last_error = Some(spectate_twitch::Error::Twitch(
+                                    "the clean playlist was empty".to_string(),
+                                ));
+                            }
                             Ok(_) => {
                                 tracing::info!(?player_type, "backup session has an ad at its tail");
                             }
@@ -20742,6 +20787,12 @@ impl SpectateApp {
                                         "clean preview session found"
                                     );
                                     return Ok((resolved, preview));
+                                }
+                                Ok(media) if media.segments.is_empty() => {
+                                    tracing::info!("preview session playlist was empty");
+                                    last_error = Some(spectate_twitch::Error::Twitch(
+                                        "the clean playlist was empty".to_string(),
+                                    ));
                                 }
                                 Ok(_) => {
                                     tracing::info!("preview session has an ad at its tail");
