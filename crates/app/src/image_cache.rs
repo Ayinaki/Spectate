@@ -261,6 +261,13 @@ impl<T> ImageCache<T> {
         self.loading.contains_key(key)
     }
 
+    /// Forget failed records for one key prefix without touching cached
+    /// images or downloads. A channel switch keeps its decoded emotes but an
+    /// image that failed gets a fresh attempt on the next channel.
+    pub fn clear_failures_prefix(&mut self, prefix: &str) {
+        self.failed.retain(|key, _| !key.starts_with(prefix));
+    }
+
     #[must_use = "the removed images must be released to App::drop_image"]
     pub fn remove_prefix(&mut self, prefix: &str) -> Vec<T> {
         let removed: Vec<String> = self
@@ -602,6 +609,20 @@ mod tests {
         assert_eq!(cache.total_bytes(), 0);
         assert!(cache.settled("huge"));
         assert!(!cache.begin_load("huge".to_string()));
+    }
+
+    #[test]
+    fn clearing_failures_keeps_cached_images_and_allows_a_new_attempt() {
+        let mut cache: ImageCache<u32> = ImageCache::new(4, Duration::from_secs(300));
+        load(&mut cache, "emote:good", 1);
+        assert!(cache.begin_load("emote:broken".to_string()));
+        cache.fail_load("emote:broken".to_string());
+
+        cache.clear_failures_prefix("emote:");
+
+        assert_eq!(cache.get("emote:good"), Some(&1));
+        assert!(!cache.settled("emote:broken"));
+        assert!(cache.begin_load("emote:broken".to_string()));
     }
 
     #[test]

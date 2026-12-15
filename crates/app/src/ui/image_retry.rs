@@ -23,17 +23,6 @@ pub(super) enum ImageFace {
     Retry,
 }
 
-/// Decide what an emote or picker cell draws.
-pub(super) fn face(has_image: bool, settled: bool) -> ImageFace {
-    if has_image {
-        ImageFace::Image
-    } else if settled {
-        ImageFace::Retry
-    } else {
-        ImageFace::Loading
-    }
-}
-
 /// Decide what an avatar draws. A missing or loading avatar keeps the normal
 /// placeholder; only a failed one becomes a retry control.
 pub(super) fn avatar_face(has_image: bool, failed: bool) -> ImageFace {
@@ -134,16 +123,8 @@ pub(super) fn retry_avatar(
 #[cfg(test)]
 mod tests {
     use super::{
-        ImageFace, RETRY_MIN_WIDTH, avatar_face, cause_line, face, retry_label, retry_slot_width,
+        ImageFace, RETRY_MIN_WIDTH, avatar_face, cause_line, retry_label, retry_slot_width,
     };
-
-    #[test]
-    fn a_slot_keeps_its_image_until_the_load_settles() {
-        assert_eq!(face(true, false), ImageFace::Image);
-        assert_eq!(face(true, true), ImageFace::Image);
-        assert_eq!(face(false, false), ImageFace::Loading);
-        assert_eq!(face(false, true), ImageFace::Retry);
-    }
 
     #[test]
     fn an_avatar_only_offers_retry_after_a_failure() {
