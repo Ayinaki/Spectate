@@ -1732,6 +1732,9 @@ struct SpectateApp {
     /// Virtualizes chat rows so only the visible rows and their overdraw are
     /// laid out, painted, and animated.
     chat_list: ListState,
+    /// Row moves waiting for the end of the current UI drain. A burst updates
+    /// the list once instead of two splices per row.
+    chat_list_sync: Option<ChatListSync>,
     /// Whether chat sticks to the newest message. A wheel scroll up pauses
     /// it, so the older messages stay put while the chat keeps arriving.
     chat_follow: bool,
@@ -3855,6 +3858,7 @@ impl SpectateApp {
             chat_queue_dropped: 0,
             chat_drop_episode: false,
             chat_list: ListState::new(0, ListAlignment::Bottom, px(CHAT_OVERDRAW)),
+            chat_list_sync: None,
             chat_follow: true,
             chat_unread: 0,
             chat_search_open: false,
@@ -16390,6 +16394,14 @@ impl SpectateApp {
         }
 
         for event in chat_events {
+            if matches!(
+                &event,
+                ChatEvent::Message(_) | ChatEvent::Raid(_) | ChatEvent::UserNotice(_)
+            ) {
+                self.begin_chat_list_sync();
+            } else {
+                self.sync_chat_list();
+            }
             match event {
                 ChatEvent::Connected => {
                     tracing::info!(channel = ?self.chat_channel, "chat connected");
@@ -16505,6 +16517,7 @@ impl SpectateApp {
                 }
             }
         }
+        self.sync_chat_list();
         #[cfg(debug_assertions)]
         self.fixture_chat_send(cx);
 
@@ -18851,8 +18864,10 @@ impl SpectateApp {
         let keep = self.chat_keep();
         self.trim_chat_to(keep.saturating_sub(1), cx);
         self.chat_rows.push_back(row);
-        let count = self.chat_list.item_count();
-        self.chat_list.splice(count..count, 1);
+        if self.chat_list_sync.is_none() {
+            let count = self.chat_list.item_count();
+            self.chat_list.splice(count..count, 1);
+        }
         if self.chat_rows.len() == 1 {
             tracing::info!("chat message received");
         }
@@ -18936,9 +18951,32 @@ impl SpectateApp {
             if limit == CHAT_SCROLLBACK_LIMIT {
                 self.chat_trimmed = self.chat_trimmed.saturating_add(removed as u64);
             }
-            let count = self.chat_list.item_count();
-            self.chat_list.splice(0..removed.min(count), 0);
+            if let Some(sync) = self.chat_list_sync.as_mut() {
+                sync.record_trim(removed);
+            } else {
+                trim_chat_list(&self.chat_list, removed);
+            }
         }
+    }
+
+    /// Starts one deferred list update for a drain of chat rows. The list stays
+    /// at its count from before the drain until `sync_chat_list` moves it once.
+    fn begin_chat_list_sync(&mut self) {
+        if self.chat_list_sync.is_none() {
+            self.chat_list_sync = Some(ChatListSync::new(self.chat_list.item_count()));
+        }
+    }
+
+    /// Moves the virtual list once for every row added and trimmed since
+    /// `begin_chat_list_sync`. The final items, measured heights and scroll
+    /// anchor match one splice per row, without the tree walk for each row.
+    fn sync_chat_list(&mut self) {
+        let Some(sync) = self.chat_list_sync.take() else {
+            return;
+        };
+        let (trim, append) = sync.moves(self.chat_rows.len());
+        trim_chat_list(&self.chat_list, trim);
+        append_chat_list(&self.chat_list, append);
     }
 
     /// Resolve a message once and own its emote images for as long as the
@@ -31270,6 +31308,48 @@ fn chat_keep_limit(scrolled_up: bool, paused: bool) -> usize {
     }
 }
 
+/// Row moves the virtual list has not seen yet during one UI drain. `before`
+/// is the item count when the drain began and `trimmed` is the rows trimmed
+/// since; the row buffer's current length gives the new rows to append.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChatListSync {
+    before: usize,
+    trimmed: usize,
+}
+
+impl ChatListSync {
+    fn new(before: usize) -> Self {
+        Self { before, trimmed: 0 }
+    }
+
+    fn record_trim(&mut self, count: usize) {
+        self.trimmed = self.trimmed.saturating_add(count);
+    }
+
+    /// The front rows to remove and the rows to append so the list matches a
+    /// row buffer now holding `rows`. Rows added and trimmed within the same
+    /// drain never reach the list: only the retained old rows and the final
+    /// new rows are moved.
+    fn moves(&self, rows: usize) -> (usize, usize) {
+        let old_kept = self.before.saturating_sub(self.trimmed);
+        (self.before - old_kept, rows.saturating_sub(old_kept))
+    }
+}
+
+fn trim_chat_list(list: &ListState, removed: usize) {
+    if removed > 0 {
+        let count = list.item_count();
+        list.splice(0..removed.min(count), 0);
+    }
+}
+
+fn append_chat_list(list: &ListState, added: usize) {
+    if added > 0 {
+        let count = list.item_count();
+        list.splice(count..count, added);
+    }
+}
+
 /// Remove rows from the front of a buffer until it holds `limit`, oldest
 /// first, and return them. A trim under the limit does nothing.
 fn trim_oldest<T>(rows: &mut VecDeque<T>, limit: usize) -> Vec<T> {
@@ -36650,6 +36730,72 @@ mod tests {
         );
     }
 
+    #[test]
+    fn one_list_sync_moves_a_burst_the_same_as_each_row() {
+        use gpui::{ListAlignment, ListOffset, ListState, px};
+
+        let moves = |before, trimmed, rows| {
+            let mut sync = super::ChatListSync::new(before);
+            sync.record_trim(trimmed);
+            sync.moves(rows)
+        };
+        assert_eq!(moves(0, 0, 0), (0, 0));
+        assert_eq!(moves(200, 0, 205), (0, 5));
+        assert_eq!(moves(200, 1, 200), (1, 1));
+        assert_eq!(moves(200, 250, 200), (200, 200));
+        assert_eq!(moves(2000, 500, 2000), (500, 500));
+        assert_eq!(moves(2000, 2200, 2000), (2000, 2000));
+
+        // The final item count and anchor match trimming and appending per row.
+        let list = |ix, offset| {
+            let list = ListState::new(2000, ListAlignment::Bottom, px(super::CHAT_OVERDRAW));
+            list.scroll_to(ListOffset {
+                item_ix: ix,
+                offset_in_item: px(offset),
+            });
+            list
+        };
+        let batch = list(600, 7.0);
+        let per_row = list(600, 7.0);
+        let mut sync = super::ChatListSync::new(2000);
+        sync.record_trim(500);
+        let (trim, append) = sync.moves(2000);
+        super::trim_chat_list(&batch, trim);
+        super::append_chat_list(&batch, append);
+        for _ in 0..500 {
+            super::trim_chat_list(&per_row, 1);
+            super::append_chat_list(&per_row, 1);
+        }
+        assert_eq!(batch.item_count(), per_row.item_count());
+        assert_eq!(
+            batch.logical_scroll_top().item_ix,
+            per_row.logical_scroll_top().item_ix
+        );
+        assert_eq!(
+            batch.logical_scroll_top().offset_in_item,
+            per_row.logical_scroll_top().offset_in_item
+        );
+        assert_eq!(batch.logical_scroll_top().item_ix, 100);
+        assert_eq!(batch.logical_scroll_top().offset_in_item, px(7.0));
+
+        // When the trim reaches the anchor, both land on the front row.
+        let batch = list(100, 7.0);
+        let mut sync = super::ChatListSync::new(2000);
+        sync.record_trim(500);
+        let (trim, append) = sync.moves(2000);
+        super::trim_chat_list(&batch, trim);
+        super::append_chat_list(&batch, append);
+        assert_eq!(batch.logical_scroll_top().item_ix, 0);
+        assert_eq!(batch.logical_scroll_top().offset_in_item, px(0.0));
+
+        // A pinned list stays pinned to the end.
+        let pinned = ListState::new(200, ListAlignment::Bottom, px(super::CHAT_OVERDRAW));
+        super::trim_chat_list(&pinned, 1);
+        super::append_chat_list(&pinned, 1);
+        assert_eq!(pinned.item_count(), 200);
+        assert_eq!(pinned.logical_scroll_top().item_ix, 200);
+    }
+
     /// A message built the way the live path builds one: a store id, an author
     /// with badges, and native emotes that resolve into real parts.
     fn measured_message(index: usize) -> (super::ChatMessage, Vec<super::ChatPart>) {
@@ -36793,6 +36939,424 @@ mod tests {
         let page_ns = started.elapsed().as_nanos();
         assert!(page_bytes > 0);
         (retained, append_ns / count.max(1) as u128, page_ns)
+    }
+
+    fn stream_emote(name: &str, global: bool) -> spectate_chat::Emote {
+        spectate_chat::Emote {
+            id: name.to_string(),
+            name: name.to_string(),
+            url: format!("https://cdn.7tv.app/emote/{name}/1x.gif"),
+            preview_url: None,
+            preview_fallbacks: Vec::new(),
+            zero_width: false,
+            width: 28,
+            height: 28,
+            owner: None,
+            seven_tv: true,
+            global,
+        }
+    }
+
+    /// Ten thousand IRC lines with the mix a busy chat carries: plain lines,
+    /// native Twitch emotes, channel and global 7TV emotes, repeated emotes,
+    /// links, mentions, replies, long lines, and badges and colours from a
+    /// small pool.
+    fn synthetic_chat_lines(count: usize) -> Vec<String> {
+        const BADGES: [&str; 6] = [
+            "",
+            "subscriber/12",
+            "moderator/1",
+            "vip/1",
+            "subscriber/3,partner/1",
+            "broadcaster/1",
+        ];
+        const COLORS: [&str; 6] = [
+            "#FF0000", "#00FF00", "#1E90FF", "#9146FF", "#FF7F50", "#00CED1",
+        ];
+        const LONG: &str = "this round has gone on for so long that nobody remembers who picked the map first but the crowd is still loud and the play by play has not stopped once";
+        (0..count)
+            .map(|index| {
+                let login = format!("chatter{}", index % 97);
+                let display = format!("Chatter{}", index % 97);
+                let id = format!("m{index}");
+                let badges = BADGES[index % BADGES.len()];
+                let color = COLORS[index % COLORS.len()];
+                let channel_emote = (index * 37) % 964;
+                let global_emote = (index * 13) % 132;
+                let (text, emotes, extra) = match index % 12 {
+                    0 => (
+                        "that was a nice play".to_string(),
+                        String::new(),
+                        String::new(),
+                    ),
+                    1 => (
+                        "Kappa Hello Keepo".to_string(),
+                        "25:0-4/1902:6-10/58765:12-16".to_string(),
+                        String::new(),
+                    ),
+                    2 => (
+                        format!("clutch E{:04}", (index * 37) % 964),
+                        String::new(),
+                        String::new(),
+                    ),
+                    3 => (
+                        format!("global G{:04} chat", (index * 13) % 132),
+                        String::new(),
+                        String::new(),
+                    ),
+                    4 => (
+                        format!("E{channel_emote:04} E{channel_emote:04} E{channel_emote:04}"),
+                        String::new(),
+                        String::new(),
+                    ),
+                    5 => (
+                        format!("clip https://example.com/clip/{index} nice"),
+                        String::new(),
+                        String::new(),
+                    ),
+                    6 => (
+                        format!("@viewer look at E{:04}", (index * 11) % 964),
+                        String::new(),
+                        String::new(),
+                    ),
+                    7 => (
+                        format!("{LONG} E{:04}", (index * 17) % 964),
+                        String::new(),
+                        String::new(),
+                    ),
+                    8 => (
+                        format!("agreed G{global_emote:04} Kappa"),
+                        "58765:13-17".to_string(),
+                        format!(
+                            ";reply-parent-display-name=Parent;reply-parent-msg-body=Hello\\sKappa;reply-parent-msg-id=parent-{index};reply-parent-user-login=parent"
+                        ),
+                    ),
+                    9 => (
+                        format!(
+                            "E{:04} G{:04} https://example.com/x",
+                            (index * 53) % 964,
+                            global_emote
+                        ),
+                        String::new(),
+                        String::new(),
+                    ),
+                    10 => (
+                        "GG Kappa E0555".to_string(),
+                        "25:3-7".to_string(),
+                        String::new(),
+                    ),
+                    _ => (
+                        "what did I miss in the last round of the tournament".to_string(),
+                        String::new(),
+                        String::new(),
+                    ),
+                };
+                format!(
+                    "@badges={badges};color={color};display-name={display};emotes={emotes};id={id};login={login};mod=0;room-id=12345;tmi-sent-ts={}{extra} :{login}!{login}@{login}.tmi.twitch.tv PRIVMSG #monstercat :{text}",
+                    1_760_000_000_000u64 + index as u64
+                )
+            })
+            .collect()
+    }
+
+    /// The data work `render_chat_row` repeats for each visible row on every
+    /// paint: the id and clone setup, badge labels, send time, link splitting,
+    /// mention scans, and hover clones. Not the GPUI element tree, image lookups
+    /// or layout; those need a window. Returns nanoseconds for one page of up to
+    /// 40 rows.
+    fn measure_visible_page_prep(
+        rows: &VecDeque<super::ChatRow>,
+        fragments: &std::collections::HashMap<String, Vec<super::ChatPart>>,
+        settings: &spectate_store::Settings,
+    ) -> u128 {
+        const PAGE: usize = 40;
+        const VIEWER: &str = "viewer";
+        let first = rows.len().saturating_sub(PAGE);
+        let visible: Vec<&super::ChatRow> = rows.iter().skip(first).collect();
+        let iterations = 200u32;
+        let mut sink = 0usize;
+        let started = Instant::now();
+        for _ in 0..iterations {
+            for (index, row) in visible.iter().enumerate() {
+                let sequence = rows.len() as u64 + index as u64;
+                let row_id = row.id(sequence);
+                sink += row_id.len();
+                let Some(message) = row.message() else {
+                    continue;
+                };
+                let _focus_id = message.id.clone();
+                let _menu_message = message.clone();
+                let _card_message = message.clone();
+                let _mentioned = spectate_chat::mentions(&message.text, VIEWER);
+                let _own_row = VIEWER.eq_ignore_ascii_case(&message.author.login);
+                for badge in &message.author.badges {
+                    if let Some(label) = super::badge_label(&badge.name) {
+                        sink += label.len();
+                    }
+                }
+                if let Some(clock) =
+                    super::chat_send_time(settings.chat_timestamps, message.sent_at, 0)
+                {
+                    sink += clock.len();
+                }
+                let _author = message.author.name.clone();
+                let _author_label = format!("{}:", message.author.name);
+                let _author_id = format!("chat-author:{row_id}");
+                let parts: &[super::ChatPart] =
+                    fragments.get(&message.id).map(Vec::as_slice).unwrap_or(&[]);
+                let mut emote_ordinal = 0usize;
+                let mut link_ordinal = 0usize;
+                for part in parts {
+                    match part {
+                        super::ChatPart::Text(text) => {
+                            for run in spectate_chat::split_links(text) {
+                                match run {
+                                    spectate_chat::LinkRun::Text(text) => {
+                                        let ranges =
+                                            crate::chat_style::mention_ranges(text, VIEWER);
+                                        sink += ranges.len();
+                                    }
+                                    spectate_chat::LinkRun::Link(url) => {
+                                        let opened = url.to_string();
+                                        sink += opened.len();
+                                        sink += format!("chat-link:{row_id}:{link_ordinal}").len();
+                                        link_ordinal += 1;
+                                    }
+                                }
+                            }
+                        }
+                        super::ChatPart::Emote { emote, key } => {
+                            let _hovered_emote = emote.clone();
+                            sink += format!("emote-hover:{sequence}:{emote_ordinal}:{}", emote.id)
+                                .len();
+                            sink += key.len();
+                            emote_ordinal += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let elapsed = started.elapsed().as_nanos();
+        std::hint::black_box(sink);
+        elapsed / iterations as u128
+    }
+
+    /// The cost of a busy chat column: 10,000 IRC lines through parse, filter,
+    /// resolve, the audit fields, the fragment cache, the row store with its
+    /// trim and release, and the virtual list state, in batches of 500 (the
+    /// mailbox holds 512, so one batch is no larger than one UI drain). Prints
+    /// time per batch, throughput, and estimated retained bytes. Ignored: run
+    /// `cargo test --release -p spectate-app --bin spectate chat_column_stream_numbers -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn chat_column_stream_numbers() {
+        use std::cell::RefCell;
+        use std::collections::{HashMap, VecDeque};
+        use std::time::Instant;
+
+        const TOTAL: usize = 10_000;
+        const BATCH: usize = 500;
+        const VIEWER: &str = "viewer";
+
+        let lines = synthetic_chat_lines(TOTAL);
+        let mut channel = spectate_chat::EmoteSet::default();
+        for index in 0..964 {
+            channel.insert(stream_emote(&format!("E{index:04}"), false));
+        }
+        let mut global = spectate_chat::EmoteSet::default();
+        for index in 0..132 {
+            global.insert(stream_emote(&format!("G{index:04}"), true));
+        }
+        let settings = spectate_store::Settings::default();
+        let mut report = String::new();
+        report.push_str(&format!(
+            "\nchat column stream, {TOTAL} lines, batches of {BATCH} (one UI drain), viewer {VIEWER}\n\
+             phase times are us per line; parse runs on the socket thread\n\
+             memory is estimated bytes owned by rows, fragments and image refs\n"
+        ));
+
+        for (mode, scrolled) in [("pinned 200", false), ("reading 2000", true)] {
+            let mut rows: VecDeque<super::ChatRow> = VecDeque::new();
+            let mut fragments: HashMap<String, Vec<super::ChatPart>> = HashMap::new();
+            let mut image_refs: HashMap<String, usize> = HashMap::new();
+            let image_requests: RefCell<VecDeque<(String, String)>> = RefCell::new(VecDeque::new());
+            let mut deferred_images: VecDeque<(String, String)> = VecDeque::new();
+            // A set load leaves the warm queue near its cap, and a burst keeps
+            // it there.
+            for emote in channel.iter().take(256) {
+                let key = format!("emote:{}", emote.url);
+                deferred_images.push_back((key, emote.url.clone()));
+            }
+            for emote in global.iter().take(3) {
+                let key = format!("emote:{}", emote.url);
+                image_requests
+                    .borrow_mut()
+                    .push_back((key, emote.url.clone()));
+            }
+            let list = gpui::ListState::new(
+                0,
+                gpui::ListAlignment::Bottom,
+                gpui::px(super::CHAT_OVERDRAW),
+            );
+            report.push_str(&format!(
+                "\n{mode}\n\
+                 batch  kept  elapsed_ms  us/line  lines/s  mem_MB  bytes/row\n"
+            ));
+            let mut phase = [0u128; 9];
+            let mut handled = 0usize;
+            let mut batch_time = Duration::ZERO;
+            for batch in 0..TOTAL / BATCH {
+                let started = Instant::now();
+                let first = batch * BATCH;
+                let mut list_sync = super::ChatListSync::new(list.item_count());
+                for line in &lines[first..first + BATCH] {
+                    let t = Instant::now();
+                    let spectate_chat::ParsedLine::Message { message, .. } =
+                        spectate_chat::parse_line(line)
+                    else {
+                        continue;
+                    };
+                    phase[0] += t.elapsed().as_nanos();
+
+                    let t = Instant::now();
+                    let hidden =
+                        crate::chat_filters::hide_reason(&message, &settings, Some(VIEWER))
+                            .is_some();
+                    if hidden {
+                        continue;
+                    }
+                    phase[1] += t.elapsed().as_nanos();
+
+                    let t = Instant::now();
+                    let parts: Vec<super::ChatPart> =
+                        spectate_chat::resolve(&message.text, &message.emotes, &channel, &global)
+                            .into_iter()
+                            .map(super::chat_part)
+                            .collect();
+                    phase[2] += t.elapsed().as_nanos();
+
+                    let t = Instant::now();
+                    let _emotes = parts
+                        .iter()
+                        .filter(|part| matches!(part, super::ChatPart::Emote { .. }))
+                        .count();
+                    let _links = spectate_chat::split_links(&message.text)
+                        .len()
+                        .saturating_sub(1);
+                    let _mentioned = spectate_chat::mentions(&message.text, VIEWER);
+                    phase[3] += t.elapsed().as_nanos();
+
+                    let t = Instant::now();
+                    for part in &parts {
+                        if let super::ChatPart::Emote { key, .. } = part {
+                            *image_refs.entry(key.to_string()).or_default() += 1;
+                        }
+                    }
+                    fragments.insert(message.id.clone(), parts);
+                    phase[4] += t.elapsed().as_nanos();
+
+                    let t = Instant::now();
+                    let keep = super::chat_keep_limit(scrolled, false);
+                    let dropped = super::trim_oldest(&mut rows, keep - 1);
+                    let removed = dropped.len();
+                    for row in &dropped {
+                        if let Some(message) = row.message() {
+                            let pieces = fragments.remove(&message.id);
+                            let keys: Vec<String> = pieces
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter_map(|part| match part {
+                                    super::ChatPart::Emote { key, .. } => Some(key.to_string()),
+                                    super::ChatPart::Text(_) => None,
+                                })
+                                .collect();
+                            for key in keys {
+                                let Some(count) = image_refs.get_mut(&key) else {
+                                    continue;
+                                };
+                                *count = count.saturating_sub(1);
+                                if *count == 0 {
+                                    image_refs.remove(&key);
+                                    image_requests
+                                        .borrow_mut()
+                                        .retain(|(requested, _)| requested != &key);
+                                    deferred_images.retain(|(deferred, _)| deferred != &key);
+                                }
+                            }
+                        }
+                    }
+                    rows.push_back(super::ChatRow::Message(message));
+                    if removed > 0 {
+                        list_sync.record_trim(removed);
+                    }
+                    phase[5] += t.elapsed().as_nanos();
+
+                    let t = Instant::now();
+                    let _ = super::chat_is_at_bottom(
+                        list.logical_scroll_top().item_ix,
+                        list.item_count(),
+                    );
+                    phase[6] += t.elapsed().as_nanos();
+                    handled += 1;
+                }
+                let (trim, append) = list_sync.moves(rows.len());
+                let t = Instant::now();
+                super::trim_chat_list(&list, trim);
+                phase[7] += t.elapsed().as_nanos();
+                let t = Instant::now();
+                super::append_chat_list(&list, append);
+                if scrolled && batch == 0 {
+                    list.scroll_to(gpui::ListOffset {
+                        item_ix: 100.min(list.item_count()),
+                        offset_in_item: gpui::px(0.0),
+                    });
+                }
+                phase[8] += t.elapsed().as_nanos();
+                let elapsed = started.elapsed();
+                batch_time += elapsed;
+                let retained: usize = rows.iter().map(measured_row_bytes).sum::<usize>()
+                    + fragments
+                        .iter()
+                        .map(|(id, parts)| id.capacity() + measured_fragment_bytes(parts))
+                        .sum::<usize>()
+                    + image_refs
+                        .keys()
+                        .map(|key| key.capacity() + std::mem::size_of::<usize>())
+                        .sum::<usize>();
+                report.push_str(&format!(
+                    "{:>5} {:>5} {:>11.1} {:>8.2} {:>8.0} {:>7.2} {:>9}\n",
+                    batch + 1,
+                    rows.len(),
+                    elapsed.as_secs_f64() * 1_000.0,
+                    elapsed.as_secs_f64() * 1_000_000.0 / BATCH as f64,
+                    BATCH as f64 / elapsed.as_secs_f64(),
+                    retained as f64 / 1_048_576.0,
+                    retained / rows.len().max(1),
+                ));
+            }
+            let handled = handled.max(1) as f64;
+            let page_ns = measure_visible_page_prep(&rows, &fragments, &settings);
+            report.push_str(&format!(
+                "  batches total {:.1} ms, {:.2} us/line, {:.0} lines/s\n\
+                 phases: parse {:.2}  filter {:.2}  resolve {:.2}  links+mention {:.2}  frag+refs {:.2}  trim+release {:.2}  list-read {:.2}  list-trim {:.2}  list-append {:.2}\n\
+                 visible page (40 rows, data prep only, no layout or paint): {:.1} us/frame, {:.2} ms per second at 35 fps\n",
+                batch_time.as_secs_f64() * 1_000.0,
+                batch_time.as_secs_f64() * 1_000_000.0 / TOTAL as f64,
+                TOTAL as f64 / batch_time.as_secs_f64(),
+                phase[0] as f64 / 1_000.0 / handled,
+                phase[1] as f64 / 1_000.0 / handled,
+                phase[2] as f64 / 1_000.0 / handled,
+                phase[3] as f64 / 1_000.0 / handled,
+                phase[4] as f64 / 1_000.0 / handled,
+                phase[5] as f64 / 1_000.0 / handled,
+                phase[6] as f64 / 1_000.0 / handled,
+                phase[7] as f64 / 1_000.0 / handled,
+                phase[8] as f64 / 1_000.0 / handled,
+                page_ns as f64 / 1_000.0,
+                page_ns as f64 * 35.0 / 1_000_000.0,
+            ));
+        }
+        eprint!("{report}");
     }
 
     /// 10,000 messages, then 50,000, through the same build, resolve and trim
