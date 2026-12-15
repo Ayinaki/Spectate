@@ -1034,14 +1034,6 @@ fn retry_start_paused(paused: Option<bool>) -> bool {
     paused.unwrap_or(false)
 }
 
-/// The pause a live-end reload starts with, and whether the hold ends there.
-/// The reload replaces the file, not a pause the viewer set; a player that is
-/// not paused has nothing left to hold.
-fn reload_pause(paused: Option<bool>) -> (bool, bool) {
-    let paused = retry_start_paused(paused);
-    (paused, !paused)
-}
-
 /// The pause a stream starts with. The proxy that held the window goes with
 /// the old stream, so nothing carries over and a later end event cannot report
 /// a pause this stream never had.
@@ -2616,9 +2608,9 @@ fn emote_cell_face(has_image: bool, settled: bool) -> EmoteCellFace {
     }
 }
 
-/// What a chat emote cell draws. A cell with no image stays on its loading
-/// cell while the image is pending, and shows the emote name only after the
-/// load settled as a failure.
+/// What a chat emote cell draws. A cell with no image keeps its loading cell
+/// through the first quiet retry and shows the name after that retry fails.
+/// Later background retries leave the name in place instead of flickering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChatEmoteFace {
     Image,
@@ -2626,10 +2618,10 @@ enum ChatEmoteFace {
     Name,
 }
 
-fn chat_emote_face(has_image: bool, settled: bool, pending: bool) -> ChatEmoteFace {
+fn chat_emote_face(has_image: bool, settled: bool, pending: bool, failures: u8) -> ChatEmoteFace {
     if has_image {
         ChatEmoteFace::Image
-    } else if !settled && pending {
+    } else if !settled && pending && failures < 2 {
         ChatEmoteFace::Loading
     } else {
         ChatEmoteFace::Name
@@ -12933,7 +12925,9 @@ impl SpectateApp {
         // reports ends at that cache and not at the live edge. A seek to that
         // end lands a cache length behind live, and the pause holds it there.
         // A reload of the same playlist starts on the Live delay offset, which
-        // is where a stream start lands, and it keeps the pause.
+        // is where a stream start lands. It keeps only a pause the viewer set,
+        // so a catch-up seek that hit the buffered end plays on.
+        let viewer_paused = self.live_pause.is_some();
         let reload_url = if live_edge::jump_reloads(stats.paused) && self.focus == Pane::Primary {
             self.proxy
                 .as_ref()
@@ -12943,7 +12937,12 @@ impl SpectateApp {
             None
         };
         if let Some(url) = reload_url
-            && self.load_url(&url, "Back at the live edge.", true, cx)
+            && self.load_url(
+                &url,
+                "Back at the live edge.",
+                live_edge::reload_pause(viewer_paused).0,
+                cx,
+            )
         {
             self.live_behind = None;
             self.live_resume = None;
@@ -15258,8 +15257,9 @@ impl SpectateApp {
         };
 
         let url = proxy.playlist_url().clone();
-        let (paused, release_hold) =
-            reload_pause(self.mpv.as_ref().and_then(|mpv| mpv.stats().paused));
+        // mpv pauses itself at the end of the buffered range. Only a pause the
+        // viewer set survives the reload; everything else plays on.
+        let (paused, release_hold) = live_edge::reload_pause(self.live_pause.is_some());
         let Some(mpv) = self.mpv.as_mut() else {
             return false;
         };
@@ -19598,10 +19598,15 @@ impl SpectateApp {
                     {
                         self.request_chat_image(key.to_string(), emote.url.clone());
                     }
+                    let failures = self
+                        .image_retries
+                        .get(key)
+                        .map_or(0, |retry| retry.failures);
                     let face = chat_emote_face(
                         image.is_some(),
                         self.images.settled(key),
                         self.image_is_pending(key),
+                        failures,
                     );
                     let mut slot = div()
                         .ml(px(zero_width_offset))
@@ -32553,15 +32558,6 @@ mod tests {
         assert!(!super::retry_start_paused(None));
     }
 
-    /// A live-end reload must keep a paused viewer paused and drop a hold that
-    /// no longer matches a playing player.
-    #[test]
-    fn a_live_end_reload_keeps_a_pause_and_drops_a_dead_hold() {
-        assert_eq!(super::reload_pause(Some(true)), (true, false));
-        assert_eq!(super::reload_pause(Some(false)), (false, true));
-        assert_eq!(super::reload_pause(None), (false, true));
-    }
-
     /// A new stream starts with no pause bookkeeping. Without the clear, a
     /// later end event reports a pause this stream never had and skips the
     /// retry ladder.
@@ -37312,6 +37308,11 @@ mod tests {
         let mut cache: super::ImageCache<()> =
             super::ImageCache::new_with_budget(4, usize::MAX, Duration::from_secs(300));
         let key = "emote:https://example.invalid/a.png";
+        // First load: the cell waits on its loading placeholder.
+        assert_eq!(
+            super::chat_emote_face(false, cache.settled(key), true, 0),
+            ChatEmoteFace::Loading
+        );
         assert!(cache.begin_load(key.to_string()));
         cache.fail_load(key.to_string());
 
@@ -37321,7 +37322,7 @@ mod tests {
         cache.retry_failure(key);
         assert!(cache.begin_load(key.to_string()));
         assert_eq!(
-            super::chat_emote_face(false, cache.settled(key), true),
+            super::chat_emote_face(false, cache.settled(key), true, 1),
             ChatEmoteFace::Loading
         );
 
@@ -37329,7 +37330,16 @@ mod tests {
         // emote instead of spinning on a placeholder.
         cache.fail_load(key.to_string());
         assert_eq!(
-            super::chat_emote_face(false, cache.settled(key), false),
+            super::chat_emote_face(false, cache.settled(key), false, 2),
+            ChatEmoteFace::Name
+        );
+
+        // A later retry loads quietly behind the name, so the row does not
+        // flicker back to a placeholder while it runs.
+        cache.retry_failure(key);
+        assert!(cache.begin_load(key.to_string()));
+        assert_eq!(
+            super::chat_emote_face(false, cache.settled(key), true, 2),
             ChatEmoteFace::Name
         );
     }
