@@ -39,8 +39,8 @@ jobs:
           if-no-files-found: error
 
   # No GPU on a runner, so playback here would only prove software decode.
-  # The install-over-previous pass and the installed files and registry entry
-  # are what this checks.
+  # The install-over-previous pass, the installed files, and the installed
+  # exe's own --version answer are what this checks.
   smoke:
     needs: windows-x86_64
     runs-on: windows-latest
@@ -152,7 +152,7 @@ jobs:
           }
           Get-Process spectate -ErrorAction SilentlyContinue | Stop-Process -Force
 
-      - name: Read the install back
+      - name: Read --version back
         timeout-minutes: 5
         shell: pwsh
         env:
@@ -170,12 +170,20 @@ jobs:
             }
           }
 
-          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F3C2A1E-6B7D-4C9A-9E21-5D4B7A0C3F62}_is1'
-          $entry = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue
-          if (-not $entry) { throw "the installer did not write $key" }
-          $installed = [string]$entry.DisplayVersion
-          Write-Host "installed version: $installed"
-          if ($installed -ne $env:VERSION.TrimStart('v')) {
-            throw "expected $($env:VERSION.TrimStart('v')), got: $installed"
+          $out = Join-Path $env:RUNNER_TEMP 'version.txt'
+          $process = Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru `
+            -NoNewWindow -RedirectStandardOutput $out
+          if ($process.ExitCode -ne 0) {
+            throw "spectate --version exited $($process.ExitCode)"
           }
-          Write-Host "install and registry read-back passed"
+          $line = (Get-Content -Raw -LiteralPath $out).Trim()
+          if ($line -match '^spectate (\S+) ') {
+            $found = $Matches[1]
+          } else {
+            throw "unexpected version line: $line"
+          }
+          $expected = $env:VERSION.TrimStart('v')
+          if ($found -ne $expected) {
+            throw "expected $expected, got: $found"
+          }
+          Write-Host "install and --version read-back passed: $line"

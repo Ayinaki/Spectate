@@ -30,14 +30,6 @@ The adaptive quality step reads frame drops only: `AdaptiveQuality::sample` (`cr
 
 **Test:** `a_frozen_picture_steps_down_before_the_recovery` in `crates/app/src/adaptive.rs`, one sample per second at a fixed position with no drops, expecting one step down before the recovery limit, and `a_moving_picture_is_not_a_stall`.
 
-### 2.3 The installer check reads the app's own `--version`
-
-`--version` works with no window: `crates/app/src/cli.rs` maps it to `Parsed::Version`, and `main.rs` prints the version and returns before the log, the settings and the single-instance check. The installer workflow does not use it. The `Read the install back` step in `.github/workflows/installer.yml` reads `DisplayVersion` from the uninstall key and compares that with the version input, so a build that reports something else, or nothing, still passes.
-
-**Fix:** in that step, run the installed `spectate.exe --version` and compare its first word with the version input. The release binary is a GUI subsystem program, so the run needs a redirect to capture the text.
-
-**Test:** the step itself, renamed for what it now checks. `version_still_short_circuits_everything_after_it` in `crates/app/src/cli.rs` already covers the flag.
-
 ## 3. The items that need his eyes
 
 These have no cause to fix. The code path exists and the result is unknown until it runs, so each one is a check rather than a change. The steps are already written.
