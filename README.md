@@ -55,8 +55,9 @@ The build is unsigned, so SmartScreen may warn. Choose More info, then Run anywa
 - Typing a colon or pressing Emotes opens a matching emote row. Sending needs a login with both chat scopes: Enter sends, Esc closes the emote row or clears the draft and leaves the field, and a message is capped at 500 characters. Spectate echoes it at once and allows 20 sends in 30 seconds.
 
 ### Followed channels
-- A pairing login lists followed channels with avatar, live state, game, and viewers. Offline channels are dimmed and a click opens their VODs.
-- Right-click for favourites or Open VODs; favourites sort first with a purple star, and History lists channels watched for 30 seconds or more. A live channel can flash the taskbar or raise a Windows notification.
+- A pairing login lists followed channels with avatar, live state, game, and viewers. Offline channels sit under a fold-out Offline header, are dimmed, and a click opens their VODs.
+- The sidebar search box filters the list as you type. Enter opens the first match and Esc clears the text. On the collapsed rail, Find expands the sidebar and starts the search, and resting on a rail avatar shows the channel name and viewer count.
+- The star button on a row pins or unpins the channel at the top of the list, and the order is saved in `settings.json` like the other settings. Right-click also offers pinning and Open VODs, and History lists channels watched for 30 seconds or more. A live channel can flash the taskbar or raise a Windows notification.
 
 ### VODs and DVR
 - History shows the last 50 started VODs; the channel bar's VODs button opens an archive, and Previous VOD and Next VOD step through it. Seek previews name the muted stretch under the pointer, and speed runs from 0.5x to 2x.
@@ -65,8 +66,13 @@ The build is unsigned, so SmartScreen may warn. Choose More info, then Run anywa
 ### Clips and the quick switcher
 - Clip management is not supported. Ctrl+K or Ctrl+F opens the quick switcher over the saved channel, followed channels, an open archive, and watch history. Type to filter; when nothing local matches, it searches Twitch. Enter plays the row and Esc closes it.
 
+### Top bar and empty states
+- The top bar names where you are (Home, Live with the channel, VOD, VODs, History, Settings and its section) and shows the connection state: Live, Connecting, Paused, Reconnecting, VOD, Offline, or Stopped. Its controls keep one order, and the update and account slots keep a fixed width so a number or a label change never moves them.
+- Empty and broken states use one plain line and one action: nothing followed (Find channels), offline channel (Open on Twitch), chat not connected (Reconnect), stream ended (Open VODs), no VODs for the channel (Open on Twitch), and a failed image (Retry on VOD thumbnails and the hover preview).
+
 ### Settings and updates
-- The settings sheet opens from the sidebar's account button; its pages are Account, Playback, Chat, Keys, and Diagnostics. Settings survive restarts, including sidebar state, per-channel quality and volume, saved VOD positions, and the window. Export settings and Import settings move the file to another PC.
+- The settings sheet opens from the sidebar's account button; its pages are Account, Playback, Profiles, Chat, Keys, and Diagnostics. Settings survive restarts, including sidebar state, per-channel quality and volume, saved VOD positions, and the window. Export settings and Import settings move the file to another PC.
+- Profiles shows a day-by-day activity chart with a tooltip on each day, the total watch time for each streamer sorted highest first, and a Show all toggle for the full list. Watch time counts only real playback, not a paused or stalled window. Tracking is on by default; the same page has the switch to turn it off, says when tracking is off, and clears the stats after a confirm. A fresh profile sees a four-step tour with Skip on every step; Profiles has Show the tour again.
 - Release builds check for updates on launch, and the dialog shows what the new build changes before anything downloads. Starting an update stops playback, then runs the installer; Cancel or Escape changes nothing.
 - The first start on a new build opens a What's new card beside the chat with that build's changes and the older ones under them. Escape, Enter, or Close puts it away, and it does not return for that build.
 
@@ -146,6 +152,14 @@ A change to the local proxy or live delay restarts live playback; the DVR window
 | Flash the taskbar and Windows notification | Alerts for a followed channel going live while the window is in the background; the notification shows the channel, game, and viewers. |
 | Move to the next live channel and Record watch history | Plays the next live followed channel when the current one goes offline; adds a channel to History after 30 seconds. |
 
+### Profiles
+
+| Setting | What it does |
+| --- | --- |
+| Watch tracking | Counts watch time per day and per streamer in `settings.json`. Off records nothing new and keeps existing totals. |
+| Clear watch stats | Removes the activity chart and every streamer total. Watch history and saved VOD positions stay. |
+| Show the tour again | Replays the four-step first-launch tour. Skip or Finish ends it for good. |
+
 ### Chat
 
 | Setting | What it does |
@@ -168,7 +182,7 @@ A change to the local proxy or live delay restarts live playback; the DVR window
 | --- | --- |
 | Log in with Twitch, Switch account, Log out | Manages the pairing login. Logging out deletes the sealed token. |
 | Export settings and Import settings | Moves the settings file. Import asks first and keeps `settings.json.bak`. |
-| Reset settings | Restores shipped defaults. Keeps the login, channels, favourites, per-channel quality and volume, history, VOD positions, and window. |
+| Reset settings | Restores shipped defaults. Keeps the login, channels, channel and emote favourites, per-channel quality and volume, history, VOD positions, and window. |
 
 ### Diagnostics
 
@@ -183,7 +197,7 @@ A change to the local proxy or live delay restarts live playback; the DVR window
 
 | Path | Contents |
 | --- | --- |
-| `%APPDATA%\Spectate\settings.json` | Settings, favourites, watch history, and saved VOD positions. |
+| `%APPDATA%\Spectate\settings.json` | Settings, channel and emote favourites, watch history, watch stats, and saved VOD positions. |
 | `%APPDATA%\Spectate\auth.bin` | Login tokens, sealed with Windows DPAPI. Logging out deletes it. |
 | `%APPDATA%\Spectate\spectate.log` | Current log. It rotates at 4 MiB to `spectate.log.1`. |
 | `%APPDATA%\Spectate\emote-cache\` | 7TV emote images, capped at 256 MiB. |

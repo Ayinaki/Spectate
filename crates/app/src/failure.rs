@@ -21,6 +21,7 @@ use spectate_twitch::Error;
 pub enum Action {
     Retry,
     OpenInBrowser,
+    OpenVods,
     DirectPath,
     SignIn,
 }
@@ -29,7 +30,8 @@ impl Action {
     pub fn label(self) -> &'static str {
         match self {
             Action::Retry => "Retry",
-            Action::OpenInBrowser => "Open in browser",
+            Action::OpenInBrowser => "Open on Twitch",
+            Action::OpenVods => "Open VODs",
             Action::DirectPath => "Use the direct path",
             Action::SignIn => "Sign in again",
         }
@@ -43,6 +45,9 @@ pub struct Notice {
     action: Option<Action>,
     /// Seconds until the recovery ladder tries again, when one is waiting.
     retry_in: Option<u64>,
+    /// The channel is offline rather than failed some other way. The top bar
+    /// reads this so it says Offline only for an offline channel.
+    offline: bool,
 }
 
 impl Notice {
@@ -51,7 +56,21 @@ impl Notice {
             text: text.into(),
             action,
             retry_in: None,
+            offline: false,
         }
+    }
+
+    fn offline_notice(text: impl Into<String>, action: Option<Action>) -> Self {
+        Self {
+            offline: true,
+            ..Self::new(text, action)
+        }
+    }
+
+    /// Whether this failure is an offline channel or the network that keeps
+    /// the app from asking Twitch.
+    pub fn is_offline(&self) -> bool {
+        self.offline
     }
 
     #[cfg(test)]
@@ -108,7 +127,7 @@ pub fn wake_failed(expired: bool, line: String) -> Notice {
 
 /// Twitch could not be asked: no network, no DNS, a reset, or a timeout.
 pub fn offline() -> Notice {
-    Notice::new(
+    Notice::offline_notice(
         "The network could not reach Twitch. Retry when the connection is back.",
         Some(Action::Retry),
     )
@@ -124,8 +143,8 @@ pub fn login_refused() -> Notice {
 
 /// The channel exists but has no stream up.
 pub fn not_live(channel: &str) -> Notice {
-    Notice::new(
-        format!("{channel} is not live right now."),
+    Notice::offline_notice(
+        crate::empty_states::State::ChannelOffline { channel }.line(),
         Some(Action::OpenInBrowser),
     )
 }
@@ -133,8 +152,8 @@ pub fn not_live(channel: &str) -> Notice {
 /// The watched channel ended and moved nowhere: no other followed channel is
 /// live. The ended channel can still be opened on Twitch.
 pub fn no_other_live(channel: &str) -> Notice {
-    Notice::new(
-        format!("{channel} is not live. No other followed channel is live."),
+    Notice::offline_notice(
+        format!("{channel} is offline. No other followed channel is live."),
         Some(Action::OpenInBrowser),
     )
 }
@@ -261,6 +280,14 @@ fn is_offline(message: &str) -> bool {
     message.to_ascii_lowercase().contains("offline")
 }
 
+/// The live stream ended and did not come back. Its VODs are the next stop.
+pub fn stream_ended(channel: &str) -> Notice {
+    Notice::new(
+        crate::empty_states::State::StreamEnded { channel }.line(),
+        Some(Action::OpenVods),
+    )
+}
+
 /// Twitch says a mature stream is restricted in the query error, and its
 /// playlist answers 403. Both carry one of these words, and no other failure
 /// the app reads uses them.
@@ -313,7 +340,8 @@ mod tests {
         let missing = from_twitch(&Error::NotFound, "nosuchlogin4zz");
 
         assert_eq!(offline.action(), Some(Action::OpenInBrowser));
-        assert!(offline.display().contains("xqc is not live"));
+        assert!(offline.display().contains("xqc is offline"));
+        assert!(offline.is_offline());
 
         assert_eq!(missing.action(), None);
         assert!(
@@ -330,7 +358,8 @@ mod tests {
         let notice = super::no_other_live("fixture");
 
         assert_eq!(notice.action(), Some(Action::OpenInBrowser));
-        assert!(notice.display().contains("fixture is not live"));
+        assert!(notice.display().contains("fixture is offline"));
+        assert!(notice.is_offline());
         assert!(
             notice
                 .display()
@@ -344,7 +373,8 @@ mod tests {
 
         assert_eq!(notice.action(), Some(Action::OpenInBrowser));
         assert!(notice.display().contains("tarik"));
-        assert!(notice.display().contains("not live"));
+        assert!(notice.display().contains("offline"));
+        assert!(notice.is_offline());
     }
 
     #[test]
@@ -421,6 +451,20 @@ mod tests {
         assert!(!notice.display().contains("Retrying in 5s."));
         notice.clear_retry();
         assert_eq!(notice.display(), offline().text());
+    }
+
+    #[test]
+    fn only_offline_notices_report_as_offline() {
+        assert!(offline().is_offline());
+        assert!(not_live("tarik").is_offline());
+        assert!(super::no_other_live("tarik").is_offline());
+        assert!(!twitch_error("service unavailable").is_offline());
+        assert!(!player_stopped().is_offline());
+    }
+
+    #[test]
+    fn the_open_action_names_twitch() {
+        assert_eq!(Action::OpenInBrowser.label(), "Open on Twitch");
     }
 
     #[test]

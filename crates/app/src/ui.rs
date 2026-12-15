@@ -1,5 +1,5 @@
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,9 +20,9 @@ use gpui::{
 use spectate_chat::{
     Bttv, ChatConnection, ChatCredentials, ChatEvent, ChatMessage, ChatReplay, Composer, Emote,
     EmoteFragment, EmoteSet, Ffz, Fragment, GridKey, LinkRun, LocalHighlight, PICKER_CELL,
-    RaidNotice, ReplayMessage, RoomModes, SendBudget, SevenTv, SevenTvEvents, UserNotice,
-    emote_fragment, emote_sections, grid_cell_visible, grid_columns, grid_move, next_page_offset,
-    probe_page_offset, resolve, split_links,
+    PICKER_RECENT_LABEL, RaidNotice, ReplayMessage, RoomModes, SendBudget, SevenTv, SevenTvEvents,
+    UserNotice, emote_fragment, emote_sections, grid_cell_visible, grid_columns, grid_move,
+    next_page_offset, probe_page_offset, resolve, split_links,
 };
 use spectate_player::{
     BackendStats, Event, Mpv, MpvOptions, Url, VideoBackend, compact_label, next_speed,
@@ -46,6 +46,7 @@ use crate::chat_history::ChatHistory;
 use crate::chat_notice::Notice;
 use crate::chat_search;
 use crate::chat_style::{AuthorColors, ChatDensity, is_own_author, mention_ranges};
+use crate::empty_states;
 use crate::failure;
 use crate::icons;
 use crate::image_cache::{FrameTiming, ImageCache};
@@ -57,18 +58,22 @@ use crate::live_edge;
 use crate::live_notice::newly_live;
 use crate::login_warning::{self, TokenConsent};
 use crate::notify::LiveNotifications;
+use crate::onboarding;
 use crate::pause_hold;
 use crate::person_actions::{self, Action};
 use crate::person_avatar::{self, AvatarState};
 use crate::person_card::{self, PersonCard};
 use crate::placement::{self, PlacementMode};
 use crate::playback_wait;
+use crate::profiles;
 use crate::release_notes;
 use crate::resume::{self, LaunchCheck};
 use crate::shortcuts::{PanelAction, TransportAction, live_neighbour, toggled_pause};
+use crate::sidebar;
 use crate::sleep_timer;
 use crate::time_display::{TimeDisplay, format_time_label};
 use crate::toast::Toasts;
+use crate::top_bar;
 use crate::update::{self, PromptAction, PromptAnswer, UpdateState};
 use crate::wake;
 use crate::win32;
@@ -117,6 +122,10 @@ const HISTORY_ROW_STEP: f32 = 25.0;
 /// Letters the filter takes. A login is short, and a bound keeps one stuck key
 /// from filling the field.
 const HISTORY_FILTER_MAX: usize = 24;
+/// The sidebar channel filter stops here, well inside the row width.
+const SIDEBAR_FILTER_MAX: usize = 40;
+/// Streamers the Profiles page lists before its Show all toggle.
+const PROFILES_TOP: usize = 8;
 const PLAYER_BAR_PADDING: f32 = 12.0;
 /// The slot the live gap sits in, in the player bar's button and in the readout
 /// at its end: the measure of " 9999s" at the button's text size and of
@@ -256,6 +265,20 @@ const PREFETCH_EMOTES: usize = 256;
 /// scrolls instead of growing, so an open picker costs one page of cells.
 const PICKER_ROWS: usize = 6;
 const PICKER_PANEL_HEIGHT: f32 = PICKER_CELL * PICKER_ROWS as f32;
+/// The picker overlay's side inset from the chat column, its left source rail,
+/// and the gap above the composer row it floats over.
+const PICKER_INSET: f32 = 12.0;
+const PICKER_GAP: f32 = 6.0;
+const PICKER_RAIL_WIDTH: f32 = 40.0;
+const PICKER_SOURCE_BUTTON: f32 = 30.0;
+const PICKER_SOURCE_GAP: f32 = 2.0;
+const PICKER_RAIL_PAD: f32 = 4.0;
+const PICKER_PADDING: f32 = 6.0;
+/// The search field at the top of the grid, and the footer hints under it.
+const PICKER_SEARCH_HEIGHT: f32 = 24.0;
+const PICKER_FOOTER_HEIGHT: f32 = 16.0;
+const PICKER_SEARCH_MAX: usize = 32;
+const PICKER_FAVORITES_LABEL: &str = "Favourites";
 /// Cells one row outside the picker's viewport still load, so a small scroll
 /// does not show a placeholder before the next paint asks for its image.
 const PICKER_OVERDRAW: f32 = PICKER_CELL;
@@ -712,6 +735,16 @@ struct WatchStart {
     started_at: u64,
 }
 
+/// The last poll's playhead for watch-time totals. Seconds that advanced but
+/// have not yet made a whole second stay in `pending`, so a 250 ms poll still
+/// records every second that played.
+struct WatchTicker {
+    channel: String,
+    at: Instant,
+    time_pos: f64,
+    pending: f64,
+}
+
 #[derive(Debug, Clone)]
 struct PlaybackSession {
     channel: String,
@@ -935,6 +968,8 @@ enum Confirmation {
     ClearHistory,
     /// Remove every entry from the sidebar history. Saved playheads stay.
     ClearWatchHistory,
+    /// Remove the Profiles totals: the activity days and streamer times.
+    ClearProfileStats,
     /// A pasted session token, waiting for the viewer to accept the access it
     /// gives. Shown once per token.
     SessionToken(AccessToken),
@@ -1129,15 +1164,17 @@ struct VodResumePrompt {
 enum SettingsSection {
     Account,
     Playback,
+    Profiles,
     Chat,
     Keys,
     Diagnostics,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Account,
         Self::Playback,
+        Self::Profiles,
         Self::Chat,
         Self::Keys,
         Self::Diagnostics,
@@ -1147,6 +1184,7 @@ impl SettingsSection {
         match self {
             Self::Account => "Account",
             Self::Playback => "Playback",
+            Self::Profiles => "Profiles",
             Self::Chat => "Chat",
             Self::Keys => "Keys",
             Self::Diagnostics => "Diagnostics",
@@ -1159,6 +1197,9 @@ impl SettingsSection {
             Self::Playback => {
                 "Quality, decoding, startup, the local proxy, taskbar alerts, live notifications, and what happens when a stream ends."
             }
+            Self::Profiles => {
+                "Watch activity by day and time per streamer. Stored on this PC, with a switch to turn tracking off or clear it."
+            }
             Self::Chat => "Text size, column width, send times, and filters.",
             Self::Keys => "The chords the player and the shell answer to.",
             Self::Diagnostics => "Build, updates, and log files.",
@@ -1169,6 +1210,7 @@ impl SettingsSection {
         match self {
             Self::Account => "settings-nav-account",
             Self::Playback => "settings-nav-playback",
+            Self::Profiles => "settings-nav-profiles",
             Self::Chat => "settings-nav-chat",
             Self::Keys => "settings-nav-keys",
             Self::Diagnostics => "settings-nav-diagnostics",
@@ -1241,6 +1283,18 @@ fn settings_control_slots(
             slots.push(11);
             slots
         }
+        SettingsSection::Profiles => {
+            // Painted top to bottom: the tracking switch, the Show all toggle
+            // when the streamer list is cut short, Clear stats, and the tour
+            // replay button.
+            let mut slots = vec![0];
+            if settings.watch_stats.sorted_channels().len() > PROFILES_TOP {
+                slots.push(1);
+            }
+            slots.push(2);
+            slots.push(3);
+            slots
+        }
         SettingsSection::Chat => {
             let mut slots = vec![0];
             if SettingReset::ChatText.changes(settings) {
@@ -1267,12 +1321,12 @@ fn settings_control_slots(
     }
 }
 
-/// The tab stops the sheet puts before a section's body controls: the five
-/// section entries, then the close button. `SpectateApp::settings_focus`
-/// counts them first, so this is the offset from a body position to its focus
-/// index. `the_keyboard_cursor_is_the_only_thing_that_rings_a_row_control`
-/// keeps it equal to the list it describes.
-const SETTINGS_LEADING_TARGETS: usize = 6;
+/// The tab stops the sheet puts before a section's body controls: the section
+/// entries, then the close button. `SpectateApp::settings_focus` counts them
+/// first, so this is the offset from a body position to its focus index.
+/// `the_keyboard_cursor_is_the_only_thing_that_rings_a_row_control` keeps it
+/// equal to the list it describes.
+const SETTINGS_LEADING_TARGETS: usize = 7;
 
 /// Whether the sheet's keyboard cursor is on the body control in `slot`. Only
 /// Tab, Shift+Tab, opening the sheet, and picking a section move the cursor, so
@@ -1572,6 +1626,16 @@ struct SpectateApp {
     /// The composer's vertical scroll, so a draft longer than four lines
     /// keeps its newest line and caret in view.
     chat_composer_scroll: ScrollHandle,
+    /// Opened by the Emotes button. Typing a `:` opens the same picker without
+    /// changing the draft.
+    emote_picker_open: bool,
+    /// The source rail's selected grid. `None` is the all-source search a
+    /// typed `:` opens, before the viewer picks a source.
+    emote_picker_source: Option<PickerSource>,
+    /// The search field's text. It filters the selected source, and takes
+    /// precedence over a typed `:fragment` while it is not empty.
+    emote_picker_search: String,
+    emote_picker_search_focus: FocusHandle,
     /// The `:` an Escape closed the emote picker on, so it stays closed for
     /// that fragment and a new `:` opens it again.
     emote_picker_dismissed: Option<usize>,
@@ -1762,6 +1826,10 @@ struct SpectateApp {
     bttv_channel: EmoteSet,
     seven_tv_channel: EmoteSet,
     seven_tv_global: EmoteSet,
+    /// The global sets before the picker merges them for chat resolution.
+    seven_tv_global_set: EmoteSet,
+    ffz_global: EmoteSet,
+    bttv_global: EmoteSet,
     seven_tv_generation: u64,
     /// The live 7TV subscription for the current set, so a change mid-stream
     /// lands without a channel switch.
@@ -1849,6 +1917,15 @@ struct SpectateApp {
     /// frame. A session that passes the record threshold lands in the sidebar
     /// history when it stops.
     watch_started: Option<WatchStart>,
+    /// The last poll's playhead for the Profiles watch-time totals. Only
+    /// playback that actually advanced between polls counts.
+    watch_ticker: Option<WatchTicker>,
+    /// Whether the Profiles page lists every streamer instead of the top few.
+    profiles_show_all: bool,
+    /// The first-launch tour and its current step. It sits above the shell
+    /// until Skip or Finish writes `settings.onboarding_done`.
+    onboarding_open: bool,
+    onboarding_step: usize,
     /// The sidebar history section is open. Off by default, and not saved.
     history_open: bool,
     /// The sidebar history list's scroll position. Keeping it across renders
@@ -1863,6 +1940,12 @@ struct SpectateApp {
     history_filter_editing: bool,
     /// The list offset the filter started from, put back when it clears.
     history_scroll_at: Option<Point<Pixels>>,
+    /// The sidebar channel filter text. Not saved, like the history filter.
+    sidebar_search: String,
+    /// The sidebar search field takes the typing keys while this is set.
+    sidebar_search_editing: bool,
+    /// The Offline section of the followed list is open. Not saved.
+    sidebar_offline_open: bool,
     /// Logins that were live at the last good refresh. `None` until one lands,
     /// so the first refresh of a session records and flashes nothing.
     live_logins: Option<BTreeSet<String>>,
@@ -2048,7 +2131,8 @@ enum FocusStop {
     Chat,
     /// The shell itself: the root element that runs the shortcut keys.
     Screen,
-    /// The open picker's grid, so Tab can walk its cells.
+    /// The open picker's search field, then its grid, so Tab can walk them.
+    PickerSearch,
     PickerGrid,
     Player(PlayerBarControl),
     QualityToggle,
@@ -2214,14 +2298,16 @@ fn focus_order(
         control => FocusStop::Shell(control),
     }));
     if picker {
-        // The grid comes right after the draft: Tab from the composer enters
-        // it on the first cell, and Shift+Tab leaves it back to the draft.
+        // The search field and the grid come right after the draft: Tab from
+        // the composer enters the search field, then the grid, and Shift+Tab
+        // leaves them back to the draft.
         let at = stops
             .iter()
             .position(|stop| *stop == FocusStop::Chat)
             .map(|index| index + 1)
             .unwrap_or(stops.len());
-        stops.insert(at, FocusStop::PickerGrid);
+        stops.insert(at, FocusStop::PickerSearch);
+        stops.insert(at + 1, FocusStop::PickerGrid);
     }
     stops
 }
@@ -2510,8 +2596,8 @@ fn avatar_request_needed(has_image: bool, loading: bool, settled: bool, retry_re
     !has_image && !loading && (!settled || retry_ready)
 }
 
-/// What a picker cell draws: its image, an empty placeholder while the load is
-/// in flight, or the emote's name once the load settled as a failure.
+/// What a picker cell draws: its image, a loading placeholder while the load
+/// is in flight, or the emote's name once the load settled as a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EmoteCellFace {
     Image,
@@ -2555,9 +2641,118 @@ struct PickerSection {
 
 struct PickerCache {
     query: String,
+    source: Option<PickerSource>,
     recent: Vec<String>,
+    favorites: Vec<String>,
     sets_version: u64,
     sections: Rc<Vec<PickerSection>>,
+}
+
+fn picker_section(section: spectate_chat::EmoteSection<'_>) -> PickerSection {
+    PickerSection {
+        label: section.label,
+        emotes: section.emotes.into_iter().cloned().collect(),
+    }
+}
+
+/// The favourites source resolves saved names through the channel and global
+/// sets, keeps the order they were added in, and filters by name without
+/// re-sorting.
+fn favorite_picker_section(
+    favorites: &[String],
+    groups: &[(&'static str, &EmoteSet)],
+    query: &str,
+) -> Vec<PickerSection> {
+    let query = query.to_ascii_lowercase();
+    let mut seen = HashSet::new();
+    let mut emotes = Vec::new();
+    for name in favorites {
+        let Some(emote) = groups.iter().find_map(|(_, set)| set.get(name)) else {
+            continue;
+        };
+        if !seen.insert(emote.name.as_str()) {
+            continue;
+        }
+        if !query.is_empty() && !emote.name.to_ascii_lowercase().contains(&query) {
+            continue;
+        }
+        emotes.push(emote.clone());
+        if emotes.len() == spectate_chat::PICKER_GRID_MAX {
+            break;
+        }
+    }
+    if emotes.is_empty() {
+        Vec::new()
+    } else {
+        vec![PickerSection {
+            label: PICKER_FAVORITES_LABEL,
+            emotes,
+        }]
+    }
+}
+
+/// One source in the picker's left rail. Selecting a source shows its grid;
+/// the search field filters that source, and a typed `:` with no source
+/// selected searches every source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerSource {
+    Recent,
+    Favorites,
+    Channel7tv,
+    ChannelTwitch,
+    SubEmotes,
+    Global7tv,
+    GlobalFfz,
+    GlobalBttv,
+}
+
+impl PickerSource {
+    const ALL: [PickerSource; 8] = [
+        PickerSource::Recent,
+        PickerSource::Favorites,
+        PickerSource::Channel7tv,
+        PickerSource::ChannelTwitch,
+        PickerSource::SubEmotes,
+        PickerSource::Global7tv,
+        PickerSource::GlobalFfz,
+        PickerSource::GlobalBttv,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Recent => PICKER_RECENT_LABEL,
+            Self::Favorites => PICKER_FAVORITES_LABEL,
+            Self::Channel7tv => "7TV channel",
+            Self::ChannelTwitch => "Twitch channel",
+            Self::SubEmotes => "Sub emotes",
+            Self::Global7tv => "7TV global",
+            Self::GlobalFfz => "FFZ global",
+            Self::GlobalBttv => "BTTV global",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Recent => icons::PICKER_RECENT,
+            Self::Favorites => icons::STAR,
+            Self::Channel7tv => icons::PICKER_7TV,
+            Self::Global7tv => icons::PICKER_7TV_GLOBAL,
+            Self::ChannelTwitch => icons::PICKER_TWITCH,
+            Self::SubEmotes => icons::PICKER_SUB,
+            Self::GlobalFfz => icons::PICKER_FFZ,
+            Self::GlobalBttv => icons::PICKER_BTTV,
+        }
+    }
+}
+
+/// The first source the picker shows: recent picks when there are any, else
+/// the channel's main set.
+fn default_picker_source(recent: &[String]) -> PickerSource {
+    if recent.is_empty() {
+        PickerSource::Channel7tv
+    } else {
+        PickerSource::Recent
+    }
 }
 
 /// One failed emote image waiting to be asked for again.
@@ -2637,7 +2832,10 @@ enum PickerEnter {
 /// Where Escape on the picker grid puts the keyboard. The grid is entered by
 /// Tab from the draft, and the draft is the fallback if that record is gone.
 fn picker_escape_target(returned: Option<FocusStop>) -> FocusStop {
-    returned.unwrap_or(FocusStop::Chat)
+    match returned {
+        Some(FocusStop::PickerSearch) | Some(FocusStop::PickerGrid) | None => FocusStop::Chat,
+        Some(stop) => stop,
+    }
 }
 
 fn picker_enter(total: usize, notice: Option<ViewerEmoteNotice>) -> PickerEnter {
@@ -2764,6 +2962,8 @@ fn emote_card_id(key: &str) -> Option<&str> {
 struct FollowCardView {
     channel: FollowedChannel,
     preview: Option<Arc<RenderImage>>,
+    failed: bool,
+    app: Entity<SpectateApp>,
 }
 
 struct FollowMenuView {
@@ -3200,7 +3400,12 @@ impl Render for ScrubPreviewView {
 
 impl Render for FollowCardView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        follow_card(&self.channel, self.preview.clone())
+        follow_card(
+            &self.channel,
+            self.preview.clone(),
+            self.failed,
+            self.app.clone(),
+        )
     }
 }
 
@@ -3409,8 +3614,11 @@ impl SpectateApp {
         let muted = settings.muted || volume == 0.0;
         let last_volume = if volume > 0.0 { volume } else { 100.0 };
         let sidebar_collapsed = settings.sidebar_collapsed;
+        let picker_source = default_picker_source(&settings.recent_emotes);
         let chat_density = ChatDensity::new(settings.chat_density);
         let time_display = TimeDisplay::from_remaining(settings.time_remaining);
+        let onboarding_open =
+            onboarding_on_launch(settings.onboarding_done, onboarding_debug_hook());
 
         let mut app = Self {
             settings,
@@ -3584,6 +3792,10 @@ impl SpectateApp {
             chat_composer: Composer::default(),
             chat_focus: cx.focus_handle(),
             chat_composer_scroll: ScrollHandle::new(),
+            emote_picker_open: false,
+            emote_picker_source: Some(picker_source),
+            emote_picker_search: String::new(),
+            emote_picker_search_focus: cx.focus_handle(),
             emote_picker_dismissed: None,
             emote_picker_selected: 0,
             emote_picker_hover: None,
@@ -3676,6 +3888,9 @@ impl SpectateApp {
             bttv_channel: EmoteSet::default(),
             seven_tv_channel: EmoteSet::default(),
             seven_tv_global: EmoteSet::default(),
+            seven_tv_global_set: EmoteSet::default(),
+            ffz_global: EmoteSet::default(),
+            bttv_global: EmoteSet::default(),
             seven_tv_generation: 0,
             seven_tv_events: None,
             channel_search: Vec::new(),
@@ -3723,11 +3938,18 @@ impl SpectateApp {
             live_pause: None,
             move_notice: None,
             watch_started: None,
+            watch_ticker: None,
+            profiles_show_all: false,
+            onboarding_open,
+            onboarding_step: 0,
             history_open: false,
             history_scroll: ScrollHandle::new(),
             history_filter: String::new(),
             history_filter_editing: false,
             history_scroll_at: None,
+            sidebar_search: String::new(),
+            sidebar_search_editing: false,
+            sidebar_offline_open: true,
             live_logins: None,
             follow_scroll: UniformListScrollHandle::new(),
             follow_scroll_at: None,
@@ -5895,8 +6117,9 @@ impl SpectateApp {
     ) {
         self.close_channel_search(cx);
         self.close_follow_menu(cx);
-        // The sheet takes the keyboard, so the history filter must let go of it.
+        // The sheet takes the keyboard, so the filters must let go of it.
         self.reset_history_filter();
+        self.reset_sidebar_search();
         self.close_person_card("settings opened", cx);
         self.set_quality_open(false, cx);
         self.stats_open = false;
@@ -5984,7 +6207,8 @@ impl SpectateApp {
     }
 
     fn restore_video(&mut self) {
-        let panel = self.login_open || self.shortcuts_open || self.switcher_open;
+        let panel =
+            self.login_open || self.shortcuts_open || self.switcher_open || self.onboarding_open;
         if !self.video_started
             || overlay_hides_video(
                 panel,
@@ -6948,7 +7172,7 @@ impl SpectateApp {
             chips,
             followed,
             &self.visible_shell_controls(window),
-            self.emote_picker_fragment().is_some(),
+            self.emote_picker_visible(),
         )
         .into_iter()
         .map(|stop| (stop, self.stop_handle(stop).clone()))
@@ -6964,6 +7188,7 @@ impl SpectateApp {
             FocusStop::QualityToggle => &self.quality_toggle_focus,
             FocusStop::Chip(index) => self.quality_focus.get(index).unwrap_or(&self.screen_focus),
             FocusStop::Followed => &self.follow_focus,
+            FocusStop::PickerSearch => &self.emote_picker_search_focus,
             FocusStop::PickerGrid => &self.emote_picker_focus,
             FocusStop::Shell(control) => self.shell_handle(control),
         }
@@ -7149,6 +7374,7 @@ impl SpectateApp {
             | FocusStop::Screen
             | FocusStop::Chip(_)
             | FocusStop::Followed
+            | FocusStop::PickerSearch
             | FocusStop::PickerGrid => &self.screen_focus,
         };
         target.focus(window);
@@ -7272,6 +7498,11 @@ impl SpectateApp {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.onboarding_open {
+            self.on_tour_key(&event.keystroke.key, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         // The card is over the field, so its two keys are answered before the
         // field's own Tab route. Without this, Tab leaves the field and the
         // card can never take the keyboard.
@@ -7456,6 +7687,22 @@ impl SpectateApp {
     }
 
     fn on_global_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The tour holds the keyboard while it is up, so no key behind it
+        // acts and Skip or Finish is always one press away.
+        if self.onboarding_open {
+            self.on_tour_key(event.keystroke.key.as_str(), window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // The sidebar channel filter owns the keyboard while it is open, for
+        // the same reason as the history filter below.
+        if self.sidebar_search_editing {
+            self.edit_sidebar_search(event, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         // The history filter takes every key while it is being edited: a
         // letter belongs in the field, and a bound shortcut like m or F1 must
         // not reach the player under it. It sits above the person card so a
@@ -7487,14 +7734,23 @@ impl SpectateApp {
             }
         }
 
-        // The Emotes control is a Tab stop, so Enter or Space on it opens the
+        // Escape clears the picker's search and closes it from any focus the
+        // Tab order can reach while the picker is open, including the Emotes
+        // button and Send.
+        if self.emote_picker_visible() && event.keystroke.key.eq_ignore_ascii_case("escape") {
+            self.emote_picker_escape(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // The Emotes control is a Tab stop, so Enter or Space on it toggles the
         // picker the same way a click does.
         if matches!(event.keystroke.key.as_str(), "enter" | "space")
             && self
                 .shell_handle(ShellControl::EmotePicker)
                 .is_focused(window)
         {
-            self.open_emote_picker(window, cx);
+            self.toggle_emote_picker(window, cx);
             cx.stop_propagation();
             return;
         }
@@ -8108,13 +8364,15 @@ impl SpectateApp {
     /// sits where the pointer would put it. The uniform list keeps the measured
     /// row height and the scroll offset between paints.
     fn follow_row_top(&self, index: usize) -> f32 {
+        let rows = self.sidebar_rows();
+        let position = self.sidebar_row_position(&rows, index).unwrap_or(index);
         let state = self.follow_scroll.0.borrow();
         let row = state
             .last_item_size
             .map(|size| f32::from(size.item.height))
             .unwrap_or(40.0);
         f32::from(state.base_handle.bounds().origin.y + state.base_handle.offset().y)
-            + index as f32 * row
+            + position as f32 * row
     }
 
     /// Show the hover card on the row the keyboard is on, and hide it when the
@@ -8169,35 +8427,45 @@ impl SpectateApp {
     /// Hand the keyboard to the followed list. The cursor starts on the
     /// channel the shell is playing, so the arrows move from there.
     fn focus_followed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.sidebar_rows();
         if self.follow_cursor_index().is_none() {
             let playing = self.playing_channel.clone();
-            let start = self
-                .followed
+            let start = rows
                 .iter()
-                .position(|channel| Some(&channel.login) == playing.as_ref())
-                .unwrap_or(0);
-            self.follow_cursor = self
-                .followed
-                .get(start)
+                .find_map(|row| match row {
+                    sidebar::Row::Live(index) | sidebar::Row::Offline(index) => self
+                        .followed
+                        .get(*index)
+                        .filter(|channel| Some(&channel.login) == playing.as_ref())
+                        .map(|_| *index),
+                    sidebar::Row::OfflineHeader { .. } => None,
+                })
+                .or_else(|| sidebar::first_channel(&rows));
+            self.follow_cursor = start
+                .and_then(|index| self.followed.get(index))
                 .map(|channel| channel.login.clone());
         }
         self.follow_focus.focus(window);
-        if let Some(index) = self.follow_cursor_index() {
+        if let Some(index) = self.follow_cursor_index()
+            && let Some(position) = self.sidebar_row_position(&rows, index)
+        {
             self.follow_scroll
-                .scroll_to_item(index, ScrollStrategy::Center);
+                .scroll_to_item(position, ScrollStrategy::Center);
         }
         self.sync_follow_cursor_card(window, cx);
         cx.notify();
     }
 
     fn move_follow_cursor(&mut self, delta: isize, window: &Window, cx: &mut Context<Self>) {
-        let Some(index) = next_follow_index(self.follow_cursor_index(), delta, self.followed.len())
-        else {
+        let rows = self.sidebar_rows();
+        let Some(index) = sidebar::next_channel(&rows, self.follow_cursor_index(), delta) else {
             return;
         };
         self.follow_cursor = Some(self.followed[index].login.clone());
-        self.follow_scroll
-            .scroll_to_item(index, ScrollStrategy::Center);
+        if let Some(position) = self.sidebar_row_position(&rows, index) {
+            self.follow_scroll
+                .scroll_to_item(position, ScrollStrategy::Center);
+        }
         self.sync_follow_cursor_card(window, cx);
         cx.notify();
     }
@@ -8221,7 +8489,12 @@ impl SpectateApp {
             self.move_follow_cursor(1, window, cx);
             cx.stop_propagation();
         } else if keystroke.key.eq_ignore_ascii_case("enter") {
-            if let Some(index) = self.follow_cursor_index() {
+            let rows = self.sidebar_rows();
+            let index = self
+                .follow_cursor_index()
+                .filter(|index| self.sidebar_row_position(&rows, *index).is_some())
+                .or_else(|| sidebar::first_channel(&rows));
+            if let Some(index) = index {
                 let login = self.followed[index].login.clone();
                 let live = self.followed[index].live;
                 if live {
@@ -8808,6 +9081,184 @@ impl SpectateApp {
         self.history_filter_editing = false;
     }
 
+    /// The sidebar channel filter field. A click claims the typing keys; Esc
+    /// clears the text and then hands them back.
+    fn sidebar_search_field(&self, cx: &mut Context<Self>) -> AnyElement {
+        let editing = self.sidebar_search_editing;
+        div()
+            .id("sidebar-search")
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.sidebar_search_editing = true;
+                cx.notify();
+            }))
+            .mx(px(8.0))
+            .mb(px(8.0))
+            .h(px(28.0))
+            .flex()
+            .items_center()
+            .px(px(8.0))
+            .rounded(px(4.0))
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(if editing { ACCENT_RING } else { EDGE }))
+            .text_size(px(11.0))
+            .overflow_hidden()
+            .cursor_text()
+            .child(if self.sidebar_search.is_empty() {
+                div()
+                    .truncate()
+                    .text_color(rgb(DIM))
+                    .child(sidebar::SEARCH_HINT)
+            } else {
+                div()
+                    .truncate()
+                    .text_color(rgb(TEXT))
+                    .child(SharedString::from(self.sidebar_search.clone()))
+            })
+            .into_any_element()
+    }
+
+    /// Clear the sidebar filter and drop its claim on the keyboard.
+    fn reset_sidebar_search(&mut self) {
+        self.sidebar_search.clear();
+        self.sidebar_search_editing = false;
+    }
+
+    fn sidebar_rows(&self) -> Vec<sidebar::Row> {
+        let rail = self.sidebar_layout_is_rail(f32::from(self.window_bounds.size.width));
+        let searching = !self.sidebar_search.trim().is_empty();
+        let open = sidebar::fold_open(self.sidebar_offline_open, rail, searching);
+        let rows = sidebar::rows(&self.followed, &self.sidebar_search, open);
+        if rail {
+            rows.into_iter()
+                .filter(|row| !matches!(row, sidebar::Row::OfflineHeader { .. }))
+                .collect()
+        } else {
+            rows
+        }
+    }
+
+    fn sidebar_row_position(&self, rows: &[sidebar::Row], index: usize) -> Option<usize> {
+        rows.iter().position(|row| {
+            matches!(row, sidebar::Row::Live(found) | sidebar::Row::Offline(found) if *found == index)
+        })
+    }
+
+    /// Open the sidebar search from the collapsed rail: expand the sidebar and
+    /// put the typing keys in the field.
+    fn open_sidebar_search(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_layout_is_rail(f32::from(self.window_bounds.size.width)) {
+            self.toggle_sidebar(cx);
+        }
+        self.sidebar_search_editing = true;
+        cx.notify();
+    }
+
+    /// Enter in the sidebar search opens the first channel in the filtered
+    /// list, the same way a click on its row does.
+    fn open_sidebar_first_match(&mut self, cx: &mut Context<Self>) {
+        let rows = self.sidebar_rows();
+        let Some(index) = sidebar::first_channel(&rows) else {
+            return;
+        };
+        let Some(channel) = self.followed.get(index) else {
+            return;
+        };
+        let login = channel.login.clone();
+        let live = channel.live;
+        self.sidebar_search_editing = false;
+        self.follow_hover = None;
+        self.close_follow_card(cx);
+        if live {
+            self.play_followed(login, cx);
+        } else {
+            self.open_vods_for(login, cx);
+        }
+    }
+
+    /// Type into the sidebar channel filter. It sits above the shortcuts, so a
+    /// letter belongs in the field while the field is being edited.
+    fn edit_sidebar_search(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        let mut changed = false;
+        if keystroke.key.eq_ignore_ascii_case("escape") {
+            if !self.sidebar_search.is_empty() {
+                self.sidebar_search.clear();
+                changed = true;
+            } else {
+                self.sidebar_search_editing = false;
+                self.focus_handle.focus(window);
+                cx.notify();
+            }
+        } else if keystroke.key.eq_ignore_ascii_case("enter") {
+            self.open_sidebar_first_match(cx);
+            return;
+        } else if keystroke.key == "backspace" || keystroke.key == "delete" {
+            changed = self.sidebar_search.pop().is_some();
+        } else if !keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.platform
+            && let Some(text) = keystroke.key_char.as_deref()
+        {
+            for ch in text.chars() {
+                if ch.is_control() || self.sidebar_search.chars().count() >= SIDEBAR_FILTER_MAX {
+                    continue;
+                }
+                self.sidebar_search.push(ch);
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        self.follow_cursor = None;
+        self.follow_hover = None;
+        self.close_follow_card(cx);
+        cx.notify();
+    }
+
+    fn focus_channel_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_search_editing = false;
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    fn run_empty_action(
+        &mut self,
+        action: empty_states::Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            empty_states::Action::FindChannels => self.focus_channel_field(window, cx),
+            empty_states::Action::OpenOnTwitch => {
+                if let Some(channel) = self.current_channel() {
+                    win32::open_url(&format!("https://www.twitch.tv/{channel}"));
+                }
+            }
+            empty_states::Action::OpenVods => {
+                if let Some(channel) = self.current_channel() {
+                    self.open_vods_for(channel, cx);
+                }
+            }
+            empty_states::Action::ReconnectChat => {
+                if self.chat_channel.is_some() {
+                    self.reconnect_chat(cx);
+                } else if let Some(channel) = self.playing_channel.clone() {
+                    self.start_chat(&channel, cx);
+                } else {
+                    self.focus_channel_field(window, cx);
+                }
+            }
+            empty_states::Action::RetryImage => {}
+        }
+    }
+
     /// The history filter takes the typing keys while it has focus, the way
     /// the settings sheet's login field does. Esc clears the text instead of
     /// closing the sidebar, because the field is the last thing clicked.
@@ -9203,9 +9654,8 @@ impl SpectateApp {
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "could not load VODs");
-                        this.vods_error = Some(SharedString::from(
-                            "Could not load the VOD list. Reopen it to try again.",
-                        ));
+                        this.vods_error =
+                            Some(SharedString::from("The VOD list could not be loaded."));
                     }
                 }
 
@@ -9324,6 +9774,83 @@ impl SpectateApp {
             "Cleared {} from the watch history. Saved playback positions are kept.",
             counted(count, "entry")
         ));
+        self.status_is_error = false;
+        cx.notify();
+    }
+
+    /// Add the playback that really ran since the last poll to the Profiles
+    /// totals, per local day and per streamer. A paused player, a stalled
+    /// buffer, or a missing player counts nothing. Returns true when seconds
+    /// landed and the settings need a save.
+    fn tick_watch_time(&mut self) -> bool {
+        let now = Instant::now();
+        let Some(channel) = self.playing_channel.clone() else {
+            self.watch_ticker = None;
+            return false;
+        };
+        let Some(stats) = self.mpv.as_ref().map(|mpv| mpv.stats()) else {
+            self.watch_ticker = None;
+            return false;
+        };
+        if stats.paused.unwrap_or(false) {
+            self.watch_ticker = None;
+            return false;
+        }
+        let Some(time_pos) = stats.time_pos else {
+            self.watch_ticker = None;
+            return false;
+        };
+        let Some(previous) = self.watch_ticker.take() else {
+            self.watch_ticker = Some(WatchTicker {
+                channel,
+                at: now,
+                time_pos,
+                pending: 0.0,
+            });
+            return false;
+        };
+        if previous.channel != channel {
+            self.watch_ticker = Some(WatchTicker {
+                channel,
+                at: now,
+                time_pos,
+                pending: 0.0,
+            });
+            return false;
+        }
+        let wall = now.saturating_duration_since(previous.at).as_secs_f64();
+        let added = played_seconds(
+            time_pos - previous.time_pos,
+            wall,
+            stats.speed.unwrap_or(1.0),
+        );
+        let pending = previous.pending + added;
+        let seconds = pending.floor() as u64;
+        self.watch_ticker = Some(WatchTicker {
+            channel: channel.clone(),
+            at: now,
+            time_pos,
+            pending: pending - seconds as f64,
+        });
+        if seconds == 0 {
+            return false;
+        }
+        let Some(at) = unix_now() else {
+            return false;
+        };
+        let day = crate::profiles::day_key(at, self.local_utc_offset);
+        self.settings.add_watch_time(&day, &channel, seconds)
+    }
+
+    /// Drop the Profiles totals after the confirmation. Watch history and
+    /// saved VOD positions stay.
+    fn apply_clear_watch_stats(&mut self, cx: &mut Context<Self>) {
+        let total = self.settings.watch_stats.total_seconds();
+        self.settings.clear_watch_stats();
+        self.profiles_show_all = false;
+        self.persist_settings("watch stats");
+        tracing::info!(seconds = total, "cleared the watch stats");
+        self.status = SharedString::from("Watch stats cleared.");
         self.status_is_error = false;
         cx.notify();
     }
@@ -9523,8 +10050,12 @@ impl SpectateApp {
 
     fn apply_import(&mut self, path: PathBuf, mut imported: Settings, cx: &mut Context<Self>) {
         // An import carries settings, not the record of what was watched, so
-        // the sidebar history survives one.
+        // the sidebar history and the Profiles totals survive one. The tour
+        // state belongs to this profile too, so a fresh file never brings the
+        // first-launch tour back.
         imported.watch_history = self.settings.watch_history.clone();
+        imported.watch_stats = self.settings.watch_stats.clone();
+        imported.onboarding_done = self.settings.onboarding_done || imported.onboarding_done;
         // The copy and the write are disk work, and the running settings change
         // only once both succeed.
         let settings_path = self.settings_path.clone();
@@ -9653,6 +10184,7 @@ impl SpectateApp {
         match self.confirm.take() {
             Some(Confirmation::ClearHistory) => self.apply_clear_history(cx),
             Some(Confirmation::ClearWatchHistory) => self.apply_clear_watch_history(cx),
+            Some(Confirmation::ClearProfileStats) => self.apply_clear_watch_stats(cx),
             Some(Confirmation::Import { path, settings, .. }) => {
                 self.apply_import(path, *settings, cx)
             }
@@ -9718,7 +10250,9 @@ impl SpectateApp {
         let id = vod.id.clone();
         let title = vod.title.clone();
         let game = vod.game.clone();
-        let thumbnail = self.images.peek(&format!("vod:{id}")).cloned();
+        let thumb_key = format!("vod:{id}");
+        let thumbnail = self.images.peek(&thumb_key).cloned();
+        let thumb_failed = thumbnail.is_none() && self.images.failed(&thumb_key);
         let meta = if history {
             match resume_position(
                 vod.length_seconds,
@@ -9780,6 +10314,47 @@ impl SpectateApp {
                     .rounded(px(6.0))
                     .object_fit(ObjectFit::Cover),
             ),
+            None if thumb_failed => row.child(
+                div()
+                    .w(px(96.0))
+                    .h(px(54.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .px(px(4.0))
+                            .text_size(px(8.5))
+                            .text_color(rgb(MUTED))
+                            .child(empty_states::State::ImageFailed.line()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("vod-thumb-retry-{id}")))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener({
+                                let key = thumb_key.clone();
+                                let url = vod.thumbnail_url.clone();
+                                move |this, _: &ClickEvent, _, cx| {
+                                    this.images.retry_failure(&key);
+                                    this.ensure_image(key.clone(), url.clone(), cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }))
+                            .cursor_pointer()
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(ACCENT_ON_DARK))
+                            .child("Retry"),
+                    ),
+            ),
             None => row.child(
                 div()
                     .w(px(96.0))
@@ -9839,23 +10414,71 @@ impl SpectateApp {
                 .child("Loading VODs...")
                 .into_any_element()
         } else if !history && let Some(err) = self.vods_error.as_ref() {
+            let channel = self.vods_channel.clone();
             div()
                 .p(px(8.0))
-                .text_size(px(11.0))
-                .text_color(rgb(ERROR))
-                .child(err.clone())
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(ERROR))
+                        .child(err.clone()),
+                )
+                .child(
+                    bar_button("Retry", false)
+                        .id("vods-retry")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.open_vods_for(channel.clone(), cx);
+                        })),
+                )
                 .into_any_element()
         } else if count == 0 {
-            div()
-                .p(px(8.0))
-                .text_size(px(11.0))
-                .text_color(rgb(MUTED))
-                .child(if history {
-                    "No VODs started yet."
-                } else {
-                    "No recent VODs."
-                })
-                .into_any_element()
+            if history {
+                div()
+                    .p(px(8.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(MUTED))
+                    .child("No VODs started yet.")
+                    .into_any_element()
+            } else {
+                let channel = self.vods_channel.clone();
+                let state = empty_states::State::NoVods { channel: &channel };
+                let action = state.action();
+                let open_channel = channel.clone();
+                div()
+                    .p(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(MUTED))
+                            .child(SharedString::from(state.line())),
+                    )
+                    .child(
+                        bar_button(action.label(), false)
+                            .id("vods-open-twitch")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let channel = if open_channel.is_empty() {
+                                    this.vod_channel().unwrap_or_default()
+                                } else {
+                                    open_channel.clone()
+                                };
+                                if !channel.is_empty() {
+                                    win32::open_url(&format!(
+                                        "https://www.twitch.tv/{channel}/videos"
+                                    ));
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
+            }
         } else {
             list(
                 self.vods_list.clone(),
@@ -11420,6 +12043,31 @@ impl SpectateApp {
         sort_followed_channels(&self.settings.favorite_channels, &mut self.followed);
     }
 
+    /// Retry the hover card's preview after a failed load. The card stays up,
+    /// goes back to its loading line, and swaps the image in when it lands.
+    fn retry_follow_preview(&mut self, cx: &mut Context<Self>) {
+        let login = self.follow_hover.as_ref().map(|hover| hover.login.clone());
+        if let Some(login) = login
+            && let Some(channel) = self
+                .followed
+                .iter()
+                .find(|channel| channel.login == login && channel.live)
+            && let Some(url) = channel.thumbnail_url.as_deref()
+        {
+            let url = preview_url(url);
+            let key = preview_key(&url);
+            self.images.retry_failure(&key);
+            self.ensure_image(key, url, cx);
+        }
+        if let Some(handle) = self.follow_card.as_ref() {
+            let _ = handle.update(cx, |view, _, cx| {
+                view.failed = false;
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
     fn open_follow_card(&mut self, channel: &FollowedChannel, y: f32, cx: &mut Context<Self>) {
         self.close_follow_card(cx);
 
@@ -11437,12 +12085,19 @@ impl SpectateApp {
             size: size(px(width), px(card_height)),
         };
 
-        let preview = channel
+        let preview_key = channel
             .thumbnail_url
             .as_deref()
-            .map(|url| preview_key(&preview_url(url)))
-            .and_then(|key| self.images.get(&key).cloned());
+            .map(|url| preview_key(&preview_url(url)));
+        let preview = preview_key
+            .as_ref()
+            .and_then(|key| self.images.get(key).cloned());
+        let preview_failed = preview.is_none()
+            && preview_key
+                .as_ref()
+                .is_some_and(|key| self.images.failed(key));
         let card_channel = channel.clone();
+        let card_app = cx.entity();
 
         let origin = self.window_bounds.origin;
         let display_id = cx
@@ -11481,6 +12136,8 @@ impl SpectateApp {
             cx.new(|_| FollowCardView {
                 channel: card_channel,
                 preview,
+                failed: preview_failed,
+                app: card_app,
             })
         });
 
@@ -14483,8 +15140,11 @@ impl SpectateApp {
         // its own window above it. A load that finishes behind one of them
         // stays hidden; its close path restores the frame, and that needs
         // video_started, which the first-frame path sets first.
-        let panel =
-            self.settings_open || self.login_open || self.shortcuts_open || self.switcher_open;
+        let panel = self.settings_open
+            || self.login_open
+            || self.shortcuts_open
+            || self.switcher_open
+            || self.onboarding_open;
         if show
             && overlay_hides_video(
                 panel,
@@ -14729,7 +15389,12 @@ impl SpectateApp {
             self.video_ready = false;
             self.video_started = false;
             self.show_video(false);
-            let notice = failure::stream_did_not_start();
+            let ended = self
+                .playing_channel
+                .clone()
+                .or_else(|| self.session.as_ref().map(|session| session.channel.clone()))
+                .unwrap_or_else(|| self.settings.channel.clone());
+            let notice = failure::stream_ended(&ended);
             self.status = SharedString::from(notice.display());
             self.status_is_error = true;
             self.failure = Some(notice);
@@ -15269,7 +15934,7 @@ impl SpectateApp {
             }
         }
 
-        if self.emote_picker_fragment().is_some() {
+        if self.emote_picker_visible() {
             let picker_y = f32::from(self.emote_picker_scroll.offset().y);
             if (self.emote_picker_scroll_y - picker_y).abs() > 0.01 {
                 self.emote_picker_scroll_y = picker_y;
@@ -15407,6 +16072,7 @@ impl SpectateApp {
             let _ = handle.update(cx, |view, _, cx| {
                 if view.preview.is_none() {
                     view.preview = Some(image);
+                    view.failed = false;
                     cx.notify();
                 }
             });
@@ -15795,6 +16461,9 @@ impl SpectateApp {
 
         self.sync_muted_badge();
         self.sync_scrub_preview(cx);
+        if self.tick_watch_time() {
+            self.persist_settings("watch stats");
+        }
         self.flush_settings_if_idle(cx);
 
         if notify {
@@ -15911,6 +16580,11 @@ impl SpectateApp {
             failure::Action::OpenInBrowser => {
                 if let Some(channel) = self.current_channel() {
                     win32::open_url(&format!("https://www.twitch.tv/{channel}"));
+                }
+            }
+            failure::Action::OpenVods => {
+                if let Some(channel) = self.current_channel() {
+                    self.open_vods_for(channel, cx);
                 }
             }
             failure::Action::DirectPath => self.use_direct_path(cx),
@@ -16173,6 +16847,11 @@ impl SpectateApp {
         self.seven_tv_events = None;
         self.seven_tv_channel = EmoteSet::default();
         self.seven_tv_global = EmoteSet::default();
+        self.seven_tv_global_set = EmoteSet::default();
+        self.ffz_global = EmoteSet::default();
+        self.bttv_global = EmoteSet::default();
+        self.emote_picker_open = false;
+        self.emote_picker_search.clear();
         self.channel_twitch_emotes = EmoteSet::default();
         self.viewer_twitch_emotes = EmoteSet::default();
         self.emote_picker_selected = 0;
@@ -16193,53 +16872,121 @@ impl SpectateApp {
             .set_offset(point(px(0.0), px(-1_000_000.0)));
     }
 
-    /// The `:fragment` at the end of the draft, when the picker shows. The
-    /// field appends and draws its caret at the end, so the caret is the text
-    /// length. Escape closes the row for the `:` it was open on, and the next
-    /// `:` opens it again.
-    fn emote_picker_fragment(&self) -> Option<EmoteFragment<'_>> {
+    /// The typed `:fragment` at the end of the draft that is still live. Escape
+    /// closes the picker for that fragment, and a new `:` opens it again.
+    fn emote_picker_typed_fragment(&self) -> Option<EmoteFragment<'_>> {
         let text = self.chat_composer.text();
         let fragment = emote_fragment(text, text.chars().count())?;
         (self.emote_picker_dismissed != Some(fragment.start)).then_some(fragment)
     }
 
-    /// The picker's groups in draw order: the recently picked names, the
-    /// channel's 7TV set, the viewed channel's own Twitch emotes, then the
-    /// viewer's own emotes, sub emotes included. A name appears once. The
-    /// result is cached, because the grid is painted again on every hover and
-    /// on every animated chat frame while it is open.
+    /// Whether the picker popup shows: opened by the button or by a typed `:`.
+    fn emote_picker_visible(&self) -> bool {
+        self.emote_picker_open || self.emote_picker_typed_fragment().is_some()
+    }
+
+    /// The filter text while the picker shows. The button-opened picker with no
+    /// typed `:` has an empty query, so it lists the selected source.
+    fn emote_picker_query(&self) -> Option<String> {
+        if !self.emote_picker_visible() {
+            return None;
+        }
+        if !self.emote_picker_search.is_empty() {
+            return Some(self.emote_picker_search.clone());
+        }
+        Some(
+            self.emote_picker_typed_fragment()
+                .map(|fragment| fragment.query.to_owned())
+                .unwrap_or_default(),
+        )
+    }
+
+    /// The sets the picker can show, in source-rail order.
+    fn emote_picker_groups(&self) -> [(&'static str, &EmoteSet); 6] {
+        [
+            (PickerSource::Channel7tv.label(), &self.seven_tv_channel),
+            (
+                PickerSource::ChannelTwitch.label(),
+                &self.channel_twitch_emotes,
+            ),
+            (PickerSource::SubEmotes.label(), &self.viewer_twitch_emotes),
+            (PickerSource::Global7tv.label(), &self.seven_tv_global_set),
+            (PickerSource::GlobalFfz.label(), &self.ffz_global),
+            (PickerSource::GlobalBttv.label(), &self.bttv_global),
+        ]
+    }
+
+    fn emote_picker_source_set(&self, source: PickerSource) -> Option<&EmoteSet> {
+        match source {
+            PickerSource::Recent | PickerSource::Favorites => None,
+            PickerSource::Channel7tv => Some(&self.seven_tv_channel),
+            PickerSource::ChannelTwitch => Some(&self.channel_twitch_emotes),
+            PickerSource::SubEmotes => Some(&self.viewer_twitch_emotes),
+            PickerSource::Global7tv => Some(&self.seven_tv_global_set),
+            PickerSource::GlobalFfz => Some(&self.ffz_global),
+            PickerSource::GlobalBttv => Some(&self.bttv_global),
+        }
+    }
+
+    /// The picker's groups for the selected source, filtered by the search
+    /// field or a typed query. With no source selected, a typed query searches
+    /// every source. The result is cached, because the grid is painted again on
+    /// every hover and on every animated chat frame while it is open.
     fn emote_picker_sections(&self, query: &str) -> Rc<Vec<PickerSection>> {
+        let source = self.emote_picker_source;
         {
             let cache = self.emote_picker_cache.borrow();
             if let Some(cache) = cache.as_ref()
                 && cache.query == query
+                && cache.source == source
                 && cache.recent == self.settings.recent_emotes
+                && cache.favorites == self.settings.favorite_emotes
                 && cache.sets_version == self.emote_sets_version
             {
                 return Rc::clone(&cache.sections);
             }
         }
 
-        let sections: Vec<PickerSection> = emote_sections(
-            query,
-            &self.settings.recent_emotes,
-            &[
-                ("Channel", &self.seven_tv_channel),
-                ("Twitch channel", &self.channel_twitch_emotes),
-                ("Sub emotes", &self.viewer_twitch_emotes),
-            ],
-            spectate_chat::PICKER_GRID_MAX,
-        )
-        .into_iter()
-        .map(|section| PickerSection {
-            label: section.label,
-            emotes: section.emotes.into_iter().cloned().collect(),
-        })
-        .collect();
+        let groups = self.emote_picker_groups();
+        let recent = self.settings.recent_emotes.as_slice();
+        let sections: Vec<PickerSection> = match source {
+            Some(PickerSource::Recent) => {
+                // Recent resolves names against every set it can draw from,
+                // then only the recent section is shown.
+                emote_sections(query, recent, &groups, spectate_chat::PICKER_GRID_MAX)
+                    .into_iter()
+                    .filter(|section| section.label == PICKER_RECENT_LABEL)
+                    .map(picker_section)
+                    .collect()
+            }
+            Some(PickerSource::Favorites) => {
+                favorite_picker_section(&self.settings.favorite_emotes, &groups, query)
+            }
+            Some(source) => {
+                let label = source.label();
+                match self.emote_picker_source_set(source) {
+                    Some(set) => {
+                        emote_sections(query, &[], &[(label, set)], spectate_chat::PICKER_GRID_MAX)
+                            .into_iter()
+                            .map(picker_section)
+                            .collect()
+                    }
+                    None => Vec::new(),
+                }
+            }
+            // A typed query with no source selected searches every source in
+            // one call, so the 512 cell budget stays shared across sections.
+            None => emote_sections(query, recent, &groups, spectate_chat::PICKER_GRID_MAX)
+                .into_iter()
+                .map(picker_section)
+                .collect(),
+        };
         let sections = Rc::new(sections);
         *self.emote_picker_cache.borrow_mut() = Some(PickerCache {
             query: query.to_owned(),
+            source,
             recent: self.settings.recent_emotes.clone(),
+            favorites: self.settings.favorite_emotes.clone(),
             sets_version: self.emote_sets_version,
             sections: Rc::clone(&sections),
         });
@@ -16264,10 +17011,7 @@ impl SpectateApp {
     /// Enter with the picker row open: pick a cell, run the notice's action, or
     /// leave the key to the composer. Returns whether the picker used the key.
     fn picker_enter_action(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(query) = self
-            .emote_picker_fragment()
-            .map(|fragment| fragment.query.to_owned())
-        else {
+        let Some(query) = self.emote_picker_query() else {
             return false;
         };
         let sections = self.emote_picker_sections(&query);
@@ -16283,10 +17027,7 @@ impl SpectateApp {
     }
 
     fn pick_selected_emote(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(query) = self
-            .emote_picker_fragment()
-            .map(|fragment| fragment.query.to_owned())
-        else {
+        let Some(query) = self.emote_picker_query() else {
             return false;
         };
         let sections = self.emote_picker_sections(&query);
@@ -16311,10 +17052,7 @@ impl SpectateApp {
     /// column count is the one the last paint laid out, so Up and Down match
     /// the row the viewer sees.
     fn move_emote_picker(&mut self, key: GridKey, cx: &mut Context<Self>) {
-        let Some(query) = self
-            .emote_picker_fragment()
-            .map(|fragment| fragment.query.to_owned())
-        else {
+        let Some(query) = self.emote_picker_query() else {
             return;
         };
         let sections = self.emote_picker_sections(&query);
@@ -16339,62 +17077,179 @@ impl SpectateApp {
         cx.notify();
     }
 
-    /// Put a picked emote's name where its `:fragment` was. The draft keeps the
-    /// text around it and the caret lands after the space that follows.
+    fn reset_emote_picker_view(&mut self) {
+        self.emote_picker_selected = 0;
+        self.emote_picker_hover = None;
+        self.emote_picker_scroll.set_offset(point(px(0.0), px(0.0)));
+    }
+
+    /// Alt+click toggles a favourite and leaves the draft alone. The picker
+    /// stays open so the star source updates in place.
+    fn toggle_emote_favorite(&mut self, name: &str, cx: &mut Context<Self>) {
+        let added = spectate_store::toggle_favorite_emote(&mut self.settings.favorite_emotes, name);
+        self.persist_settings("emote favourite");
+        self.emote_picker_cache.borrow_mut().take();
+        tracing::debug!(emote = name, favorite = added, "emote favourite toggled");
+        cx.notify();
+    }
+
+    /// Put a picked emote where the typed `:fragment` was, or at the caret when
+    /// the picker opened from the button. The draft keeps focus.
     fn pick_emote(&mut self, emote: Emote, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.chat_composer.text();
-        let caret = text.chars().count();
-        let Some(fragment) = emote_fragment(text, caret) else {
-            return;
+        let caret = self.chat_composer.text().chars().count();
+        let fragment = self
+            .emote_picker_typed_fragment()
+            .map(|fragment| fragment.start);
+        let inserted = match fragment {
+            Some(start) => self
+                .chat_composer
+                .insert_emote(start, caret - start, &emote.name),
+            None => self.chat_composer.insert_emote(caret, 0, &emote.name),
         };
-        let start = fragment.start;
-        if self
-            .chat_composer
-            .insert_emote(start, caret - start, &emote.name)
-        {
+        if inserted {
             spectate_store::remember_emote(&mut self.settings.recent_emotes, &emote.name);
             self.persist_settings("recent emote");
+            self.emote_picker_open = false;
+            self.emote_picker_search.clear();
             self.emote_picker_dismissed = None;
-            self.emote_picker_selected = 0;
-            self.emote_picker_hover = None;
-            self.emote_picker_scroll.set_offset(point(px(0.0), px(0.0)));
             self.emote_picker_return = None;
+            self.reset_emote_picker_view();
             self.keep_chat_composer_in_view();
             self.chat_focus.focus(window);
             cx.notify();
         }
     }
 
-    /// Open the picker from the composer's button by typing the `:` that starts
-    /// a fragment, so the field and the row always read the same text.
-    fn open_emote_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (open, needs_space) = {
-            let text = self.chat_composer.text();
-            (
-                emote_fragment(text, text.chars().count()).is_some(),
-                !text.is_empty() && !text.ends_with(char::is_whitespace),
-            )
-        };
-        if !open {
-            if needs_space {
-                self.chat_composer.input(" ");
-            }
-            self.chat_composer.input(":");
+    /// The Emotes button toggles the picker and never touches the draft.
+    fn toggle_emote_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.emote_picker_visible() {
+            self.close_emote_picker(window, cx);
+            return;
         }
+        if self.emote_picker_source.is_none() {
+            self.emote_picker_source = Some(default_picker_source(&self.settings.recent_emotes));
+        }
+        if self.emote_picker_source == Some(PickerSource::Recent)
+            && self.emote_picker_sections("").is_empty()
+        {
+            self.emote_picker_source = Some(PickerSource::Channel7tv);
+        }
+        self.emote_picker_open = true;
+        self.emote_picker_search.clear();
         self.emote_picker_dismissed = None;
-        self.emote_picker_selected = 0;
-        self.emote_picker_hover = None;
         self.emote_picker_return = None;
-        self.emote_picker_scroll.set_offset(point(px(0.0), px(0.0)));
-        self.keep_chat_composer_in_view();
+        self.reset_emote_picker_view();
         self.chat_focus.focus(window);
         cx.notify();
     }
 
+    /// Close the picker from its button or a click outside it. The draft stays
+    /// as typed and keeps the keyboard.
+    fn close_emote_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.emote_picker_visible() {
+            return;
+        }
+        if let Some(start) = self
+            .emote_picker_typed_fragment()
+            .map(|fragment| fragment.start)
+        {
+            self.emote_picker_dismissed = Some(start);
+        }
+        self.emote_picker_open = false;
+        self.emote_picker_search.clear();
+        self.emote_picker_return = None;
+        self.reset_emote_picker_view();
+        self.chat_focus.focus(window);
+        cx.notify();
+    }
+
+    fn select_emote_source(&mut self, source: PickerSource, cx: &mut Context<Self>) {
+        if self.emote_picker_source == Some(source) {
+            return;
+        }
+        self.emote_picker_source = Some(source);
+        self.reset_emote_picker_view();
+        cx.notify();
+    }
+
+    /// Escape clears the search first, then closes the picker on the next
+    /// press. Clearing keeps the field focused so the viewer can type again.
+    fn emote_picker_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.emote_picker_search.is_empty() {
+            self.emote_picker_search.clear();
+            self.reset_emote_picker_view();
+            self.emote_picker_search_focus.focus(window);
+            cx.notify();
+            return;
+        }
+        self.close_emote_picker_from_keyboard(window, cx);
+    }
+
+    /// The search field's keys. Text filters the grid, the arrows move its
+    /// selection, Enter picks, and Escape clears or closes.
+    fn on_emote_picker_search_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let grid_key = match key {
+            "left" => Some(GridKey::Left),
+            "right" => Some(GridKey::Right),
+            "up" => Some(GridKey::Up),
+            "down" => Some(GridKey::Down),
+            _ => None,
+        };
+        if let Some(grid_key) = grid_key {
+            self.move_emote_picker(grid_key, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key.eq_ignore_ascii_case("enter") {
+            self.picker_enter_action(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key.eq_ignore_ascii_case("tab") {
+            self.step_keyboard_focus(event.keystroke.modifiers.shift, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key.eq_ignore_ascii_case("escape") {
+            self.emote_picker_escape(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key.eq_ignore_ascii_case("backspace") {
+            if self.emote_picker_search.pop().is_some() {
+                self.reset_emote_picker_view();
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.modifiers.control
+            || event.keystroke.modifiers.alt
+            || event.keystroke.modifiers.platform
+        {
+            return;
+        }
+        if let Some(text) = event.keystroke.key_char.as_deref()
+            && !text.chars().any(char::is_control)
+            && self.emote_picker_search.chars().count() < PICKER_SEARCH_MAX
+        {
+            self.emote_picker_search.push_str(text);
+            self.reset_emote_picker_view();
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
     /// The keys the grid owns once Tab has entered it. The arrows move its
-    /// cells, Enter picks one, and Escape closes the row and gives the keyboard
-    /// back to the stop the viewer came from. Tab itself is left to the shell,
-    /// so Shift+Tab leaves upward to the draft.
+    /// cells, Enter picks one, and Escape clears the search first, then closes
+    /// the row and gives the keyboard back to the stop the viewer came from.
+    /// Tab itself is left to the shell, so Shift+Tab leaves upward to the draft.
     fn on_emote_picker_key(
         &mut self,
         event: &KeyDownEvent,
@@ -16429,7 +17284,7 @@ impl SpectateApp {
             return;
         }
         if key.eq_ignore_ascii_case("escape") {
-            self.close_emote_picker_from_keyboard(window, cx);
+            self.emote_picker_escape(window, cx);
             cx.stop_propagation();
         }
     }
@@ -16437,35 +17292,45 @@ impl SpectateApp {
     /// Escape on the grid closes the row and puts the keyboard back where the
     /// viewer came from.
     fn close_emote_picker_from_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(fragment) = self.emote_picker_fragment() else {
+        if !self.emote_picker_visible() {
             return;
-        };
-        let start = fragment.start;
+        }
+        if let Some(start) = self
+            .emote_picker_typed_fragment()
+            .map(|fragment| fragment.start)
+        {
+            self.emote_picker_dismissed = Some(start);
+        }
         let target = picker_escape_target(self.emote_picker_return.take());
-        self.emote_picker_dismissed = Some(start);
-        self.emote_picker_selected = 0;
-        self.emote_picker_hover = None;
+        self.emote_picker_open = false;
+        self.emote_picker_search.clear();
+        self.reset_emote_picker_view();
         let handle = self.stop_handle(target).clone();
         handle.focus(window);
         cx.notify();
     }
 
-    /// One page of a wrapping grid above the composer, one section per source.
-    /// Cells are images only; the name under the grid names the hovered cell or
-    /// the keyboard's cell. A cell shows its name only when its load settled as
-    /// a failure, never while the image is still on its way.
-    fn emote_picker_row(&mut self, chat_width: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let fragment = self.emote_picker_fragment()?;
-        let sections = self.emote_picker_sections(fragment.query);
+    /// The picker popup floating above the composer over the chat column. It
+    /// has a source rail on the left, a search field over one wrapping grid,
+    /// and a footer with the favourite and close hints. Cells show their image,
+    /// a loading placeholder, or their name with a Retry action after a failed
+    /// load. The name under the grid names the hovered or keyboard cell.
+    fn emote_picker_overlay(
+        &mut self,
+        window: &Window,
+        chat_width: f32,
+        composer_row_height: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let source = self.emote_picker_source;
+        let query = self.emote_picker_query().unwrap_or_default();
+        let sections = self.emote_picker_sections(&query);
         let total: usize = sections.iter().map(|section| section.emotes.len()).sum();
-        // A grid with nothing in it still needs a line when the reason is a
-        // missing scope or a failed read.
         let notice = viewer_emote_notice(self.viewer_emotes_state);
-        if total == 0 && notice.is_none() {
-            return None;
-        }
 
-        let columns = grid_columns((chat_width - 24.0).max(1.0));
+        let columns = grid_columns(
+            (chat_width - PICKER_INSET * 2.0 - PICKER_RAIL_WIDTH - PICKER_PADDING * 2.0).max(1.0),
+        );
         self.emote_picker_columns.set(columns);
         let selected = self.emote_picker_selected.min(total.saturating_sub(1));
         let scroll_top = (-f32::from(self.emote_picker_scroll.offset().y)).max(0.0);
@@ -16516,6 +17381,7 @@ impl SpectateApp {
                 if is_selected {
                     selected_name = emote.name.clone();
                 }
+                let hovered = self.emote_picker_hover.as_deref() == Some(emote.name.as_str());
                 let hover_name = emote.name.clone();
                 let picked = (*emote).clone();
                 let mut cell = div()
@@ -16540,8 +17406,12 @@ impl SpectateApp {
                             cx.notify();
                         }
                     }))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.pick_emote(picked.clone(), window, cx);
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if event.modifiers().alt {
+                            this.toggle_emote_favorite(&picked.name, cx);
+                        } else {
+                            this.pick_emote(picked.clone(), window, cx);
+                        }
                     }));
                 let mark = picker_cell_mark(is_selected);
                 if mark.bottom_bar {
@@ -16564,22 +17434,58 @@ impl SpectateApp {
                                 .h_full(),
                         )
                         .into_any_element(),
-                    None if face == EmoteCellFace::Name => div()
+                    None if face == EmoteCellFace::Name => {
+                        let retry_key = key.clone();
+                        let retry_url = emote.url.clone();
+                        let mut failed = div()
+                            .w_full()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(1.0))
+                            .overflow_hidden()
+                            .text_size(px(7.5))
+                            .text_color(rgb(DIM))
+                            .child(SharedString::from(emote.name.clone()));
+                        if is_selected || hovered {
+                            failed = failed.child(
+                                div()
+                                    .id(SharedString::from(format!("emote-retry:{index}")))
+                                    .flex_none()
+                                    .cursor_pointer()
+                                    .text_color(rgb(ACCENT_ON_DARK))
+                                    .hover(|style| style.text_color(rgb(TEXT)))
+                                    .on_click(cx.listener(
+                                        move |this, event: &ClickEvent, _, cx| {
+                                            if event.modifiers().alt {
+                                                return;
+                                            }
+                                            this.retry_picker_image(
+                                                retry_key.clone(),
+                                                retry_url.clone(),
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        },
+                                    ))
+                                    .child("Retry"),
+                            );
+                        }
+                        failed.into_any_element()
+                    }
+                    None => div()
                         .w_full()
                         .h_full()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .overflow_hidden()
-                        .text_size(px(8.0))
-                        .text_color(rgb(DIM))
-                        .child(SharedString::from(emote.name.clone()))
-                        .into_any_element(),
-                    None => div()
-                        .w_full()
-                        .h_full()
                         .rounded(px(3.0))
-                        .bg(rgb(RAISED))
+                        .bg(rgb(SELECTED))
+                        .text_size(px(12.0))
+                        .text_color(rgb(MUTED))
+                        .child("...")
                         .into_any_element(),
                 });
                 grid = grid.child(cell);
@@ -16597,9 +17503,63 @@ impl SpectateApp {
             .clone()
             .filter(|name| !name.is_empty())
             .unwrap_or(selected_name);
-        let mut stack = div().flex_none().w_full().pb(px(4.0)).flex().flex_col();
+        let mut main = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .p(px(PICKER_PADDING));
+        let search_focused = self.emote_picker_search_focus.is_focused(window);
+        let mut search_text = div().flex().items_center().gap(px(2.0));
+        if search_focused && self.emote_picker_search.is_empty() {
+            search_text = search_text.child(div().flex_none().w(px(1.0)).h(px(12.0)).bg(rgb(TEXT)));
+        }
+        if self.emote_picker_search.is_empty() {
+            search_text = search_text.child(SharedString::from("Search emotes"));
+        } else {
+            search_text = search_text.child(SharedString::from(self.emote_picker_search.clone()));
+            if search_focused {
+                search_text =
+                    search_text.child(div().flex_none().w(px(1.0)).h(px(12.0)).bg(rgb(TEXT)));
+            }
+        }
+        let search = div()
+            .id("emote-picker-search")
+            .flex_none()
+            .w_full()
+            .h(px(PICKER_SEARCH_HEIGHT))
+            .px(px(6.0))
+            .flex()
+            .items_center()
+            .rounded(px(4.0))
+            .bg(rgb(SELECTED))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .text_size(px(10.0))
+            .text_color(if self.emote_picker_search.is_empty() {
+                rgb(DIM)
+            } else {
+                rgb(TEXT)
+            })
+            .track_focus(&self.emote_picker_search_focus)
+            .focus(focus::style)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.emote_picker_search_focus.focus(window);
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .on_key_down(cx.listener(Self::on_emote_picker_search_key))
+            .child(search_text);
+        let search_row = div()
+            .flex_none()
+            .px(px(PICKER_PADDING))
+            .pt(px(PICKER_PADDING))
+            .child(search);
         if total > 0 {
-            stack = stack
+            main = main
                 .child(
                     div()
                         .id("emote-picker-grid")
@@ -16614,19 +17574,48 @@ impl SpectateApp {
                 )
                 .child(
                     div()
+                        .flex_none()
                         .h(px(16.0))
                         .px(px(2.0))
                         .text_size(px(10.0))
                         .text_color(rgb(TEXT))
                         .child(SharedString::from(label)),
                 );
+        } else {
+            let empty = if query.is_empty() {
+                match source {
+                    Some(PickerSource::Recent) => "Emotes you pick show up here.",
+                    Some(PickerSource::Favorites) => "Alt+click an emote to favourite it.",
+                    _ => "No emotes in this source.",
+                }
+            } else {
+                "No emotes match."
+            };
+            main = main
+                .child(
+                    div()
+                        .id("emote-picker-grid")
+                        .w_full()
+                        .h(px(PICKER_PANEL_HEIGHT))
+                        .track_focus(&self.emote_picker_focus)
+                        .focus(focus::style)
+                        .on_key_down(cx.listener(Self::on_emote_picker_key))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.0))
+                        .text_color(rgb(DIM))
+                        .child(empty),
+                )
+                .child(div().flex_none().h(px(16.0)));
         }
         if let Some(notice) = notice {
             let action = notice.action;
-            stack = stack.child(
+            main = main.child(
                 div()
                     .id("emote-picker-notice")
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap(px(6.0))
                     .h(px(16.0))
@@ -16649,7 +17638,94 @@ impl SpectateApp {
                     ),
             );
         }
-        Some(stack.into_any_element())
+        main = main.child(
+            div()
+                .flex_none()
+                .h(px(PICKER_FOOTER_HEIGHT))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(2.0))
+                .overflow_hidden()
+                .text_size(px(9.0))
+                .text_color(rgb(DIM))
+                .child("Alt+click to favourite")
+                .child("Esc close"),
+        );
+        let mut rail = div()
+            .flex_none()
+            .w(px(PICKER_RAIL_WIDTH))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(PICKER_SOURCE_GAP))
+            .py(px(PICKER_RAIL_PAD))
+            .bg(rgb(PANEL))
+            .border_r_1()
+            .border_color(rgb(BORDER));
+        for candidate in PickerSource::ALL {
+            let active = Some(candidate) == source;
+            rail = rail.child(
+                div()
+                    .id(SharedString::from(format!("emote-source-{:?}", candidate)))
+                    .flex_none()
+                    .w(px(PICKER_SOURCE_BUTTON))
+                    .h(px(PICKER_SOURCE_BUTTON))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if active {
+                        rgb(ACCENT)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .bg(if active {
+                        rgb(ACCENT_MUTED)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .cursor_pointer()
+                    .hover(
+                        move |style| {
+                            if active { style } else { style.bg(rgb(HOVER)) }
+                        },
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.select_emote_source(candidate, cx);
+                    }))
+                    .child(icon_svg(
+                        candidate.icon(),
+                        if active { TEXT } else { MUTED },
+                        16.0,
+                    )),
+            );
+        }
+
+        div()
+            .id("emote-picker-panel")
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                this.close_emote_picker(window, cx);
+                // The press that dismisses the picker must not also hit the
+                // video or sidebar control under it.
+                cx.stop_propagation();
+            }))
+            .absolute()
+            .left(px(PICKER_INSET))
+            .right(px(PICKER_INSET))
+            .bottom(px(composer_row_height + PICKER_INSET + PICKER_GAP))
+            .flex()
+            .flex_col()
+            .rounded(px(8.0))
+            .bg(rgb(RAISED))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .overflow_hidden()
+            .child(search_row)
+            .child(div().flex().flex_row().child(rail).child(main))
+            .into_any_element()
     }
 
     fn on_chat_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -16673,7 +17749,7 @@ impl SpectateApp {
         }
         // The open grid takes the arrow keys, so the draft keeps its text and
         // the composer's caret does not move with them.
-        if self.emote_picker_fragment().is_some() {
+        if self.emote_picker_visible() {
             let grid_key = match keystroke.key.as_str() {
                 "left" => Some(GridKey::Left),
                 "right" => Some(GridKey::Right),
@@ -16740,13 +17816,10 @@ impl SpectateApp {
             return;
         }
         if keystroke.key.eq_ignore_ascii_case("escape") {
-            // The row closes first, on its own, and leaves the draft as typed.
-            let dismissed = self.emote_picker_fragment().map(|fragment| fragment.start);
-            if let Some(start) = dismissed {
-                self.emote_picker_dismissed = Some(start);
-                self.emote_picker_selected = 0;
-                self.emote_picker_hover = None;
-                cx.notify();
+            // The popup closes first, on its own, and leaves the draft as typed.
+            // A search clears before the popup closes.
+            if self.emote_picker_visible() {
+                self.emote_picker_escape(window, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -16776,14 +17849,20 @@ impl SpectateApp {
         if keystroke.modifiers.control || keystroke.modifiers.alt || keystroke.modifiers.platform {
             return;
         }
-        if let Some(text) = keystroke.key_char.as_deref()
-            && self.chat_composer.input(text)
-        {
-            self.emote_picker_selected = 0;
-            self.emote_picker_hover = None;
-            self.emote_picker_scroll.set_offset(point(px(0.0), px(0.0)));
-            self.keep_chat_composer_in_view();
-            cx.notify();
+        if let Some(text) = keystroke.key_char.as_deref() {
+            let was_visible = self.emote_picker_visible();
+            if self.chat_composer.input(text) {
+                if !was_visible && self.emote_picker_visible() {
+                    // A typed `:` opens the picker in all-source search mode;
+                    // a source click then filters that search.
+                    self.emote_picker_source = None;
+                }
+                self.emote_picker_selected = 0;
+                self.emote_picker_hover = None;
+                self.emote_picker_scroll.set_offset(point(px(0.0), px(0.0)));
+                self.keep_chat_composer_in_view();
+                cx.notify();
+            }
         }
         cx.stop_propagation();
     }
@@ -16815,7 +17894,11 @@ impl SpectateApp {
             self.chat_budget.mark(now);
             self.chat_slow_at = Some(now);
             self.chat_composer.clear();
+            self.emote_picker_open = false;
+            self.emote_picker_search.clear();
             self.emote_picker_dismissed = None;
+            self.emote_picker_return = None;
+            self.reset_emote_picker_view();
             self.chat_status = SharedString::from(crate::chat_notice::CONNECTED);
             let Some(auth) = self.auth.as_ref() else {
                 return;
@@ -17917,6 +19000,9 @@ impl SpectateApp {
         self.seven_tv_cancel = Some(cancel.clone());
         self.seven_tv_channel = EmoteSet::default();
         self.seven_tv_global = EmoteSet::default();
+        self.seven_tv_global_set = EmoteSet::default();
+        self.ffz_global = EmoteSet::default();
+        self.bttv_global = EmoteSet::default();
         self.channel_twitch_emotes = EmoteSet::default();
         self.viewer_twitch_emotes = EmoteSet::default();
         let loaded_channel = channel_id.clone();
@@ -17993,7 +19079,9 @@ impl SpectateApp {
 
                 let mut ffz = EmoteSet::default();
                 let mut bttv = EmoteSet::default();
-                let mut global = EmoteSet::default();
+                let mut seven_global = EmoteSet::default();
+                let mut ffz_global = EmoteSet::default();
+                let mut bttv_global = EmoteSet::default();
                 for (set, label, target) in [
                     (result.2, "FFZ channel", &mut ffz),
                     (result.4, "BTTV channel", &mut bttv),
@@ -18035,17 +19123,15 @@ impl SpectateApp {
                 let channel =
                     spectate_chat::merge_sets(&this.ffz_channel, &this.bttv_channel, &seven);
 
-                for (set, label) in [
-                    (result.3, "FFZ global"),
-                    (result.5, "BTTV global"),
-                    (result.1, "7TV global"),
+                for (set, label, target) in [
+                    (result.1, "7TV global", &mut seven_global),
+                    (result.3, "FFZ global", &mut ffz_global),
+                    (result.5, "BTTV global", &mut bttv_global),
                 ] {
                     match set {
                         Ok(set) => {
                             tracing::info!(emotes = set.len(), %label, "global emotes loaded");
-                            for emote in set.iter() {
-                                global.insert(emote.clone());
-                            }
+                            *target = set;
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, %label, "could not load global emotes");
@@ -18053,7 +19139,14 @@ impl SpectateApp {
                     }
                 }
                 this.seven_tv_channel = channel;
-                this.seven_tv_global = global;
+                this.seven_tv_global_set = seven_global;
+                this.ffz_global = ffz_global;
+                this.bttv_global = bttv_global;
+                this.seven_tv_global = spectate_chat::merge_sets(
+                    &this.ffz_global,
+                    &this.bttv_global,
+                    &this.seven_tv_global_set,
+                );
                 this.emote_sets_version = this.emote_sets_version.wrapping_add(1);
                 match result.6 {
                     Ok(emotes) => {
@@ -18757,7 +19850,7 @@ impl SpectateApp {
     /// the normal path with a disk copy first, so the row that first needs it
     /// usually paints it with the text.
     fn prefetch_emote_images(&mut self, cx: &mut Context<Self>) {
-        // The picker draws every group, so warm all of them. The sections take
+        // The picker can draw any group, so warm all of them. The sections take
         // no cap here: the warm list has its own, applied after the order, and
         // the grid's cap would cut a large channel set before the disk cache
         // could put the emotes the viewer used first.
@@ -18830,6 +19923,15 @@ impl SpectateApp {
         if requests.len() > DEFERRED_IMAGES_LIMIT {
             requests.pop_back();
         }
+    }
+
+    /// A failed picker cell's Retry action clears the failure and asks for the
+    /// image again. The normal poll starts the request.
+    fn retry_picker_image(&mut self, key: String, url: String, cx: &mut Context<Self>) {
+        self.images.retry_failure(&key);
+        self.image_retries.remove(&key);
+        self.request_chat_image(key, url);
+        cx.notify();
     }
 
     fn request_chat_image(&self, key: String, url: String) {
@@ -19066,6 +20168,18 @@ impl SpectateApp {
                                 .finish_load_weighted(key, decoded.image, decoded.bytes);
                         this.release_images(removed);
                         this.image_retries.remove(&card_key);
+                        if this
+                            .hovered_preview()
+                            .is_some_and(|(hover_key, _)| hover_key == card_key)
+                            && let Some(preview) = this.images.peek(&card_key).cloned()
+                            && let Some(handle) = this.follow_card.as_ref()
+                        {
+                            let _ = handle.update(cx, |view, _, cx| {
+                                view.preview = Some(preview.clone());
+                                view.failed = false;
+                                cx.notify();
+                            });
+                        }
                         if avatar && this.images.peek(&card_key).is_none() {
                             // The byte budget refused the avatar. Release the
                             // pin and try again on the same backoff as a
@@ -19087,7 +20201,23 @@ impl SpectateApp {
                     }
                     Err(err) => {
                         tracing::debug!(error = %err, "could not decode an image");
+                        let failed_key = key.clone();
                         this.images.fail_load(key.clone());
+                        let failed_elsewhere =
+                            failed_key.starts_with("vod:") || failed_key.starts_with("preview:");
+                        if this
+                            .hovered_preview()
+                            .is_some_and(|(hover_key, _)| hover_key == failed_key)
+                            && let Some(handle) = this.follow_card.as_ref()
+                        {
+                            let _ = handle.update(cx, |view, _, cx| {
+                                view.failed = true;
+                                cx.notify();
+                            });
+                        }
+                        if failed_elsewhere {
+                            cx.notify();
+                        }
                         if let Some(card_id) = card_id.as_ref() {
                             this.retry_emote_card_fallback(key, card_id, cx);
                         } else if key.starts_with("emote:") || is_avatar_key(&key) {
@@ -21547,6 +22677,7 @@ impl SpectateApp {
         let content = match section {
             SettingsSection::Account => self.settings_account(cx),
             SettingsSection::Playback => self.settings_playback(cx),
+            SettingsSection::Profiles => self.settings_profiles(cx),
             SettingsSection::Chat => self.settings_chat(cx),
             SettingsSection::Keys => self.settings_keys(cx),
             SettingsSection::Diagnostics => self.settings_diagnostics(cx),
@@ -22210,6 +23341,485 @@ impl SpectateApp {
                     .into_any_element(),
                 ],
             ))
+    }
+
+    /// The Profiles page: the per-day activity grid with a tooltip on each
+    /// day, the per-streamer totals, the tracking switch, and Clear stats.
+    fn settings_profiles(&mut self, cx: &mut Context<Self>) -> Div {
+        let tracking = self.settings.watch_tracking;
+        let show_all = self.profiles_show_all;
+        let tracking_focus = self.settings_body_focus[0].clone();
+        let show_all_focus = self.settings_body_focus[1].clone();
+        let clear_focus = self.settings_body_focus[2].clone();
+        let replay_focus = self.settings_body_focus[3].clone();
+
+        let stats = self.settings.watch_stats.clone();
+        let ranked = stats.sorted_channels();
+        let total = stats.total_seconds();
+        let today = unix_now().unwrap_or(0);
+        let columns =
+            profiles::activity_grid(&stats, today, self.local_utc_offset, profiles::WEEKS);
+
+        let tracking_row = settings_focusable(
+            setting_row(
+                "Watch tracking",
+                Some(
+                    "Counts the video that actually played, per day and per streamer, and lets the sidebar history record channels. Off records nothing new; totals you already have stay until you clear them.",
+                ),
+                settings_control(None, settings_switch(tracking)),
+            )
+            .id("settings-profiles-tracking")
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(RAISED)))
+            .active(|style| style.bg(rgb(HOVER)))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.settings.watch_tracking = !this.settings.watch_tracking;
+                this.persist_settings("watch tracking");
+                cx.notify();
+            })),
+            &tracking_focus,
+        )
+        .into_any_element();
+
+        let mut tracking_rows = vec![tracking_row];
+        if !tracking {
+            tracking_rows.push(
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(MUTED))
+                            .child("Watch tracking is off. Nothing new is recorded."),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let level_color = |level: u8| match level {
+            0 => 0x1a1a1c,
+            1 => over(ACCENT, PANEL, 40),
+            2 => over(ACCENT, PANEL, 90),
+            3 => over(ACCENT, PANEL, 160),
+            _ => ACCENT,
+        };
+        let mut grid = div().flex().gap(px(3.0));
+        for column in columns {
+            let mut day_column = div().flex().flex_col().gap(px(3.0));
+            for cell in column {
+                if cell.empty {
+                    day_column = day_column.child(
+                        div()
+                            .w(px(13.0))
+                            .h(px(13.0))
+                            .rounded(px(2.0))
+                            .bg(rgb(0x18181a)),
+                    );
+                    continue;
+                }
+                let tooltip = profiles::tooltip_text(&cell);
+                let fill = level_color(cell.level);
+                day_column = day_column.child(
+                    div()
+                        .id(SharedString::from(format!("profile-day-{}", cell.key)))
+                        .w(px(13.0))
+                        .h(px(13.0))
+                        .rounded(px(2.0))
+                        .bg(rgb(fill))
+                        .tooltip({
+                            let tooltip = tooltip.clone();
+                            move |_, cx| {
+                                cx.new(|_| TitleTooltip {
+                                    text: SharedString::from(tooltip.clone()),
+                                })
+                                .into()
+                            }
+                        }),
+                );
+            }
+            grid = grid.child(day_column);
+        }
+
+        let mut legend = div().flex().items_center().gap(px(4.0));
+        for level in 0..=4u8 {
+            legend = legend.child(
+                div()
+                    .w(px(10.0))
+                    .h(px(10.0))
+                    .rounded(px(2.0))
+                    .bg(rgb(level_color(level))),
+            );
+        }
+        let chart_note = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(8.0))
+            .pb(px(8.0))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(MUTED))
+                    .child(SharedString::from(format!(
+                        "{} watched in total",
+                        profiles::format_watch_time(total)
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(div().text_size(px(9.0)).text_color(rgb(DIM)).child("Less"))
+                    .child(legend)
+                    .child(div().text_size(px(9.0)).text_color(rgb(DIM)).child("More")),
+            );
+        let chart_rows = vec![
+            chart_note.into_any_element(),
+            div()
+                .w_full()
+                .px(px(8.0))
+                .pb(px(10.0))
+                .child(grid)
+                .into_any_element(),
+        ];
+
+        let visible = if show_all {
+            ranked.len()
+        } else {
+            ranked.len().min(PROFILES_TOP)
+        };
+        let max_seconds = ranked
+            .first()
+            .map(|(_, seconds)| *seconds)
+            .unwrap_or(1)
+            .max(1);
+        let mut streamer_rows: Vec<AnyElement> = Vec::new();
+        if ranked.is_empty() {
+            streamer_rows.push(
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(8.0))
+                    .child(div().text_size(px(10.5)).text_color(rgb(DIM)).child(
+                        "No streamer watch time yet. Play a channel and its time lands here.",
+                    ))
+                    .into_any_element(),
+            );
+        }
+        for (channel, seconds) in ranked.iter().take(visible) {
+            let width = (*seconds as f32 / max_seconds as f32 * 140.0).max(2.0);
+            streamer_rows.push(
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w(px(110.0))
+                            .flex_none()
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(rgb(TEXT))
+                            .child(SharedString::from(channel.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h(px(6.0))
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(width))
+                                    .h(px(6.0))
+                                    .rounded(px(3.0))
+                                    .bg(rgb(ACCENT)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(78.0))
+                            .flex_none()
+                            .text_size(px(10.5))
+                            .text_color(rgb(MUTED))
+                            .child(SharedString::from(profiles::format_watch_time(*seconds))),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if ranked.len() > PROFILES_TOP {
+            let label = if show_all {
+                format!("Show top {PROFILES_TOP}")
+            } else {
+                format!("Show all {}", ranked.len())
+            };
+            let toggle = settings_focusable(
+                bar_button(label, false)
+                    .id("settings-profiles-show-all")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.profiles_show_all = !this.profiles_show_all;
+                        cx.notify();
+                    })),
+                &show_all_focus,
+            );
+            streamer_rows.push(
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(8.0))
+                    .child(toggle)
+                    .into_any_element(),
+            );
+        }
+
+        let clear_empty = stats.is_empty();
+        let clear_row = settings_focusable(
+            setting_row(
+                "Clear watch stats",
+                Some("Removes the activity chart and every streamer total. Watch history and saved VOD positions stay."),
+                settings_control(
+                    None,
+                    bar_button("Clear", false)
+                        .id("settings-profiles-clear-button")
+                        .opacity(if clear_empty { 0.4 } else { 1.0 })
+                        .when(!clear_empty, |button| {
+                            button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.confirm = Some(Confirmation::ClearProfileStats);
+                                cx.notify();
+                            }))
+                        }),
+                ),
+            )
+            .id("settings-profiles-clear"),
+            &clear_focus,
+        )
+        .into_any_element();
+
+        let replay_row = settings_focusable(
+            setting_row(
+                "Show the tour again",
+                Some("Replays the four-step tour of the main parts of the app."),
+                settings_control(
+                    None,
+                    bar_button("Replay", false)
+                        .id("settings-profiles-replay-button")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.close_settings(window, cx);
+                            this.start_tour(window, cx);
+                        })),
+                ),
+            )
+            .id("settings-profiles-replay"),
+            &replay_focus,
+        )
+        .into_any_element();
+
+        div()
+            .flex()
+            .flex_col()
+            .child(settings_group("WATCH TRACKING", tracking_rows))
+            .child(settings_group("ACTIVITY", chart_rows))
+            .child(settings_group("STREAMERS", streamer_rows))
+            .child(settings_group("WATCH STATS", vec![clear_row]))
+            .child(settings_group("TOUR", vec![replay_row]))
+    }
+
+    /// Begin the first-launch tour from step one. It takes the keyboard until
+    /// Skip or Finish.
+    fn start_tour(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.onboarding_step = 0;
+        self.onboarding_open = true;
+        self.show_video(false);
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Close the tour and remember this profile has seen it. Skip and Finish
+    /// both land here.
+    fn finish_tour(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.onboarding_open = false;
+        self.onboarding_step = 0;
+        if !self.settings.onboarding_done {
+            self.settings.onboarding_done = true;
+            self.persist_settings("tour");
+        }
+        self.screen_focus.focus(window);
+        self.restore_video();
+        cx.notify();
+    }
+
+    /// One key step of the tour: Enter, Right, and Space move forward, Left
+    /// moves back, and Escape skips.
+    fn on_tour_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match onboarding::on_key(key) {
+            onboarding::Key::Next => {
+                if let Some(next) = onboarding::next_step(self.onboarding_step) {
+                    self.onboarding_step = next;
+                    cx.notify();
+                } else {
+                    self.finish_tour(window, cx);
+                }
+            }
+            onboarding::Key::Back => {
+                self.onboarding_step = onboarding::back_step(self.onboarding_step);
+                cx.notify();
+            }
+            onboarding::Key::Skip => self.finish_tour(window, cx),
+            onboarding::Key::Other => {}
+        }
+    }
+
+    /// The tour overlay: a dimmed shell behind one card with the step, the
+    /// progress bars, Skip on every step, and Back and Next or Finish.
+    fn onboarding_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let step = self.onboarding_step.min(onboarding::LAST);
+        let current = &onboarding::STEPS[step];
+        let last = step == onboarding::LAST;
+        let mut progress = div().flex().items_center().gap(px(4.0));
+        for index in 0..onboarding::STEPS.len() {
+            progress = progress.child(
+                div()
+                    .w(px(18.0))
+                    .h(px(3.0))
+                    .rounded(px(1.5))
+                    .bg(rgb(if index <= step { ACCENT } else { TRACK })),
+            );
+        }
+        let mut buttons = div().flex().items_center().gap(px(8.0));
+        if step > 0 {
+            buttons = buttons.child(
+                div()
+                    .id("onboarding-back")
+                    .cursor_pointer()
+                    .h(px(30.0))
+                    .px(px(12.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(rgb(EDGE))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(MUTED))
+                    .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.onboarding_step = onboarding::back_step(this.onboarding_step);
+                        cx.notify();
+                    }))
+                    .child("Back"),
+            );
+        }
+        buttons = buttons.child(
+            div()
+                .id("onboarding-next")
+                .cursor_pointer()
+                .h(px(30.0))
+                .px(px(14.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .bg(rgb(TEXT))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(INK))
+                .hover(|style| style.bg(rgb(0xffffff)))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    if let Some(next) = onboarding::next_step(this.onboarding_step) {
+                        this.onboarding_step = next;
+                        cx.notify();
+                    } else {
+                        this.finish_tour(window, cx);
+                    }
+                }))
+                .child(if last { "Finish" } else { "Next" }),
+        );
+        let skip = div()
+            .id("onboarding-skip")
+            .cursor_pointer()
+            .h(px(30.0))
+            .px(px(10.0))
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .text_size(px(11.0))
+            .text_color(rgb(MUTED))
+            .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.finish_tour(window, cx)))
+            .child("Skip");
+
+        div()
+            .id("onboarding-backdrop")
+            .occlude()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x000000b8))
+            .on_click(cx.listener(|_, _: &ClickEvent, _, _| {}))
+            .child(
+                div()
+                    .id("onboarding-card")
+                    .w(px(440.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .p(px(24.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(MUTED))
+                                    .child(SharedString::from(format!(
+                                        "Step {} of {}",
+                                        step + 1,
+                                        onboarding::STEPS.len()
+                                    ))),
+                            )
+                            .child(progress),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(17.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT))
+                            .child(current.title),
+                    )
+                    .child(
+                        div()
+                            .min_h(px(44.0))
+                            .text_size(px(12.0))
+                            .text_color(rgb(MUTED))
+                            .child(current.body),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(skip)
+                            .child(buttons),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn settings_chat(&mut self, cx: &mut Context<Self>) -> Div {
@@ -23056,6 +24666,8 @@ impl Render for SpectateApp {
         let visible = 1.0 - fill;
         let shell = self.shell_layout(window_width, window_height);
         let compact = shell.compact_top_bar;
+        let tight = compact || window_width < 1000.0;
+        let wide_context = window_width >= 700.0;
         let top_bar_height = TOP_BAR_HEIGHT * visible;
         let channel_height = self.channel_bar_height_for(window_height) * visible;
         let tag_height = self.tags_height_for(window_height) * visible;
@@ -23216,6 +24828,76 @@ impl Render for SpectateApp {
         let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
         let paused = stats.paused.unwrap_or(false);
 
+        let location = if self.settings_open {
+            top_bar::Location::Settings {
+                section: self.settings_section.label(),
+            }
+        } else if self.vods_open && self.vods_history {
+            top_bar::Location::History
+        } else if self.vods_open {
+            top_bar::Location::Vods {
+                channel: self.vods_channel.as_str(),
+            }
+        } else if let Some(vod) = current_vod {
+            top_bar::Location::Vod {
+                channel: channel_label.as_str(),
+                title: vod.title.as_str(),
+            }
+        } else if watching {
+            top_bar::Location::Live {
+                channel: channel_label.as_str(),
+            }
+        } else {
+            top_bar::Location::Home
+        };
+        let location_label = location.label();
+        let player_ready = match self.focus {
+            Pane::Second => self.split.as_ref().is_some_and(|pane| pane.ready),
+            Pane::Primary => self.video_ready,
+        };
+        let connection = top_bar::Connection::from_signals(top_bar::Signals {
+            watching: watching
+                || self.split.as_ref().is_some_and(|pane| pane.ready)
+                || current_vod.is_some(),
+            vod: current_vod.is_some() && self.focus == Pane::Primary,
+            paused,
+            playing: player_ready,
+            recovering: self.recovering,
+            failed: self.failure.is_some() && !self.recovering,
+            offline: self
+                .failure
+                .as_ref()
+                .is_some_and(failure::Notice::is_offline),
+        });
+        let connection_chip = connection.map(|connection| {
+            let (dot, text_color) = match connection.tone() {
+                top_bar::Tone::Live => (LIVE_TEXT, TEXT),
+                top_bar::Tone::Progress => (ACCENT_ON_DARK, TEXT),
+                top_bar::Tone::Muted => (MUTED, MUTED),
+                top_bar::Tone::Error => (ERROR, TEXT),
+            };
+            div()
+                .id("top-connection")
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .h(px(24.0))
+                .px(px(8.0))
+                .rounded(px(4.0))
+                .bg(rgb(BG))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(rgb(dot)))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(text_color))
+                        .child(connection.label()),
+                )
+        });
+
         let live_count = self.followed.iter().filter(|channel| channel.live).count();
         let account = if self.auth.is_some() {
             // The account row lives in the sidebar footer. Keeping an empty
@@ -23238,6 +24920,8 @@ impl Render for SpectateApp {
                 }))
                 .flex()
                 .items_center()
+                .justify_center()
+                .w_full()
                 .h(px(34.0))
                 .px(px(12.0))
                 .rounded(px(4.0))
@@ -23335,7 +25019,7 @@ impl Render for SpectateApp {
             div()
         };
 
-        let update_compact = compact || window_width < 1000.0;
+        let update_compact = tight;
         let update_pill = match &self.update {
             UpdateState::Available(info) => Some((
                 if update_compact {
@@ -23355,7 +25039,7 @@ impl Render for SpectateApp {
             )),
             UpdateState::Failed(info) => Some((
                 if update_compact {
-                    "Retry update".to_string()
+                    "Retry".to_string()
                 } else {
                     format!("Retry update {}", info.version)
                 },
@@ -23369,6 +25053,12 @@ impl Render for SpectateApp {
                 .flex_none()
                 .flex()
                 .items_center()
+                .justify_center()
+                .w(px(top_bar::slot_width(
+                    top_bar::Slot::Update,
+                    update_compact,
+                )))
+                .overflow_hidden()
                 .h(px(34.0))
                 .px(px(if compact { 8.0 } else { 12.0 }))
                 .rounded(px(4.0))
@@ -23378,7 +25068,7 @@ impl Render for SpectateApp {
                 .text_size(px(11.0))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(if busy { DIM } else { ACCENT_ON_DARK }))
-                .child(SharedString::from(label));
+                .child(div().truncate().child(SharedString::from(label)));
             if !busy {
                 button = button
                     .track_focus(self.shell_handle(ShellControl::Update))
@@ -23408,20 +25098,25 @@ impl Render for SpectateApp {
             .items_center()
             .gap(px(9.0))
             .child(brand_art(self.brand_mark.as_ref(), BRAND_MARK_HEIGHT));
-        if !compact {
+        if !tight {
             brand = brand.child(brand_art(
                 self.brand_wordmark.as_ref(),
                 BRAND_WORDMARK_HEIGHT,
             ));
         }
 
+        debug_assert_eq!(
+            top_bar::CONTROL_ORDER.last(),
+            Some(&top_bar::Slot::Window),
+            "the top bar paints its controls in CONTROL_ORDER"
+        );
         let top_bar_content = div()
             .h(px(TOP_BAR_HEIGHT))
             .w_full()
             .flex()
             .items_center()
-            .gap(px(if compact { 8.0 } else { 12.0 }))
-            .px(px(if compact { 10.0 } else { 16.0 }))
+            .gap(px(if tight { 8.0 } else { 12.0 }))
+            .px(px(if tight { 10.0 } else { 16.0 }))
             .bg(rgb(PANEL))
             .border_b_1()
             .border_color(rgb(BORDER))
@@ -23442,6 +25137,7 @@ impl Render for SpectateApp {
                             this.focus_handle.focus(window);
                             // The field takes the keyboard from the list, so
                             // the card the list was wearing goes with it.
+                            this.sidebar_search_editing = false;
                             this.follow_hover = None;
                             this.close_follow_card(cx);
                             this.channel_drag = None;
@@ -23461,8 +25157,8 @@ impl Render for SpectateApp {
                     .flex()
                     .flex_1()
                     .gap(px(8.0))
-                    .min_w(px(if compact { 110.0 } else { 140.0 }))
-                    .max_w(px(if compact { 360.0 } else { 420.0 }))
+                    .min_w(px(if tight { 100.0 } else { 140.0 }))
+                    .max_w(px(if tight { 240.0 } else { 420.0 }))
                     .items_center()
                     .h(px(34.0))
                     .px(px(11.0))
@@ -23486,10 +25182,39 @@ impl Render for SpectateApp {
                     .window_control_area(WindowControlArea::Drag)
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_titlebar_mouse_down))
                     .flex_1()
-                    .h_full(),
+                    .min_w(px(0.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .overflow_hidden()
+                    .child(if wide_context {
+                        div()
+                            .id("top-location")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(rgb(MUTED))
+                            .child(SharedString::from(location_label))
+                    } else {
+                        div().id("top-location-empty").flex_1()
+                    })
+                    .children(if wide_context { connection_chip } else { None }),
             )
             .children(update_button)
-            .child(account)
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(top_bar::slot_width(
+                        top_bar::Slot::Account,
+                        update_compact,
+                    )))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(account),
+            )
             .child(history_button)
             .child(
                 div()
@@ -23586,41 +25311,52 @@ impl Render for SpectateApp {
                 }
             } else if self.followed.is_empty() {
                 if !collapsed {
-                    sidebar_list = sidebar_list.child(
+                    sidebar_list = sidebar_list.child(if self.followed_loading {
                         div()
                             .px(px(8.0))
                             .py(px(10.0))
                             .text_size(px(11.0))
                             .text_color(rgb(MUTED))
-                            .child(if self.followed_loading {
-                                "Loading followed channels..."
-                            } else {
-                                "No followed channels yet. Follow some on Twitch to see them here."
-                            }),
-                    );
+                            .child("Loading followed channels...")
+                    } else {
+                        empty_state_block(
+                            &empty_states::State::NothingFollowed,
+                            "followed-empty-action",
+                            cx,
+                        )
+                    });
                 }
             } else {
+                let visible = self.sidebar_rows();
+                let visible_rows = visible.clone();
                 let rows = uniform_list(
                     "followed-list",
-                    self.followed.len(),
+                    visible.len(),
                     cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                         let cursor = this.follow_cursor.clone();
                         let keyboard = this.follow_focus.is_focused(window);
                         range
-                            .map(|index| {
-                                let channel = &this.followed[index];
-                                let active =
-                                    this.playing_channel.as_deref() == Some(channel.login.as_str());
-                                let focused =
-                                    keyboard && cursor.as_deref() == Some(channel.login.as_str());
-                                this.request_avatar_image(&channel.avatar_url);
-                                let image =
-                                    this.images.get(&avatar_key(&channel.avatar_url)).cloned();
-                                let favorite = this
-                                    .settings
-                                    .favorite_channels
-                                    .contains(&spectate_store::channel_key(&channel.login));
-                                follow_row(channel, active, favorite, focused, image, collapsed, cx)
+                            .map(|position| match visible_rows[position] {
+                                sidebar::Row::OfflineHeader { count } => {
+                                    offline_header_row(count, this.sidebar_offline_open, cx)
+                                }
+                                sidebar::Row::Live(index) | sidebar::Row::Offline(index) => {
+                                    let channel = &this.followed[index];
+                                    let active = this.playing_channel.as_deref()
+                                        == Some(channel.login.as_str());
+                                    let focused = keyboard
+                                        && cursor.as_deref() == Some(channel.login.as_str());
+                                    this.request_avatar_image(&channel.avatar_url);
+                                    let image =
+                                        this.images.get(&avatar_key(&channel.avatar_url)).cloned();
+                                    let favorite = this
+                                        .settings
+                                        .favorite_channels
+                                        .contains(&spectate_store::channel_key(&channel.login));
+                                    follow_row(
+                                        channel, active, favorite, focused, image, collapsed, cx,
+                                    )
+                                }
                             })
                             .collect::<Vec<_>>()
                     }),
@@ -23628,18 +25364,43 @@ impl Render for SpectateApp {
                 .track_scroll(self.follow_scroll.clone())
                 .flex_1()
                 .min_h(px(0.0))
-                .px(px(if collapsed { 4.0 } else { 6.0 }));
+                .px(px(6.0));
                 // The list is the keyboard surface: Tab hands it focus, and
                 // its own handler owns the arrows from then on.
-                let keys = div()
+                let mut keys = div()
                     .id("followed-keys")
                     .track_focus(&self.follow_focus)
                     .on_key_down(cx.listener(Self::on_follow_key))
                     .flex_1()
                     .min_h(px(0.0))
                     .flex()
-                    .flex_col()
-                    .child(rows);
+                    .flex_col();
+                if visible.is_empty() && !collapsed {
+                    keys = keys.child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(12.0))
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(MUTED))
+                                    .child("No channels match your search."),
+                            )
+                            .child(
+                                bar_button("Clear search", false)
+                                    .id("sidebar-search-clear")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.reset_sidebar_search();
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+                }
+                keys = keys.child(rows);
                 followed_rows = Some(keys);
             }
             if !collapsed
@@ -23656,28 +25417,11 @@ impl Render for SpectateApp {
                 );
             }
         } else if saved_channel.is_empty() {
-            sidebar_list = sidebar_list.child(
-                div()
-                    .id("saved-channel-empty")
-                    .px(px(8.0))
-                    .py(px(10.0))
-                    .rounded(px(6.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(rgb(MUTED))
-                            .child("No saved channel"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(DIM))
-                            .child("Search above to start."),
-                    ),
-            );
+            sidebar_list = sidebar_list.child(empty_state_block(
+                &empty_states::State::NoSavedChannel,
+                "saved-empty-action",
+                cx,
+            ));
         } else {
             sidebar_list = sidebar_list.child(
                 div()
@@ -23984,12 +25728,42 @@ impl Render for SpectateApp {
                 icon_svg(icons::SIDEBAR_COLLAPSE, MUTED, 15.0)
             });
 
+        let searchable = self.auth.as_ref().is_some_and(|auth| auth.can_follow);
         let sidebar_header = if collapsed {
-            div()
+            let mut column = div()
                 .p(px(6.0))
                 .flex()
-                .justify_center()
-                .child(sidebar_toggle)
+                .flex_col()
+                .items_center()
+                .gap(px(4.0));
+            if searchable {
+                column = column.child(
+                    div()
+                        .id("sidebar-search-open")
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.open_sidebar_search(cx)),
+                        )
+                        .cursor_pointer()
+                        .w(px(42.0))
+                        .h(px(26.0))
+                        .rounded(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(9.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(MUTED))
+                        .hover(|style| style.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                        .tooltip(|_, cx| {
+                            cx.new(|_| TitleTooltip {
+                                text: SharedString::from("Search channels"),
+                            })
+                            .into()
+                        })
+                        .child("Find"),
+                );
+            }
+            column.child(sidebar_toggle)
         } else {
             let mut header =
                 div()
@@ -24015,7 +25789,11 @@ impl Render for SpectateApp {
             if self.auth.is_some() {
                 header = header.child(sidebar_toggle);
             }
-            header
+            let mut column = div().flex().flex_col().child(header);
+            if searchable {
+                column = column.child(self.sidebar_search_field(cx));
+            }
+            column
         };
 
         let sidebar_content_width = if collapsed {
@@ -24896,35 +26674,62 @@ impl Render for SpectateApp {
         }
 
         let chat_list: AnyElement = if self.chat_rows.is_empty() {
-            div()
-                .id("chat-empty")
-                .flex_1()
-                .min_h(px(0.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(6.0))
-                .px(px(20.0))
-                .child(div().text_size(px(12.0)).text_color(rgb(MUTED)).child(
-                    if self.chat.is_some() {
-                        "Waiting for chat messages..."
-                    } else if self.vod_replay.is_some() {
-                        "Waiting for replay chat..."
-                    } else {
-                        "Chat is not connected. Open a live channel to join."
-                    },
-                ))
-                .child(div().text_size(px(10.0)).text_color(rgb(DIM)).child(
-                    if self.current_vod.is_some() {
-                        "Read-only replay chat."
-                    } else if self.auth.as_ref().is_some_and(|auth| auth.can_chat) {
-                        "Signed in. Send a message below."
-                    } else {
-                        "Read-only anonymous chat."
-                    },
-                ))
-                .into_any_element()
+            if self.chat.is_some() || self.vod_replay.is_some() {
+                div()
+                    .id("chat-empty")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .px(px(20.0))
+                    .child(div().text_size(px(12.0)).text_color(rgb(MUTED)).child(
+                        if self.chat.is_some() {
+                            "Waiting for chat messages..."
+                        } else {
+                            "Waiting for replay chat..."
+                        },
+                    ))
+                    .child(div().text_size(px(10.0)).text_color(rgb(DIM)).child(
+                        if self.current_vod.is_some() {
+                            "Read-only replay chat."
+                        } else if self.auth.as_ref().is_some_and(|auth| auth.can_chat) {
+                            "Signed in. Send a message below."
+                        } else {
+                            "Read-only anonymous chat."
+                        },
+                    ))
+                    .into_any_element()
+            } else {
+                let state = empty_states::State::ChatOffline;
+                let action = state.action();
+                div()
+                    .id("chat-empty")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .px(px(20.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(MUTED))
+                            .child(SharedString::from(state.line())),
+                    )
+                    .child(
+                        bar_button(action.label(), false)
+                            .id("chat-reconnect")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.run_empty_action(action, window, cx);
+                            })),
+                    )
+                    .into_any_element()
+            }
         } else {
             list(
                 self.chat_list.clone(),
@@ -24938,6 +26743,7 @@ impl Render for SpectateApp {
             .into_any_element()
         };
 
+        let mut composer_row_height = 30.0f32;
         let composer = if self.current_vod.is_some() {
             chat_composer_note("Chat replay is read-only.")
         } else if self.chat.is_none() {
@@ -24980,6 +26786,8 @@ impl Render for SpectateApp {
                 (-f32::from(self.chat_composer_scroll.offset().y)).clamp(0.0, overflow_height);
             let (thumb_top, thumb_height) =
                 settings_scroll_thumb(COMPOSER_MAX_HEIGHT, overflow_height, scroll_offset);
+            let field_height = scroll_height + COMPOSER_PAD_Y * 2.0 + 2.0;
+            composer_row_height = field_height.max(30.0);
 
             let mut scroll = div()
                 .id("chat-composer")
@@ -25064,7 +26872,7 @@ impl Render for SpectateApp {
                 .hover(|style| style.bg(rgb(HOVER)))
                 .child(icon_svg(icons::EMOTE, MUTED, 15.0))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.open_emote_picker(window, cx);
+                    this.toggle_emote_picker(window, cx);
                 }));
             let field = div()
                 .id("chat-composer-field")
@@ -25156,11 +26964,7 @@ impl Render for SpectateApp {
             }
             row = row.child(send);
 
-            let mut stack = div().px(px(12.0)).pb(px(12.0)).pt(px(6.0));
-            if let Some(picker) = self.emote_picker_row(chat_width, cx) {
-                stack = stack.child(picker);
-            }
-            stack.child(row)
+            div().px(px(12.0)).pb(px(12.0)).pt(px(6.0)).child(row)
         } else if self.auth.is_some() {
             chat_composer_note("Log out and back in to enable sending.")
         } else {
@@ -25261,9 +27065,32 @@ impl Render for SpectateApp {
         }
         chat_body = chat_body.child(chat_area).child(composer);
 
+        let emote_overlay = if self.emote_picker_visible() && self.chat_composer_visible() {
+            let backdrop = div()
+                .id("emote-picker-backdrop")
+                .occlude()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        this.close_emote_picker(window, cx);
+                    }),
+                );
+            Some((
+                backdrop,
+                self.emote_picker_overlay(window, chat_width, composer_row_height, cx),
+            ))
+        } else {
+            None
+        };
+
         let notes_card = self.notes_open.then(|| self.notes_card(cx));
 
-        let chat = div()
+        let mut chat = div()
+            .relative()
             .w(px(chat_width))
             .min_h(px(0.0))
             .flex_none()
@@ -25276,6 +27103,9 @@ impl Render for SpectateApp {
             .children(search_panel)
             .children(notes_card)
             .child(chat_body);
+        if let Some((backdrop, popup)) = emote_overlay {
+            chat = chat.child(backdrop).child(popup);
+        }
 
         let right_panel = if archive_open {
             let vods = self.render_vods(cx);
@@ -26351,6 +28181,8 @@ impl Render for SpectateApp {
         let shortcuts_modal = self
             .shortcuts_open
             .then(|| self.shortcuts_modal(window_height, cx));
+        // The first-launch tour sits above the shell until Skip or Finish.
+        let onboarding_modal = self.onboarding_open.then(|| self.onboarding_modal(cx));
         let switcher_modal = self.switcher_open.then(|| self.switcher_modal(cx));
 
         // The sheet stays in the tree while it animates out, so the closing
@@ -26414,6 +28246,15 @@ impl Render for SpectateApp {
                     ),
                     "Cancel",
                     "Clear history",
+                ),
+                Confirmation::ClearProfileStats => (
+                    "Clear watch stats",
+                    format!(
+                        "Remove {} of watch time from the activity chart and the streamer list? Watch history and saved VOD positions stay.",
+                        profiles::format_watch_time(self.settings.watch_stats.total_seconds())
+                    ),
+                    "Cancel",
+                    "Clear stats",
                 ),
                 Confirmation::Import { path, replaced, .. } => (
                     "Import settings",
@@ -26748,6 +28589,9 @@ impl Render for SpectateApp {
             root = root.child(modal);
         }
         if let Some(modal) = resume_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = onboarding_modal {
             root = root.child(modal);
         }
         if let Some(splash) = boot_splash {
@@ -27764,6 +29608,9 @@ fn import_label(key: &str, value: &serde_json::Value) -> String {
         "auto_next" => "auto next".to_string(),
         "record_history" => "Record watch history".to_string(),
         "watch_history" => counted(count, "sidebar history entry"),
+        "watch_tracking" => "Watch tracking".to_string(),
+        "watch_stats" => "watch stats".to_string(),
+        "onboarding_done" => "tour".to_string(),
         "favorite_channels" => counted(count, "favourite"),
         "keys" => "shortcuts".to_string(),
         // A field a later version adds still gets named, so it cannot change
@@ -29489,6 +31336,7 @@ fn follow_row(
         let move_login = hover_login.clone();
         let menu_login = channel.login.clone();
         let menu_name = channel.name.clone();
+        let tip = sidebar::rail_tooltip(channel, &format_viewers(channel.viewers));
         let mut button = div()
             .id(SharedString::from(format!("followed-{}", channel.id)))
             .on_mouse_down(
@@ -29507,6 +31355,7 @@ fn follow_row(
                 }),
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.sidebar_search_editing = false;
                 this.follow_focus.focus(window);
                 this.follow_cursor = Some(login.clone());
                 if live {
@@ -29523,17 +31372,41 @@ fn follow_row(
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                 this.hover_follow(&move_login, f32::from(event.position.y), cx);
             }))
+            .tooltip(move |_, cx| {
+                cx.new(|_| TitleTooltip {
+                    text: SharedString::from(tip.clone()),
+                })
+                .into()
+            })
             .relative()
             .w_full()
+            .h(px(48.0))
+            .my(px(2.0))
             .flex()
+            .items_center()
             .justify_center()
-            .p(px(3.0))
-            .rounded(px(6.0))
-            .bg(if active { rgb(RAISED) } else { rgb(PANEL) })
-            .hover(|style| style.bg(rgb(HOVER)))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(if focused {
+                rgb(ACCENT_RING)
+            } else if active {
+                rgb(ACCENT)
+            } else {
+                rgba(0x00000000)
+            })
+            .bg(if active {
+                rgb(ACCENT_MUTED)
+            } else {
+                rgba(0x00000000)
+            })
+            .hover(
+                move |style| {
+                    if active { style } else { style.bg(rgb(HOVER)) }
+                },
+            )
             .child(avatar);
-        if focused {
-            button = button.border_1().border_color(rgb(ACCENT_RING));
+        if focused && !active {
+            button = button.bg(rgb(HOVER));
         }
         return button;
     }
@@ -29542,6 +31415,7 @@ fn follow_row(
     let move_login = hover_login.clone();
     let menu_login = channel.login.clone();
     let menu_name = channel.name.clone();
+    let pin_login = channel.login.clone();
     let mut row = div()
         .id(SharedString::from(format!("followed-{}", channel.id)))
         .on_mouse_down(
@@ -29560,6 +31434,7 @@ fn follow_row(
             }),
         )
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.sidebar_search_editing = false;
             this.follow_focus.focus(window);
             this.follow_cursor = Some(login.clone());
             if live {
@@ -29577,14 +31452,31 @@ fn follow_row(
             this.hover_follow(&move_login, f32::from(event.position.y), cx);
         }))
         .w_full()
+        .h(px(40.0))
         .flex()
         .items_center()
         .gap(px(8.0))
         .px(px(8.0))
-        .py(px(5.0))
+        .py(px(4.0))
         .rounded(px(4.0))
-        .bg(if active { rgb(RAISED) } else { rgb(PANEL) })
-        .hover(|style| style.bg(rgb(HOVER)))
+        .border_1()
+        .border_color(if focused {
+            rgb(ACCENT_RING)
+        } else if active {
+            rgb(ACCENT)
+        } else {
+            rgba(0x00000000)
+        })
+        .bg(if active {
+            rgb(ACCENT_MUTED)
+        } else {
+            rgb(PANEL)
+        })
+        .hover(
+            move |style| {
+                if active { style } else { style.bg(rgb(HOVER)) }
+            },
+        )
         .child(
             round_avatar(image, initial(&channel.name), 30.0).opacity(if live { 1.0 } else { 0.4 }),
         )
@@ -29597,28 +31489,17 @@ fn follow_row(
                 .gap(px(1.0))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(3.0))
-                        .children(favorite.then(|| {
-                            div()
-                                .flex_none()
-                                .child(icon_svg(icons::STAR, ACCENT_ON_DARK, 12.0))
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_size(px(12.0))
-                                .text_color(rgb(if live { TEXT } else { DIM }))
-                                .font_weight(if live {
-                                    FontWeight::BOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .truncate()
-                                .child(SharedString::from(channel.name.clone())),
-                        ),
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.0))
+                        .text_color(rgb(if live { TEXT } else { DIM }))
+                        .font_weight(if live {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .truncate()
+                        .child(SharedString::from(channel.name.clone())),
                 )
                 .child(
                     div()
@@ -29653,14 +31534,143 @@ fn follow_row(
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(DIM))
                 .child("VODs")
-        });
-    if focused {
-        row = row.border_1().border_color(rgb(ACCENT_RING));
+        })
+        .child(
+            div()
+                .id(SharedString::from(format!("follow-pin-{}", channel.id)))
+                .flex_none()
+                .w(px(22.0))
+                .h(px(22.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.toggle_favorite(&pin_login, cx);
+                    cx.stop_propagation();
+                }))
+                .hover(|style| style.bg(rgb(RAISED)))
+                .tooltip({
+                    let text = if favorite {
+                        "Unpin channel"
+                    } else {
+                        "Pin channel"
+                    };
+                    move |_, cx| {
+                        cx.new(|_| TitleTooltip {
+                            text: SharedString::from(text),
+                        })
+                        .into()
+                    }
+                })
+                .child(icon_svg(
+                    icons::STAR,
+                    if favorite { ACCENT_ON_DARK } else { MUTED },
+                    13.0,
+                )),
+        );
+    if focused && !active {
+        row = row.bg(rgb(HOVER));
     }
     row
 }
 
-fn follow_card(channel: &FollowedChannel, preview: Option<Arc<RenderImage>>) -> Div {
+/// The Offline header row of the followed list. A press folds or unfolds the
+/// offline channels under it, keeping the count visible either way.
+fn offline_header_row(count: usize, open: bool, cx: &mut Context<SpectateApp>) -> Stateful<Div> {
+    div()
+        .id("offline-header")
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.sidebar_offline_open = !this.sidebar_offline_open;
+            this.follow_cursor = None;
+            this.follow_hover = None;
+            this.close_follow_card(cx);
+            cx.notify();
+        }))
+        .w_full()
+        .h(px(40.0))
+        .px(px(8.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(rgba(0x00000000))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(HOVER)))
+        .tooltip({
+            let text = if open {
+                "Hide offline channels"
+            } else {
+                "Show offline channels"
+            };
+            move |_, cx| {
+                cx.new(|_| TitleTooltip {
+                    text: SharedString::from(text),
+                })
+                .into()
+            }
+        })
+        .child(
+            div()
+                .w(px(8.0))
+                .text_size(px(9.0))
+                .text_color(rgb(MUTED))
+                .child(if open { "v" } else { ">" }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .text_size(px(10.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(MUTED))
+                .child("Offline"),
+        )
+        .child(
+            div()
+                .text_size(px(9.5))
+                .text_color(rgb(DIM))
+                .child(count.to_string()),
+        )
+}
+
+/// One plain empty-state line and its one action, for the sidebar.
+fn empty_state_block(
+    state: &empty_states::State,
+    id: &'static str,
+    cx: &mut Context<SpectateApp>,
+) -> Div {
+    let action = state.action();
+    div()
+        .px(px(10.0))
+        .py(px(12.0))
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(8.0))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(rgb(MUTED))
+                .child(SharedString::from(state.line())),
+        )
+        .child(
+            bar_button(action.label(), false)
+                .id(id)
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.run_empty_action(action, window, cx);
+                })),
+        )
+}
+
+fn follow_card(
+    channel: &FollowedChannel,
+    preview: Option<Arc<RenderImage>>,
+    failed: bool,
+    app: Entity<SpectateApp>,
+) -> Div {
     let image_height = FOLLOW_CARD_IMAGE_HEIGHT;
 
     let mut image_area = div()
@@ -29686,6 +31696,41 @@ fn follow_card(channel: &FollowedChannel, preview: Option<Arc<RenderImage>>) -> 
                     .left(px(6.0))
                     .child(pill("LIVE", LIVE)),
             );
+    } else if failed {
+        let retry_app = app.clone();
+        image_area = image_area.child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(MUTED))
+                        .child(empty_states::State::ImageFailed.line()),
+                )
+                .child(
+                    div()
+                        .id("follow-preview-retry")
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(rgb(EDGE))
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(TEXT))
+                        .hover(|style| style.bg(rgb(HOVER)))
+                        .on_click(move |_, _, cx| {
+                            let app = retry_app.clone();
+                            app.update(cx, |app, cx| app.retry_follow_preview(cx));
+                        })
+                        .child("Retry"),
+                ),
+        );
     } else {
         image_area = image_area.child(
             div()
@@ -29976,6 +32021,80 @@ fn decoded_resolution(stats: &BackendStats) -> Option<String> {
 }
 
 /// Seconds since the Unix epoch, or nothing if the clock is before it.
+/// Media seconds that count between two polls. A paused player or a stalled
+/// buffer has not moved the playhead, so it counts nothing. A seek or a jump
+/// cannot claim more than the wall time that passed at the playback speed.
+fn played_seconds(advanced: f64, wall: f64, speed: f64) -> f64 {
+    if !advanced.is_finite() || !wall.is_finite() || advanced <= 0.0 || wall <= 0.0 {
+        return 0.0;
+    }
+    let speed = if speed.is_finite() && speed > 0.0 {
+        speed
+    } else {
+        1.0
+    };
+    advanced.min(wall * speed * 1.5 + 0.5)
+}
+
+#[cfg(test)]
+mod watch_time_tests {
+    use super::played_seconds;
+
+    #[test]
+    fn the_tour_opens_only_on_a_fresh_profile_without_a_debug_hook() {
+        assert!(super::onboarding_on_launch(false, false));
+        assert!(!super::onboarding_on_launch(true, false));
+        assert!(!super::onboarding_on_launch(false, true));
+        assert!(!super::onboarding_on_launch(true, true));
+    }
+
+    #[test]
+    fn a_stall_or_a_seek_back_counts_nothing() {
+        assert_eq!(played_seconds(0.0, 0.25, 1.0), 0.0);
+        assert_eq!(played_seconds(-2.0, 0.25, 1.0), 0.0);
+        assert_eq!(played_seconds(0.25, 0.0, 1.0), 0.0);
+        assert_eq!(played_seconds(f64::NAN, 0.25, 1.0), 0.0);
+    }
+
+    #[test]
+    fn real_playback_counts_its_advance_and_a_jump_is_clamped() {
+        assert!((played_seconds(0.25, 0.25, 1.0) - 0.25).abs() < 1e-9);
+        // A forward seek cannot claim more than the wall time that passed.
+        assert!((played_seconds(300.0, 0.25, 1.0) - (0.25 * 1.5 + 0.5)).abs() < 1e-9);
+        // Double speed advances media twice as fast as the wall clock.
+        assert!((played_seconds(0.5, 0.25, 2.0) - 0.5).abs() < 1e-9);
+        // A junk speed falls back to 1x.
+        assert!((played_seconds(0.25, 0.25, 0.0) - 0.25).abs() < 1e-9);
+    }
+}
+
+/// Whether the first-launch tour opens on this run. A fresh profile gets it,
+/// and a finished or skipped one never does.
+fn onboarding_on_launch(onboarding_done: bool, debug_hook: bool) -> bool {
+    !onboarding_done && !debug_hook
+}
+
+/// A debug run driven by a fixture or a dialog hook is not a fresh viewer, so
+/// the smoke jobs see the shell they were written to check. Release builds
+/// never skip the tour.
+#[cfg(debug_assertions)]
+fn onboarding_debug_hook() -> bool {
+    [
+        "SPECTATE_AUTOPLAY",
+        "SPECTATE_FIXTURE_URL",
+        "SPECTATE_FIXTURE_CHAT_URL",
+        "SPECTATE_UPDATE_PROMPT",
+        "SPECTATE_NOTES_PROBE",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some())
+}
+
+#[cfg(not(debug_assertions))]
+fn onboarding_debug_hook() -> bool {
+    false
+}
+
 fn unix_now() -> Option<u64> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -30007,16 +32126,6 @@ fn format_uptime(seconds: u64) -> String {
 
 /// The cursor row after a key press, clamped at both ends so a held arrow
 /// stops at the last row instead of wrapping around to the first.
-fn next_follow_index(current: Option<usize>, delta: isize, len: usize) -> Option<usize> {
-    let last = len.checked_sub(1)?;
-    let index = match current {
-        Some(index) => index.min(last) as isize + delta,
-        None if delta < 0 => last as isize,
-        None => 0,
-    };
-    Some(index.clamp(0, last as isize) as usize)
-}
-
 fn format_viewers(viewers: u64) -> String {
     if viewers >= 1_000_000 {
         format!("{:.1}M", viewers as f64 / 1_000_000.0)
@@ -32339,7 +34448,14 @@ mod tests {
             .collect();
         assert_eq!(
             labels,
-            ["Account", "Playback", "Chat", "Keys", "Diagnostics"]
+            [
+                "Account",
+                "Playback",
+                "Profiles",
+                "Chat",
+                "Keys",
+                "Diagnostics"
+            ]
         );
         let ids: std::collections::BTreeSet<&str> = SettingsSection::ALL
             .iter()
@@ -32363,6 +34479,7 @@ mod tests {
             match section {
                 SettingsSection::Account => "fn settings_account",
                 SettingsSection::Playback => "fn settings_playback",
+                SettingsSection::Profiles => "fn settings_profiles",
                 SettingsSection::Chat => "fn settings_chat",
                 SettingsSection::Keys => "fn settings_keys",
                 SettingsSection::Diagnostics => "fn settings_diagnostics",
@@ -32607,6 +34724,55 @@ mod tests {
             &playback_rows,
         );
 
+        // Profiles paints the tracking switch, then the streamer list and its
+        // Show all toggle only while the list is cut short, then Clear stats,
+        // then the tour replay button.
+        assert_painted_in_order(
+            SettingsSection::Profiles,
+            &[
+                "settings-profiles-tracking",
+                "settings-profiles-show-all",
+                "settings-profiles-clear",
+                "settings-profiles-replay",
+            ],
+        );
+        assert_eq!(
+            settings_control_slots(SettingsSection::Profiles, &settings, signed_in),
+            [0, 2, 3]
+        );
+        assert_tab_order_matches_paint(
+            SettingsSection::Profiles,
+            &settings,
+            signed_in,
+            &[
+                "settings-profiles-tracking",
+                "settings-profiles-clear",
+                "settings-profiles-replay",
+            ],
+        );
+        let mut long_profile = settings.clone();
+        for index in 0..10 {
+            long_profile
+                .watch_stats
+                .channels
+                .insert(format!("channel{index}"), 60 + index as u64);
+        }
+        assert_eq!(
+            settings_control_slots(SettingsSection::Profiles, &long_profile, signed_in),
+            [0, 1, 2, 3]
+        );
+        assert_tab_order_matches_paint(
+            SettingsSection::Profiles,
+            &long_profile,
+            signed_in,
+            &[
+                "settings-profiles-tracking",
+                "settings-profiles-show-all",
+                "settings-profiles-clear",
+                "settings-profiles-replay",
+            ],
+        );
+
         // Chat paints text, then width, then the timestamps switch, then the
         // three filters and the login list.
         assert_painted_in_order(
@@ -32757,8 +34923,8 @@ mod tests {
             settings_slot_keyboard_focus,
         };
 
-        // Four section entries and the close button come first in the tab
-        // order, so the body's first control is the sixth target.
+        // The section entries and the close button come first in the tab
+        // order, so the body's first control is one past them.
         assert_eq!(
             SETTINGS_LEADING_TARGETS,
             SettingsSection::ALL.len() + 1,
@@ -33365,14 +35531,16 @@ mod tests {
             "the Emotes control is not a stop"
         );
 
-        // With the picker open the grid follows the draft, so Tab from the
-        // composer enters it on the first cell and Shift+Tab leaves upward.
+        // With the picker open the search field and grid follow the draft, so
+        // Tab from the composer enters the field, then the grid, and Shift+Tab
+        // leaves upward.
         let open = focus_order(&player, true, 3, true, &ShellControl::ALL, true);
         let draft = open
             .iter()
             .position(|stop| *stop == FocusStop::Chat)
             .expect("the draft is a stop");
-        assert_eq!(open[draft + 1], FocusStop::PickerGrid);
+        assert_eq!(open[draft + 1], FocusStop::PickerSearch);
+        assert_eq!(open[draft + 2], FocusStop::PickerGrid);
         assert_eq!(open[draft - 1], FocusStop::Shell(ShellControl::EmotePicker));
 
         // Nothing painted means nothing to stop on.
@@ -33397,9 +35565,10 @@ mod tests {
             .iter()
             .position(|stop| *stop == FocusStop::Chat)
             .expect("the draft is a stop");
-        // Tab from the draft enters the grid, and Shift+Tab from the grid
-        // returns to the draft because it sits directly before it.
-        assert_eq!(stops[draft + 1], FocusStop::PickerGrid);
+        // Tab from the draft enters the search field, then the grid. Shift+Tab
+        // from the search field returns to the draft.
+        assert_eq!(stops[draft + 1], FocusStop::PickerSearch);
+        assert_eq!(stops[draft + 2], FocusStop::PickerGrid);
         assert_eq!(stops[draft], FocusStop::Chat);
     }
 
@@ -33410,6 +35579,14 @@ mod tests {
         assert_eq!(
             picker_escape_target(Some(FocusStop::Shell(ShellControl::SendChat))),
             FocusStop::Shell(ShellControl::SendChat)
+        );
+        assert_eq!(
+            picker_escape_target(Some(FocusStop::PickerSearch)),
+            FocusStop::Chat
+        );
+        assert_eq!(
+            picker_escape_target(Some(FocusStop::PickerGrid)),
+            FocusStop::Chat
         );
         assert_eq!(picker_escape_target(None), FocusStop::Chat);
     }
@@ -33937,19 +36114,6 @@ mod tests {
             super::stream_uptime_seconds(&stream_info(true, None), 1_600),
             None
         );
-    }
-
-    #[test]
-    fn the_followed_cursor_clamps_at_both_ends() {
-        assert_eq!(super::next_follow_index(None, 1, 0), None);
-        assert_eq!(super::next_follow_index(None, -1, 0), None);
-        assert_eq!(super::next_follow_index(None, 1, 4), Some(0));
-        assert_eq!(super::next_follow_index(None, -1, 4), Some(3));
-        assert_eq!(super::next_follow_index(Some(1), 1, 4), Some(2));
-        assert_eq!(super::next_follow_index(Some(1), -1, 4), Some(0));
-        assert_eq!(super::next_follow_index(Some(0), -1, 4), Some(0));
-        assert_eq!(super::next_follow_index(Some(3), 1, 4), Some(3));
-        assert_eq!(super::next_follow_index(Some(9), 1, 4), Some(3));
     }
 
     fn followed_channel(login: &str, live: bool, viewers: u64) -> super::FollowedChannel {
@@ -34985,6 +37149,63 @@ mod tests {
             picker_enter(0, viewer_emote_notice(ViewerEmotesState::Failed)),
             PickerEnter::Notice(ViewerEmoteAction::Retry)
         );
+    }
+
+    #[test]
+    fn the_picker_opens_on_recent_picks_or_the_channel_set() {
+        use super::{PickerSource, default_picker_source};
+        assert_eq!(default_picker_source(&[]), PickerSource::Channel7tv);
+        assert_eq!(
+            default_picker_source(&["Kappa".to_string()]),
+            PickerSource::Recent
+        );
+    }
+
+    #[test]
+    fn the_favourites_source_uses_the_star() {
+        use super::PickerSource;
+        assert_eq!(PickerSource::Favorites.label(), "Favourites");
+        assert_eq!(PickerSource::Favorites.icon(), crate::icons::STAR);
+    }
+
+    #[test]
+    fn favourites_keep_their_added_order_and_filter_by_name() {
+        use super::favorite_picker_section;
+        let mut set = spectate_chat::EmoteSet::default();
+        set.insert(spectate_chat::Emote::twitch("1", "Wave"));
+        set.insert(spectate_chat::Emote::twitch("2", "Kappa"));
+        let groups = [("Channel", &set)];
+        let favorites = vec![
+            "Wave".to_string(),
+            "Missing".to_string(),
+            "Kappa".to_string(),
+        ];
+
+        let all = favorite_picker_section(&favorites, &groups, "");
+        let names: Vec<&str> = all[0]
+            .emotes
+            .iter()
+            .map(|emote| emote.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Wave", "Kappa"]);
+
+        let filtered = favorite_picker_section(&favorites, &groups, "KA");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].emotes.len(), 1);
+        assert_eq!(filtered[0].emotes[0].name, "Kappa");
+    }
+
+    #[test]
+    fn every_picker_source_has_its_own_icon() {
+        use super::PickerSource;
+        for (index, source) in PickerSource::ALL.iter().enumerate() {
+            assert!(
+                !PickerSource::ALL[..index]
+                    .iter()
+                    .any(|earlier| earlier.icon() == source.icon()),
+                "{source:?} reuses an icon"
+            );
+        }
     }
 
     #[test]

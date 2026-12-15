@@ -109,6 +109,11 @@ const MAX_VOD_POSITIONS: usize = 200;
 /// Watch history entries the file keeps. Each one is a channel, a start time,
 /// a length, and at most one VOD position, so the cap bounds the file.
 pub const MAX_WATCH_HISTORY: usize = 200;
+/// Days the activity chart keeps. One year fills the grid and bounds the file.
+pub const MAX_WATCH_DAYS: usize = 366;
+/// Channels the per-streamer totals keep. Past this many the smallest total
+/// goes, so the list stays bounded.
+pub const MAX_WATCH_CHANNELS: usize = 200;
 /// The per-channel map has the same growth problem: one entry per channel
 /// ever tuned. Past this many the entry used longest ago goes.
 const MAX_CHANNEL_PREFS: usize = 200;
@@ -139,11 +144,17 @@ fn default_record_history() -> bool {
     true
 }
 
+fn default_watch_tracking() -> bool {
+    true
+}
+
 /// The longest login list the settings file will carry. The list is text the
 /// viewer typed, so a corrupt file must not make every write grow.
 const MAX_CHAT_HIDDEN_LOGINS: usize = 512;
 /// Emote names the picker keeps in its recent section.
 pub const RECENT_EMOTES_MAX: usize = 24;
+/// Emote names the picker keeps in its favourites source.
+pub const FAVORITE_EMOTES_MAX: usize = 100;
 
 fn default_flash_live_follows() -> bool {
     DEFAULT_FLASH_LIVE_FOLLOWS
@@ -270,6 +281,10 @@ pub struct Settings {
     /// shows them as its first section.
     #[serde(default)]
     pub recent_emotes: Vec<String>,
+    /// Emote names the viewer marked as favourites, in the order added. The
+    /// picker shows them as its own source.
+    #[serde(default)]
+    pub favorite_emotes: Vec<String>,
     /// Ask before a VOD resumes at its saved position. Off always starts the
     /// VOD from the beginning.
     pub vod_resume: bool,
@@ -330,6 +345,17 @@ pub struct Settings {
     /// save both cap it, so a hand-edited file cannot grow without bound.
     #[serde(default)]
     pub watch_history: Vec<WatchEntry>,
+    /// Record watch time per day and per channel. On by default; off records
+    /// nothing new and keeps the totals already there.
+    #[serde(default = "default_watch_tracking")]
+    pub watch_tracking: bool,
+    /// Watch time totals for the profiles page. A load and a save both cap it.
+    #[serde(default)]
+    pub watch_stats: WatchStats,
+    /// The first-launch tour was skipped or finished. `Settings::default()` is
+    /// true so an existing settings file never shows the tour; a fresh install
+    /// is detected by the missing file and sets this false.
+    pub onboarding_done: bool,
     /// Channels the viewer pinned, as normalized logins. They lead the followed
     /// list: live favourites first, then offline favourites.
     #[serde(default)]
@@ -371,6 +397,90 @@ pub struct WatchEntry {
     pub vod_position: Option<f64>,
 }
 
+/// Local watch time totals: seconds per local day for the activity chart and
+/// seconds per channel for the streamer list.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WatchStats {
+    pub days: BTreeMap<String, u64>,
+    pub channels: BTreeMap<String, u64>,
+}
+
+impl WatchStats {
+    /// Add seconds to one day and one channel. Blank names and zero seconds are
+    /// ignored, and both maps are capped after every write.
+    pub fn add(&mut self, day: &str, channel: &str, seconds: u64) {
+        let day = day.trim();
+        let channel = channel_key(channel);
+        if day.is_empty() || channel.is_empty() || seconds == 0 {
+            return;
+        }
+        *self.days.entry(day.to_string()).or_insert(0) += seconds;
+        *self.channels.entry(channel).or_insert(0) += seconds;
+        self.cap();
+    }
+
+    /// The channel totals, largest first, with the name as the tie breaker.
+    pub fn sorted_channels(&self) -> Vec<(String, u64)> {
+        let mut rows: Vec<(String, u64)> = self
+            .channels
+            .iter()
+            .filter(|(channel, seconds)| !channel.is_empty() && **seconds > 0)
+            .map(|(channel, seconds)| (channel.clone(), *seconds))
+            .collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        rows
+    }
+
+    pub fn total_seconds(&self) -> u64 {
+        self.days.values().sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.days.is_empty() && self.channels.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.days.clear();
+        self.channels.clear();
+    }
+
+    /// Drop junk rows, normalize channel keys, and apply both caps. A
+    /// hand-edited file cannot grow the settings file without bound.
+    pub fn sanitize(&mut self) {
+        self.days
+            .retain(|day, seconds| !day.trim().is_empty() && *seconds > 0);
+        self.channels
+            .retain(|channel, seconds| !channel_key(channel).is_empty() && *seconds > 0);
+        let channels = std::mem::take(&mut self.channels);
+        for (channel, seconds) in channels {
+            *self.channels.entry(channel_key(&channel)).or_insert(0) += seconds;
+        }
+        self.cap();
+    }
+
+    /// Keep the newest days and the channels with the largest totals.
+    fn cap(&mut self) {
+        while self.days.len() > MAX_WATCH_DAYS {
+            let Some(oldest) = self.days.keys().next().cloned() else {
+                break;
+            };
+            self.days.remove(&oldest);
+        }
+        while self.channels.len() > MAX_WATCH_CHANNELS {
+            let Some(smallest) = self
+                .channels
+                .iter()
+                .min_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+                .map(|(channel, _)| channel.clone())
+            else {
+                break;
+            };
+            self.channels.remove(&smallest);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VodHistoryEntry {
     pub id: String,
@@ -399,6 +509,26 @@ pub fn remember_emote(recent: &mut Vec<String>, name: &str) {
     recent.truncate(RECENT_EMOTES_MAX);
 }
 
+/// Add or remove an emote favourite. A new name goes at the end, so the list
+/// keeps the order the viewer added them in. Returns whether the name is now a
+/// favourite.
+pub fn toggle_favorite_emote(favorites: &mut Vec<String>, name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    if let Some(index) = favorites.iter().position(|existing| existing == name) {
+        favorites.remove(index);
+        false
+    } else {
+        if favorites.len() >= FAVORITE_EMOTES_MAX {
+            favorites.remove(0);
+        }
+        favorites.push(name.to_string());
+        true
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -420,6 +550,7 @@ impl Default for Settings {
             vod_position_used: HashMap::new(),
             vod_history: Vec::new(),
             recent_emotes: Vec::new(),
+            favorite_emotes: Vec::new(),
             vod_resume: true,
             vod_skip_muted: false,
             vod_chat: false,
@@ -434,6 +565,9 @@ impl Default for Settings {
             auto_next: false,
             record_history: default_record_history(),
             watch_history: Vec::new(),
+            watch_tracking: default_watch_tracking(),
+            watch_stats: WatchStats::default(),
+            onboarding_done: true,
             channel_prefs: BTreeMap::new(),
             channel_clock: 0,
             remember_quality: DEFAULT_REMEMBER_QUALITY,
@@ -497,10 +631,22 @@ impl Settings {
                     .is_none_or(|position| position.is_finite() && position >= 0.0)
         });
         self.watch_history.truncate(MAX_WATCH_HISTORY);
+        self.watch_stats.sanitize();
         // A hand-edited list cannot grow without bound or carry a name the
         // picker would show as an empty cell.
         self.recent_emotes.retain(|name| !name.trim().is_empty());
         self.recent_emotes.truncate(RECENT_EMOTES_MAX);
+        // Favourites keep the order they were added in, so a hand-edited file
+        // cannot duplicate a name or grow past the cap.
+        let mut favorites = Vec::new();
+        for name in self.favorite_emotes.drain(..) {
+            let name = name.trim();
+            if !name.is_empty() && !favorites.iter().any(|existing| existing == name) {
+                favorites.push(name.to_string());
+            }
+        }
+        self.favorite_emotes = favorites;
+        self.favorite_emotes.truncate(FAVORITE_EMOTES_MAX);
 
         for prefs in self.channel_prefs.values_mut() {
             if prefs
@@ -523,9 +669,10 @@ impl Settings {
     }
 
     /// Record one finished watch. Newest first, capped, and a no-op while
-    /// recording is off, which leaves the entries already there in place.
+    /// recording is off or watch tracking is off, which leaves the entries
+    /// already there in place.
     pub fn record_watch(&mut self, entry: WatchEntry) {
-        if !self.record_history {
+        if !self.record_history || !self.watch_tracking {
             return;
         }
         self.watch_history.insert(0, entry);
@@ -536,6 +683,27 @@ impl Settings {
     /// reopened from a channel row still resumes.
     pub fn clear_watch_history(&mut self) {
         self.watch_history.clear();
+    }
+
+    /// Record playback seconds on one local day for one channel. Returns false
+    /// and records nothing while tracking is off, so opting out stops new data
+    /// without dropping what is already there.
+    pub fn add_watch_time(&mut self, day: &str, channel: &str, seconds: u64) -> bool {
+        if !self.watch_tracking
+            || seconds == 0
+            || day.trim().is_empty()
+            || channel_key(channel).is_empty()
+        {
+            return false;
+        }
+        self.watch_stats.add(day, channel, seconds);
+        true
+    }
+
+    /// Drop the profiles page totals. The sidebar watch history and saved VOD
+    /// positions stay.
+    pub fn clear_watch_stats(&mut self) {
+        self.watch_stats.clear();
     }
 
     /// Drop the one entry for this channel. Logins are case insensitive, and a
@@ -657,9 +825,13 @@ impl Settings {
             vod_position_used: kept.vod_position_used,
             vod_history: kept.vod_history,
             watch_history: kept.watch_history,
+            watch_tracking: kept.watch_tracking,
+            watch_stats: kept.watch_stats,
+            onboarding_done: kept.onboarding_done,
             channel_prefs: kept.channel_prefs,
             channel_clock: kept.channel_clock,
             favorite_channels: kept.favorite_channels,
+            favorite_emotes: kept.favorite_emotes,
             ..Self::default()
         };
     }
@@ -790,7 +962,9 @@ pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
     // The same bound on the copy, so a live list over the cap never grows the
     // file even if the write happens between a record and the next load.
     capped.watch_history.truncate(MAX_WATCH_HISTORY);
+    capped.watch_stats.sanitize();
     capped.recent_emotes.truncate(RECENT_EMOTES_MAX);
+    capped.favorite_emotes.truncate(FAVORITE_EMOTES_MAX);
     let json = serde_json::to_vec_pretty(&capped).map_err(io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     let mut file = fs::File::create(&tmp)?;
@@ -867,6 +1041,7 @@ mod tests {
                 game: Some("Escape from Tarkov".to_string()),
             }],
             recent_emotes: vec!["Kappa".to_string(), "Wave".to_string()],
+            favorite_emotes: vec!["Kappa".to_string()],
             vod_resume: false,
             vod_skip_muted: true,
             vod_chat: true,
@@ -898,6 +1073,12 @@ mod tests {
             auto_next: true,
             favorite_channels: BTreeSet::from(["Tarik".to_string()]),
             keys: BTreeMap::from([("pause".to_string(), vec!["J".to_string()])]),
+            watch_tracking: false,
+            watch_stats: WatchStats {
+                days: BTreeMap::from([("2026-12-15".to_string(), 3600)]),
+                channels: BTreeMap::from([("shroud".to_string(), 3600)]),
+            },
+            onboarding_done: true,
             chat_filters: Default::default(),
         };
 
@@ -948,6 +1129,95 @@ mod tests {
 
         assert!(load(&path).unwrap().recent_emotes.is_empty());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn favorite_emotes_survive_save_and_load() {
+        let dir = temp_dir("favorite-emotes");
+        let path = dir.join("settings.json");
+        let settings = Settings {
+            favorite_emotes: vec!["Kappa".to_string(), "Wave".to_string()],
+            ..Settings::default()
+        };
+
+        save(&path, &settings).unwrap();
+
+        assert_eq!(
+            load(&path).unwrap().favorite_emotes,
+            settings.favorite_emotes
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_favorite_toggle_adds_in_order_and_removes() {
+        let mut favorites = Vec::new();
+
+        assert!(toggle_favorite_emote(&mut favorites, "Kappa"));
+        assert!(toggle_favorite_emote(&mut favorites, "Wave"));
+        assert_eq!(favorites, vec!["Kappa".to_string(), "Wave".to_string()]);
+
+        assert!(!toggle_favorite_emote(&mut favorites, "Kappa"));
+        assert_eq!(favorites, vec!["Wave".to_string()]);
+
+        assert!(!toggle_favorite_emote(&mut favorites, "  "));
+        assert_eq!(favorites, vec!["Wave".to_string()]);
+    }
+
+    #[test]
+    fn a_favorite_at_the_cap_drops_the_oldest() {
+        let mut favorites: Vec<String> = (0..FAVORITE_EMOTES_MAX)
+            .map(|index| format!("Emote{index}"))
+            .collect();
+
+        assert!(toggle_favorite_emote(&mut favorites, "New"));
+
+        assert_eq!(favorites.len(), FAVORITE_EMOTES_MAX);
+        assert_eq!(favorites[0], "Emote1");
+        assert_eq!(favorites.last().unwrap(), "New");
+    }
+
+    #[test]
+    fn a_settings_file_without_favorite_emotes_loads_an_empty_list() {
+        let dir = temp_dir("no-favorite-emotes");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"channel":"tarik"}"#).unwrap();
+
+        assert!(load(&path).unwrap().favorite_emotes.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn favorite_emotes_are_trimmed_deduped_and_capped() {
+        let mut settings = Settings {
+            favorite_emotes: vec![
+                " Kappa ".to_string(),
+                "Wave".to_string(),
+                "Kappa".to_string(),
+                "  ".to_string(),
+            ],
+            ..Settings::default()
+        };
+
+        settings.sanitize();
+
+        assert_eq!(
+            settings.favorite_emotes,
+            vec!["Kappa".to_string(), "Wave".to_string()]
+        );
+
+        for index in 0..FAVORITE_EMOTES_MAX + 5 {
+            settings.favorite_emotes.push(format!("Emote{index}"));
+        }
+        settings.sanitize();
+
+        assert_eq!(settings.favorite_emotes.len(), FAVORITE_EMOTES_MAX);
+        assert_eq!(settings.favorite_emotes[0], "Kappa");
+        assert_eq!(
+            settings.favorite_emotes.last().unwrap(),
+            &format!("Emote{}", FAVORITE_EMOTES_MAX - 3)
+        );
     }
 
     /// A settings file written before the remembered account existed loads with
@@ -1037,6 +1307,9 @@ mod tests {
         assert!(settings.channel_prefs.is_empty());
         assert!(settings.remember_quality);
         assert!(settings.favorite_channels.is_empty());
+        assert!(settings.watch_tracking);
+        assert!(settings.watch_stats.is_empty());
+        assert!(settings.onboarding_done);
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1950,6 +2223,7 @@ mod tests {
                 game: Some("Escape from Tarkov".to_string()),
             }],
             recent_emotes: vec!["Kappa".to_string(), "Wave".to_string()],
+            favorite_emotes: vec!["Kappa".to_string()],
             vod_resume: false,
             vod_skip_muted: true,
             vod_chat: true,
@@ -1981,6 +2255,12 @@ mod tests {
             auto_next: true,
             favorite_channels: BTreeSet::from(["tarik".to_string()]),
             keys: BTreeMap::from([("pause".to_string(), vec!["J".to_string()])]),
+            watch_tracking: false,
+            watch_stats: WatchStats {
+                days: BTreeMap::from([("2026-12-15".to_string(), 3600)]),
+                channels: BTreeMap::from([("shroud".to_string(), 3600)]),
+            },
+            onboarding_done: false,
             chat_filters: Default::default(),
         }
     }
@@ -1997,9 +2277,13 @@ mod tests {
             vod_position_used: before.vod_position_used.clone(),
             vod_history: before.vod_history.clone(),
             watch_history: before.watch_history.clone(),
+            watch_tracking: before.watch_tracking,
+            watch_stats: before.watch_stats.clone(),
+            onboarding_done: before.onboarding_done,
             channel_prefs: before.channel_prefs.clone(),
             channel_clock: before.channel_clock,
             favorite_channels: before.favorite_channels.clone(),
+            favorite_emotes: before.favorite_emotes.clone(),
             ..Settings::default()
         }
     }
@@ -2267,5 +2551,138 @@ mod tests {
         assert_eq!(loaded.chat_density, DEFAULT_CHAT_SCALE);
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tracking_off_records_nothing_and_keeps_the_totals() {
+        let mut settings = Settings::default();
+        assert!(settings.add_watch_time("2026-12-15", "Tarik", 120));
+        settings.watch_tracking = false;
+
+        assert!(!settings.add_watch_time("2026-12-15", "tarik", 300));
+        settings.record_watch(WatchEntry {
+            channel: "tarik".to_string(),
+            started_at: 1,
+            seconds: 60,
+            vod_position: None,
+        });
+        assert_eq!(settings.watch_stats.days["2026-12-15"], 120);
+        assert_eq!(settings.watch_stats.channels["tarik"], 120);
+        assert!(
+            settings.watch_history.is_empty(),
+            "tracking off records no history"
+        );
+    }
+
+    #[test]
+    fn watch_time_accumulates_per_day_and_channel() {
+        let mut settings = Settings::default();
+        assert!(settings.add_watch_time("2026-12-14", "#Shroud", 90));
+        assert!(settings.add_watch_time("2026-12-15", "shroud", 30));
+        assert!(settings.add_watch_time("2026-12-15", "tarik", 60));
+        assert!(!settings.add_watch_time("2026-12-15", "tarik", 0));
+        assert!(!settings.add_watch_time("2026-12-15", "  ", 60));
+        assert!(!settings.add_watch_time("", "tarik", 60));
+
+        assert_eq!(settings.watch_stats.days["2026-12-15"], 90);
+        assert_eq!(settings.watch_stats.channels["shroud"], 120);
+        assert_eq!(
+            settings.watch_stats.sorted_channels(),
+            vec![("shroud".to_string(), 120), ("tarik".to_string(), 60)]
+        );
+        assert_eq!(settings.watch_stats.total_seconds(), 180);
+    }
+
+    #[test]
+    fn watch_days_stop_at_the_cap_and_keep_the_newest() {
+        let mut stats = WatchStats::default();
+        for day in 0..MAX_WATCH_DAYS + 5 {
+            stats.add(&format!("2025-{day:03}-01"), "tarik", 1);
+        }
+
+        assert_eq!(stats.days.len(), MAX_WATCH_DAYS);
+        assert!(!stats.days.contains_key("2025-000-01"));
+        assert!(
+            stats
+                .days
+                .contains_key(&format!("2025-{:03}-01", MAX_WATCH_DAYS + 4))
+        );
+    }
+
+    #[test]
+    fn watch_channels_stop_at_the_cap_and_keep_the_largest_totals() {
+        let mut stats = WatchStats::default();
+        for index in 0..MAX_WATCH_CHANNELS + 5 {
+            stats.add(
+                "2026-12-15",
+                &format!("channel{index:03}"),
+                (index + 1) as u64,
+            );
+        }
+
+        assert_eq!(stats.channels.len(), MAX_WATCH_CHANNELS);
+        assert!(!stats.channels.contains_key("channel000"));
+        assert!(
+            stats
+                .channels
+                .contains_key(&format!("channel{:03}", MAX_WATCH_CHANNELS + 4))
+        );
+    }
+
+    #[test]
+    fn clearing_empties_the_watch_stats() {
+        let mut settings = Settings::default();
+        settings.add_watch_time("2026-12-15", "tarik", 60);
+        settings.add_watch_time("2026-12-15", "shroud", 120);
+
+        settings.clear_watch_stats();
+
+        assert!(settings.watch_stats.is_empty());
+        assert_eq!(settings.watch_stats.total_seconds(), 0);
+    }
+
+    #[test]
+    fn a_hand_edited_stats_block_is_bounded_and_normalized_on_load() {
+        let dir = temp_dir("watch-stats-load");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        let channels = (0..MAX_WATCH_CHANNELS + 3)
+            .map(|index| format!("\"ch{index:03}\": {}", index + 1))
+            .collect::<Vec<_>>()
+            .join(",");
+        fs::write(
+            &path,
+            format!(
+                r#"{{"watch_stats":{{"days":{{"2026-12-15":30,"":5,"2026-12-14":0}},"channels":{{{channels},"Shroud":9999,"shroud":1}}}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let settings = load(&path).unwrap();
+        assert_eq!(settings.watch_stats.days.len(), 1);
+        assert_eq!(settings.watch_stats.days["2026-12-15"], 30);
+        assert_eq!(settings.watch_stats.channels.len(), MAX_WATCH_CHANNELS);
+        assert_eq!(settings.watch_stats.channels.get("shroud"), Some(&10000));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_default_profile_treats_the_tour_as_done() {
+        assert!(Settings::default().onboarding_done);
+    }
+
+    #[test]
+    fn reset_keeps_watch_stats_tracking_and_tour_state() {
+        let mut settings = varied_settings();
+        let before = settings.watch_stats.clone();
+        assert!(!settings.watch_tracking);
+        assert!(!settings.onboarding_done);
+
+        settings.reset_to_defaults();
+
+        assert_eq!(settings.watch_stats, before);
+        assert!(!settings.watch_tracking);
+        assert!(!settings.onboarding_done);
     }
 }
