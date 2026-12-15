@@ -436,7 +436,8 @@ One known flake: `smoke-end` failed once when a recovery load landed 0.2 seconds
 | `Proxy smoke / timeout` | The break never ends and no clean or preview session appears. The proxy gives up at its break deadline, the app logs the fallback and streams the direct ads, and it falls back once. |
 | `Proxy smoke / seek` | The proxy holds a DVR window through the ad break and the job seeks back 10 seconds with mpv's IPC. The picture keeps fetching the playlist and the break still completes, with no restart. |
 | `Installer / windows-x86_64` | The Windows installer packages from a stamped version and uploads the `.exe` and its SHA-256. |
-| `Installer / smoke` | The previous release installs, the new build installs over it, and the installed exe, bundled mpv, and `spectate.exe --version` answer are read back. |
+| `Installer / smoke` | The previous release installs, the new build installs over it, the installed exe reports the input version through `--version`, the bundled mpv is present, and the uninstall registry entry exists. |
+
 | `Release / windows-x86_64` | A tag builds, packages the installer and the portable zip, and publishes them. |
 
 The fixture has nine modes, picked by `SPECTATE_FIXTURE_MODE`:

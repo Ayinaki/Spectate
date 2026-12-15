@@ -56,18 +56,6 @@ player's recovery path without lowering quality.
 
 Still needs a real window: the live adaptive quality step. See section 3.
 
-### 2.3 The installer check reads the app's own `--version`
-
-Fixed by `1f709c6`.
-
-The `Read --version back` step in `.github/workflows/installer.yml` runs the
-installed `spectate.exe --version` through `Start-Process` with a redirected
-standard output and compares the version token with the version input. The
-registry read stays in the previous release install step.
-
-The old report: the step read `DisplayVersion` from the uninstall key, so a build
-that reported a different version, or nothing, still passed.
-
 ## 3. Checks that need a real window
 
 No code change can close these. Each needs one run on Ayin's machine.
