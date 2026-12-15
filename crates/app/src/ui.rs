@@ -27249,11 +27249,7 @@ impl Render for SpectateApp {
                         .items_center()
                         .truncate()
                         .text_color(rgb(DIM))
-                        .child(if self.chat_modes.emote_only {
-                            "Emote-only room. Send an emote"
-                        } else {
-                            "Send a message"
-                        }),
+                        .child(composer_hint(&self.chat_modes)),
                 );
             } else {
                 let mut content = div().flex().flex_col().w_full();
@@ -30223,6 +30219,20 @@ fn rejected_send_notice(id: &str) -> bool {
     )
 }
 
+/// The quiet placeholder in the chat composer. Room restrictions come first,
+/// with subs-only ahead of followers-only when a room has both.
+fn composer_hint(modes: &RoomModes) -> &'static str {
+    if modes.subs_only {
+        "Subs-only room"
+    } else if modes.followers_only {
+        "Followers-only room"
+    } else if modes.emote_only {
+        "Emote-only room. Send an emote"
+    } else {
+        "Send a message"
+    }
+}
+
 /// The position a transport nudge seeks to. A live edge has no length to
 /// clamp against, so a nudge there does nothing.
 fn seek_target(position: f64, delta: f64, duration: f64) -> Option<f64> {
@@ -32901,6 +32911,47 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::chat_style::{MIN_CONTRAST, contrast, unpack};
+
+    /// Each room restriction names itself in the composer placeholder before
+    /// the viewer types. Subs-only wins when both restrictions are on.
+    #[test]
+    fn a_room_mode_names_itself_in_the_composer() {
+        use super::RoomModes;
+
+        assert_eq!(
+            super::composer_hint(&RoomModes::default()),
+            "Send a message"
+        );
+        assert_eq!(
+            super::composer_hint(&RoomModes {
+                emote_only: true,
+                ..RoomModes::default()
+            }),
+            "Emote-only room. Send an emote"
+        );
+        assert_eq!(
+            super::composer_hint(&RoomModes {
+                followers_only: true,
+                ..RoomModes::default()
+            }),
+            "Followers-only room"
+        );
+        assert_eq!(
+            super::composer_hint(&RoomModes {
+                subs_only: true,
+                ..RoomModes::default()
+            }),
+            "Subs-only room"
+        );
+        assert_eq!(
+            super::composer_hint(&RoomModes {
+                followers_only: true,
+                subs_only: true,
+                ..RoomModes::default()
+            }),
+            "Subs-only room"
+        );
+    }
 
     /// The primary stops pane 2 only when pane 2 is playing. A pane the viewer
     /// already paused keeps its own pause and is never resumed by the shell.
