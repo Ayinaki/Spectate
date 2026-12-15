@@ -83,6 +83,7 @@ mod channel_search_keys;
 mod focus;
 mod follow_card_keys;
 mod follow_menu_keys;
+mod image_retry;
 mod keymap;
 mod modals;
 mod player_bar_keys;
@@ -100,6 +101,10 @@ const CHANNEL_MAX_LEN: usize = 25;
 const TOKEN_MAX_LEN: usize = 200;
 const CLIENT_ID_MAX_LEN: usize = 64;
 const PLAYER_BAR_HEIGHT: f32 = 76.0;
+/// The notice panel sits at the top of the video area, away from the player
+/// bar at the bottom.
+const NOTICE_PANEL_TOP: f32 = 8.0;
+const NOTICE_PANEL_MAX_WIDTH: f32 = 480.0;
 /// One live toast card, the gap between cards, and the inset from the video
 /// pane's right edge and the player bar.
 const TOAST_WIDTH: f32 = 300.0;
@@ -1956,6 +1961,9 @@ struct SpectateApp {
     /// The followed row the keyboard is on, by login. A login survives the
     /// re-sort a favourite toggle runs, which an index would not.
     follow_cursor: Option<String>,
+    /// True while the keyboard is on the Offline header row of the followed
+    /// list. The header is a keyboard stop of its own so Enter can fold it.
+    follow_on_header: bool,
     /// Keyboard focus for the followed list. Once it has focus its own keys
     /// move the cursor instead of the volume.
     follow_focus: FocusHandle,
@@ -2159,6 +2167,8 @@ enum ShellControl {
     SendChat,
     Volume,
     CheckUpdates,
+    NoticePrimary,
+    NoticeSecondary,
 }
 
 /// A control in the login card. The tab group is one stop: Left and Right
@@ -2255,7 +2265,7 @@ fn login_method_step(current: LoginMethod, key: &str) -> Option<LoginMethod> {
 }
 
 impl ShellControl {
-    const ALL: [ShellControl; 13] = [
+    const ALL: [ShellControl; 15] = [
         ShellControl::Watch,
         ShellControl::History,
         ShellControl::Update,
@@ -2269,6 +2279,8 @@ impl ShellControl {
         ShellControl::SendChat,
         ShellControl::Volume,
         ShellControl::CheckUpdates,
+        ShellControl::NoticePrimary,
+        ShellControl::NoticeSecondary,
     ];
 }
 
@@ -3954,6 +3966,7 @@ impl SpectateApp {
             follow_scroll: UniformListScrollHandle::new(),
             follow_scroll_at: None,
             follow_cursor: None,
+            follow_on_header: false,
             follow_focus: cx.focus_handle(),
             sidebar_collapsed,
             sidebar_forced_open: false,
@@ -7156,6 +7169,50 @@ impl SpectateApp {
             .map(|(control, _)| *control)
     }
 
+    fn focused_shell_control(&self, window: &Window) -> Option<ShellControl> {
+        self.shell_focus
+            .iter()
+            .find(|(_, handle)| handle.is_focused(window))
+            .map(|(control, _)| *control)
+    }
+
+    /// Act on a focused shell control the way a click does. Returns whether
+    /// the key belonged to the control.
+    fn activate_shell_control(
+        &mut self,
+        control: ShellControl,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match control {
+            ShellControl::Watch => self.commit(window, cx),
+            ShellControl::History => self.toggle_vod_history(cx),
+            ShellControl::Update => self.open_update_prompt(window, cx),
+            ShellControl::LoginTitle | ShellControl::LoginSide => self.open_login(window, cx),
+            ShellControl::Account | ShellControl::SettingsLink => {
+                self.open_settings(SettingsSection::Account, window, cx)
+            }
+            ShellControl::SidebarToggle => self.toggle_sidebar(cx),
+            ShellControl::EmotePicker => self.toggle_emote_picker(window, cx),
+            ShellControl::SendChat => self.send_chat(cx),
+            ShellControl::CheckUpdates => self.check_for_updates(cx),
+            ShellControl::NoticePrimary => {
+                let Some(action) = self.panel_action_at(0) else {
+                    return false;
+                };
+                self.run_panel_action(action, window, cx);
+            }
+            ShellControl::NoticeSecondary => {
+                let Some(action) = self.panel_action_at(1) else {
+                    return false;
+                };
+                self.run_panel_action(action, window, cx);
+            }
+            ShellControl::ChatComposer | ShellControl::Volume => return false,
+        }
+        true
+    }
+
     /// Every stop the Tab order visits, in paint order. A surface that is not
     /// on screen is left out, so Tab never lands on something hidden.
     fn keyboard_stops(&self, window: &Window) -> Vec<(FocusStop, FocusHandle)> {
@@ -7217,6 +7274,15 @@ impl SpectateApp {
     /// a stop.
     fn visible_shell_controls(&self, window: &Window) -> Vec<ShellControl> {
         let mut controls = vec![ShellControl::Watch, ShellControl::History];
+        let chat_fault = self.chat_notice.text(Instant::now());
+        if let Some(panel) = crate::notice_panel::panel(self.failure.as_ref(), chat_fault) {
+            if !panel.actions().is_empty() {
+                controls.push(ShellControl::NoticePrimary);
+            }
+            if panel.actions().len() > 1 {
+                controls.push(ShellControl::NoticeSecondary);
+            }
+        }
         if matches!(
             self.update,
             UpdateState::Available(_) | UpdateState::Failed(_)
@@ -7743,16 +7809,21 @@ impl SpectateApp {
             return;
         }
 
-        // The Emotes control is a Tab stop, so Enter or Space on it toggles the
-        // picker the same way a click does.
-        if matches!(event.keystroke.key.as_str(), "enter" | "space")
-            && self
-                .shell_handle(ShellControl::EmotePicker)
-                .is_focused(window)
-        {
-            self.toggle_emote_picker(window, cx);
-            cx.stop_propagation();
-            return;
+        // A shell control that has the keyboard answers Enter and Space the
+        // way a click does, and Tab walks on through the shell order instead
+        // of dropping into the followed list.
+        if let Some(control) = self.focused_shell_control(window) {
+            let key = event.keystroke.key.as_str();
+            if key.eq_ignore_ascii_case("tab") {
+                self.step_keyboard_focus(event.keystroke.modifiers.shift, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if matches!(key, "enter" | "space") && self.activate_shell_control(control, window, cx)
+            {
+                cx.stop_propagation();
+                return;
+            }
         }
 
         if self.vod_resume_prompt.is_some() {
@@ -8178,6 +8249,19 @@ impl SpectateApp {
             cx.stop_propagation();
             return;
         }
+        if !keystroke.modifiers.platform
+            && keys.matches(
+                keymap::Action::ChannelSearch,
+                &keystroke.key,
+                keystroke.modifiers.control,
+                keystroke.modifiers.shift,
+                keystroke.modifiers.alt,
+            )
+        {
+            self.focus_channel_search(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if keystroke.key.eq_ignore_ascii_case("f1") {
             self.open_shortcuts(window, cx);
             cx.stop_propagation();
@@ -8360,6 +8444,36 @@ impl SpectateApp {
             .position(|channel| channel.login == cursor)
     }
 
+    /// The keyboard stop in the followed list, the Offline header included.
+    fn follow_focus_row(&self, rows: &[sidebar::Row]) -> Option<sidebar::FocusRow> {
+        if self.follow_on_header
+            && rows
+                .iter()
+                .any(|row| matches!(row, sidebar::Row::OfflineHeader { .. }))
+        {
+            return Some(sidebar::FocusRow::OfflineHeader);
+        }
+        let index = self.follow_cursor_index()?;
+        rows.iter()
+            .any(|row| {
+                matches!(row, sidebar::Row::Live(found) | sidebar::Row::Offline(found) if *found == index)
+            })
+            .then_some(sidebar::FocusRow::Channel(index))
+    }
+
+    fn sidebar_focus_position(
+        &self,
+        rows: &[sidebar::Row],
+        focus: sidebar::FocusRow,
+    ) -> Option<usize> {
+        match focus {
+            sidebar::FocusRow::Channel(index) => self.sidebar_row_position(rows, index),
+            sidebar::FocusRow::OfflineHeader => rows
+                .iter()
+                .position(|row| matches!(row, sidebar::Row::OfflineHeader { .. })),
+        }
+    }
+
     /// The window-space top of one followed row, so a keyboard menu or card
     /// sits where the pointer would put it. The uniform list keeps the measured
     /// row height and the scroll offset between paints.
@@ -8428,7 +8542,7 @@ impl SpectateApp {
     /// channel the shell is playing, so the arrows move from there.
     fn focus_followed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rows = self.sidebar_rows();
-        if self.follow_cursor_index().is_none() {
+        if self.follow_focus_row(&rows).is_none() {
             let playing = self.playing_channel.clone();
             let start = rows
                 .iter()
@@ -8437,17 +8551,31 @@ impl SpectateApp {
                         .followed
                         .get(*index)
                         .filter(|channel| Some(&channel.login) == playing.as_ref())
-                        .map(|_| *index),
+                        .map(|_| sidebar::FocusRow::Channel(*index)),
                     sidebar::Row::OfflineHeader { .. } => None,
                 })
-                .or_else(|| sidebar::first_channel(&rows));
-            self.follow_cursor = start
-                .and_then(|index| self.followed.get(index))
-                .map(|channel| channel.login.clone());
+                .or_else(|| sidebar::first_focus(&rows));
+            match start {
+                Some(sidebar::FocusRow::Channel(index)) => {
+                    self.follow_cursor = self
+                        .followed
+                        .get(index)
+                        .map(|channel| channel.login.clone());
+                    self.follow_on_header = false;
+                }
+                Some(sidebar::FocusRow::OfflineHeader) => {
+                    self.follow_cursor = None;
+                    self.follow_on_header = true;
+                }
+                None => {
+                    self.follow_cursor = None;
+                    self.follow_on_header = false;
+                }
+            }
         }
         self.follow_focus.focus(window);
-        if let Some(index) = self.follow_cursor_index()
-            && let Some(position) = self.sidebar_row_position(&rows, index)
+        if let Some(focus) = self.follow_focus_row(&rows)
+            && let Some(position) = self.sidebar_focus_position(&rows, focus)
         {
             self.follow_scroll
                 .scroll_to_item(position, ScrollStrategy::Center);
@@ -8458,11 +8586,24 @@ impl SpectateApp {
 
     fn move_follow_cursor(&mut self, delta: isize, window: &Window, cx: &mut Context<Self>) {
         let rows = self.sidebar_rows();
-        let Some(index) = sidebar::next_channel(&rows, self.follow_cursor_index(), delta) else {
+        let current = self.follow_focus_row(&rows);
+        let Some(focus) = sidebar::next_focus(&rows, current, delta) else {
             return;
         };
-        self.follow_cursor = Some(self.followed[index].login.clone());
-        if let Some(position) = self.sidebar_row_position(&rows, index) {
+        match focus {
+            sidebar::FocusRow::Channel(index) => {
+                self.follow_cursor = self
+                    .followed
+                    .get(index)
+                    .map(|channel| channel.login.clone());
+                self.follow_on_header = false;
+            }
+            sidebar::FocusRow::OfflineHeader => {
+                self.follow_cursor = None;
+                self.follow_on_header = true;
+            }
+        }
+        if let Some(position) = self.sidebar_focus_position(&rows, focus) {
             self.follow_scroll
                 .scroll_to_item(position, ScrollStrategy::Center);
         }
@@ -8488,21 +8629,37 @@ impl SpectateApp {
         } else if keystroke.key.eq_ignore_ascii_case("down") {
             self.move_follow_cursor(1, window, cx);
             cx.stop_propagation();
-        } else if keystroke.key.eq_ignore_ascii_case("enter") {
+        } else if keystroke.key.eq_ignore_ascii_case("enter")
+            || keystroke.key.eq_ignore_ascii_case("space")
+        {
+            let enter = keystroke.key.eq_ignore_ascii_case("enter");
             let rows = self.sidebar_rows();
-            let index = self
-                .follow_cursor_index()
-                .filter(|index| self.sidebar_row_position(&rows, *index).is_some())
-                .or_else(|| sidebar::first_channel(&rows));
-            if let Some(index) = index {
-                let login = self.followed[index].login.clone();
-                let live = self.followed[index].live;
-                if live {
-                    self.play_followed(login, cx);
-                } else {
-                    self.open_vods_for(login, cx);
+            let focus = self
+                .follow_focus_row(&rows)
+                .or_else(|| sidebar::first_focus(&rows));
+            match focus {
+                Some(sidebar::FocusRow::OfflineHeader) => {
+                    self.sidebar_offline_open = !self.sidebar_offline_open;
+                    self.follow_cursor = None;
+                    self.follow_on_header = true;
+                    self.follow_hover = None;
+                    self.close_follow_card(cx);
+                    cx.notify();
+                    cx.stop_propagation();
                 }
-                cx.stop_propagation();
+                Some(sidebar::FocusRow::Channel(index)) if enter => {
+                    if let Some(channel) = self.followed.get(index) {
+                        let login = channel.login.clone();
+                        let live = channel.live;
+                        if live {
+                            self.play_followed(login, cx);
+                        } else {
+                            self.open_vods_for(login, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                }
+                _ => {}
             }
         } else if context_menu {
             if let Some(index) = self.follow_cursor_index() {
@@ -8514,7 +8671,10 @@ impl SpectateApp {
             }
         } else if keystroke.key.eq_ignore_ascii_case("escape") {
             self.follow_cursor = None;
-            self.focus_handle.focus(window);
+            self.follow_on_header = false;
+            self.follow_hover = None;
+            self.close_follow_card(cx);
+            self.screen_focus.focus(window);
             self.sync_follow_cursor_card(window, cx);
             cx.notify();
             cx.stop_propagation();
@@ -9217,6 +9377,7 @@ impl SpectateApp {
             return;
         }
         self.follow_cursor = None;
+        self.follow_on_header = false;
         self.follow_hover = None;
         self.close_follow_card(cx);
         cx.notify();
@@ -9225,6 +9386,18 @@ impl SpectateApp {
     fn focus_channel_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_search_editing = false;
         self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Focus the channel field from anywhere and select the text already in it,
+    /// so typing replaces the query.
+    fn focus_channel_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_search_editing = false;
+        self.follow_cursor = None;
+        self.follow_on_header = false;
+        self.focus_handle.focus(window);
+        self.select_channel_all();
+        self.sync_follow_cursor_card(window, cx);
         cx.notify();
     }
 
@@ -11918,6 +12091,18 @@ impl SpectateApp {
             );
         }
 
+        let avatar_login = card.login.clone();
+        let avatar_key = person_avatar::avatar_key(&avatar_login);
+        let ready_url = match avatar {
+            AvatarState::Ready(url) => Some(url.clone()),
+            _ => None,
+        };
+        let avatar_failed = avatar_image.is_none()
+            && match avatar {
+                AvatarState::Failed => true,
+                AvatarState::Ready(_) => self.images.settled(&avatar_key),
+                AvatarState::Missing | AvatarState::Loading => false,
+            };
         let avatar = match avatar_image {
             Some(image) => div()
                 .size(px(34.0))
@@ -11930,6 +12115,22 @@ impl SpectateApp {
                         .w_full()
                         .h_full(),
                 ),
+            None if avatar_failed => div().flex_none().child(image_retry::retry_avatar(
+                SharedString::from("person-card-avatar-retry"),
+                34.0,
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(url) = ready_url.clone() {
+                        this.images.retry_failure(&avatar_key);
+                        this.image_retries.remove(&avatar_key);
+                        this.ensure_image(avatar_key.clone(), url, cx);
+                    } else {
+                        this.person_avatars.remove(&avatar_login);
+                        this.request_person_avatar(&avatar_login, cx);
+                    }
+                    cx.notify();
+                }),
+            )),
             None => div()
                 .size(px(34.0))
                 .flex_none()
@@ -17381,7 +17582,6 @@ impl SpectateApp {
                 if is_selected {
                     selected_name = emote.name.clone();
                 }
-                let hovered = self.emote_picker_hover.as_deref() == Some(emote.name.as_str());
                 let hover_name = emote.name.clone();
                 let picked = (*emote).clone();
                 let mut cell = div()
@@ -17437,43 +17637,18 @@ impl SpectateApp {
                     None if face == EmoteCellFace::Name => {
                         let retry_key = key.clone();
                         let retry_url = emote.url.clone();
-                        let mut failed = div()
-                            .w_full()
-                            .h_full()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(1.0))
-                            .overflow_hidden()
-                            .text_size(px(7.5))
-                            .text_color(rgb(DIM))
-                            .child(SharedString::from(emote.name.clone()));
-                        if is_selected || hovered {
-                            failed = failed.child(
-                                div()
-                                    .id(SharedString::from(format!("emote-retry:{index}")))
-                                    .flex_none()
-                                    .cursor_pointer()
-                                    .text_color(rgb(ACCENT_ON_DARK))
-                                    .hover(|style| style.text_color(rgb(TEXT)))
-                                    .on_click(cx.listener(
-                                        move |this, event: &ClickEvent, _, cx| {
-                                            if event.modifiers().alt {
-                                                return;
-                                            }
-                                            this.retry_picker_image(
-                                                retry_key.clone(),
-                                                retry_url.clone(),
-                                                cx,
-                                            );
-                                            cx.stop_propagation();
-                                        },
-                                    ))
-                                    .child("Retry"),
-                            );
-                        }
-                        failed.into_any_element()
+                        image_retry::retry_chip(
+                            SharedString::from(format!("emote-retry:{index}")),
+                            7.5,
+                            cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                if event.modifiers().alt {
+                                    return;
+                                }
+                                this.retry_picker_image(retry_key.clone(), retry_url.clone(), cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .into_any_element()
                     }
                     None => div()
                         .w_full()
@@ -19564,9 +19739,15 @@ impl SpectateApp {
                     }
                     let pending =
                         image.is_none() && !self.images.settled(key) && self.image_is_pending(key);
+                    let face = image_retry::face(image.is_some(), self.images.settled(key));
+                    let slot_width = if face == image_retry::ImageFace::Retry {
+                        image_retry::retry_slot_width(width)
+                    } else {
+                        width
+                    };
                     let mut slot = div()
                         .ml(px(zero_width_offset))
-                        .w(px(width))
+                        .w(px(slot_width))
                         .h(px(emote_size))
                         .flex_shrink_0()
                         .overflow_hidden()
@@ -19641,6 +19822,20 @@ impl SpectateApp {
                                 .text_color(rgb(DIM))
                                 .child(SharedString::from(emote.name.clone())),
                         );
+                    } else if face == image_retry::ImageFace::Retry {
+                        let retry_key = key.to_string();
+                        let retry_url = emote.url.clone();
+                        slot = slot.child(image_retry::retry_chip(
+                            SharedString::from(format!(
+                                "emote-retry:{sequence}:{ordinal}:{}",
+                                emote.id
+                            )),
+                            9.0,
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.retry_picker_image(retry_key.clone(), retry_url.clone(), cx);
+                            }),
+                        ));
                     } else {
                         slot = slot.child(
                             div()
@@ -19932,6 +20127,36 @@ impl SpectateApp {
         self.image_retries.remove(&key);
         self.request_chat_image(key, url);
         cx.notify();
+    }
+
+    /// A round avatar, or the shared Retry control when its image failed.
+    fn avatar_control(
+        &self,
+        image: Option<Arc<RenderImage>>,
+        initial: SharedString,
+        url: &str,
+        size: f32,
+        id: SharedString,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let key = avatar_key(url);
+        let failed = !url.is_empty() && self.images.settled(&key);
+        if image_retry::avatar_face(image.is_some(), failed) == image_retry::ImageFace::Retry {
+            let retry_url = url.to_string();
+            div().flex_none().child(image_retry::retry_avatar(
+                id,
+                size,
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.images.retry_failure(&key);
+                    this.image_retries.remove(&key);
+                    this.request_avatar_image(&retry_url);
+                    cx.notify();
+                }),
+            ))
+        } else {
+            round_avatar(image, initial, size)
+        }
     }
 
     fn request_chat_image(&self, key: String, url: String) {
@@ -21654,59 +21879,115 @@ impl SpectateApp {
         }
     }
 
-    /// The channel bar's failure row, drawn over the frame when that bar is
-    /// not on screen. The channel bar is the only place a failure names its
-    /// cause, and fullscreen and the windowed fill hide it. The row keeps the
-    /// same line and the same action in reach without moving the video or
-    /// waiting for the player bar to fade in.
-    fn render_player_failure(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let notice = self.failure.as_ref()?;
-        let line = player_failure_line(Some(notice), self.fill_progress() < 1.0)?;
-        let mut row = div()
-            .absolute()
-            .left(px(0.0))
-            .right(px(0.0))
-            .bottom(px(0.0))
+    /// The one notice panel for a playback failure or a chat connection fault.
+    /// It sits at the top of the video area, away from the player controls at
+    /// the bottom, and replaces the old channel-bar and composer lines.
+    fn render_notice_panel(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let chat_fault = self.chat_notice.text(Instant::now());
+        let panel = crate::notice_panel::panel(self.failure.as_ref(), chat_fault)?;
+        let mut card = div()
+            .id("notice-panel")
             .flex()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(18.0))
-            .py(px(6.0))
-            .bg(rgb(BG))
-            .border_t_1()
+            .flex_col()
+            .gap(px(6.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .max_w(px(NOTICE_PANEL_MAX_WIDTH))
+            .min_w(px(0.0))
+            .rounded(px(6.0))
+            .border_1()
             .border_color(rgb(BORDER))
-            .child(
+            .bg(rgb(PANEL))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation());
+        let chars = crate::chat_notice::chars_per_line(NOTICE_PANEL_MAX_WIDTH);
+        for line in panel.lines(chars) {
+            card = card.child(
                 div()
-                    .min_w(px(0.0))
-                    .flex_1()
-                    .truncate()
                     .text_size(px(11.0))
-                    .text_color(if self.status_is_error {
-                        rgb(ERROR)
-                    } else {
-                        rgb(MUTED)
-                    })
-                    .child(line),
+                    .text_color(rgb(TEXT))
+                    .child(SharedString::from(line)),
             );
-        if let Some(action) = notice.action() {
-            let retrying = self.recovering;
-            let mut button = bar_button(
-                if retrying {
+        }
+        let actions = panel.actions();
+        if !actions.is_empty() {
+            let mut row = div().flex().flex_wrap().items_center().gap(px(6.0));
+            for (index, action) in actions.iter().copied().enumerate() {
+                let busy =
+                    action == crate::notice_panel::PanelAction::RetryPlayer && self.recovering;
+                let label = if busy {
                     SharedString::from("Trying...")
                 } else {
                     SharedString::from(action.label())
-                },
-                false,
-            )
-            .id("player-failure-action");
-            if !retrying {
-                button = button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.run_failure_action(action, window, cx)
-                }));
+                };
+                let control = if index == 0 {
+                    ShellControl::NoticePrimary
+                } else {
+                    ShellControl::NoticeSecondary
+                };
+                let mut button = bar_button(label, false)
+                    .id(SharedString::from(format!("notice-action-{index}")))
+                    .track_focus(self.shell_handle(control))
+                    .focus(focus::style);
+                if !busy {
+                    button =
+                        button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.run_panel_action(action, window, cx);
+                        }));
+                }
+                row = row.child(button);
             }
-            row = row.child(button);
+            card = card.child(row);
         }
-        Some(row)
+        Some(
+            div()
+                .absolute()
+                .top(px(NOTICE_PANEL_TOP))
+                .left(px(8.0))
+                .flex()
+                .child(card),
+        )
+    }
+
+    /// Run one notice-panel action. Player actions reuse the failure path; a
+    /// chat retry reconnects the chat the viewer was watching.
+    fn run_panel_action(
+        &mut self,
+        action: crate::notice_panel::PanelAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::notice_panel::PanelAction;
+        match action {
+            PanelAction::RetryPlayer => self.run_failure_action(failure::Action::Retry, window, cx),
+            PanelAction::OpenOnTwitch => {
+                self.run_failure_action(failure::Action::OpenInBrowser, window, cx)
+            }
+            PanelAction::OpenVods => self.run_failure_action(failure::Action::OpenVods, window, cx),
+            PanelAction::DirectPath => {
+                self.run_failure_action(failure::Action::DirectPath, window, cx)
+            }
+            PanelAction::SignIn => self.run_failure_action(failure::Action::SignIn, window, cx),
+            PanelAction::RetryChat => {
+                if self.chat_channel.is_some() {
+                    self.reconnect_chat(cx);
+                } else if let Some(channel) = self.playing_channel.clone() {
+                    self.start_chat(&channel, cx);
+                } else {
+                    self.focus_channel_field(window, cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// The panel action at `index`, if the panel is showing that many.
+    fn panel_action_at(&self, index: usize) -> Option<crate::notice_panel::PanelAction> {
+        let chat_fault = self.chat_notice.text(Instant::now());
+        crate::notice_panel::panel(self.failure.as_ref(), chat_fault)?
+            .actions()
+            .get(index)
+            .copied()
     }
 
     fn render_player_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -22749,7 +23030,14 @@ impl SpectateApp {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(round_avatar(image, initial(&auth.display_name), 36.0))
+                    .child(self.avatar_control(
+                        image,
+                        initial(&auth.display_name),
+                        &auth.avatar_url,
+                        36.0,
+                        SharedString::from("settings-account-avatar-retry"),
+                        cx,
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -22802,6 +23090,7 @@ impl SpectateApp {
         } else if let Some(identity) = self.settings.last_identity.clone() {
             // The remembered account stays visible with a quieter name than a
             // signed-in row, and the log-in button is the action it offers.
+            self.request_avatar_image(&identity.avatar_url);
             let image = self.images.get(&avatar_key(&identity.avatar_url)).cloned();
             let login_label = format!("Log in as {}", identity.display_name);
             rows.push(
@@ -22812,11 +23101,14 @@ impl SpectateApp {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(div().flex_none().child(round_avatar(
+                    .child(self.avatar_control(
                         image,
                         initial(&identity.display_name),
+                        &identity.avatar_url,
                         36.0,
-                    )))
+                        SharedString::from("settings-remembered-avatar-retry"),
+                        cx,
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -25335,26 +25627,39 @@ impl Render for SpectateApp {
                     cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                         let cursor = this.follow_cursor.clone();
                         let keyboard = this.follow_focus.is_focused(window);
+                        let on_header = this.follow_on_header;
                         range
                             .map(|position| match visible_rows[position] {
-                                sidebar::Row::OfflineHeader { count } => {
-                                    offline_header_row(count, this.sidebar_offline_open, cx)
-                                }
+                                sidebar::Row::OfflineHeader { count } => offline_header_row(
+                                    count,
+                                    this.sidebar_offline_open,
+                                    keyboard && on_header,
+                                    cx,
+                                ),
                                 sidebar::Row::Live(index) | sidebar::Row::Offline(index) => {
                                     let channel = &this.followed[index];
                                     let active = this.playing_channel.as_deref()
                                         == Some(channel.login.as_str());
                                     let focused = keyboard
+                                        && !on_header
                                         && cursor.as_deref() == Some(channel.login.as_str());
                                     this.request_avatar_image(&channel.avatar_url);
                                     let image =
                                         this.images.get(&avatar_key(&channel.avatar_url)).cloned();
+                                    let failed = image.is_none()
+                                        && !channel.avatar_url.is_empty()
+                                        && this.images.settled(&avatar_key(&channel.avatar_url));
                                     let favorite = this
                                         .settings
                                         .favorite_channels
                                         .contains(&spectate_store::channel_key(&channel.login));
+                                    let avatar = if failed {
+                                        FollowRowAvatar::Failed
+                                    } else {
+                                        FollowRowAvatar::Image(image)
+                                    };
                                     follow_row(
-                                        channel, active, favorite, focused, image, collapsed, cx,
+                                        channel, active, favorite, focused, avatar, collapsed, cx,
                                     )
                                 }
                             })
@@ -25547,7 +25852,14 @@ impl Render for SpectateApp {
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.open_settings(SettingsSection::Account, window, cx)
                             }))
-                            .child(round_avatar(image, initial(&auth.display_name), 30.0)),
+                            .child(self.avatar_control(
+                                image,
+                                initial(&auth.display_name),
+                                &auth.avatar_url,
+                                30.0,
+                                SharedString::from("account-avatar-retry"),
+                                cx,
+                            )),
                     )
             } else {
                 div()
@@ -25577,7 +25889,14 @@ impl Render for SpectateApp {
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.open_settings(SettingsSection::Account, window, cx)
                             }))
-                            .child(round_avatar(image, initial(&auth.display_name), 24.0))
+                            .child(self.avatar_control(
+                                image,
+                                initial(&auth.display_name),
+                                &auth.avatar_url,
+                                24.0,
+                                SharedString::from("account-avatar-row-retry"),
+                                cx,
+                            ))
                             .child(
                                 div()
                                     .flex_1()
@@ -26221,41 +26540,25 @@ impl Render for SpectateApp {
             }
             identity = identity.child(meta);
         }
-        let failure = self.failure.as_ref();
-        let status_line = match failure {
-            Some(notice) => SharedString::from(notice.display()),
-            None => self.status.clone(),
+        // The notice panel owns the failure line and its actions. The channel
+        // bar keeps only plain status text such as a fresh playback start.
+        let status_line = if self.failure.is_some() {
+            SharedString::from("")
+        } else {
+            self.status.clone()
         };
         if !status_line.is_empty() {
-            let mut status_row = div().flex().items_center().gap(px(8.0)).child(
-                div()
-                    .min_w(px(0.0))
-                    .flex_1()
-                    .truncate()
-                    .text_size(px(11.0))
-                    .text_color(status_color)
-                    .child(status_line),
+            identity = identity.child(
+                div().flex().items_center().gap(px(8.0)).child(
+                    div()
+                        .min_w(px(0.0))
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .text_color(status_color)
+                        .child(status_line),
+                ),
             );
-            if let Some(action) = failure.and_then(failure::Notice::action) {
-                let retrying = self.recovering;
-                let mut button = bar_button(
-                    if retrying {
-                        SharedString::from("Trying...")
-                    } else {
-                        SharedString::from(action.label())
-                    },
-                    false,
-                )
-                .id("failure-action");
-                if !retrying {
-                    button =
-                        button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.run_failure_action(action, window, cx)
-                        }));
-                }
-                status_row = status_row.child(button);
-            }
-            identity = identity.child(status_row);
         }
 
         let quality_drawer = if drawer_open {
@@ -26326,7 +26629,14 @@ impl Render for SpectateApp {
                     .items_center()
                     .gap(px(14.0))
                     .px(px(18.0))
-                    .child(round_avatar(channel_image, avatar_initial, 46.0))
+                    .child(self.avatar_control(
+                        channel_image,
+                        avatar_initial,
+                        &channel_avatar,
+                        46.0,
+                        SharedString::from("channel-avatar-retry"),
+                        cx,
+                    ))
                     .child(identity)
                     .child(channel_side),
             )
@@ -26702,6 +27012,14 @@ impl Render for SpectateApp {
                         },
                     ))
                     .into_any_element()
+            } else if self.chat_notice.text(Instant::now()).is_some() {
+                // The notice panel over the video carries the chat cause and
+                // its Retry action, so the empty column does not repeat them.
+                div()
+                    .id("chat-empty")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .into_any_element()
             } else {
                 let state = empty_states::State::ChatOffline;
                 let action = state.action();
@@ -26970,16 +27288,9 @@ impl Render for SpectateApp {
         } else {
             chat_composer_note("Log in to send chat.")
         };
-        // The header keeps its short label. A status that names a cause shows
-        // its whole text here, above the composer, where the column has room.
-        // "Connected" and "Chat offline" take none of this space.
-        let composer = div()
-            .flex_none()
-            .children(chat_status_line(
-                self.chat_notice.text(Instant::now()),
-                chat_width,
-            ))
-            .child(composer);
+        // The header keeps its short label. A chat cause is named in the one
+        // notice panel over the video, not repeated above the composer.
+        let composer = div().flex_none().child(composer);
 
         let mut chat_body = div()
             .flex_1()
@@ -27156,11 +27467,10 @@ impl Render for SpectateApp {
                     .child(stats),
             );
         }
-        // The channel bar owns the failure line, and fullscreen and the fill
-        // hide it. This row sits on the bottom edge of the frame, so the video
-        // never gives up a row for it.
-        if let Some(failure) = self.render_player_failure(cx) {
-            video_area = video_area.child(failure);
+        // One notice panel, at the top of the video area, away from the player
+        // controls at the bottom.
+        if let Some(notice) = self.render_notice_panel(cx) {
+            video_area = video_area.child(notice);
         }
 
         let amount = self.controls_amount.clamp(0.0, 1.0);
@@ -28684,30 +28994,6 @@ fn send_wait(
         (Some(slow), Some(budget)) => Some(slow.max(budget)),
         (wait, None) | (None, wait) => wait,
     }
-}
-
-/// The composer's row for a chat fault the viewer needs to read in full. The
-/// header label stays short, so a cause is not cut to a fragment. The row is
-/// word-wrapped to two lines and leaves with its notice.
-fn chat_status_line(text: Option<&str>, width: f32) -> Option<Div> {
-    let text = text?;
-    let mut row = div()
-        .flex_none()
-        .w_full()
-        .px(px(12.0))
-        .pt(px(4.0))
-        .text_size(px(10.0))
-        .text_color(rgb(MUTED));
-    for line in crate::chat_notice::lines(text, crate::chat_notice::chars_per_line(width)) {
-        row = row.child(
-            div()
-                .w_full()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(SharedString::from(line)),
-        );
-    }
-    Some(row)
 }
 
 /// The composer's viewport covers a draft of `lines` lines, up to four.
@@ -30941,18 +31227,12 @@ fn player_bar_layout(pane_width: f32) -> PlayerBarLayout {
     }
 }
 
-/// The failure line a layout still has to show. The channel bar draws it in
-/// the normal layouts; fullscreen and the windowed fill hide that bar, so the
-/// player draws the same line over the frame. A plain status string has no
-/// notice and no action, so the normal states stay out of this row.
-fn player_failure_line(
-    notice: Option<&failure::Notice>,
-    channel_bar_drawn: bool,
-) -> Option<SharedString> {
-    if channel_bar_drawn {
-        return None;
-    }
-    notice.map(|notice| SharedString::from(notice.display()))
+/// Whether the notice panel leaves the player controls clear in a video area
+/// that is at least `video_area_height` tall. The panel starts at the top
+/// edge, so only its own height and the space above the controls matter.
+#[cfg(test)]
+fn notice_panel_clears_controls(video_area_height: f32, panel_height: f32) -> bool {
+    NOTICE_PANEL_TOP + panel_height <= video_area_height
 }
 
 /// The channel bar's VOD actions and viewer block follow the video pane, not the
@@ -31283,6 +31563,13 @@ mod follow_poll_tests {
     }
 }
 
+/// The avatar state the followed list needs for one row: the cached image,
+/// or the failed state that draws the shared Retry control.
+enum FollowRowAvatar {
+    Image(Option<Arc<RenderImage>>),
+    Failed,
+}
+
 /// One row of the followed list. The uniform list renders only the visible rows,
 /// so a long follow list no longer lays out every row on each frame.
 fn follow_row(
@@ -31290,7 +31577,7 @@ fn follow_row(
     active: bool,
     favorite: bool,
     focused: bool,
-    image: Option<Arc<RenderImage>>,
+    avatar: FollowRowAvatar,
     collapsed: bool,
     cx: &mut Context<SpectateApp>,
 ) -> Stateful<Div> {
@@ -31302,9 +31589,26 @@ fn follow_row(
     let login = channel.login.clone();
     let live = channel.live;
     if collapsed {
-        let mut avatar = div().relative().child(
-            round_avatar(image, initial(&channel.name), 36.0).opacity(if live { 1.0 } else { 0.4 }),
-        );
+        let avatar_face = match avatar {
+            FollowRowAvatar::Failed => {
+                let key = avatar_key(&channel.avatar_url);
+                let retry_url = channel.avatar_url.clone();
+                div().flex_none().child(image_retry::retry_avatar(
+                    SharedString::from(format!("followed-retry:{}", channel.id)),
+                    36.0,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.images.retry_failure(&key);
+                        this.image_retries.remove(&key);
+                        this.request_avatar_image(&retry_url);
+                        cx.notify();
+                    }),
+                ))
+            }
+            FollowRowAvatar::Image(image) => round_avatar(image, initial(&channel.name), 36.0)
+                .opacity(if live { 1.0 } else { 0.4 }),
+        };
+        let mut avatar = div().relative().child(avatar_face);
         if favorite {
             avatar = avatar.child(
                 div()
@@ -31342,6 +31646,7 @@ fn follow_row(
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.follow_on_header = false;
                     this.follow_cursor = Some(menu_login.clone());
                     this.open_follow_menu(
                         &menu_login,
@@ -31357,6 +31662,7 @@ fn follow_row(
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.sidebar_search_editing = false;
                 this.follow_focus.focus(window);
+                this.follow_on_header = false;
                 this.follow_cursor = Some(login.clone());
                 if live {
                     this.play_followed(login.clone(), cx);
@@ -31421,6 +31727,7 @@ fn follow_row(
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                this.follow_on_header = false;
                 this.follow_cursor = Some(menu_login.clone());
                 this.open_follow_menu(
                     &menu_login,
@@ -31436,6 +31743,7 @@ fn follow_row(
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             this.sidebar_search_editing = false;
             this.follow_focus.focus(window);
+            this.follow_on_header = false;
             this.follow_cursor = Some(login.clone());
             if live {
                 this.play_followed(login.clone(), cx);
@@ -31477,9 +31785,25 @@ fn follow_row(
                 if active { style } else { style.bg(rgb(HOVER)) }
             },
         )
-        .child(
-            round_avatar(image, initial(&channel.name), 30.0).opacity(if live { 1.0 } else { 0.4 }),
-        )
+        .child(match avatar {
+            FollowRowAvatar::Failed => {
+                let key = avatar_key(&channel.avatar_url);
+                let retry_url = channel.avatar_url.clone();
+                div().flex_none().child(image_retry::retry_avatar(
+                    SharedString::from(format!("followed-row-retry:{}", channel.id)),
+                    30.0,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.images.retry_failure(&key);
+                        this.image_retries.remove(&key);
+                        this.request_avatar_image(&retry_url);
+                        cx.notify();
+                    }),
+                ))
+            }
+            FollowRowAvatar::Image(image) => round_avatar(image, initial(&channel.name), 30.0)
+                .opacity(if live { 1.0 } else { 0.4 }),
+        })
         .child(
             div()
                 .flex_1()
@@ -31579,12 +31903,18 @@ fn follow_row(
 
 /// The Offline header row of the followed list. A press folds or unfolds the
 /// offline channels under it, keeping the count visible either way.
-fn offline_header_row(count: usize, open: bool, cx: &mut Context<SpectateApp>) -> Stateful<Div> {
+fn offline_header_row(
+    count: usize,
+    open: bool,
+    focused: bool,
+    cx: &mut Context<SpectateApp>,
+) -> Stateful<Div> {
     div()
         .id("offline-header")
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
             this.sidebar_offline_open = !this.sidebar_offline_open;
             this.follow_cursor = None;
+            this.follow_on_header = false;
             this.follow_hover = None;
             this.close_follow_card(cx);
             cx.notify();
@@ -31597,7 +31927,16 @@ fn offline_header_row(count: usize, open: bool, cx: &mut Context<SpectateApp>) -
         .gap(px(6.0))
         .rounded(px(4.0))
         .border_1()
-        .border_color(rgba(0x00000000))
+        .border_color(if focused {
+            rgb(ACCENT_RING)
+        } else {
+            rgba(0x00000000)
+        })
+        .bg(if focused {
+            rgb(HOVER)
+        } else {
+            rgba(0x00000000)
+        })
         .cursor_pointer()
         .hover(|style| style.bg(rgb(HOVER)))
         .tooltip({
@@ -32445,16 +32784,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::chat_style::{MIN_CONTRAST, contrast, unpack};
-
-    /// The row exists only while a notice is up. Which statuses become a
-    /// notice is decided and tested in `chat_notice`.
-    #[test]
-    fn only_a_shown_notice_takes_the_composer_line() {
-        assert!(super::chat_status_line(None, 340.0).is_none());
-        assert!(
-            super::chat_status_line(Some("Twitch: Login authentication failed"), 340.0).is_some()
-        );
-    }
 
     /// The primary stops pane 2 only when pane 2 is playing. A pane the viewer
     /// already paused keeps its own pause and is never resumed by the shell.
@@ -36295,26 +36624,24 @@ mod tests {
     }
 
     #[test]
-    fn the_player_takes_the_failure_line_only_when_the_channel_bar_is_gone() {
-        let notice = super::failure::proxy_stopped(true);
+    fn the_notice_panel_clears_the_player_controls_at_640_by_480() {
+        let layout = crate::layout::shell_layout(640.0, 480.0, true);
+        let above_controls = 480.0
+            - crate::layout::TOP_BAR_HEIGHT
+            - layout.channel_bar_height
+            - layout.tags_height
+            - super::PLAYER_BAR_HEIGHT;
+        // Two wrapped cause lines, the action row, the panel padding and border.
+        let panel_height = 8.0 + 2.0 * 14.0 + 6.0 + 26.0 + 16.0 + 2.0;
 
-        assert_eq!(super::player_failure_line(Some(&notice), true), None);
-        assert_eq!(
-            super::player_failure_line(Some(&notice), false).map(|line| line.to_string()),
-            Some(notice.display())
+        assert!(super::notice_panel_clears_controls(
+            above_controls,
+            panel_height
+        ));
+        assert!(
+            super::NOTICE_PANEL_MAX_WIDTH + 8.0 <= 640.0 - layout.sidebar_width,
+            "the panel is wider than the video area"
         );
-        assert_eq!(super::player_failure_line(None, false), None);
-        assert_eq!(super::player_failure_line(None, true), None);
-    }
-
-    #[test]
-    fn a_retrying_failure_keeps_its_wait_in_the_player_row() {
-        let notice = super::failure::with_retry(super::failure::player_stopped(), 5);
-        let line = super::player_failure_line(Some(&notice), false)
-            .expect("a failure with no channel bar has no line");
-
-        assert!(line.contains("Retrying in 5s."));
-        assert_eq!(notice.action(), Some(super::failure::Action::Retry));
     }
 
     #[test]

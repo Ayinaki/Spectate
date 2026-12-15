@@ -64,6 +64,53 @@ pub(crate) fn first_channel(rows: &[Row]) -> Option<usize> {
     })
 }
 
+/// Where the followed list's keyboard cursor sits. Unlike a channel row, the
+/// Offline header is a stop of its own so Enter can open or close the fold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FocusRow {
+    Channel(usize),
+    OfflineHeader,
+}
+
+/// The first keyboard stop in display order, header included.
+pub(crate) fn first_focus(rows: &[Row]) -> Option<FocusRow> {
+    rows.first().map(|row| match row {
+        Row::Live(index) | Row::Offline(index) => FocusRow::Channel(*index),
+        Row::OfflineHeader { .. } => FocusRow::OfflineHeader,
+    })
+}
+
+/// Move the keyboard cursor over every visible row, the Offline header
+/// included. Both ends clamp, and a hidden cursor starts from the near end.
+pub(crate) fn next_focus(
+    rows: &[Row],
+    current: Option<FocusRow>,
+    delta: isize,
+) -> Option<FocusRow> {
+    let stops: Vec<FocusRow> = rows
+        .iter()
+        .map(|row| match row {
+            Row::Live(index) | Row::Offline(index) => FocusRow::Channel(*index),
+            Row::OfflineHeader { .. } => FocusRow::OfflineHeader,
+        })
+        .collect();
+    if stops.is_empty() {
+        return None;
+    }
+    let Some(current) = current else {
+        return Some(stops[0]);
+    };
+    let Some(position) = stops.iter().position(|stop| *stop == current) else {
+        return Some(if delta >= 0 {
+            stops[0]
+        } else {
+            stops[stops.len() - 1]
+        });
+    };
+    let next = (position as isize + delta).clamp(0, stops.len() as isize - 1);
+    Some(stops[next as usize])
+}
+
 /// Whether the offline rows show for this state. A rail has no header to fold
 /// them under, and an active search opens them so no match hides behind the
 /// fold.
@@ -73,6 +120,7 @@ pub(crate) fn fold_open(offline_open: bool, rail: bool, searching: bool) -> bool
 
 /// Move the keyboard cursor over channel rows only. The header row is skipped
 /// and both ends clamp, matching the followed list's arrow behaviour.
+#[cfg(test)]
 pub(crate) fn next_channel(rows: &[Row], current: Option<usize>, delta: isize) -> Option<usize> {
     let channels: Vec<usize> = rows
         .iter()
@@ -214,6 +262,77 @@ mod tests {
         let list = [Row::Live(0), Row::Live(1), Row::Offline(4)];
         assert_eq!(next_channel(&list, Some(3), 1), Some(0));
         assert_eq!(next_channel(&list, Some(3), -1), Some(4));
+    }
+
+    #[test]
+    fn the_offline_header_is_a_keyboard_stop_between_live_and_offline_rows() {
+        let list = [
+            Row::Live(0),
+            Row::Live(1),
+            Row::OfflineHeader { count: 1 },
+            Row::Offline(2),
+        ];
+        assert_eq!(first_focus(&list), Some(FocusRow::Channel(0)));
+        assert_eq!(
+            next_focus(&list, Some(FocusRow::Channel(1)), 1),
+            Some(FocusRow::OfflineHeader)
+        );
+        assert_eq!(
+            next_focus(&list, Some(FocusRow::OfflineHeader), 1),
+            Some(FocusRow::Channel(2))
+        );
+        assert_eq!(
+            next_focus(&list, Some(FocusRow::OfflineHeader), -1),
+            Some(FocusRow::Channel(1))
+        );
+        assert_eq!(
+            next_focus(&list, Some(FocusRow::Channel(2)), -1),
+            Some(FocusRow::OfflineHeader)
+        );
+        assert_eq!(
+            next_focus(&list, Some(FocusRow::Channel(2)), 1),
+            Some(FocusRow::Channel(2))
+        );
+        assert_eq!(
+            next_focus(&list, Some(FocusRow::Channel(0)), -1),
+            Some(FocusRow::Channel(0))
+        );
+    }
+
+    #[test]
+    fn a_closed_fold_ends_the_keyboard_stops_at_its_header() {
+        let list = [Row::Live(0), Row::Live(1), Row::OfflineHeader { count: 2 }];
+        assert_eq!(
+            next_focus(&list, Some(FocusRow::Channel(1)), 1),
+            Some(FocusRow::OfflineHeader)
+        );
+        assert_eq!(
+            next_focus(&list, Some(FocusRow::OfflineHeader), 1),
+            Some(FocusRow::OfflineHeader)
+        );
+    }
+
+    #[test]
+    fn a_header_only_list_starts_at_the_header() {
+        let closed = [Row::OfflineHeader { count: 1 }];
+        assert_eq!(first_focus(&closed), Some(FocusRow::OfflineHeader));
+        assert_eq!(next_focus(&closed, None, 1), Some(FocusRow::OfflineHeader));
+        let open = [Row::OfflineHeader { count: 1 }, Row::Offline(3)];
+        assert_eq!(first_focus(&open), Some(FocusRow::OfflineHeader));
+        assert_eq!(next_focus(&[], None, 1), None);
+    }
+
+    #[test]
+    fn a_hidden_focus_starts_from_the_near_end_of_all_stops() {
+        let list = [Row::Live(0), Row::OfflineHeader { count: 1 }];
+        assert_eq!(
+            next_focus(&list, Some(FocusRow::Channel(5)), 1),
+            Some(FocusRow::Channel(0))
+        );
+        assert_eq!(
+            next_focus(&list, Some(FocusRow::Channel(5)), -1),
+            Some(FocusRow::OfflineHeader)
+        );
     }
 
     #[test]

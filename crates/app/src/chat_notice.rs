@@ -1,8 +1,8 @@
-//! Which chat statuses take the composer's notice row, and how that row reads.
+//! Which chat statuses open the notice panel, and how that panel reads.
 //!
 //! The header label is 70 px wide, so a refused send or a refused connect is
-//! cut to a fragment there. The row above the composer is where the cause is
-//! read in full, and it gives the chat rows their space back after a few
+//! cut to a fragment there. The notice panel over the video is where the cause
+//! is read in full, and it gives the chat rows their space back after a few
 //! seconds. The status strings and the choice live here, away from the shell,
 //! so the writer and the classifier read the same text, and a test can cover
 //! both without a window.
@@ -122,7 +122,7 @@ pub fn chars_per_line(width: f32) -> usize {
 
 /// The notice's lines, one or two, word-wrapped to `chars` per line. Text
 /// past the second line is cut at a word and ends in "...", so a long cause
-/// cannot push the composer down or stay half shown.
+/// cannot grow the panel without bound or stay half shown.
 pub fn lines(text: &str, chars: usize) -> Vec<String> {
     let width = chars.max(1);
     let mut out: Vec<String> = Vec::new();

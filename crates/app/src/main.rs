@@ -27,6 +27,7 @@ mod live_edge;
 mod live_notice;
 mod logging;
 mod login_warning;
+mod notice_panel;
 mod notify;
 mod onboarding;
 mod pause_hold;

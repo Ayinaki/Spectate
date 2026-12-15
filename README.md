@@ -129,12 +129,14 @@ Press F1 for this list in the app. Settings, Keys rebinds the shortcuts it lists
 | `Tab` | Move between controls; with follows and no menu or quality drawer open, enter the followed list. |
 | `Shift+Tab` | Move to the previous control. |
 | `Shift+F10` | Open the followed row's menu. |
-| `Esc` | Restore the saved channel, close a panel, or leave fullscreen or fill. |
+| `Up` / `Down` | Move through the search results and the followed list, including the Offline fold header. |
+| `Esc` | Restore the saved channel, close a panel, leave fullscreen or fill, or leave the followed list and return focus to the player. |
+| `Ctrl+L` | Focus the channel search and select its text. |
 | `Ctrl+A` | Select the whole channel field. |
 | `Ctrl+C` | Copy the selection or the clicked chat message. |
 | `Ctrl+X` | Cut the selection. |
 | `Ctrl+V` | Paste into the channel or chat field. |
-| `Enter` | Send in the chat field, watch the typed channel, or press the focused control. Space also presses a focused player bar control. |
+| `Enter` | Send in the chat field, watch the typed channel, open the highlighted followed row, or press the focused control. On the Offline header, Enter or Space opens or closes the fold. Space also presses a focused player bar control. |
 
 ## Settings reference
 A change to the local proxy or live delay restarts live playback; the DVR window restarts it only when the local proxy is running.
