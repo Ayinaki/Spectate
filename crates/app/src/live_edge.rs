@@ -58,6 +58,22 @@ pub fn edge(range: SeekableRange, margin: f64) -> f64 {
     (range.end - margin).max(range.start)
 }
 
+/// Where a hold moves the playhead when it drifts too close to the buffered
+/// end. A gap under the floor leaves no runway for the next segment, so the
+/// hold returns the live delay margin instead. The floor is half the margin,
+/// but never less than one second.
+pub fn hold(range: Option<SeekableRange>, time_pos: Option<f64>, margin: f64) -> Option<f64> {
+    let range = window(range, time_pos, margin)?;
+    let time_pos = time_pos?;
+    let gap = range.end - time_pos;
+    let floor = (margin / 2.0).max(1.0);
+    if gap >= floor {
+        return None;
+    }
+    let target = edge(range, margin);
+    (target < time_pos).then_some(target)
+}
+
 /// Whether a jump to live has to reload the playlist instead of seeking to the
 /// end of the range.
 ///
@@ -272,7 +288,7 @@ mod tests {
         Resume::{Clamped, Kept},
         Settle,
         Step::{self, Edge, Target},
-        behind, control_parts, delay, fraction, jump_reloads, position_at, relative_jump,
+        behind, control_parts, delay, fraction, hold, jump_reloads, position_at, relative_jump,
         reload_pause, resume, settle, span, step, target, time_parts, window,
     };
     use spectate_player::SeekableRange;
@@ -663,6 +679,39 @@ mod tests {
             settle(None, Some(120.0), Some(60.0), None, 4.0),
             Settle::Seek(116.0)
         );
+    }
+
+    /// The hold leaves the margin when the playhead is inside the floor, and
+    /// does nothing once it has room. The landing still reads as the edge.
+    #[test]
+    fn a_playhead_inside_the_hold_floor_moves_back_to_the_margin() {
+        let window = range(0.0, 120.0);
+        for (margin, floor) in [(2.0, 1.0), (4.0, 2.0), (8.0, 4.0)] {
+            let landing = hold(window, Some(120.0 - floor + 0.1), margin);
+            assert_eq!(landing, Some(120.0 - margin));
+            assert_eq!(hold(window, Some(120.0 - floor), margin), None);
+            assert_eq!(hold(window, Some(120.0 - floor - 1.0), margin), None);
+            let landing = landing.expect("a hold target");
+            assert_eq!(delay(window, None, Some(landing), margin), None);
+        }
+        // The floor stays at one second even when half the margin is smaller.
+        assert_eq!(hold(window, Some(119.5), 1.0), Some(119.0));
+        assert_eq!(hold(window, Some(119.0), 1.0), None);
+        // A range too short to hold a margin behind the end has no target.
+        assert_eq!(hold(range(0.0, 1.0), Some(0.0), MARGIN), None);
+        assert_eq!(hold(range(0.0, 5.0), Some(0.0), MARGIN), None);
+    }
+
+    /// A missing range or playhead gives the hold nothing to measure, and a
+    /// range the playhead has left is stale.
+    #[test]
+    fn a_hold_needs_a_live_window_and_playhead() {
+        assert_eq!(hold(None, Some(10.0), MARGIN), None);
+        assert_eq!(hold(range(0.0, 30.0), None, MARGIN), None);
+        assert_eq!(hold(range(0.0, 30.0), Some(f64::NAN), MARGIN), None);
+        assert_eq!(hold(range(0.0, 30.0), Some(f64::INFINITY), MARGIN), None);
+        assert_eq!(hold(range(0.0, 30.0), Some(-1.0), MARGIN), None);
+        assert_eq!(hold(range(40.0, 220.0), Some(10.0), MARGIN), None);
     }
 
     /// A jump to live lands the choice's margin before the edge, for each of

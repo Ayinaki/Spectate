@@ -912,6 +912,9 @@ const HEALTHY_PLAYBACK: Duration = Duration::from_secs(5);
 /// How long a carried rewind offset waits for the new player to report its
 /// window before playback stays at the new edge.
 const LIVE_RESUME_WAIT: Duration = Duration::from_secs(5);
+/// A live edge that has not moved for this long is a stalled playlist or an
+/// ended stream, so the hold leaves the player alone and recovery runs.
+const LIVE_HOLD_EDGE_GRACE: Duration = Duration::from_secs(4);
 
 fn playback_is_healthy(played: Duration) -> bool {
     played >= HEALTHY_PLAYBACK
@@ -1507,6 +1510,12 @@ struct SpectateApp {
     proxy_retry: proxy_retry::ProxyRetry,
     /// The estimated distance behind live after a relative DVR step.
     live_behind: Option<f64>,
+    /// The playhead reading of the last live-edge hold seek, so a stalled
+    /// player is not sent the same seek every tick.
+    live_hold_from: Option<f64>,
+    /// The seekable end of the live edge and when it last moved, so the hold
+    /// does not run against a playlist that has stopped advancing.
+    live_edge_end: Option<(f64, Instant)>,
     /// The gap behind the live edge a quality switch restores once the new
     /// player reports its window.
     live_resume: Option<f64>,
@@ -3749,6 +3758,8 @@ impl SpectateApp {
             proxy_note: None,
             proxy_retry: proxy_retry::ProxyRetry::default(),
             live_behind: None,
+            live_hold_from: None,
+            live_edge_end: None,
             live_resume: None,
             adaptive: adaptive::AdaptiveQuality::default(),
             adaptive_clock: Instant::now(),
@@ -15017,6 +15028,8 @@ impl SpectateApp {
         self.arm_load_watchdog();
         self.muted_skip_at = None;
         self.live_behind = None;
+        self.live_hold_from = None;
+        self.live_edge_end = None;
         self.live_resume = None;
         self.adaptive.reset();
         // A new player for the stream that is already playing keeps the
@@ -16096,6 +16109,7 @@ impl SpectateApp {
         }
 
         notify |= self.apply_live_resume(cx);
+        notify |= self.hold_live_edge();
         notify |= self.adaptive_quality(cx);
         notify |= self.close_pointer_previews(cx);
         notify |= std::mem::take(&mut self.chat_images_dirty);
@@ -21355,6 +21369,65 @@ impl SpectateApp {
                 self.status_is_error = true;
                 cx.notify();
                 true
+            }
+            None => false,
+        }
+    }
+
+    /// Keep the live playhead off the buffered end. A player sitting on the
+    /// edge has no runway for the next segment and can stop waiting for it, so
+    /// a gap under the hold floor moves it back to the live delay margin. A
+    /// VOD, a break session, a rewind and a quality-switch restore are left
+    /// alone.
+    fn hold_live_edge(&mut self) -> bool {
+        // The hold shares the adaptive step's live gate: no VOD, no rewind, and
+        // no break, clean backup, or preview session under the player.
+        if self.live_resume.is_some() || !self.video_ready || !self.adaptive_applies() {
+            return false;
+        }
+        let Some(stats) = self.mpv.as_ref().map(|mpv| mpv.stats()) else {
+            return false;
+        };
+        if stats.paused.unwrap_or(false) || self.live_hold_from == stats.time_pos {
+            return false;
+        }
+        let now = Instant::now();
+        let Some(range) = stats.seekable else {
+            self.live_edge_end = None;
+            return false;
+        };
+        if self.live_edge_end.is_none_or(|(end, _)| end != range.end) {
+            self.live_edge_end = Some((range.end, now));
+        }
+        if self
+            .live_edge_end
+            .is_some_and(|(_, at)| now.saturating_duration_since(at) > LIVE_HOLD_EDGE_GRACE)
+        {
+            return false;
+        }
+        let margin = self.settings.live_delay.edge_margin_seconds();
+        let Some(position) = live_edge::hold(stats.seekable, stats.time_pos, margin) else {
+            return false;
+        };
+        self.live_hold_from = stats.time_pos;
+        let result = self.mpv.as_mut().map(|mpv| mpv.seek(position));
+        match result {
+            Some(Ok(())) => {
+                let gap = stats
+                    .seekable
+                    .zip(stats.time_pos)
+                    .map(|(range, position)| range.end - position)
+                    .unwrap_or(0.0);
+                tracing::debug!(
+                    position,
+                    gap_seconds = gap,
+                    "holding the live playhead off the edge"
+                );
+                true
+            }
+            Some(Err(err)) => {
+                tracing::warn!(error = %err, "could not hold the live playhead off the edge");
+                false
             }
             None => false,
         }
