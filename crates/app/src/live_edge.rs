@@ -70,6 +70,15 @@ pub fn jump_reloads(paused: Option<bool>) -> bool {
     paused.unwrap_or(false)
 }
 
+/// The pause a reload after the live file ends starts with, and whether the
+/// pause hold ends there. mpv sets its own pause when keep-open reaches the
+/// end of the file, so the reported pause is not the viewer's. Only a pause
+/// the viewer owns stays; otherwise the reload plays on, including after a
+/// catch-up seek that reached the end of the buffered range.
+pub fn reload_pause(viewer_paused: bool) -> (bool, bool) {
+    (viewer_paused, !viewer_paused)
+}
+
 /// Where one step of `delta` seconds lands, clamped to the range.
 pub fn step(range: SeekableRange, position: f64, delta: f64, margin: f64) -> Step {
     let position = position.clamp(range.start, range.end);
@@ -263,8 +272,8 @@ mod tests {
         Resume::{Clamped, Kept},
         Settle,
         Step::{self, Edge, Target},
-        behind, control_parts, delay, fraction, jump_reloads, position_at, relative_jump, resume,
-        settle, span, step, target, time_parts, window,
+        behind, control_parts, delay, fraction, jump_reloads, position_at, relative_jump,
+        reload_pause, resume, settle, span, step, target, time_parts, window,
     };
     use spectate_player::SeekableRange;
 
@@ -501,6 +510,16 @@ mod tests {
         assert!(!jump_reloads(Some(false)));
         // The same reading a proxy retry uses: no reported pause is playing.
         assert!(!jump_reloads(None));
+    }
+
+    /// A catch-up seek that reaches the end of the buffered range reloads
+    /// playing. mpv's keep-open pause is not the viewer's, so it does not
+    /// keep the next load stopped; a viewer pause does survive.
+    #[test]
+    fn a_catch_up_that_ends_the_file_reloads_playing_unless_the_viewer_paused() {
+        assert!(jump_reloads(Some(true)), "an end-of-file pause reloads");
+        assert_eq!(reload_pause(false), (false, true));
+        assert_eq!(reload_pause(true), (true, false));
     }
 
     #[test]

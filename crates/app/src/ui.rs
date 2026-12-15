@@ -1034,14 +1034,6 @@ fn retry_start_paused(paused: Option<bool>) -> bool {
     paused.unwrap_or(false)
 }
 
-/// The pause a live-end reload starts with, and whether the hold ends there.
-/// The reload replaces the file, not a pause the viewer set; a player that is
-/// not paused has nothing left to hold.
-fn reload_pause(paused: Option<bool>) -> (bool, bool) {
-    let paused = retry_start_paused(paused);
-    (paused, !paused)
-}
-
 /// The pause a stream starts with. The proxy that held the window goes with
 /// the old stream, so nothing carries over and a later end event cannot report
 /// a pause this stream never had.
@@ -1558,8 +1550,9 @@ struct SpectateApp {
     controls_anim: Option<(Instant, f32)>,
     seek_preview: Option<f64>,
     /// A live rail press: the pointer's fraction along the track and the span
-    /// it maps through, both fixed until the release. The handle stays under
-    /// the pointer while the range updates, and nothing seeks before it.
+    /// it maps through. The fraction follows the pointer while the span stays
+    /// fixed, so the handle stays under the pointer while the range updates,
+    /// and nothing seeks before the release.
     seek_drag: Option<(f32, f64)>,
     pending_seek: Option<f64>,
     last_vod_save: Instant,
@@ -2612,6 +2605,26 @@ fn emote_cell_face(has_image: bool, settled: bool) -> EmoteCellFace {
         EmoteCellFace::Name
     } else {
         EmoteCellFace::Pending
+    }
+}
+
+/// What a chat emote cell draws. A cell with no image keeps its loading cell
+/// through the first quiet retry and shows the name after that retry fails.
+/// Later background retries leave the name in place instead of flickering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatEmoteFace {
+    Image,
+    Loading,
+    Name,
+}
+
+fn chat_emote_face(has_image: bool, settled: bool, pending: bool, failures: u8) -> ChatEmoteFace {
+    if has_image {
+        ChatEmoteFace::Image
+    } else if !settled && pending && failures < 2 {
+        ChatEmoteFace::Loading
+    } else {
+        ChatEmoteFace::Name
     }
 }
 
@@ -12912,7 +12925,9 @@ impl SpectateApp {
         // reports ends at that cache and not at the live edge. A seek to that
         // end lands a cache length behind live, and the pause holds it there.
         // A reload of the same playlist starts on the Live delay offset, which
-        // is where a stream start lands, and it keeps the pause.
+        // is where a stream start lands. It keeps only a pause the viewer set,
+        // so a catch-up seek that hit the buffered end plays on.
+        let viewer_paused = self.live_pause.is_some();
         let reload_url = if live_edge::jump_reloads(stats.paused) && self.focus == Pane::Primary {
             self.proxy
                 .as_ref()
@@ -12922,7 +12937,12 @@ impl SpectateApp {
             None
         };
         if let Some(url) = reload_url
-            && self.load_url(&url, "Back at the live edge.", true, cx)
+            && self.load_url(
+                &url,
+                "Back at the live edge.",
+                live_edge::reload_pause(viewer_paused).0,
+                cx,
+            )
         {
             self.live_behind = None;
             self.live_resume = None;
@@ -15237,8 +15257,9 @@ impl SpectateApp {
         };
 
         let url = proxy.playlist_url().clone();
-        let (paused, release_hold) =
-            reload_pause(self.mpv.as_ref().and_then(|mpv| mpv.stats().paused));
+        // mpv pauses itself at the end of the buffered range. Only a pause the
+        // viewer set survives the reload; everything else plays on.
+        let (paused, release_hold) = live_edge::reload_pause(self.live_pause.is_some());
         let Some(mpv) = self.mpv.as_mut() else {
             return false;
         };
@@ -16788,9 +16809,25 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// Prune timing data for emotes the image cache no longer holds. Cached
+    /// emotes keep their timings so a channel switch does not rebuild them.
+    fn prune_emote_frame_timings(&mut self) {
+        let stale: Vec<String> = self
+            .chat_frame_timings
+            .keys()
+            .filter(|key| key.starts_with("emote:") && self.images.peek(key).is_none())
+            .cloned()
+            .collect();
+        for key in stale {
+            self.chat_frame_timings.remove(&key);
+        }
+    }
+
     /// Clears the retained chat and everything the rows owned: resolved
     /// fragments, image reference counts, queued downloads, and the list's
-    /// item count. Callers set the status and notify.
+    /// item count. Decoded emote images stay in the bounded image cache so a
+    /// channel switch reuses them instead of downloading them again. Callers
+    /// set the status and notify.
     fn clear_chat_rows(&mut self, cx: &mut Context<Self>) {
         self.chat_focused = None;
         self.close_chat_menu(cx);
@@ -16800,8 +16837,7 @@ impl SpectateApp {
         self.chat_hidden_recent.clear();
         self.chat_fragments.clear();
         self.chat_image_refs.clear();
-        self.chat_frame_timings
-            .retain(|key, _| !key.starts_with("emote:"));
+        self.prune_emote_frame_timings();
         // The echo id counter keeps running: a restored local echo keeps its
         // id across a channel switch, so a new echo must not reuse it.
         self.chat_pending.clear();
@@ -16810,8 +16846,7 @@ impl SpectateApp {
         self.image_requests
             .borrow_mut()
             .retain(|(key, _)| !key.starts_with("emote:"));
-        let removed = self.images.remove_prefix("emote:");
-        self.release_images(removed);
+        self.images.clear_failures_prefix("emote:");
         self.image_retries.clear();
         self.deferred_images
             .retain(|(key, _)| !key.starts_with("emote:"));
@@ -18967,14 +19002,16 @@ impl SpectateApp {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 self.chat_image_refs.remove(&key);
-                self.chat_frame_timings.remove(&key);
+                if self.images.peek(&key).is_none() {
+                    self.chat_frame_timings.remove(&key);
+                }
                 self.image_requests
                     .borrow_mut()
                     .retain(|(requested, _)| requested != &key);
                 self.deferred_images
                     .retain(|(deferred, _)| deferred != &key);
-                let removed = self.images.remove(&key);
-                self.release_images(removed);
+                // Keep the decoded image in the bounded LRU cache so a trimmed
+                // row or a channel switch does not download it again.
             }
         }
     }
@@ -19252,11 +19289,11 @@ impl SpectateApp {
         true
     }
 
-    /// A set change invalidates every resolved row. Drop the old images and
-    /// resolve the retained rows once, not on every following paint.
+    /// A set change invalidates every resolved row. Keep the decoded emote
+    /// images in the bounded cache and resolve the retained rows once, not on
+    /// every following paint.
     fn queue_all_emote_images(&mut self, cx: &mut Context<Self>) {
-        let removed = self.images.remove_prefix("emote:");
-        self.release_images(removed);
+        self.images.clear_failures_prefix("emote:");
         self.image_retries.clear();
         self.image_requests
             .borrow_mut()
@@ -19265,8 +19302,7 @@ impl SpectateApp {
             .retain(|(key, _)| !key.starts_with("emote:"));
         self.chat_fragments.clear();
         self.chat_image_refs.clear();
-        self.chat_frame_timings
-            .retain(|key, _| !key.starts_with("emote:"));
+        self.prune_emote_frame_timings();
         let messages: Vec<ChatMessage> = self
             .chat_rows
             .iter()
@@ -19562,8 +19598,16 @@ impl SpectateApp {
                     {
                         self.request_chat_image(key.to_string(), emote.url.clone());
                     }
-                    let pending =
-                        image.is_none() && !self.images.settled(key) && self.image_is_pending(key);
+                    let failures = self
+                        .image_retries
+                        .get(key)
+                        .map_or(0, |retry| retry.failures);
+                    let face = chat_emote_face(
+                        image.is_some(),
+                        self.images.settled(key),
+                        self.image_is_pending(key),
+                        failures,
+                    );
                     let mut slot = div()
                         .ml(px(zero_width_offset))
                         .w(px(width))
@@ -19625,10 +19669,10 @@ impl SpectateApp {
                                 .h_full(),
                             );
                         }
-                    } else if pending {
-                        // Keep the reserved width so rows do not jump, but
-                        // show the emote name instead of an anonymous gray
-                        // block while the image downloads.
+                    } else if face == ChatEmoteFace::Loading {
+                        // A loading emote keeps its reserved width and draws a
+                        // quiet loading cell, so a row never shows the name
+                        // before its image arrives.
                         slot = slot.child(
                             div()
                                 .w_full()
@@ -19636,10 +19680,12 @@ impl SpectateApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .rounded(px(3.0))
+                                .bg(rgb(SELECTED))
                                 .overflow_hidden()
                                 .text_size(px(9.0))
-                                .text_color(rgb(DIM))
-                                .child(SharedString::from(emote.name.clone())),
+                                .text_color(rgb(MUTED))
+                                .child("..."),
                         );
                     } else {
                         slot = slot.child(
@@ -21862,6 +21908,11 @@ impl SpectateApp {
                     // A release outside the window arrives as a move with the
                     // button up, so a held press cannot outlive its button.
                     this.seek_drag = None;
+                } else {
+                    // The handle follows the pointer on live while the press
+                    // keeps the span it mapped through.
+                    this.seek_drag =
+                        moved_seek_drag(this.seek_drag, this.seek_fraction_at(x, window));
                 }
                 let seeking = this.seek_preview.is_some();
                 if !scrub_preview_on_move(event.dragging(), seeking) {
@@ -30893,6 +30944,13 @@ fn seek_fraction(pointer_x: f32, track_left: f32, track_width: f32) -> f32 {
     ((pointer_x - track_left) / track_width).clamp(0.0, 1.0)
 }
 
+/// Move a live rail press to the pointer's new fraction while keeping the span
+/// the press started with, so the handle follows the pointer and the target
+/// does not move when the window slides.
+fn moved_seek_drag(drag: Option<(f32, f64)>, fraction: f32) -> Option<(f32, f64)> {
+    drag.map(|(_, span)| (fraction.clamp(0.0, 1.0), span))
+}
+
 /// Character range a pointer drag selects, including both end characters and
 /// clamped so a drag past either edge is still a valid range.
 fn drag_selection(origin: usize, hovered: usize, count: usize) -> (usize, usize) {
@@ -32500,15 +32558,6 @@ mod tests {
         assert!(!super::retry_start_paused(None));
     }
 
-    /// A live-end reload must keep a paused viewer paused and drop a hold that
-    /// no longer matches a playing player.
-    #[test]
-    fn a_live_end_reload_keeps_a_pause_and_drops_a_dead_hold() {
-        assert_eq!(super::reload_pause(Some(true)), (true, false));
-        assert_eq!(super::reload_pause(Some(false)), (false, true));
-        assert_eq!(super::reload_pause(None), (false, true));
-    }
-
     /// A new stream starts with no pause bookkeeping. Without the clear, a
     /// later end event reports a pause this stream never had and skips the
     /// retry ladder.
@@ -33969,6 +34018,17 @@ mod tests {
         assert!((near - 0.05).abs() < 1e-6);
         assert_eq!(super::seek_fraction(50.0, 100.0, 200.0), 0.0);
         assert_eq!(super::seek_fraction(400.0, 100.0, 200.0), 1.0);
+    }
+
+    /// A live drag moves its handle to each pointer fraction and keeps the
+    /// span the press started with.
+    #[test]
+    fn a_live_seek_drag_follows_the_pointer_and_keeps_its_span() {
+        let held = Some((0.25, 180.0));
+        assert_eq!(super::moved_seek_drag(held, 0.75), Some((0.75, 180.0)));
+        assert_eq!(super::moved_seek_drag(held, 2.0), Some((1.0, 180.0)));
+        assert_eq!(super::moved_seek_drag(held, -1.0), Some((0.0, 180.0)));
+        assert_eq!(super::moved_seek_drag(None, 0.75), None);
     }
 
     #[test]
@@ -37236,6 +37296,52 @@ mod tests {
         assert_eq!(super::emote_cell_face(true, true), EmoteCellFace::Image);
         assert_eq!(super::emote_cell_face(false, false), EmoteCellFace::Pending);
         assert_eq!(super::emote_cell_face(false, true), EmoteCellFace::Name);
+    }
+
+    /// A chat row keeps its loading cell through the one quiet immediate
+    /// retry, and shows the name only after that retry also failed.
+    #[test]
+    fn a_chat_emote_keeps_its_loading_cell_through_the_quiet_retry() {
+        use super::ChatEmoteFace;
+        use std::time::Duration;
+
+        let mut cache: super::ImageCache<()> =
+            super::ImageCache::new_with_budget(4, usize::MAX, Duration::from_secs(300));
+        let key = "emote:https://example.invalid/a.png";
+        // First load: the cell waits on its loading placeholder.
+        assert_eq!(
+            super::chat_emote_face(false, cache.settled(key), true, 0),
+            ChatEmoteFace::Loading
+        );
+        assert!(cache.begin_load(key.to_string()));
+        cache.fail_load(key.to_string());
+
+        // The first failure is retried at once and clears the failure, so the
+        // cell still has its pending request and draws the loading cell.
+        assert_eq!(super::image_retry_delay(1), Some(Duration::ZERO));
+        cache.retry_failure(key);
+        assert!(cache.begin_load(key.to_string()));
+        assert_eq!(
+            super::chat_emote_face(false, cache.settled(key), true, 1),
+            ChatEmoteFace::Loading
+        );
+
+        // The second failure keeps the retry window and the row names the
+        // emote instead of spinning on a placeholder.
+        cache.fail_load(key.to_string());
+        assert_eq!(
+            super::chat_emote_face(false, cache.settled(key), false, 2),
+            ChatEmoteFace::Name
+        );
+
+        // A later retry loads quietly behind the name, so the row does not
+        // flicker back to a placeholder while it runs.
+        cache.retry_failure(key);
+        assert!(cache.begin_load(key.to_string()));
+        assert_eq!(
+            super::chat_emote_face(false, cache.settled(key), true, 2),
+            ChatEmoteFace::Name
+        );
     }
 
     #[test]
