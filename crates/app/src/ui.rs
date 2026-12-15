@@ -3483,7 +3483,8 @@ impl SpectateApp {
         let sidebar_collapsed = settings.sidebar_collapsed;
         let chat_density = ChatDensity::new(settings.chat_density);
         let time_display = TimeDisplay::from_remaining(settings.time_remaining);
-        let onboarding_open = !settings.onboarding_done;
+        let onboarding_open =
+            onboarding_on_launch(settings.onboarding_done, onboarding_debug_hook());
 
         let mut app = Self {
             settings,
@@ -30732,6 +30733,14 @@ mod watch_time_tests {
     use super::played_seconds;
 
     #[test]
+    fn the_tour_opens_only_on_a_fresh_profile_without_a_debug_hook() {
+        assert!(super::onboarding_on_launch(false, false));
+        assert!(!super::onboarding_on_launch(true, false));
+        assert!(!super::onboarding_on_launch(false, true));
+        assert!(!super::onboarding_on_launch(true, true));
+    }
+
+    #[test]
     fn a_stall_or_a_seek_back_counts_nothing() {
         assert_eq!(played_seconds(0.0, 0.25, 1.0), 0.0);
         assert_eq!(played_seconds(-2.0, 0.25, 1.0), 0.0);
@@ -30749,6 +30758,33 @@ mod watch_time_tests {
         // A junk speed falls back to 1x.
         assert!((played_seconds(0.25, 0.25, 0.0) - 0.25).abs() < 1e-9);
     }
+}
+
+/// Whether the first-launch tour opens on this run. A fresh profile gets it,
+/// and a finished or skipped one never does.
+fn onboarding_on_launch(onboarding_done: bool, debug_hook: bool) -> bool {
+    !onboarding_done && !debug_hook
+}
+
+/// A debug run driven by a fixture or a dialog hook is not a fresh viewer, so
+/// the smoke jobs see the shell they were written to check. Release builds
+/// never skip the tour.
+#[cfg(debug_assertions)]
+fn onboarding_debug_hook() -> bool {
+    [
+        "SPECTATE_AUTOPLAY",
+        "SPECTATE_FIXTURE_URL",
+        "SPECTATE_FIXTURE_CHAT_URL",
+        "SPECTATE_UPDATE_PROMPT",
+        "SPECTATE_NOTES_PROBE",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some())
+}
+
+#[cfg(not(debug_assertions))]
+fn onboarding_debug_hook() -> bool {
+    false
 }
 
 fn unix_now() -> Option<u64> {
