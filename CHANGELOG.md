@@ -8,12 +8,51 @@ What changed in each Spectate build, newest first.
 
 - Live delay now controls the same gap behind the live edge on a load and on a jump to live. Before, a click on Live landed one segment deeper than a load, so the readout still showed a delay after jumping. Small, Normal and Large now land about 2, 4 and 8 seconds behind the edge for both.
 - The LIVE readout in the player bar keeps its word and its delay number on one line in a fixed-width slot, so the word sits next to the number and the buttons beside it stay in place while the number appears and clears.
+- Live playback now holds one second off the buffered end. When the gap to the buffered end falls under half the live delay margin, with a one second minimum, playback seeks back to the margin so the next segment has room. VODs and ad breaks are left alone.
+- A forward catch-up seek that reaches the buffered end now keeps playing after the live-end reload, unless you paused playback yourself.
+- Adaptive quality steps one rendition down after six seconds without playhead progress on a frozen picture and records `stepped down to <label>: stalled picture` in Stats. The ten second recovery reconnect still runs if the step does not help.
+- The live seek rail handle follows the pointer during a drag, while the press span stays fixed.
+- Each stream failure now names its cause and offers the actions that fit it: transport, server status, rate limit, an empty playlist, a stream end during a break, a missing clean stream, a private or login-required channel, the age gate, a gone or stopped VOD, and a failed VOD start. Live reconnect that runs out shows a load failure line unless mpv reports an end of file, which keeps the stream ended line and Open VODs. Invalid videos and searches have their own messages.
+- The local proxy retries a dropped, empty, or 5xx segment fetch once after 100 ms, and gives an init section the same one retry. An empty normal playlist counts as a failed poll instead of an ad break, and a part numbering reset or a path change at an overlapping sequence restarts the splice behind the discontinuity.
+
+### Chat
+
+- The emote picker is a popup over the chat column with a source rail for recent, channel 7TV, channel Twitch, sub emotes, and the global 7TV, FFZ, and BTTV sets. Typing searches all sources until a source is picked, then filters that source. A pick inserts at the caret and returns focus to the draft, and Escape or a click outside closes the popup.
+- The picker has a search field at the top and a Favourites source. Alt+click toggles a favourite without inserting, plain click still inserts, favourites keep the order added and persist in settings, Escape clears the search before it closes, and a footer shows the favourite and close hints.
+- Emote picker cells show a placeholder while an image loads and the name with a Retry action when it fails. The picker opens into its search field from the Emotes control, traps Tab between the search field and grid, keeps the selected cell and its name visible, inserts with Enter, and closes with Escape.
+- Chat rows draw a quiet placeholder cell while an emote image loads, try once more before the name appears, and keep decoded emote images in the cache across channel clears, trims, and set refreshes.
+- Failed chat emotes, picker cells, and avatars in the followed list, account footer, settings, channel bar, and person card show the shared Retry action with the image-failed line in its tooltip.
+- Chat search forces the chat column on screen when it is hidden, walks a six-row result window with the arrows, jumps on Enter and closes, and lets go of the keyboard when another overlay opens.
+- The empty chat composer names a subs-only or followers-only room before you type. Subs-only wins when both apply, then emote-only, then the plain prompt.
+
+### Sidebar
+
+- The sidebar has a search field above the followed list. It filters as you type, Enter opens the first match, Esc clears, and a rail Find button expands the sidebar and starts the search. Rail avatars show a tooltip with the channel name and viewer count.
+- Offline channels sit under a collapsible Offline header with a count. Selected, hover, and focus states draw at both sidebar widths, and each row has a star pin button that reuses the saved favourites so the pinned order persists. The context menu and rail badge stay.
 
 ### Settings
 
 - The settings sheet's scroll body is one flex child of the sheet again, and the scrollbar thumb reads the real scroll position. Each page scrolls only to the end of its content, and switching sections starts the new page at the top with a thumb sized to that page.
 - The login card opens on the Pairing code tab every time, with Session Token as the second tab. A refused, expired or missing session no longer sends the card straight to the token field.
 - Spectate ships with the public client id of its own Twitch app, so a new user gets a pairing code without registering an app. A saved id in settings still wins, and Change on the pairing card sets a different app id.
+- Settings has a Profiles page. Watch time is recorded per local day and per streamer in `settings.json`, counted only when mpv's playhead advanced while not paused, capped at 366 days and 200 channels. Watch tracking is on by default; off records nothing new, including sidebar history. Clear watch stats asks first and keeps watch history and saved VOD positions. The page shows a 16-week activity grid with a day tooltip, sorted streamer totals with Show all, the tracking switch, Clear watch stats, and Show the tour again.
+- The first start on a fresh profile shows a four-step tour: channel, playback, chat and emotes, and settings. Every step has Skip, with Back, Next or Finish, and Enter, Right, Space, Left, and Escape work the keys. Skip and Finish remember the tour is done, and an existing profile never sees it.
+- Import keeps the local watch history, watch stats, and tour state.
+
+### Window and controls
+
+- The top bar shows the current location (Home, Live, VOD, VODs, History, Settings and section) and a connection chip from real state: Live, Connecting, Paused, Reconnecting, VOD, Offline, Stopped. The update pill and account slot keep fixed widths and one control order, and padding tightens below 1000 px so the context strip stays visible.
+- Empty states use one plain line and one action for nothing followed, no saved channel, offline channel, stream ended, chat not connected, no VODs, and a failed image. VOD thumbnails and hover previews offer Retry, and a live end retry reports stream ended with Open VODs.
+- Ctrl+L focuses the channel search and selects its text. Up and Down move through the followed list, Enter opens the highlighted row or folds the Offline section, Space folds the header too, and Esc returns focus to the player. Tab reaches shell controls with a focus ring, and Enter or Space acts on them.
+- Player and chat faults share one notice panel at the top of the video area with a short cause line and up to two actions, Retry plus Open on Twitch or Open VODs where they fit. Its actions are Tab stops, the panel clears the player controls at 640x480, and the old channel-bar failure row, player failure row, and composer chat line are gone.
+- The second pane hides its video host until its first frame arrives and hides it again on a new load.
+
+### Under the hood
+
+- The chat list moves once per live poll drain and once per VOD replay drain instead of once per row. On 10,000 lines the live stream went from 88.6 to 50.4 ms pinned and from 98.7 to 49.4 ms reading, and the replay stream went from 59.3 to 33.2 ms pinned and from 66.2 to 30.9 ms reading. List trim and append work dropped from 3.0 and 4.0 microseconds per line to 0.02 and 0.05 at the 200 and 2,000 row caps.
+- A proxy fault-injection test suite drives a fake upstream and the real proxy over HTTP for a dropped, empty, or truncated segment, a 502 once, a hang, a missing next part, and a part numbering change.
+- The installer smoke runs the installed `spectate.exe --version` and compares its first word with the workflow input instead of trusting the uninstall key's DisplayVersion.
+- `docs/PERFORMANCE.md` holds the measured numbers with their commands and dates, and `tools/perf/chat-browser.mjs` measures 10,000 IRC lines as a plain list in headless Chromium.
 
 ## 0.1.46 - 2026-12-15
 
