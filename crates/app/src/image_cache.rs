@@ -242,6 +242,12 @@ impl<T> ImageCache<T> {
         self.entries.contains_key(key) || self.failed.contains_key(key)
     }
 
+    /// Whether a key failed and holds no image. A key that later loads is not
+    /// failed, and a key still waiting for its first attempt is not either.
+    pub fn failed(&self, key: &str) -> bool {
+        self.failed.contains_key(key) && !self.entries.contains_key(key)
+    }
+
     /// Whether a failed key is past its retry window, so a visible row may ask
     /// for it again.
     pub fn retry_ready(&self, key: &str) -> bool {
