@@ -16906,6 +16906,7 @@ impl SpectateApp {
         // arrived while the channel was closed.
         let restored = self.chat_history.take(channel);
         if !restored.is_empty() {
+            self.begin_chat_list_sync();
             for row in restored {
                 match row {
                     ChatRow::Message(message) => self.push_chat_message(message, cx),
@@ -16913,6 +16914,7 @@ impl SpectateApp {
                     ChatRow::System(notice) => self.push_chat_system(notice, cx),
                 }
             }
+            self.sync_chat_list();
             self.reset_chat_follow();
             self.scroll_chat_to_bottom();
         }
@@ -18175,6 +18177,7 @@ impl SpectateApp {
                 self.rebuild_chat_search(cx);
             }
         }
+        self.begin_chat_list_sync();
         for message in delivered {
             self.push_filtered_chat_message(message.message, cx);
         }
@@ -18184,6 +18187,7 @@ impl SpectateApp {
                 cx,
             );
         }
+        self.sync_chat_list();
         if reset {
             self.request_replay_page(position.floor() as u64, cx);
         } else if need_more {
@@ -18471,6 +18475,7 @@ impl SpectateApp {
             });
         }
         let now = unix_now().map(|seconds| seconds * 1_000);
+        self.begin_chat_list_sync();
         for index in 0..90 {
             let message = ChatMessage {
                 id: format!("fake-card-filler:{index}"),
@@ -18533,6 +18538,7 @@ impl SpectateApp {
             };
             self.push_chat_message(message, cx);
         }
+        self.sync_chat_list();
         self.reset_chat_follow();
         self.scroll_chat_to_bottom();
         tracing::info!(rows = self.chat_rows.len(), "card keys rows injected");
@@ -18588,6 +18594,7 @@ impl SpectateApp {
             ),
         ];
         let mut messages = Vec::new();
+        self.begin_chat_list_sync();
         for (index, (login, text, badges)) in rows.into_iter().enumerate() {
             let message = ChatMessage {
                 id: format!("fake-card:{index}"),
@@ -18632,6 +18639,7 @@ impl SpectateApp {
             reply: None,
         };
         self.push_chat_message(channel_row.clone(), cx);
+        self.sync_chat_list();
         self.scroll_chat_to_bottom();
         let width = f32::from(self.window_bounds.size.width);
         let chat_left = width - self.right_panel_width_for(width);
@@ -18768,6 +18776,7 @@ impl SpectateApp {
             rows.push((viewer, "!my own message", Vec::new()));
         }
 
+        self.begin_chat_list_sync();
         for (index, (login, text, badges)) in rows.into_iter().enumerate() {
             let message = ChatMessage {
                 id: format!("fake-filter:{tag}:{index}"),
@@ -18790,6 +18799,7 @@ impl SpectateApp {
             };
             self.push_filtered_chat_message(message, cx);
         }
+        self.sync_chat_list();
         if tag == "on" {
             // Hold the view on these rows while the real chat keeps arriving,
             // so the shot can show the kept rows next to the count.
@@ -19005,9 +19015,7 @@ impl SpectateApp {
         let Some(sync) = self.chat_list_sync.take() else {
             return;
         };
-        let (trim, append) = sync.moves(self.chat_rows.len());
-        trim_chat_list(&self.chat_list, trim);
-        append_chat_list(&self.chat_list, append);
+        let _ = apply_chat_list_sync(&self.chat_list, sync, self.chat_rows.len());
     }
 
     /// Resolve a message once and own its emote images for as long as the
@@ -31414,6 +31422,15 @@ fn append_chat_list(list: &ListState, added: usize) {
     }
 }
 
+/// Apply one deferred run of row additions and front trims to the list, and
+/// return the trim and append counts it used.
+fn apply_chat_list_sync(list: &ListState, sync: ChatListSync, rows: usize) -> (usize, usize) {
+    let (trim, append) = sync.moves(rows);
+    trim_chat_list(list, trim);
+    append_chat_list(list, append);
+    (trim, append)
+}
+
 /// Remove rows from the front of a buffer until it holds `limit`, oldest
 /// first, and return them. A trim under the limit does nothing.
 fn trim_oldest<T>(rows: &mut VecDeque<T>, limit: usize) -> Vec<T> {
@@ -36880,6 +36897,77 @@ mod tests {
         assert_eq!(pinned.logical_scroll_top().item_ix, 200);
     }
 
+    #[test]
+    fn replay_drain_keeps_the_same_row_count_anchor_and_moves() {
+        use gpui::{ListAlignment, ListOffset, ListState, px};
+
+        // A viewer reading 1,600 rows into the 2,000 row replay cap, then one
+        // replay drain delivers 500 rows. Per row the buffer trims 100 rows
+        // and appends 500.
+        let per_row = ListState::new(1600, ListAlignment::Bottom, px(super::CHAT_OVERDRAW));
+        per_row.scroll_to(ListOffset {
+            item_ix: 900,
+            offset_in_item: px(4.0),
+        });
+        let batch = ListState::new(1600, ListAlignment::Bottom, px(super::CHAT_OVERDRAW));
+        batch.scroll_to(ListOffset {
+            item_ix: 900,
+            offset_in_item: px(4.0),
+        });
+        let mut rows = 1600usize;
+        let mut sync = super::ChatListSync::new(1600);
+        for _ in 0..500 {
+            if rows > super::CHAT_SCROLLBACK_LIMIT - 1 {
+                super::trim_chat_list(&per_row, 1);
+                sync.record_trim(1);
+                rows -= 1;
+            }
+            rows += 1;
+            super::append_chat_list(&per_row, 1);
+        }
+        let moves = super::apply_chat_list_sync(&batch, sync, rows);
+        assert_eq!(moves, (100, 500));
+        assert_eq!(batch.item_count(), rows);
+        assert_eq!(batch.item_count(), per_row.item_count());
+        assert_eq!(batch.logical_scroll_top().item_ix, 800);
+        assert_eq!(
+            batch.logical_scroll_top().item_ix,
+            per_row.logical_scroll_top().item_ix
+        );
+        assert_eq!(
+            batch.logical_scroll_top().offset_in_item,
+            per_row.logical_scroll_top().offset_in_item
+        );
+        assert_eq!(batch.logical_scroll_top().offset_in_item, px(4.0));
+
+        // A replay seek reset left 10 rows on a pinned list, then the first
+        // replay drain delivers 250 rows. The 200 row cap trims 60 rows and
+        // the list replaces the 10 old rows with the newest 200.
+        let reset = ListState::new(10, ListAlignment::Bottom, px(super::CHAT_OVERDRAW));
+        let reset_per_row = ListState::new(10, ListAlignment::Bottom, px(super::CHAT_OVERDRAW));
+        let mut rows = 10usize;
+        let mut sync = super::ChatListSync::new(10);
+        for _ in 0..250 {
+            if rows > super::CHAT_LIMIT - 1 {
+                super::trim_chat_list(&reset_per_row, 1);
+                sync.record_trim(1);
+                rows -= 1;
+            }
+            rows += 1;
+            super::append_chat_list(&reset_per_row, 1);
+        }
+        let moves = super::apply_chat_list_sync(&reset, sync, rows);
+        assert_eq!(moves, (10, 200));
+        assert_eq!(reset.item_count(), rows);
+        assert_eq!(reset.item_count(), reset_per_row.item_count());
+        assert_eq!(reset.item_count(), super::CHAT_LIMIT);
+        assert_eq!(reset.logical_scroll_top().item_ix, super::CHAT_LIMIT);
+        assert_eq!(
+            reset.logical_scroll_top().item_ix,
+            reset_per_row.logical_scroll_top().item_ix
+        );
+    }
+
     /// A message built the way the live path builds one: a store id, an author
     /// with badges, and native emotes that resolve into real parts.
     fn measured_message(index: usize) -> (super::ChatMessage, Vec<super::ChatPart>) {
@@ -37255,11 +37343,17 @@ mod tests {
         let mut report = String::new();
         report.push_str(&format!(
             "\nchat column stream, {TOTAL} lines, batches of {BATCH} (one UI drain), viewer {VIEWER}\n\
-             phase times are us per line; parse runs on the socket thread\n\
+             live modes parse IRC lines; replay modes pop parsed messages from a replay queue\n\
+             phase times are us per line; parse runs on the socket thread for live\n\
              memory is estimated bytes owned by rows, fragments and image refs\n"
         ));
 
-        for (mode, scrolled) in [("pinned 200", false), ("reading 2000", true)] {
+        for (mode, scrolled, replay) in [
+            ("live pinned 200", false, false),
+            ("live reading 2000", true, false),
+            ("replay pinned 200", false, true),
+            ("replay reading 2000", true, true),
+        ] {
             let mut rows: VecDeque<super::ChatRow> = VecDeque::new();
             let mut fragments: HashMap<String, Vec<super::ChatPart>> = HashMap::new();
             let mut image_refs: HashMap<String, usize> = HashMap::new();
@@ -37286,6 +37380,17 @@ mod tests {
                 "\n{mode}\n\
                  batch  kept  elapsed_ms  us/line  lines/s  mem_MB  bytes/row\n"
             ));
+            let mut replay_queue: VecDeque<spectate_chat::ChatMessage> = if replay {
+                lines
+                    .iter()
+                    .filter_map(|line| match spectate_chat::parse_line(line) {
+                        spectate_chat::ParsedLine::Message { message, .. } => Some(message),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                VecDeque::new()
+            };
             let mut phase = [0u128; 9];
             let mut handled = 0usize;
             let mut batch_time = Duration::ZERO;
@@ -37293,14 +37398,22 @@ mod tests {
                 let started = Instant::now();
                 let first = batch * BATCH;
                 let mut list_sync = super::ChatListSync::new(list.item_count());
-                for line in &lines[first..first + BATCH] {
-                    let t = Instant::now();
-                    let spectate_chat::ParsedLine::Message { message, .. } =
-                        spectate_chat::parse_line(line)
-                    else {
-                        continue;
+                for slot in 0..BATCH {
+                    let message = if replay {
+                        let Some(message) = replay_queue.pop_front() else {
+                            continue;
+                        };
+                        message
+                    } else {
+                        let t = Instant::now();
+                        let spectate_chat::ParsedLine::Message { message, .. } =
+                            spectate_chat::parse_line(&lines[first + slot])
+                        else {
+                            continue;
+                        };
+                        phase[0] += t.elapsed().as_nanos();
+                        message
                     };
-                    phase[0] += t.elapsed().as_nanos();
 
                     let t = Instant::now();
                     let hidden =
@@ -37389,13 +37502,13 @@ mod tests {
                 phase[7] += t.elapsed().as_nanos();
                 let t = Instant::now();
                 super::append_chat_list(&list, append);
+                phase[8] += t.elapsed().as_nanos();
                 if scrolled && batch == 0 {
                     list.scroll_to(gpui::ListOffset {
                         item_ix: 100.min(list.item_count()),
                         offset_in_item: gpui::px(0.0),
                     });
                 }
-                phase[8] += t.elapsed().as_nanos();
                 let elapsed = started.elapsed();
                 batch_time += elapsed;
                 let retained: usize = rows.iter().map(measured_row_bytes).sum::<usize>()
