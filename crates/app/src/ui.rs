@@ -1,5 +1,5 @@
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -269,6 +269,11 @@ const PICKER_SOURCE_BUTTON: f32 = 30.0;
 const PICKER_SOURCE_GAP: f32 = 2.0;
 const PICKER_RAIL_PAD: f32 = 4.0;
 const PICKER_PADDING: f32 = 6.0;
+/// The search field at the top of the grid, and the footer hints under it.
+const PICKER_SEARCH_HEIGHT: f32 = 24.0;
+const PICKER_FOOTER_HEIGHT: f32 = 16.0;
+const PICKER_SEARCH_MAX: usize = 32;
+const PICKER_FAVORITES_LABEL: &str = "Favourites";
 /// Cells one row outside the picker's viewport still load, so a small scroll
 /// does not show a placeholder before the next paint asks for its image.
 const PICKER_OVERDRAW: f32 = PICKER_CELL;
@@ -1651,6 +1656,10 @@ struct SpectateApp {
     /// The source rail's selected grid. `None` is the all-source search a
     /// typed `:` opens, before the viewer picks a source.
     emote_picker_source: Option<PickerSource>,
+    /// The search field's text. It filters the selected source, and takes
+    /// precedence over a typed `:fragment` while it is not empty.
+    emote_picker_search: String,
+    emote_picker_search_focus: FocusHandle,
     /// The `:` an Escape closed the emote picker on, so it stays closed for
     /// that fragment and a new `:` opens it again.
     emote_picker_dismissed: Option<usize>,
@@ -2140,7 +2149,8 @@ enum FocusStop {
     Chat,
     /// The shell itself: the root element that runs the shortcut keys.
     Screen,
-    /// The open picker's grid, so Tab can walk its cells.
+    /// The open picker's search field, then its grid, so Tab can walk them.
+    PickerSearch,
     PickerGrid,
     Player(PlayerBarControl),
     QualityToggle,
@@ -2305,14 +2315,16 @@ fn focus_order(
         control => FocusStop::Shell(control),
     }));
     if picker {
-        // The grid comes right after the draft: Tab from the composer enters
-        // it on the first cell, and Shift+Tab leaves it back to the draft.
+        // The search field and the grid come right after the draft: Tab from
+        // the composer enters the search field, then the grid, and Shift+Tab
+        // leaves them back to the draft.
         let at = stops
             .iter()
             .position(|stop| *stop == FocusStop::Chat)
             .map(|index| index + 1)
             .unwrap_or(stops.len());
-        stops.insert(at, FocusStop::PickerGrid);
+        stops.insert(at, FocusStop::PickerSearch);
+        stops.insert(at + 1, FocusStop::PickerGrid);
     }
     stops
 }
@@ -2601,8 +2613,8 @@ fn avatar_request_needed(has_image: bool, loading: bool, settled: bool, retry_re
     !has_image && !loading && (!settled || retry_ready)
 }
 
-/// What a picker cell draws: its image, an empty placeholder while the load is
-/// in flight, or the emote's name once the load settled as a failure.
+/// What a picker cell draws: its image, a loading placeholder while the load
+/// is in flight, or the emote's name once the load settled as a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EmoteCellFace {
     Image,
@@ -2648,6 +2660,7 @@ struct PickerCache {
     query: String,
     source: Option<PickerSource>,
     recent: Vec<String>,
+    favorites: Vec<String>,
     sets_version: u64,
     sections: Rc<Vec<PickerSection>>,
 }
@@ -2659,11 +2672,49 @@ fn picker_section(section: spectate_chat::EmoteSection<'_>) -> PickerSection {
     }
 }
 
+/// The favourites source resolves saved names through the channel and global
+/// sets, keeps the order they were added in, and filters by name without
+/// re-sorting.
+fn favorite_picker_section(
+    favorites: &[String],
+    groups: &[(&'static str, &EmoteSet)],
+    query: &str,
+) -> Vec<PickerSection> {
+    let query = query.to_ascii_lowercase();
+    let mut seen = HashSet::new();
+    let mut emotes = Vec::new();
+    for name in favorites {
+        let Some(emote) = groups.iter().find_map(|(_, set)| set.get(name)) else {
+            continue;
+        };
+        if !seen.insert(emote.name.as_str()) {
+            continue;
+        }
+        if !query.is_empty() && !emote.name.to_ascii_lowercase().contains(&query) {
+            continue;
+        }
+        emotes.push(emote.clone());
+        if emotes.len() == spectate_chat::PICKER_GRID_MAX {
+            break;
+        }
+    }
+    if emotes.is_empty() {
+        Vec::new()
+    } else {
+        vec![PickerSection {
+            label: PICKER_FAVORITES_LABEL,
+            emotes,
+        }]
+    }
+}
+
 /// One source in the picker's left rail. Selecting a source shows its grid;
-/// a typed query searches every source instead.
+/// the search field filters that source, and a typed `:` with no source
+/// selected searches every source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PickerSource {
     Recent,
+    Favorites,
     Channel7tv,
     ChannelTwitch,
     SubEmotes,
@@ -2673,8 +2724,9 @@ enum PickerSource {
 }
 
 impl PickerSource {
-    const ALL: [PickerSource; 7] = [
+    const ALL: [PickerSource; 8] = [
         PickerSource::Recent,
+        PickerSource::Favorites,
         PickerSource::Channel7tv,
         PickerSource::ChannelTwitch,
         PickerSource::SubEmotes,
@@ -2686,6 +2738,7 @@ impl PickerSource {
     fn label(self) -> &'static str {
         match self {
             Self::Recent => PICKER_RECENT_LABEL,
+            Self::Favorites => PICKER_FAVORITES_LABEL,
             Self::Channel7tv => "7TV channel",
             Self::ChannelTwitch => "Twitch channel",
             Self::SubEmotes => "Sub emotes",
@@ -2698,6 +2751,7 @@ impl PickerSource {
     fn icon(self) -> &'static str {
         match self {
             Self::Recent => icons::PICKER_RECENT,
+            Self::Favorites => icons::STAR,
             Self::Channel7tv => icons::PICKER_7TV,
             Self::Global7tv => icons::PICKER_7TV_GLOBAL,
             Self::ChannelTwitch => icons::PICKER_TWITCH,
@@ -2795,7 +2849,10 @@ enum PickerEnter {
 /// Where Escape on the picker grid puts the keyboard. The grid is entered by
 /// Tab from the draft, and the draft is the fallback if that record is gone.
 fn picker_escape_target(returned: Option<FocusStop>) -> FocusStop {
-    returned.unwrap_or(FocusStop::Chat)
+    match returned {
+        Some(FocusStop::PickerSearch) | Some(FocusStop::PickerGrid) | None => FocusStop::Chat,
+        Some(stop) => stop,
+    }
 }
 
 fn picker_enter(total: usize, notice: Option<ViewerEmoteNotice>) -> PickerEnter {
@@ -3747,6 +3804,8 @@ impl SpectateApp {
             chat_composer_scroll: ScrollHandle::new(),
             emote_picker_open: false,
             emote_picker_source: Some(picker_source),
+            emote_picker_search: String::new(),
+            emote_picker_search_focus: cx.focus_handle(),
             emote_picker_dismissed: None,
             emote_picker_selected: 0,
             emote_picker_hover: None,
@@ -7188,6 +7247,7 @@ impl SpectateApp {
             FocusStop::QualityToggle => &self.quality_toggle_focus,
             FocusStop::Chip(index) => self.quality_focus.get(index).unwrap_or(&self.screen_focus),
             FocusStop::Followed => &self.follow_focus,
+            FocusStop::PickerSearch => &self.emote_picker_search_focus,
             FocusStop::PickerGrid => &self.emote_picker_focus,
             FocusStop::Shell(control) => self.shell_handle(control),
         }
@@ -7373,6 +7433,7 @@ impl SpectateApp {
             | FocusStop::Screen
             | FocusStop::Chip(_)
             | FocusStop::Followed
+            | FocusStop::PickerSearch
             | FocusStop::PickerGrid => &self.screen_focus,
         };
         target.focus(window);
@@ -7722,6 +7783,15 @@ impl SpectateApp {
                 }
                 _ => {}
             }
+        }
+
+        // Escape clears the picker's search and closes it from any focus the
+        // Tab order can reach while the picker is open, including the Emotes
+        // button and Send.
+        if self.emote_picker_visible() && event.keystroke.key.eq_ignore_ascii_case("escape") {
+            self.emote_picker_escape(window, cx);
+            cx.stop_propagation();
+            return;
         }
 
         // The Emotes control is a Tab stop, so Enter or Space on it toggles the
@@ -16520,6 +16590,7 @@ impl SpectateApp {
         self.ffz_global = EmoteSet::default();
         self.bttv_global = EmoteSet::default();
         self.emote_picker_open = false;
+        self.emote_picker_search.clear();
         self.channel_twitch_emotes = EmoteSet::default();
         self.viewer_twitch_emotes = EmoteSet::default();
         self.emote_picker_selected = 0;
@@ -16559,6 +16630,9 @@ impl SpectateApp {
         if !self.emote_picker_visible() {
             return None;
         }
+        if !self.emote_picker_search.is_empty() {
+            return Some(self.emote_picker_search.clone());
+        }
         Some(
             self.emote_picker_typed_fragment()
                 .map(|fragment| fragment.query.to_owned())
@@ -16583,7 +16657,7 @@ impl SpectateApp {
 
     fn emote_picker_source_set(&self, source: PickerSource) -> Option<&EmoteSet> {
         match source {
-            PickerSource::Recent => None,
+            PickerSource::Recent | PickerSource::Favorites => None,
             PickerSource::Channel7tv => Some(&self.seven_tv_channel),
             PickerSource::ChannelTwitch => Some(&self.channel_twitch_emotes),
             PickerSource::SubEmotes => Some(&self.viewer_twitch_emotes),
@@ -16593,9 +16667,10 @@ impl SpectateApp {
         }
     }
 
-    /// The picker's groups for the selected source, or every source for a typed
-    /// query. The result is cached, because the grid is painted again on every
-    /// hover and on every animated chat frame while it is open.
+    /// The picker's groups for the selected source, filtered by the search
+    /// field or a typed query. With no source selected, a typed query searches
+    /// every source. The result is cached, because the grid is painted again on
+    /// every hover and on every animated chat frame while it is open.
     fn emote_picker_sections(&self, query: &str) -> Rc<Vec<PickerSection>> {
         let source = self.emote_picker_source;
         {
@@ -16604,6 +16679,7 @@ impl SpectateApp {
                 && cache.query == query
                 && cache.source == source
                 && cache.recent == self.settings.recent_emotes
+                && cache.favorites == self.settings.favorite_emotes
                 && cache.sets_version == self.emote_sets_version
             {
                 return Rc::clone(&cache.sections);
@@ -16621,6 +16697,9 @@ impl SpectateApp {
                     .filter(|section| section.label == PICKER_RECENT_LABEL)
                     .map(picker_section)
                     .collect()
+            }
+            Some(PickerSource::Favorites) => {
+                favorite_picker_section(&self.settings.favorite_emotes, &groups, query)
             }
             Some(source) => {
                 let label = source.label();
@@ -16646,6 +16725,7 @@ impl SpectateApp {
             query: query.to_owned(),
             source,
             recent: self.settings.recent_emotes.clone(),
+            favorites: self.settings.favorite_emotes.clone(),
             sets_version: self.emote_sets_version,
             sections: Rc::clone(&sections),
         });
@@ -16742,6 +16822,16 @@ impl SpectateApp {
         self.emote_picker_scroll.set_offset(point(px(0.0), px(0.0)));
     }
 
+    /// Alt+click toggles a favourite and leaves the draft alone. The picker
+    /// stays open so the star source updates in place.
+    fn toggle_emote_favorite(&mut self, name: &str, cx: &mut Context<Self>) {
+        let added = spectate_store::toggle_favorite_emote(&mut self.settings.favorite_emotes, name);
+        self.persist_settings("emote favourite");
+        self.emote_picker_cache.borrow_mut().take();
+        tracing::debug!(emote = name, favorite = added, "emote favourite toggled");
+        cx.notify();
+    }
+
     /// Put a picked emote where the typed `:fragment` was, or at the caret when
     /// the picker opened from the button. The draft keeps focus.
     fn pick_emote(&mut self, emote: Emote, window: &mut Window, cx: &mut Context<Self>) {
@@ -16759,6 +16849,7 @@ impl SpectateApp {
             spectate_store::remember_emote(&mut self.settings.recent_emotes, &emote.name);
             self.persist_settings("recent emote");
             self.emote_picker_open = false;
+            self.emote_picker_search.clear();
             self.emote_picker_dismissed = None;
             self.emote_picker_return = None;
             self.reset_emote_picker_view();
@@ -16783,6 +16874,7 @@ impl SpectateApp {
             self.emote_picker_source = Some(PickerSource::Channel7tv);
         }
         self.emote_picker_open = true;
+        self.emote_picker_search.clear();
         self.emote_picker_dismissed = None;
         self.emote_picker_return = None;
         self.reset_emote_picker_view();
@@ -16803,6 +16895,7 @@ impl SpectateApp {
             self.emote_picker_dismissed = Some(start);
         }
         self.emote_picker_open = false;
+        self.emote_picker_search.clear();
         self.emote_picker_return = None;
         self.reset_emote_picker_view();
         self.chat_focus.focus(window);
@@ -16818,10 +16911,84 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// Escape clears the search first, then closes the picker on the next
+    /// press. Clearing keeps the field focused so the viewer can type again.
+    fn emote_picker_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.emote_picker_search.is_empty() {
+            self.emote_picker_search.clear();
+            self.reset_emote_picker_view();
+            self.emote_picker_search_focus.focus(window);
+            cx.notify();
+            return;
+        }
+        self.close_emote_picker_from_keyboard(window, cx);
+    }
+
+    /// The search field's keys. Text filters the grid, the arrows move its
+    /// selection, Enter picks, and Escape clears or closes.
+    fn on_emote_picker_search_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let grid_key = match key {
+            "left" => Some(GridKey::Left),
+            "right" => Some(GridKey::Right),
+            "up" => Some(GridKey::Up),
+            "down" => Some(GridKey::Down),
+            _ => None,
+        };
+        if let Some(grid_key) = grid_key {
+            self.move_emote_picker(grid_key, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key.eq_ignore_ascii_case("enter") {
+            self.picker_enter_action(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key.eq_ignore_ascii_case("tab") {
+            self.step_keyboard_focus(event.keystroke.modifiers.shift, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key.eq_ignore_ascii_case("escape") {
+            self.emote_picker_escape(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key.eq_ignore_ascii_case("backspace") {
+            if self.emote_picker_search.pop().is_some() {
+                self.reset_emote_picker_view();
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.modifiers.control
+            || event.keystroke.modifiers.alt
+            || event.keystroke.modifiers.platform
+        {
+            return;
+        }
+        if let Some(text) = event.keystroke.key_char.as_deref()
+            && !text.chars().any(char::is_control)
+            && self.emote_picker_search.chars().count() < PICKER_SEARCH_MAX
+        {
+            self.emote_picker_search.push_str(text);
+            self.reset_emote_picker_view();
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
     /// The keys the grid owns once Tab has entered it. The arrows move its
-    /// cells, Enter picks one, and Escape closes the row and gives the keyboard
-    /// back to the stop the viewer came from. Tab itself is left to the shell,
-    /// so Shift+Tab leaves upward to the draft.
+    /// cells, Enter picks one, and Escape clears the search first, then closes
+    /// the row and gives the keyboard back to the stop the viewer came from.
+    /// Tab itself is left to the shell, so Shift+Tab leaves upward to the draft.
     fn on_emote_picker_key(
         &mut self,
         event: &KeyDownEvent,
@@ -16856,7 +17023,7 @@ impl SpectateApp {
             return;
         }
         if key.eq_ignore_ascii_case("escape") {
-            self.close_emote_picker_from_keyboard(window, cx);
+            self.emote_picker_escape(window, cx);
             cx.stop_propagation();
         }
     }
@@ -16875,6 +17042,7 @@ impl SpectateApp {
         }
         let target = picker_escape_target(self.emote_picker_return.take());
         self.emote_picker_open = false;
+        self.emote_picker_search.clear();
         self.reset_emote_picker_view();
         let handle = self.stop_handle(target).clone();
         handle.focus(window);
@@ -16882,12 +17050,13 @@ impl SpectateApp {
     }
 
     /// The picker popup floating above the composer over the chat column. It
-    /// has a source rail on the left and one wrapping grid on the right. Cells
-    /// are images only; the name under the grid names the hovered cell or the
-    /// keyboard's cell. A cell shows its name only when its load settled as a
-    /// failure, never while the image is still on its way.
+    /// has a source rail on the left, a search field over one wrapping grid,
+    /// and a footer with the favourite and close hints. Cells show their image,
+    /// a loading placeholder, or their name with a Retry action after a failed
+    /// load. The name under the grid names the hovered or keyboard cell.
     fn emote_picker_overlay(
         &mut self,
+        window: &Window,
         chat_width: f32,
         composer_row_height: f32,
         cx: &mut Context<Self>,
@@ -16951,6 +17120,7 @@ impl SpectateApp {
                 if is_selected {
                     selected_name = emote.name.clone();
                 }
+                let hovered = self.emote_picker_hover.as_deref() == Some(emote.name.as_str());
                 let hover_name = emote.name.clone();
                 let picked = (*emote).clone();
                 let mut cell = div()
@@ -16975,8 +17145,12 @@ impl SpectateApp {
                             cx.notify();
                         }
                     }))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.pick_emote(picked.clone(), window, cx);
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if event.modifiers().alt {
+                            this.toggle_emote_favorite(&picked.name, cx);
+                        } else {
+                            this.pick_emote(picked.clone(), window, cx);
+                        }
                     }));
                 let mark = picker_cell_mark(is_selected);
                 if mark.bottom_bar {
@@ -16999,22 +17173,58 @@ impl SpectateApp {
                                 .h_full(),
                         )
                         .into_any_element(),
-                    None if face == EmoteCellFace::Name => div()
+                    None if face == EmoteCellFace::Name => {
+                        let retry_key = key.clone();
+                        let retry_url = emote.url.clone();
+                        let mut failed = div()
+                            .w_full()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(1.0))
+                            .overflow_hidden()
+                            .text_size(px(7.5))
+                            .text_color(rgb(DIM))
+                            .child(SharedString::from(emote.name.clone()));
+                        if is_selected || hovered {
+                            failed = failed.child(
+                                div()
+                                    .id(SharedString::from(format!("emote-retry:{index}")))
+                                    .flex_none()
+                                    .cursor_pointer()
+                                    .text_color(rgb(ACCENT_ON_DARK))
+                                    .hover(|style| style.text_color(rgb(TEXT)))
+                                    .on_click(cx.listener(
+                                        move |this, event: &ClickEvent, _, cx| {
+                                            if event.modifiers().alt {
+                                                return;
+                                            }
+                                            this.retry_picker_image(
+                                                retry_key.clone(),
+                                                retry_url.clone(),
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        },
+                                    ))
+                                    .child("Retry"),
+                            );
+                        }
+                        failed.into_any_element()
+                    }
+                    None => div()
                         .w_full()
                         .h_full()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .overflow_hidden()
-                        .text_size(px(8.0))
-                        .text_color(rgb(DIM))
-                        .child(SharedString::from(emote.name.clone()))
-                        .into_any_element(),
-                    None => div()
-                        .w_full()
-                        .h_full()
                         .rounded(px(3.0))
                         .bg(rgb(SELECTED))
+                        .text_size(px(12.0))
+                        .text_color(rgb(MUTED))
+                        .child("...")
                         .into_any_element(),
                 });
                 grid = grid.child(cell);
@@ -17038,6 +17248,55 @@ impl SpectateApp {
             .flex()
             .flex_col()
             .p(px(PICKER_PADDING));
+        let search_focused = self.emote_picker_search_focus.is_focused(window);
+        let mut search_text = div().flex().items_center().gap(px(2.0));
+        if search_focused && self.emote_picker_search.is_empty() {
+            search_text = search_text.child(div().flex_none().w(px(1.0)).h(px(12.0)).bg(rgb(TEXT)));
+        }
+        if self.emote_picker_search.is_empty() {
+            search_text = search_text.child(SharedString::from("Search emotes"));
+        } else {
+            search_text = search_text.child(SharedString::from(self.emote_picker_search.clone()));
+            if search_focused {
+                search_text =
+                    search_text.child(div().flex_none().w(px(1.0)).h(px(12.0)).bg(rgb(TEXT)));
+            }
+        }
+        let search = div()
+            .id("emote-picker-search")
+            .flex_none()
+            .w_full()
+            .h(px(PICKER_SEARCH_HEIGHT))
+            .px(px(6.0))
+            .flex()
+            .items_center()
+            .rounded(px(4.0))
+            .bg(rgb(SELECTED))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .text_size(px(10.0))
+            .text_color(if self.emote_picker_search.is_empty() {
+                rgb(DIM)
+            } else {
+                rgb(TEXT)
+            })
+            .track_focus(&self.emote_picker_search_focus)
+            .focus(focus::style)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.emote_picker_search_focus.focus(window);
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .on_key_down(cx.listener(Self::on_emote_picker_search_key))
+            .child(search_text);
+        let search_row = div()
+            .flex_none()
+            .px(px(PICKER_PADDING))
+            .pt(px(PICKER_PADDING))
+            .child(search);
         if total > 0 {
             main = main
                 .child(
@@ -17065,6 +17324,7 @@ impl SpectateApp {
             let empty = if query.is_empty() {
                 match source {
                     Some(PickerSource::Recent) => "Emotes you pick show up here.",
+                    Some(PickerSource::Favorites) => "Alt+click an emote to favourite it.",
                     _ => "No emotes in this source.",
                 }
             } else {
@@ -17117,6 +17377,21 @@ impl SpectateApp {
                     ),
             );
         }
+        main = main.child(
+            div()
+                .flex_none()
+                .h(px(PICKER_FOOTER_HEIGHT))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(2.0))
+                .overflow_hidden()
+                .text_size(px(9.0))
+                .text_color(rgb(DIM))
+                .child("Alt+click to favourite")
+                .child("Esc close"),
+        );
         let mut rail = div()
             .flex_none()
             .w(px(PICKER_RAIL_WIDTH))
@@ -17181,14 +17456,14 @@ impl SpectateApp {
             .right(px(PICKER_INSET))
             .bottom(px(composer_row_height + PICKER_INSET + PICKER_GAP))
             .flex()
-            .flex_row()
+            .flex_col()
             .rounded(px(8.0))
             .bg(rgb(RAISED))
             .border_1()
             .border_color(rgb(BORDER))
             .overflow_hidden()
-            .child(rail)
-            .child(main)
+            .child(search_row)
+            .child(div().flex().flex_row().child(rail).child(main))
             .into_any_element()
     }
 
@@ -17281,8 +17556,9 @@ impl SpectateApp {
         }
         if keystroke.key.eq_ignore_ascii_case("escape") {
             // The popup closes first, on its own, and leaves the draft as typed.
+            // A search clears before the popup closes.
             if self.emote_picker_visible() {
-                self.close_emote_picker(window, cx);
+                self.emote_picker_escape(window, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -17358,6 +17634,7 @@ impl SpectateApp {
             self.chat_slow_at = Some(now);
             self.chat_composer.clear();
             self.emote_picker_open = false;
+            self.emote_picker_search.clear();
             self.emote_picker_dismissed = None;
             self.emote_picker_return = None;
             self.reset_emote_picker_view();
@@ -19385,6 +19662,15 @@ impl SpectateApp {
         if requests.len() > DEFERRED_IMAGES_LIMIT {
             requests.pop_back();
         }
+    }
+
+    /// A failed picker cell's Retry action clears the failure and asks for the
+    /// image again. The normal poll starts the request.
+    fn retry_picker_image(&mut self, key: String, url: String, cx: &mut Context<Self>) {
+        self.images.retry_failure(&key);
+        self.image_retries.remove(&key);
+        self.request_chat_image(key, url);
+        cx.notify();
     }
 
     fn request_chat_image(&self, key: String, url: String) {
@@ -26301,7 +26587,7 @@ impl Render for SpectateApp {
                 );
             Some((
                 backdrop,
-                self.emote_picker_overlay(chat_width, composer_row_height, cx),
+                self.emote_picker_overlay(window, chat_width, composer_row_height, cx),
             ))
         } else {
             None
@@ -34580,14 +34866,16 @@ mod tests {
             "the Emotes control is not a stop"
         );
 
-        // With the picker open the grid follows the draft, so Tab from the
-        // composer enters it on the first cell and Shift+Tab leaves upward.
+        // With the picker open the search field and grid follow the draft, so
+        // Tab from the composer enters the field, then the grid, and Shift+Tab
+        // leaves upward.
         let open = focus_order(&player, true, 3, true, &ShellControl::ALL, true);
         let draft = open
             .iter()
             .position(|stop| *stop == FocusStop::Chat)
             .expect("the draft is a stop");
-        assert_eq!(open[draft + 1], FocusStop::PickerGrid);
+        assert_eq!(open[draft + 1], FocusStop::PickerSearch);
+        assert_eq!(open[draft + 2], FocusStop::PickerGrid);
         assert_eq!(open[draft - 1], FocusStop::Shell(ShellControl::EmotePicker));
 
         // Nothing painted means nothing to stop on.
@@ -34612,9 +34900,10 @@ mod tests {
             .iter()
             .position(|stop| *stop == FocusStop::Chat)
             .expect("the draft is a stop");
-        // Tab from the draft enters the grid, and Shift+Tab from the grid
-        // returns to the draft because it sits directly before it.
-        assert_eq!(stops[draft + 1], FocusStop::PickerGrid);
+        // Tab from the draft enters the search field, then the grid. Shift+Tab
+        // from the search field returns to the draft.
+        assert_eq!(stops[draft + 1], FocusStop::PickerSearch);
+        assert_eq!(stops[draft + 2], FocusStop::PickerGrid);
         assert_eq!(stops[draft], FocusStop::Chat);
     }
 
@@ -34625,6 +34914,14 @@ mod tests {
         assert_eq!(
             picker_escape_target(Some(FocusStop::Shell(ShellControl::SendChat))),
             FocusStop::Shell(ShellControl::SendChat)
+        );
+        assert_eq!(
+            picker_escape_target(Some(FocusStop::PickerSearch)),
+            FocusStop::Chat
+        );
+        assert_eq!(
+            picker_escape_target(Some(FocusStop::PickerGrid)),
+            FocusStop::Chat
         );
         assert_eq!(picker_escape_target(None), FocusStop::Chat);
     }
@@ -36210,6 +36507,40 @@ mod tests {
             default_picker_source(&["Kappa".to_string()]),
             PickerSource::Recent
         );
+    }
+
+    #[test]
+    fn the_favourites_source_uses_the_star() {
+        use super::PickerSource;
+        assert_eq!(PickerSource::Favorites.label(), "Favourites");
+        assert_eq!(PickerSource::Favorites.icon(), crate::icons::STAR);
+    }
+
+    #[test]
+    fn favourites_keep_their_added_order_and_filter_by_name() {
+        use super::favorite_picker_section;
+        let mut set = spectate_chat::EmoteSet::default();
+        set.insert(spectate_chat::Emote::twitch("1", "Wave"));
+        set.insert(spectate_chat::Emote::twitch("2", "Kappa"));
+        let groups = [("Channel", &set)];
+        let favorites = vec![
+            "Wave".to_string(),
+            "Missing".to_string(),
+            "Kappa".to_string(),
+        ];
+
+        let all = favorite_picker_section(&favorites, &groups, "");
+        let names: Vec<&str> = all[0]
+            .emotes
+            .iter()
+            .map(|emote| emote.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Wave", "Kappa"]);
+
+        let filtered = favorite_picker_section(&favorites, &groups, "KA");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].emotes.len(), 1);
+        assert_eq!(filtered[0].emotes[0].name, "Kappa");
     }
 
     #[test]

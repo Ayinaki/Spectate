@@ -177,7 +177,7 @@ A change to the local proxy or live delay restarts live playback; the DVR window
 | --- | --- |
 | Log in with Twitch, Switch account, Log out | Manages the pairing login. Logging out deletes the sealed token. |
 | Export settings and Import settings | Moves the settings file. Import asks first and keeps `settings.json.bak`. |
-| Reset settings | Restores shipped defaults. Keeps the login, channels, favourites, per-channel quality and volume, history, VOD positions, and window. |
+| Reset settings | Restores shipped defaults. Keeps the login, channels, channel and emote favourites, per-channel quality and volume, history, VOD positions, and window. |
 
 ### Diagnostics
 
@@ -192,7 +192,7 @@ A change to the local proxy or live delay restarts live playback; the DVR window
 
 | Path | Contents |
 | --- | --- |
-| `%APPDATA%\Spectate\settings.json` | Settings, favourites, watch history, watch stats, and saved VOD positions. |
+| `%APPDATA%\Spectate\settings.json` | Settings, channel and emote favourites, watch history, watch stats, and saved VOD positions. |
 | `%APPDATA%\Spectate\auth.bin` | Login tokens, sealed with Windows DPAPI. Logging out deletes it. |
 | `%APPDATA%\Spectate\spectate.log` | Current log. It rotates at 4 MiB to `spectate.log.1`. |
 | `%APPDATA%\Spectate\emote-cache\` | 7TV emote images, capped at 256 MiB. |
