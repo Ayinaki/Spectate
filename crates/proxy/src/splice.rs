@@ -121,10 +121,49 @@ pub struct Rendered {
     pub inits: Vec<(u64, Url, Option<ByteRange>)>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct Cursor {
     /// The newest upstream sequence observed, ads included.
     seen: Option<u64>,
+    /// The sequence and path of the last non-empty upstream window. A changed
+    /// path at an overlapping sequence, or a start that moves backwards, means
+    /// the session renumbered its parts instead of continuing the stream.
+    window: Vec<(u64, String)>,
+}
+
+fn window_paths(playlist: &MediaPlaylist) -> Vec<(u64, String)> {
+    playlist
+        .segments
+        .iter()
+        .enumerate()
+        .map(|(index, segment)| {
+            let sequence = playlist
+                .media_sequence
+                .saturating_add(u64::try_from(index).unwrap_or(u64::MAX));
+            (sequence, segment.url.path().to_string())
+        })
+        .collect()
+}
+
+fn numbering_changed(previous: &[(u64, String)], playlist: &MediaPlaylist) -> bool {
+    if previous.is_empty() || playlist.segments.is_empty() {
+        return false;
+    }
+    if playlist.media_sequence < previous[0].0 {
+        return true;
+    }
+    playlist
+        .segments
+        .iter()
+        .enumerate()
+        .any(|(index, segment)| {
+            let sequence = playlist
+                .media_sequence
+                .saturating_add(u64::try_from(index).unwrap_or(u64::MAX));
+            previous
+                .iter()
+                .any(|(seen, path)| *seen == sequence && path != segment.url.path())
+        })
 }
 
 #[derive(Debug, Clone)]
@@ -218,7 +257,7 @@ impl Splicer {
             window,
             held: false,
             entries: VecDeque::new(),
-            cursors: [Cursor::default(); 2],
+            cursors: [Cursor::default(), Cursor::default()],
             active: None,
             switching_in_place: None,
             next_id: 0,
@@ -280,6 +319,13 @@ impl Splicer {
         if playlist.segments.is_empty() {
             return 0;
         }
+        if numbering_changed(&self.cursors[source.slot()].window, playlist) {
+            let slot = source.slot();
+            self.cursors[slot].seen = None;
+            if self.active == Some(source) {
+                self.switching_in_place = Some(source);
+            }
+        }
 
         // The sequence range comes from the playlist, so it must not overflow
         // when a body names a value at the end of the u64 range.
@@ -304,6 +350,7 @@ impl Splicer {
             })
             .count();
         cursor.seen = Some(previous.map_or(last, |seen| seen.max(last)));
+        cursor.window = window_paths(playlist);
 
         u64::try_from(dropped).unwrap_or(u64::MAX)
     }
@@ -313,7 +360,7 @@ impl Splicer {
     /// relation to the old one, so its cursor starts over and the next append
     /// is joined by time behind a discontinuity.
     pub fn restart(&mut self, source: Source) {
-        self.cursors[source.slot()].seen = None;
+        self.cursors[source.slot()] = Cursor::default();
         if self.active == Some(source) {
             self.switching_in_place = Some(source);
         }
@@ -324,8 +371,14 @@ impl Splicer {
     pub fn append(&mut self, source: Source, playlist: &MediaPlaylist) -> Append {
         let mut outcome = Append::default();
         let switching = self.active.is_some() && self.active != Some(source);
+        let mut cursor = self.cursors[source.slot()].clone();
+        if numbering_changed(&cursor.window, playlist) {
+            cursor.seen = None;
+            if self.active == Some(source) {
+                self.switching_in_place = Some(source);
+            }
+        }
         let restarting = self.switching_in_place == Some(source);
-        let cursor = self.cursors[source.slot()];
         let mut jump_to_edge = false;
 
         let join = if restarting {
@@ -474,7 +527,11 @@ impl Splicer {
             self.switching_in_place = None;
         }
 
-        self.cursors[source.slot()] = Cursor { seen };
+        cursor.seen = seen;
+        if !playlist.segments.is_empty() {
+            cursor.window = window_paths(playlist);
+        }
+        self.cursors[source.slot()] = cursor;
         self.target_duration = self
             .target_duration
             .max(ceil_duration(playlist.target_duration));
@@ -1258,6 +1315,44 @@ https://video-edge.test/live/1.ts
         splicer.restart(Source::Clean);
         splicer.append(Source::Clean, &media(CLEAN_AGAIN));
         check(&splicer);
+    }
+
+    #[test]
+    fn a_part_numbering_reset_restarts_the_window() {
+        let mut splicer = splicer(60);
+        splicer.append(Source::Normal, &window_media(100, 4));
+
+        let outcome = splicer.append(Source::Normal, &window_media(0, 4));
+        let rendered = splicer.render();
+
+        assert_eq!(outcome.added, 4, "the renumbered window was skipped");
+        assert!(outcome.spliced, "a numbering reset is a new splice");
+        assert_eq!(rendered.body.matches("#EXT-X-DISCONTINUITY\n").count(), 1);
+        for id in 0..=3 {
+            assert!(has(&rendered, &format!("/live/{id}.ts")));
+        }
+    }
+
+    #[test]
+    fn a_changed_url_at_an_overlapping_sequence_restarts_the_window() {
+        let mut splicer = splicer(60);
+        splicer.append(Source::Normal, &window_media(10, 4));
+        let renumbered = media(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:12\n\
+#EXTINF:2.000,live\nhttps://video-edge.test/live/new-12.ts\n\
+#EXTINF:2.000,live\nhttps://video-edge.test/live/new-13.ts\n\
+#EXTINF:2.000,live\nhttps://video-edge.test/live/new-14.ts\n\
+#EXTINF:2.000,live\nhttps://video-edge.test/live/new-15.ts\n",
+        );
+
+        let outcome = splicer.append(Source::Normal, &renumbered);
+        let rendered = splicer.render();
+
+        assert_eq!(outcome.added, 4, "the changed window was skipped");
+        assert!(outcome.spliced);
+        for id in 12..=15 {
+            assert!(has(&rendered, &format!("new-{id}.ts")));
+        }
     }
 
     #[test]
