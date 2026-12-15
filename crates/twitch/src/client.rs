@@ -1046,6 +1046,48 @@ mod tests {
         assert!(matches!(result, Err(Error::Cancelled)));
     }
 
+    #[test]
+    fn a_truncated_segment_body_is_a_transport_error() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let mut seen = 0;
+            while !request[..seen]
+                .windows(4)
+                .any(|window| window == b"\r\n\r\n")
+            {
+                match stream.read(&mut request[seen..]) {
+                    Ok(0) | Err(_) => return,
+                    Ok(read) => seen += read,
+                }
+                if seen == request.len() {
+                    break;
+                }
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 500\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.write_all(&[0x47_u8; 100]);
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            std::thread::sleep(Duration::from_millis(50));
+        });
+
+        let client = Client::with_global_timeout(Duration::from_secs(2));
+        let url = Url::parse(&format!("http://{address}/part.ts")).unwrap();
+        let result = client.bytes_once(&url);
+
+        assert!(
+            matches!(result, Err(Error::Http(_))),
+            "a body shorter than its Content-Length must be a transport error: {result:?}"
+        );
+    }
+
     /// The retry budget is one attempt after the first. A repeated failure
     /// must return, not loop: the count and the elapsed time both prove it.
     #[test]
