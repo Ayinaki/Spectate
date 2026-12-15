@@ -2,6 +2,19 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.47 - 2026-12-15
+
+### Playback
+
+- Live delay now controls the same gap behind the live edge on a load and on a jump to live. Before, a click on Live landed one segment deeper than a load, so the readout still showed a delay after jumping. Small, Normal and Large now land about 2, 4 and 8 seconds behind the edge for both.
+- The LIVE readout in the player bar keeps its word and its delay number on one line in a fixed-width slot, so the word sits next to the number and the buttons beside it stay in place while the number appears and clears.
+
+### Settings
+
+- The settings sheet's scroll body is one flex child of the sheet again, and the scrollbar thumb reads the real scroll position. Each page scrolls only to the end of its content, and switching sections starts the new page at the top with a thumb sized to that page.
+- The login card opens on the Pairing code tab every time, with Session Token as the second tab. A refused, expired or missing session no longer sends the card straight to the token field.
+- Spectate ships with the public client id of its own Twitch app, so a new user gets a pairing code without registering an app. A saved id in settings still wins, and Change on the pairing card sets a different app id.
+
 ## 0.1.46 - 2026-12-15
 
 ### Sidebar

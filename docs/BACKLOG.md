@@ -2,15 +2,7 @@
 
 The open work, in the order it should be done, with the cause in the code and the test that would prove a fix.
 
-## 1. Clicking Live returns to the newest segment, not the chosen Live delay
-
-The click reaches `SpectateApp::jump_to_live` (`crates/app/src/ui.rs`), which takes its margin from `LiveDelay::edge_margin_seconds` and seeks to `live_edge::target`. That target is `live_edge::edge`, which is `range.end - margin` (`crates/app/src/live_edge.rs`). A stream start aims differently: `playback_options` sets `live_start_index` from `LiveDelay::start_index`, a count of segments, which reaches mpv as `--demuxer-lavf-o=live_start_index` (`crates/player/src/mpv.rs`). One value is seconds and the other is segments, so the two agree only on 2 second segments. Nothing on the measured path seeks to the newest segment, so the cause of what he sees is not settled by the code: mpv's `range.end` may sit at the newest playable point rather than at the live edge, or the click may be taking the fallback that calls `go_live`. A live run with Stats open, logging `range.start`, `range.end`, `time_pos` and the seek target, would decide it.
-
-**Fix:** make one value the source for both the load and the click, so a click lands where a load lands, for example by deriving the seek margin from the start index and the measured segment length.
-
-**Test:** a `live_edge` test that `target` lands `end - margin` for Small, Normal and Large, and a store test that a load offset and a click target agree for 2, 4 and 6 second segments.
-
-## 2. The DVR rail handle jumps backward as new parts arrive
+## 1. The DVR rail handle jumps backward as new parts arrive
 
 The thumb is placed from `live_edge::fraction`, which is `(position - start) / (end - start)` (`crates/app/src/live_edge.rs`), in `SpectateApp::render_player_bar` (`crates/app/src/ui.rs`). The `start` and `end` are mpv's seekable range, and the proxy keeps the playlist to the DVR window by pruning it in `Splicer::append` (`crates/proxy/src/splice.rs`), so both ends of that range move forward as the stream grows. With a playhead that holds still, a range that steps forward lowers the fraction in one frame, and playback then walks it back up. When `live_edge::window` rejects a reading, the rail falls back to `position / duration`, which is a different mapping.
 
@@ -20,9 +12,9 @@ The thumb is placed from `live_edge::fraction`, which is `(position - start) / (
 
 Whether mpv moves both ends of the range in the same update is not established from the code. A short log of the range each tick would settle it.
 
-## 3. The partly done ideas
+## 2. The partly done ideas
 
-### 3.1 Followers-only and subs-only chat notes
+### 2.1 Followers-only and subs-only chat notes
 
 `RoomModes` (`crates/chat/src/irc.rs`) already carries `followers_only` and `subs_only`, and `room_state_from_tags` fills them from each `ROOMSTATE`. The app keeps them in `chat_modes` and uses them in one place only: the composer's emote-only note at `crates/app/src/ui.rs:23400`. A refusal does name the case, through `rejected_send_notice`, but the viewer learns nothing before a send. The follow age is dropped on the way in: `RoomStateUpdate::followers_only` is an `Option<bool>`, so a minimum follow age cannot appear without widening that field.
 
@@ -30,7 +22,7 @@ Whether mpv moves both ends of the range in the same update is not established f
 
 **Test:** a `composer_hint` test for the four cases and for the order when both flags are set. The parser side is covered already by the `roomstate` tests in `crates/chat/src/irc.rs`.
 
-### 3.2 A stalled-window trigger
+### 2.2 A stalled-window trigger
 
 The adaptive quality step reads frame drops only: `AdaptiveQuality::sample` (`crates/app/src/adaptive.rs`) sums the drop counters over `ASSESS` and steps on that. A picture that freezes is caught later and only as a recovery trigger, by `STALL_LIMIT_MS` in `crates/player/src/mpv.rs` through `Mpv::is_healthy`, which the poll loop uses to schedule recovery. So a decoder that holds one frame steps nothing down while the recovery is being armed.
 
@@ -38,7 +30,7 @@ The adaptive quality step reads frame drops only: `AdaptiveQuality::sample` (`cr
 
 **Test:** `a_frozen_picture_steps_down_before_the_recovery` in `crates/app/src/adaptive.rs`, one sample per second at a fixed position with no drops, expecting one step down before the recovery limit, and `a_moving_picture_is_not_a_stall`.
 
-### 3.3 The installer check reads the app's own `--version`
+### 2.3 The installer check reads the app's own `--version`
 
 `--version` works with no window: `crates/app/src/cli.rs` maps it to `Parsed::Version`, and `main.rs` prints the version and returns before the log, the settings and the single-instance check. The installer workflow does not use it. The `Read the install back` step in `.github/workflows/installer.yml` reads `DisplayVersion` from the uninstall key and compares that with the version input, so a build that reports something else, or nothing, still passes.
 
@@ -46,7 +38,7 @@ The adaptive quality step reads frame drops only: `AdaptiveQuality::sample` (`cr
 
 **Test:** the step itself, renamed for what it now checks. `version_still_short_circuits_everything_after_it` in `crates/app/src/cli.rs` already covers the flag.
 
-## 4. The items that need his eyes
+## 3. The items that need his eyes
 
 These have no cause to fix. The code path exists and the result is unknown until it runs, so each one is a check rather than a change. The steps are already written.
 
