@@ -2,6 +2,12 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.48 - 2026-12-15
+
+### Sidebar
+
+- Followed-channel rows draw the channel name at full width from the followed list data, so the name appears straight away instead of an ellipsis. When a display name is missing, the row uses the channel login.
+
 ## 0.1.47 - 2026-12-15
 
 ### Playback
