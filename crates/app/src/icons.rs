@@ -26,6 +26,13 @@ pub const FILL: &str = "icons/maximize.svg";
 pub const STAR: &str = "icons/star.svg";
 pub const ARROW_DOWN: &str = "icons/arrow-down.svg";
 pub const EMOTE: &str = "icons/emote.svg";
+pub const PICKER_RECENT: &str = "icons/picker-recent.svg";
+pub const PICKER_7TV: &str = "icons/picker-7tv.svg";
+pub const PICKER_7TV_GLOBAL: &str = "icons/picker-7tv-global.svg";
+pub const PICKER_TWITCH: &str = "icons/picker-twitch.svg";
+pub const PICKER_SUB: &str = "icons/picker-sub.svg";
+pub const PICKER_FFZ: &str = "icons/picker-ffz.svg";
+pub const PICKER_BTTV: &str = "icons/picker-bttv.svg";
 
 const ICONS: &[(&str, &[u8])] = &[
     (CLOSE, include_bytes!("../../../assets/icons/xmark.svg")),
@@ -85,6 +92,34 @@ const ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../../../assets/icons/arrow-down.svg"),
     ),
     (EMOTE, include_bytes!("../../../assets/icons/emote.svg")),
+    (
+        PICKER_RECENT,
+        include_bytes!("../../../assets/icons/picker-recent.svg"),
+    ),
+    (
+        PICKER_7TV,
+        include_bytes!("../../../assets/icons/picker-7tv.svg"),
+    ),
+    (
+        PICKER_7TV_GLOBAL,
+        include_bytes!("../../../assets/icons/picker-7tv-global.svg"),
+    ),
+    (
+        PICKER_TWITCH,
+        include_bytes!("../../../assets/icons/picker-twitch.svg"),
+    ),
+    (
+        PICKER_SUB,
+        include_bytes!("../../../assets/icons/picker-sub.svg"),
+    ),
+    (
+        PICKER_FFZ,
+        include_bytes!("../../../assets/icons/picker-ffz.svg"),
+    ),
+    (
+        PICKER_BTTV,
+        include_bytes!("../../../assets/icons/picker-bttv.svg"),
+    ),
 ];
 
 /// The icon set is small and fixed, so embedding it avoids a runtime asset
