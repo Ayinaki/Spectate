@@ -148,20 +148,26 @@ pub(super) const SHORTCUTS: &[Shortcut] = &[
     Shortcut {
         group: Group::Channel,
         keys: "Enter",
-        action: "Watch the typed channel or the selected search row",
+        action: "Watch the typed channel, open the selected search or followed row, or press Enter or Space to open or close the Offline fold when its header is highlighted",
         bind: None,
     },
     Shortcut {
         group: Group::Channel,
         keys: "Up / Down",
-        action: "Move through the search results or the followed list",
+        action: "Move through the search results or the followed list, including the Offline fold header",
         bind: None,
     },
     Shortcut {
         group: Group::Channel,
         keys: "Esc",
-        action: "Clear the search highlight, close the results, or leave the followed list",
+        action: "Clear the search highlight, close the results, or leave the followed list for the player",
         bind: None,
+    },
+    Shortcut {
+        group: Group::Channel,
+        keys: "Ctrl+L",
+        action: "Focus the channel search and select its text",
+        bind: Some(Action::ChannelSearch),
     },
     Shortcut {
         group: Group::Channel,

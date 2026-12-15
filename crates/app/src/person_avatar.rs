@@ -1,6 +1,6 @@
 //! The small avatar at the top of a chat person card, kept as a state rather
-//! than a promise. Every state has something to draw, so a slow or failed
-//! fetch leaves the card usable with the name's first letter.
+//! than a promise. A slow or missing fetch keeps the name's first letter; a
+//! failed one shows the shared image retry line and Retry action.
 
 /// What the card has for an avatar right now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,8 +12,8 @@ pub(super) enum AvatarState {
     Loading,
     /// The image cache holds the avatar for this URL.
     Ready(String),
-    /// The fetch or the decode failed. The initial stays for this login until
-    /// the app restarts, so opening the card again does not retry.
+    /// The fetch or the decode failed. The card shows the shared image retry
+    /// line, and Retry asks for the profile again for this login.
     Failed,
 }
 

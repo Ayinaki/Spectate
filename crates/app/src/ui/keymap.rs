@@ -36,10 +36,11 @@ pub(super) enum Action {
     NextChannel,
     PersonCard,
     SearchChat,
+    ChannelSearch,
 }
 
 impl Action {
-    pub(super) const ALL: [Action; 14] = [
+    pub(super) const ALL: [Action; 15] = [
         Action::Pause,
         Action::Mute,
         Action::VolumeUp,
@@ -54,6 +55,7 @@ impl Action {
         Action::NextChannel,
         Action::PersonCard,
         Action::SearchChat,
+        Action::ChannelSearch,
     ];
 
     /// The stored name. It is the settings key, so it never changes.
@@ -73,6 +75,7 @@ impl Action {
             Action::NextChannel => "next-channel",
             Action::PersonCard => "person-card",
             Action::SearchChat => "search-chat",
+            Action::ChannelSearch => "channel-search",
         }
     }
 
@@ -90,10 +93,13 @@ impl Action {
     }
 
     /// Whether the shell reads this action while a text field has focus. These
-    /// three are answered before the field check, so a bare key bound to one
+    /// four are answered before the field check, so a bare key bound to one
     /// would also fire while the viewer types in chat.
     fn reads_in_text_fields(self) -> bool {
-        matches!(self, Action::Switcher | Action::Fullscreen | Action::Fill)
+        matches!(
+            self,
+            Action::Switcher | Action::Fullscreen | Action::Fill | Action::ChannelSearch
+        )
     }
 }
 
@@ -571,6 +577,23 @@ mod tests {
         assert_eq!(bindings.caps(Action::PrevChannel), ["["]);
         assert_eq!(bindings.caps(Action::NextChannel), ["]"]);
         assert_eq!(bindings.caps(Action::Fullscreen), ["F11"]);
+        assert_eq!(bindings.caps(Action::ChannelSearch), ["Ctrl+L"]);
+    }
+
+    #[test]
+    fn channel_search_refuses_a_bare_key_and_holds_its_own_chord() {
+        let mut settings = Settings::default();
+        let refused = store_chord(&mut settings, Action::ChannelSearch, "L").unwrap_err();
+        assert_eq!(
+            refused,
+            "That key fires while the chat field has focus. Add Ctrl or Alt."
+        );
+        assert!(store_chord(&mut settings, Action::ChannelSearch, "Ctrl+L").is_ok());
+        let taken = store_chord(&mut settings, Action::Pause, "Ctrl+L").unwrap_err();
+        assert_eq!(
+            taken,
+            "Ctrl+L is already focus the channel search and select its text."
+        );
     }
 
     #[test]
