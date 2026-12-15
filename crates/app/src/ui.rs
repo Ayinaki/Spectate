@@ -2615,6 +2615,26 @@ fn emote_cell_face(has_image: bool, settled: bool) -> EmoteCellFace {
     }
 }
 
+/// What a chat emote cell draws. A cell with no image stays on its loading
+/// cell while the image is pending, and shows the emote name only after the
+/// load settled as a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatEmoteFace {
+    Image,
+    Loading,
+    Name,
+}
+
+fn chat_emote_face(has_image: bool, settled: bool, pending: bool) -> ChatEmoteFace {
+    if has_image {
+        ChatEmoteFace::Image
+    } else if !settled && pending {
+        ChatEmoteFace::Loading
+    } else {
+        ChatEmoteFace::Name
+    }
+}
+
 /// The viewed channel's or the viewer's Helix emotes as a set the picker draws.
 /// The 2x URL Helix sends replaces the `Emote::twitch` default, so a picker
 /// cell downloads the same image size chat does.
@@ -16788,9 +16808,25 @@ impl SpectateApp {
         cx.notify();
     }
 
+    /// Prune timing data for emotes the image cache no longer holds. Cached
+    /// emotes keep their timings so a channel switch does not rebuild them.
+    fn prune_emote_frame_timings(&mut self) {
+        let stale: Vec<String> = self
+            .chat_frame_timings
+            .keys()
+            .filter(|key| key.starts_with("emote:") && self.images.peek(key).is_none())
+            .cloned()
+            .collect();
+        for key in stale {
+            self.chat_frame_timings.remove(&key);
+        }
+    }
+
     /// Clears the retained chat and everything the rows owned: resolved
     /// fragments, image reference counts, queued downloads, and the list's
-    /// item count. Callers set the status and notify.
+    /// item count. Decoded emote images stay in the bounded image cache so a
+    /// channel switch reuses them instead of downloading them again. Callers
+    /// set the status and notify.
     fn clear_chat_rows(&mut self, cx: &mut Context<Self>) {
         self.chat_focused = None;
         self.close_chat_menu(cx);
@@ -16800,8 +16836,7 @@ impl SpectateApp {
         self.chat_hidden_recent.clear();
         self.chat_fragments.clear();
         self.chat_image_refs.clear();
-        self.chat_frame_timings
-            .retain(|key, _| !key.starts_with("emote:"));
+        self.prune_emote_frame_timings();
         // The echo id counter keeps running: a restored local echo keeps its
         // id across a channel switch, so a new echo must not reuse it.
         self.chat_pending.clear();
@@ -16810,8 +16845,7 @@ impl SpectateApp {
         self.image_requests
             .borrow_mut()
             .retain(|(key, _)| !key.starts_with("emote:"));
-        let removed = self.images.remove_prefix("emote:");
-        self.release_images(removed);
+        self.images.clear_failures_prefix("emote:");
         self.image_retries.clear();
         self.deferred_images
             .retain(|(key, _)| !key.starts_with("emote:"));
@@ -18967,14 +19001,16 @@ impl SpectateApp {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 self.chat_image_refs.remove(&key);
-                self.chat_frame_timings.remove(&key);
+                if self.images.peek(&key).is_none() {
+                    self.chat_frame_timings.remove(&key);
+                }
                 self.image_requests
                     .borrow_mut()
                     .retain(|(requested, _)| requested != &key);
                 self.deferred_images
                     .retain(|(deferred, _)| deferred != &key);
-                let removed = self.images.remove(&key);
-                self.release_images(removed);
+                // Keep the decoded image in the bounded LRU cache so a trimmed
+                // row or a channel switch does not download it again.
             }
         }
     }
@@ -19252,11 +19288,11 @@ impl SpectateApp {
         true
     }
 
-    /// A set change invalidates every resolved row. Drop the old images and
-    /// resolve the retained rows once, not on every following paint.
+    /// A set change invalidates every resolved row. Keep the decoded emote
+    /// images in the bounded cache and resolve the retained rows once, not on
+    /// every following paint.
     fn queue_all_emote_images(&mut self, cx: &mut Context<Self>) {
-        let removed = self.images.remove_prefix("emote:");
-        self.release_images(removed);
+        self.images.clear_failures_prefix("emote:");
         self.image_retries.clear();
         self.image_requests
             .borrow_mut()
@@ -19265,8 +19301,7 @@ impl SpectateApp {
             .retain(|(key, _)| !key.starts_with("emote:"));
         self.chat_fragments.clear();
         self.chat_image_refs.clear();
-        self.chat_frame_timings
-            .retain(|key, _| !key.starts_with("emote:"));
+        self.prune_emote_frame_timings();
         let messages: Vec<ChatMessage> = self
             .chat_rows
             .iter()
@@ -19562,8 +19597,11 @@ impl SpectateApp {
                     {
                         self.request_chat_image(key.to_string(), emote.url.clone());
                     }
-                    let pending =
-                        image.is_none() && !self.images.settled(key) && self.image_is_pending(key);
+                    let face = chat_emote_face(
+                        image.is_some(),
+                        self.images.settled(key),
+                        self.image_is_pending(key),
+                    );
                     let mut slot = div()
                         .ml(px(zero_width_offset))
                         .w(px(width))
@@ -19625,10 +19663,10 @@ impl SpectateApp {
                                 .h_full(),
                             );
                         }
-                    } else if pending {
-                        // Keep the reserved width so rows do not jump, but
-                        // show the emote name instead of an anonymous gray
-                        // block while the image downloads.
+                    } else if face == ChatEmoteFace::Loading {
+                        // A loading emote keeps its reserved width and draws a
+                        // quiet loading cell, so a row never shows the name
+                        // before its image arrives.
                         slot = slot.child(
                             div()
                                 .w_full()
@@ -19636,10 +19674,12 @@ impl SpectateApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .rounded(px(3.0))
+                                .bg(rgb(SELECTED))
                                 .overflow_hidden()
                                 .text_size(px(9.0))
-                                .text_color(rgb(DIM))
-                                .child(SharedString::from(emote.name.clone())),
+                                .text_color(rgb(MUTED))
+                                .child("..."),
                         );
                     } else {
                         slot = slot.child(
@@ -37236,6 +37276,38 @@ mod tests {
         assert_eq!(super::emote_cell_face(true, true), EmoteCellFace::Image);
         assert_eq!(super::emote_cell_face(false, false), EmoteCellFace::Pending);
         assert_eq!(super::emote_cell_face(false, true), EmoteCellFace::Name);
+    }
+
+    /// A chat row keeps its loading cell through the one quiet immediate
+    /// retry, and shows the name only after that retry also failed.
+    #[test]
+    fn a_chat_emote_keeps_its_loading_cell_through_the_quiet_retry() {
+        use super::ChatEmoteFace;
+        use std::time::Duration;
+
+        let mut cache: super::ImageCache<()> =
+            super::ImageCache::new_with_budget(4, usize::MAX, Duration::from_secs(300));
+        let key = "emote:https://example.invalid/a.png";
+        assert!(cache.begin_load(key.to_string()));
+        cache.fail_load(key.to_string());
+
+        // The first failure is retried at once and clears the failure, so the
+        // cell still has its pending request and draws the loading cell.
+        assert_eq!(super::image_retry_delay(1), Some(Duration::ZERO));
+        cache.retry_failure(key);
+        assert!(cache.begin_load(key.to_string()));
+        assert_eq!(
+            super::chat_emote_face(false, cache.settled(key), true),
+            ChatEmoteFace::Loading
+        );
+
+        // The second failure keeps the retry window and the row names the
+        // emote instead of spinning on a placeholder.
+        cache.fail_load(key.to_string());
+        assert_eq!(
+            super::chat_emote_face(false, cache.settled(key), false),
+            ChatEmoteFace::Name
+        );
     }
 
     #[test]
