@@ -303,6 +303,25 @@ pub fn stream_ended(channel: &str) -> Notice {
     )
 }
 
+/// The stream did not end, it kept failing to load. The line says so instead
+/// of claiming the channel ended the stream.
+pub fn load_failed(channel: &str) -> Notice {
+    Notice::new(
+        format!("{channel} kept failing to load. Retry the stream."),
+        [Action::Retry],
+    )
+}
+
+/// What the viewer sees when the live reconnect attempts are spent. The mpv
+/// end reason tells a real end of stream from a failure to load it.
+pub fn live_end_notice(channel: &str, reason: &str) -> Notice {
+    if reason == "eof" {
+        stream_ended(channel)
+    } else {
+        load_failed(channel)
+    }
+}
+
 /// Plain words only: an exclamation mark becomes a full stop, never a second
 /// one.
 fn plain(text: String) -> String {
@@ -494,6 +513,20 @@ mod tests {
     }
 
     #[test]
+    fn a_live_end_after_a_load_failure_does_not_claim_the_stream_ended() {
+        let ended = super::live_end_notice("tarik", "eof");
+        let failed = super::live_end_notice("tarik", "error");
+
+        assert_eq!(ended.display(), super::stream_ended("tarik").display());
+        assert_eq!(ended.actions(), [Action::Retry, Action::OpenVods]);
+        assert!(failed.display().contains("tarik"));
+        assert!(failed.display().contains("failing to load"));
+        assert!(!failed.display().contains("ended"));
+        assert_eq!(failed.actions(), [Action::Retry]);
+        assert!(!failed.is_offline());
+    }
+
+    #[test]
     fn the_open_action_names_twitch() {
         assert_eq!(Action::OpenInBrowser.label(), "Open on Twitch");
     }
@@ -529,6 +562,9 @@ mod tests {
             proxy_stopped(true),
             proxy_stopped(false),
             super::stream_ended("tarik"),
+            super::load_failed("tarik"),
+            super::live_end_notice("tarik", "eof"),
+            super::live_end_notice("tarik", "error"),
             super::wake_failed(true, "Twitch refused the saved login.".to_string()),
             super::wake_failed(
                 false,

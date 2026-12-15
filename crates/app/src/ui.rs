@@ -15540,7 +15540,7 @@ impl SpectateApp {
                 .clone()
                 .or_else(|| self.session.as_ref().map(|session| session.channel.clone()))
                 .unwrap_or_else(|| self.settings.channel.clone());
-            let notice = failure::stream_ended(&ended);
+            let notice = failure::live_end_notice(&ended, reason);
             self.status = SharedString::from(notice.display());
             self.status_is_error = true;
             self.failure = Some(notice);
