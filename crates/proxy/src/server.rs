@@ -571,13 +571,14 @@ fn note_slow_fetch(
 /// transient read does not reach mpv as a 502 and end the file.
 const SEGMENT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
-/// A transport failure or an empty body gets one retry. HTTP rejections keep
-/// their own paths: a 401 or 403 refreshes the playlist, and the rest are real
-/// upstream answers rather than a dropped read.
+/// A transport failure, a 5xx, or an empty body gets one retry. HTTP rejections
+/// keep their own paths: a 401 or 403 refreshes the playlist, and the rest are
+/// real upstream answers rather than a dropped read or a bad gateway.
 fn retryable_segment(result: &Result<Vec<u8>, Error>) -> bool {
     match result {
         Ok(bytes) => bytes.is_empty(),
         Err(Error::Upstream(_)) => true,
+        Err(Error::Status { status, .. }) => *status >= 500,
         Err(_) => false,
     }
 }
@@ -2397,6 +2398,19 @@ impl BreakState {
     }
 
     fn apply_normal_media(&mut self, shared: &Shared, media: MediaPlaylist, now: Instant) {
+        // An empty playlist is not an ad break. Counting it as a failed poll
+        // lets one empty answer recover on the next good poll and a run of
+        // them end with an honest reason instead of "no clean stream".
+        if media.segments.is_empty() {
+            tracing::warn!("the normal playlist had no segments");
+            self.on_error(
+                shared,
+                Error::Upstream("the normal playlist was empty".to_string()),
+                now,
+            );
+            return;
+        }
+
         self.failures = 0;
         self.normal_retry_at = None;
 
