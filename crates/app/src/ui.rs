@@ -80,12 +80,14 @@ use crate::win32;
 
 mod channel_field;
 mod channel_search_keys;
+mod chat_search_keys;
 mod focus;
 mod follow_card_keys;
 mod follow_menu_keys;
 mod image_retry;
 mod keymap;
 mod modals;
+mod picker_keys;
 mod player_bar_keys;
 mod quality_drawer;
 mod quick_switch;
@@ -282,6 +284,8 @@ const PICKER_PADDING: f32 = 6.0;
 /// The search field at the top of the grid, and the footer hints under it.
 const PICKER_SEARCH_HEIGHT: f32 = 24.0;
 const PICKER_FOOTER_HEIGHT: f32 = 16.0;
+const PICKER_NAME_HEIGHT: f32 = 16.0;
+const PICKER_NOTICE_HEIGHT: f32 = 16.0;
 const PICKER_SEARCH_MAX: usize = 32;
 const PICKER_FAVORITES_LABEL: &str = "Favourites";
 /// Cells one row outside the picker's viewport still load, so a small scroll
@@ -2141,9 +2145,6 @@ enum FocusStop {
     Chat,
     /// The shell itself: the root element that runs the shortcut keys.
     Screen,
-    /// The open picker's search field, then its grid, so Tab can walk them.
-    PickerSearch,
-    PickerGrid,
     Player(PlayerBarControl),
     QualityToggle,
     Chip(usize),
@@ -2294,7 +2295,6 @@ fn focus_order(
     chips: usize,
     followed: bool,
     shell: &[ShellControl],
-    picker: bool,
 ) -> Vec<FocusStop> {
     let mut stops = vec![FocusStop::Field];
     stops.extend(player.iter().map(|control| FocusStop::Player(*control)));
@@ -2311,18 +2311,6 @@ fn focus_order(
         ShellControl::ChatComposer => FocusStop::Chat,
         control => FocusStop::Shell(control),
     }));
-    if picker {
-        // The search field and the grid come right after the draft: Tab from
-        // the composer enters the search field, then the grid, and Shift+Tab
-        // leaves them back to the draft.
-        let at = stops
-            .iter()
-            .position(|stop| *stop == FocusStop::Chat)
-            .map(|index| index + 1)
-            .unwrap_or(stops.len());
-        stops.insert(at, FocusStop::PickerSearch);
-        stops.insert(at + 1, FocusStop::PickerGrid);
-    }
     stops
 }
 
@@ -2863,13 +2851,10 @@ enum PickerEnter {
     Send,
 }
 
-/// Where Escape on the picker grid puts the keyboard. The grid is entered by
-/// Tab from the draft, and the draft is the fallback if that record is gone.
+/// Where Escape on the picker puts the keyboard. The picker remembers the stop
+/// that opened it, and the draft is the fallback if that record is gone.
 fn picker_escape_target(returned: Option<FocusStop>) -> FocusStop {
-    match returned {
-        Some(FocusStop::PickerSearch) | Some(FocusStop::PickerGrid) | None => FocusStop::Chat,
-        Some(stop) => stop,
-    }
+    returned.unwrap_or(FocusStop::Chat)
 }
 
 fn picker_enter(total: usize, notice: Option<ViewerEmoteNotice>) -> PickerEnter {
@@ -4300,6 +4285,7 @@ impl SpectateApp {
         {
             return;
         }
+        self.close_chat_search("update prompt opened", None, cx);
         self.update_prompt.open();
         #[cfg(debug_assertions)]
         update::reset_continue_rect();
@@ -5512,6 +5498,7 @@ impl SpectateApp {
     /// token tab stays one click away.
     fn open_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_channel_search(cx);
+        self.close_chat_search("login opened", None, cx);
         self.login_open = true;
         self.login_method = LoginMethod::Pairing;
         self.login_return = self.current_focus_stop(window);
@@ -5547,6 +5534,7 @@ impl SpectateApp {
         if self.shortcuts_open {
             return;
         }
+        self.close_chat_search("shortcuts opened", None, cx);
         self.shortcuts_open = true;
         // The panel is drawn inside the shell and the video is its own window
         // above it, so the video has to step aside while the panel is up.
@@ -5573,6 +5561,7 @@ impl SpectateApp {
             return;
         }
         self.close_channel_search(cx);
+        self.close_chat_search("switcher opened", None, cx);
         self.switcher_open = true;
         self.switcher_query.clear();
         self.switcher_highlight = 0;
@@ -5910,6 +5899,7 @@ impl SpectateApp {
         if self.notes_open {
             return;
         }
+        self.close_chat_search("notes opened", None, cx);
         self.notes_open = true;
         // The card lives in the chat column, so the column opens for it. An
         // idle app starts with chat closed, and the notes would have nowhere
@@ -6157,6 +6147,7 @@ impl SpectateApp {
         // The sheet takes the keyboard, so the filters must let go of it.
         self.reset_history_filter();
         self.reset_sidebar_search();
+        self.close_chat_search("settings opened", None, cx);
         self.close_person_card("settings opened", cx);
         self.set_quality_open(false, cx);
         self.stats_open = false;
@@ -7253,7 +7244,6 @@ impl SpectateApp {
             chips,
             followed,
             &self.visible_shell_controls(window),
-            self.emote_picker_visible(),
         )
         .into_iter()
         .map(|stop| (stop, self.stop_handle(stop).clone()))
@@ -7269,8 +7259,6 @@ impl SpectateApp {
             FocusStop::QualityToggle => &self.quality_toggle_focus,
             FocusStop::Chip(index) => self.quality_focus.get(index).unwrap_or(&self.screen_focus),
             FocusStop::Followed => &self.follow_focus,
-            FocusStop::PickerSearch => &self.emote_picker_search_focus,
-            FocusStop::PickerGrid => &self.emote_picker_focus,
             FocusStop::Shell(control) => self.shell_handle(control),
         }
     }
@@ -7365,7 +7353,6 @@ impl SpectateApp {
         let current = stops
             .iter()
             .position(|(_, handle)| handle.is_focused(window));
-        let previous = current.map(|index| stops[index].0);
         let next = match current {
             Some(index) if back => (index + stops.len() - 1) % stops.len(),
             Some(index) => (index + 1) % stops.len(),
@@ -7383,16 +7370,6 @@ impl SpectateApp {
                 cx.notify();
             }
             FocusStop::Followed => self.focus_followed(window, cx),
-            FocusStop::PickerGrid => {
-                // Tab enters the grid on its first cell, and Escape comes back
-                // to the stop the viewer left.
-                self.emote_picker_return = previous;
-                self.emote_picker_selected = 0;
-                self.emote_picker_hover = None;
-                self.emote_picker_scroll.set_offset(point(px(0.0), px(0.0)));
-                handle.focus(window);
-                cx.notify();
-            }
             _ => handle.focus(window),
         }
         // Tab into the list opens the card on its row, and Tab out hides it.
@@ -7463,9 +7440,7 @@ impl SpectateApp {
             | FocusStop::Chat
             | FocusStop::Screen
             | FocusStop::Chip(_)
-            | FocusStop::Followed
-            | FocusStop::PickerSearch
-            | FocusStop::PickerGrid => &self.screen_focus,
+            | FocusStop::Followed => &self.screen_focus,
         };
         target.focus(window);
         tracing::debug!(stop = ?stop, "panel focus returned");
@@ -7785,6 +7760,14 @@ impl SpectateApp {
             return;
         }
 
+        // The chat search field owns every key while the box is open, so a
+        // bound shortcut cannot fire underneath it.
+        if self.chat_search_open {
+            chat_search_keys::on_key(self, event, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         // The sidebar channel filter owns the keyboard while it is open, for
         // the same reason as the history filter below.
         if self.sidebar_search_editing {
@@ -7824,11 +7807,16 @@ impl SpectateApp {
             }
         }
 
-        // Escape clears the picker's search and closes it from any focus the
-        // Tab order can reach while the picker is open, including the Emotes
-        // button and Send.
+        // Escape closes the picker from any focus the shell can reach while
+        // it is open, including the Emotes button and Send.
         if self.emote_picker_visible() && event.keystroke.key.eq_ignore_ascii_case("escape") {
             self.emote_picker_escape(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        // Tab never leaves the open picker, even from a control behind it.
+        if self.emote_picker_visible() && event.keystroke.key.eq_ignore_ascii_case("tab") {
+            picker_keys::tab_focus(self, event.keystroke.modifiers.shift, window, cx);
             cx.stop_propagation();
             return;
         }
@@ -9800,6 +9788,7 @@ impl SpectateApp {
 
     fn open_vods_for(&mut self, channel: String, cx: &mut Context<Self>) {
         self.close_channel_search(cx);
+        self.close_chat_search("archive opened", None, cx);
         self.follow_hover = None;
         self.close_follow_card(cx);
         let channel = match spectate_twitch::normalize_channel(&channel) {
@@ -9924,6 +9913,7 @@ impl SpectateApp {
 
     fn open_vod_history(&mut self, cx: &mut Context<Self>) {
         self.close_channel_search(cx);
+        self.close_chat_search("archive opened", None, cx);
         self.follow_hover = None;
         self.close_follow_card(cx);
         self.set_vods_open(true);
@@ -11521,23 +11511,7 @@ impl SpectateApp {
     /// Open the search box in the chat header. The box takes the keyboard,
     /// because the viewer asked for it, and reads only the retained rows.
     fn open_chat_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chat_search_open {
-            self.close_chat_search("toggle", Some(window), cx);
-            return;
-        }
-        self.chat_search_open = true;
-        self.chat_search_query.clear();
-        self.chat_search_hits.clear();
-        self.chat_search_selected = 0;
-        tracing::info!(
-            rows = self.chat_rows.len(),
-            unread = self.chat_unread,
-            hidden = self.chat_hidden_recent.len(),
-            logins = self.settings.chat_filters.logins.len(),
-            "chat search opened"
-        );
-        self.chat_search_focus.focus(window);
-        cx.notify();
+        chat_search_keys::open(self, window, cx);
     }
 
     fn close_chat_search(
@@ -11546,18 +11520,7 @@ impl SpectateApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if !self.chat_search_open {
-            return;
-        }
-        self.chat_search_open = false;
-        self.chat_search_query.clear();
-        self.chat_search_hits.clear();
-        self.chat_search_selected = 0;
-        if let Some(window) = window {
-            self.screen_focus.focus(window);
-        }
-        tracing::info!(reason, "chat search closed");
-        cx.notify();
+        chat_search_keys::close(self, reason, window, cx);
     }
 
     /// Re-read the bounded buffer for the current query. The query is capped
@@ -11602,76 +11565,14 @@ impl SpectateApp {
     }
 
     /// Type into the search box. Escape closes it, Up and Down move through the
-    /// hits, and Enter jumps to the selected one.
+    /// hits, and Enter jumps to the selected one and closes the box.
     fn on_chat_search_key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let keystroke = &event.keystroke;
-        let key = keystroke.key.to_ascii_lowercase();
-        match key.as_str() {
-            "escape" => {
-                self.close_chat_search("escape", Some(window), cx);
-                cx.stop_propagation();
-                return;
-            }
-            "enter" => {
-                if let Some(id) = self
-                    .chat_search_hits
-                    .get(self.chat_search_selected)
-                    .cloned()
-                {
-                    self.jump_to_chat_message(&id, cx);
-                }
-            }
-            "down" => {
-                if !self.chat_search_hits.is_empty() {
-                    self.chat_search_selected =
-                        (self.chat_search_selected + 1) % self.chat_search_hits.len();
-                    let id = self.chat_search_hits[self.chat_search_selected].clone();
-                    self.jump_to_chat_message(&id, cx);
-                }
-            }
-            "up" => {
-                if !self.chat_search_hits.is_empty() {
-                    self.chat_search_selected = self
-                        .chat_search_selected
-                        .checked_sub(1)
-                        .unwrap_or(self.chat_search_hits.len() - 1);
-                    let id = self.chat_search_hits[self.chat_search_selected].clone();
-                    self.jump_to_chat_message(&id, cx);
-                }
-            }
-            "backspace" => {
-                self.chat_search_query.pop();
-                self.chat_search_selected = 0;
-                self.rebuild_chat_search(cx);
-            }
-            _ => {
-                if keystroke.modifiers.control
-                    && !keystroke.modifiers.alt
-                    && !keystroke.modifiers.platform
-                    && key == "v"
-                {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        self.chat_search_query.push_str(&text);
-                        self.chat_search_selected = 0;
-                        self.rebuild_chat_search(cx);
-                    }
-                } else if !keystroke.modifiers.control
-                    && !keystroke.modifiers.alt
-                    && !keystroke.modifiers.platform
-                    && let Some(text) = keystroke.key_char.as_deref()
-                {
-                    self.chat_search_query.push_str(text);
-                    self.chat_search_selected = 0;
-                    self.rebuild_chat_search(cx);
-                }
-            }
-        }
-        cx.stop_propagation();
+        chat_search_keys::on_key(self, event, window, cx);
     }
 
     /// Scroll the list to one matching row. The view pauses follow so the row
@@ -11823,14 +11724,19 @@ impl SpectateApp {
         let mut panel = div()
             .id("chat-search-hits")
             .flex_none()
-            .max_h(px(132.0))
+            .max_h(px(chat_search_keys::PANEL_MAX_HEIGHT))
             .overflow_y_scroll()
             .flex()
             .flex_col()
             .bg(rgb(PANEL))
             .border_b_1()
             .border_color(rgb(BORDER));
-        for (slot, id) in self.chat_search_hits.iter().take(6).enumerate() {
+        for slot in
+            chat_search_keys::visible(self.chat_search_selected, self.chat_search_hits.len())
+        {
+            let Some(id) = self.chat_search_hits.get(slot) else {
+                continue;
+            };
             let Some(message) = self.chat_rows.iter().find_map(|row| match row {
                 ChatRow::Message(message) if &message.id == id => Some(message),
                 _ => None,
@@ -11838,6 +11744,7 @@ impl SpectateApp {
                 continue;
             };
             let hit = id.clone();
+            let selected = slot == self.chat_search_selected;
             panel = panel.child(
                 div()
                     .id(SharedString::from(format!("chat-search-hit:{slot}")))
@@ -11848,8 +11755,12 @@ impl SpectateApp {
                     .py(px(3.0))
                     .text_size(px(10.0))
                     .cursor_pointer()
-                    .when(slot == self.chat_search_selected, |row| {
-                        row.bg(rgb(SELECTED))
+                    .when(selected, |row| row.bg(rgb(SELECTED)))
+                    .border_l_2()
+                    .border_color(if selected {
+                        rgb(ACCENT)
+                    } else {
+                        rgba(0x00000000)
                     })
                     .hover(|style| style.bg(rgb(HOVER)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -11873,19 +11784,6 @@ impl SpectateApp {
                             .text_color(rgb(MUTED))
                             .child(SharedString::from(chat_search::excerpt(&message.text, 40))),
                     ),
-            );
-        }
-        if self.chat_search_hits.len() > 6 {
-            panel = panel.child(
-                div()
-                    .px(px(10.0))
-                    .py(px(3.0))
-                    .text_size(px(9.0))
-                    .text_color(rgb(DIM))
-                    .child(SharedString::from(format!(
-                        "+{} more",
-                        self.chat_search_hits.len() - 6
-                    ))),
             );
         }
         Some(panel.into_any_element())
@@ -17310,6 +17208,7 @@ impl SpectateApp {
         if total == 0 {
             return;
         }
+        self.emote_picker_hover = None;
         let columns = self.emote_picker_columns.get().max(1);
         let selected = grid_move(self.emote_picker_selected, key, total, columns);
         if selected == self.emote_picker_selected {
@@ -17387,10 +17286,8 @@ impl SpectateApp {
         self.emote_picker_open = true;
         self.emote_picker_search.clear();
         self.emote_picker_dismissed = None;
-        self.emote_picker_return = None;
         self.reset_emote_picker_view();
-        self.chat_focus.focus(window);
-        cx.notify();
+        picker_keys::open_focus(self, window, cx);
     }
 
     /// Close the picker from its button or a click outside it. The draft stays
@@ -17422,121 +17319,31 @@ impl SpectateApp {
         cx.notify();
     }
 
-    /// Escape clears the search first, then closes the picker on the next
-    /// press. Clearing keeps the field focused so the viewer can type again.
+    /// Escape closes the picker and leaves the draft alone.
     fn emote_picker_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.emote_picker_search.is_empty() {
-            self.emote_picker_search.clear();
-            self.reset_emote_picker_view();
-            self.emote_picker_search_focus.focus(window);
-            cx.notify();
-            return;
-        }
         self.close_emote_picker_from_keyboard(window, cx);
     }
 
     /// The search field's keys. Text filters the grid, the arrows move its
-    /// selection, Enter picks, and Escape clears or closes.
+    /// selection, Enter picks, Escape closes, and Tab stays inside the picker.
     fn on_emote_picker_search_key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = event.keystroke.key.as_str();
-        let grid_key = match key {
-            "left" => Some(GridKey::Left),
-            "right" => Some(GridKey::Right),
-            "up" => Some(GridKey::Up),
-            "down" => Some(GridKey::Down),
-            _ => None,
-        };
-        if let Some(grid_key) = grid_key {
-            self.move_emote_picker(grid_key, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if key.eq_ignore_ascii_case("enter") {
-            self.picker_enter_action(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if key.eq_ignore_ascii_case("tab") {
-            self.step_keyboard_focus(event.keystroke.modifiers.shift, window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if key.eq_ignore_ascii_case("escape") {
-            self.emote_picker_escape(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if key.eq_ignore_ascii_case("backspace") {
-            if self.emote_picker_search.pop().is_some() {
-                self.reset_emote_picker_view();
-                cx.notify();
-            }
-            cx.stop_propagation();
-            return;
-        }
-        if event.keystroke.modifiers.control
-            || event.keystroke.modifiers.alt
-            || event.keystroke.modifiers.platform
-        {
-            return;
-        }
-        if let Some(text) = event.keystroke.key_char.as_deref()
-            && !text.chars().any(char::is_control)
-            && self.emote_picker_search.chars().count() < PICKER_SEARCH_MAX
-        {
-            self.emote_picker_search.push_str(text);
-            self.reset_emote_picker_view();
-            cx.notify();
-        }
-        cx.stop_propagation();
+        picker_keys::on_search_key(self, event, window, cx);
     }
 
-    /// The keys the grid owns once Tab has entered it. The arrows move its
-    /// cells, Enter picks one, and Escape clears the search first, then closes
-    /// the row and gives the keyboard back to the stop the viewer came from.
-    /// Tab itself is left to the shell, so Shift+Tab leaves upward to the draft.
+    /// The keys the grid owns. The arrows move its cells, Enter picks one,
+    /// Escape closes the row, and Tab wraps inside the picker.
     fn on_emote_picker_key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = event.keystroke.key.as_str();
-        let grid_key = match key {
-            "left" => Some(GridKey::Left),
-            "right" => Some(GridKey::Right),
-            "up" => Some(GridKey::Up),
-            "down" => Some(GridKey::Down),
-            _ => None,
-        };
-        if let Some(grid_key) = grid_key {
-            self.move_emote_picker(grid_key, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if key.eq_ignore_ascii_case("enter") {
-            if self.picker_enter_action(window, cx) {
-                cx.stop_propagation();
-            }
-            return;
-        }
-        if key.eq_ignore_ascii_case("tab") {
-            // Shift+Tab leaves the grid upward to the draft, and Tab carries
-            // on down the shell order. Without this the shell's Tab shortcut
-            // would send the keyboard to the followed list.
-            self.step_keyboard_focus(event.keystroke.modifiers.shift, window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if key.eq_ignore_ascii_case("escape") {
-            self.emote_picker_escape(window, cx);
-            cx.stop_propagation();
-        }
+        picker_keys::on_grid_key(self, event, window, cx);
     }
 
     /// Escape on the grid closes the row and puts the keyboard back where the
@@ -17799,7 +17606,7 @@ impl SpectateApp {
                 .child(
                     div()
                         .flex_none()
-                        .h(px(16.0))
+                        .h(px(PICKER_NAME_HEIGHT))
                         .px(px(2.0))
                         .text_size(px(10.0))
                         .text_color(rgb(TEXT))
@@ -17842,7 +17649,7 @@ impl SpectateApp {
                     .flex_none()
                     .items_center()
                     .gap(px(6.0))
-                    .h(px(16.0))
+                    .h(px(PICKER_NOTICE_HEIGHT))
                     .px(px(2.0))
                     .overflow_hidden()
                     .text_size(px(10.0))
@@ -17988,10 +17795,13 @@ impl SpectateApp {
             }
         }
         if keystroke.key.eq_ignore_ascii_case("tab") {
-            // Tab leaves the draft for the next stop, which is the picker grid
-            // when it is open and Send when it is not. Without this the field
-            // swallowed Tab and a viewer could not walk the grid.
-            self.step_keyboard_focus(keystroke.modifiers.shift, window, cx);
+            // With the picker open Tab enters it and stays inside; otherwise it
+            // leaves the draft for the next shell stop.
+            if self.emote_picker_visible() {
+                picker_keys::tab_focus(self, keystroke.modifiers.shift, window, cx);
+            } else {
+                self.step_keyboard_focus(keystroke.modifiers.shift, window, cx);
+            }
             cx.stop_propagation();
             return;
         }
@@ -18041,7 +17851,6 @@ impl SpectateApp {
         }
         if keystroke.key.eq_ignore_ascii_case("escape") {
             // The popup closes first, on its own, and leaves the draft as typed.
-            // A search clears before the popup closes.
             if self.emote_picker_visible() {
                 self.emote_picker_escape(window, cx);
                 cx.stop_propagation();
@@ -35999,7 +35808,7 @@ mod tests {
         use super::{FocusStop, ShellControl, focus_order};
 
         let player = super::player_bar_keys::ALL;
-        let stops = focus_order(&player, true, 3, true, &ShellControl::ALL, false);
+        let stops = focus_order(&player, true, 3, true, &ShellControl::ALL);
 
         let mut seen = Vec::new();
         for stop in &stops {
@@ -36043,45 +35852,11 @@ mod tests {
             "the Emotes control is not a stop"
         );
 
-        // With the picker open the search field and grid follow the draft, so
-        // Tab from the composer enters the field, then the grid, and Shift+Tab
-        // leaves upward.
-        let open = focus_order(&player, true, 3, true, &ShellControl::ALL, true);
-        let draft = open
-            .iter()
-            .position(|stop| *stop == FocusStop::Chat)
-            .expect("the draft is a stop");
-        assert_eq!(open[draft + 1], FocusStop::PickerSearch);
-        assert_eq!(open[draft + 2], FocusStop::PickerGrid);
-        assert_eq!(open[draft - 1], FocusStop::Shell(ShellControl::EmotePicker));
-
         // Nothing painted means nothing to stop on.
         assert_eq!(
-            focus_order(&[], false, 0, false, &[], false),
+            focus_order(&[], false, 0, false, &[]),
             vec![FocusStop::Field]
         );
-    }
-
-    #[test]
-    fn tab_enters_the_grid_and_shift_tab_leaves_it_to_the_draft() {
-        use super::{FocusStop, ShellControl, focus_order};
-        let stops = focus_order(
-            &super::player_bar_keys::ALL,
-            true,
-            0,
-            false,
-            &ShellControl::ALL,
-            true,
-        );
-        let draft = stops
-            .iter()
-            .position(|stop| *stop == FocusStop::Chat)
-            .expect("the draft is a stop");
-        // Tab from the draft enters the search field, then the grid. Shift+Tab
-        // from the search field returns to the draft.
-        assert_eq!(stops[draft + 1], FocusStop::PickerSearch);
-        assert_eq!(stops[draft + 2], FocusStop::PickerGrid);
-        assert_eq!(stops[draft], FocusStop::Chat);
     }
 
     #[test]
@@ -36091,14 +35866,6 @@ mod tests {
         assert_eq!(
             picker_escape_target(Some(FocusStop::Shell(ShellControl::SendChat))),
             FocusStop::Shell(ShellControl::SendChat)
-        );
-        assert_eq!(
-            picker_escape_target(Some(FocusStop::PickerSearch)),
-            FocusStop::Chat
-        );
-        assert_eq!(
-            picker_escape_target(Some(FocusStop::PickerGrid)),
-            FocusStop::Chat
         );
         assert_eq!(picker_escape_target(None), FocusStop::Chat);
     }
