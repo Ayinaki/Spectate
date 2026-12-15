@@ -567,6 +567,21 @@ fn note_slow_fetch(
     );
 }
 
+/// A dropped or empty segment fetch is retried once after this pause, so a
+/// transient read does not reach mpv as a 502 and end the file.
+const SEGMENT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// A transport failure or an empty body gets one retry. HTTP rejections keep
+/// their own paths: a 401 or 403 refreshes the playlist, and the rest are real
+/// upstream answers rather than a dropped read.
+fn retryable_segment(result: &Result<Vec<u8>, Error>) -> bool {
+    match result {
+        Ok(bytes) => bytes.is_empty(),
+        Err(Error::Upstream(_)) => true,
+        Err(_) => false,
+    }
+}
+
 fn segment_auth_failure(err: &Error) -> bool {
     matches!(err, Error::Status { status, .. } if matches!(status, 401 | 403))
 }
@@ -1781,6 +1796,14 @@ fn segment(shared: &Shared, id: &str) -> Response {
     let started = Instant::now();
     let mut fetch_url = url;
     let mut result = shared.upstream.bytes(&fetch_url);
+    if retryable_segment(&result) {
+        std::thread::sleep(SEGMENT_RETRY_DELAY);
+        result = shared.upstream.bytes(&fetch_url);
+        tracing::warn!(
+            retry_ok = result.as_ref().is_ok_and(|bytes| !bytes.is_empty()),
+            "segment fetch failed; retried once"
+        );
+    }
     if result.as_ref().err().is_some_and(segment_auth_failure) && shared.begin_segment_refresh() {
         let rejected = match &result {
             Err(Error::Status { status, .. }) => *status,
@@ -3446,6 +3469,113 @@ mod tests {
 
     /// A fake stale segment URL. The fresh playlist changes only the signature.
     const REFRESH_PLAYLIST: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.000,live\n0.ts?token=fresh\n";
+
+    /// A segment source whose first fetch fails once, then serves bytes.
+    /// `always` keeps failing so the 502 path stays covered, and `empty`
+    /// returns an empty body for the first fetch instead of an error.
+    struct FlakyUpstream {
+        calls: AtomicUsize,
+        playlist_calls: AtomicUsize,
+        empty: bool,
+        always: bool,
+    }
+
+    impl FlakyUpstream {
+        fn new(empty: bool, always: bool) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                playlist_calls: AtomicUsize::new(0),
+                empty,
+                always,
+            }
+        }
+    }
+
+    impl Upstream for FlakyUpstream {
+        fn media_playlist(&self, url: &Url) -> Result<MediaPlaylist, Error> {
+            self.playlist_calls.fetch_add(1, Ordering::Relaxed);
+            parse_media(PLAYLIST, url).map_err(|err| Error::Upstream(err.to_string()))
+        }
+
+        fn bytes(&self, _url: &Url) -> Result<Vec<u8>, Error> {
+            let call = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if call == 1 && !self.always {
+                if self.empty {
+                    Ok(Vec::new())
+                } else {
+                    Err(Error::Upstream("the fetch dropped".to_string()))
+                }
+            } else if self.always {
+                Err(Error::Upstream("the fetch dropped".to_string()))
+            } else {
+                Ok(vec![9, 8])
+            }
+        }
+
+        fn clean_session(
+            &self,
+            _channel: &str,
+            _wanted: &Variant,
+            _cancel: &Arc<AtomicBool>,
+        ) -> Result<CleanSession, Error> {
+            Err(Error::Upstream("no clean session in this test".to_string()))
+        }
+
+        fn preview_session(
+            &self,
+            _channel: &str,
+            _wanted: &Variant,
+            _cancel: &Arc<AtomicBool>,
+        ) -> Result<CleanSession, Error> {
+            Err(Error::Upstream("no preview in this test".to_string()))
+        }
+    }
+
+    fn segment_entry(shared: &Shared) {
+        let mut inner = shared.inner.lock().unwrap();
+        inner
+            .segments
+            .insert(0, Url::parse("https://video-edge.test/live/0.ts").unwrap());
+    }
+
+    #[test]
+    fn a_failed_segment_is_retried_once_before_the_502() {
+        let upstream = Arc::new(FlakyUpstream::new(false, false));
+        let shared = shared_with(upstream.clone());
+        segment_entry(&shared);
+
+        let response = segment(&shared, "0");
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, vec![9, 8]);
+        assert_eq!(upstream.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(upstream.playlist_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn an_empty_segment_body_is_retried_once() {
+        let upstream = Arc::new(FlakyUpstream::new(true, false));
+        let shared = shared_with(upstream.clone());
+        segment_entry(&shared);
+
+        let response = segment(&shared, "0");
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, vec![9, 8]);
+        assert_eq!(upstream.calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_segment_that_fails_twice_returns_502() {
+        let upstream = Arc::new(FlakyUpstream::new(false, true));
+        let shared = shared_with(upstream.clone());
+        segment_entry(&shared);
+
+        let response = segment(&shared, "0");
+
+        assert_eq!(response.status, 502);
+        assert_eq!(upstream.calls.load(Ordering::Relaxed), 2);
+    }
 
     struct RefreshUpstream {
         playlist_calls: AtomicUsize,
