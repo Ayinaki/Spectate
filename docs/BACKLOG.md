@@ -2,35 +2,7 @@
 
 The open work, in the order it should be done, with the cause in the code and the test that would prove a fix.
 
-## 1. The DVR rail handle jumps backward as new parts arrive
-
-The thumb is placed from `live_edge::fraction`, which is `(position - start) / (end - start)` (`crates/app/src/live_edge.rs`), in `SpectateApp::render_player_bar` (`crates/app/src/ui.rs`). The `start` and `end` are mpv's seekable range, and the proxy keeps the playlist to the DVR window by pruning it in `Splicer::append` (`crates/proxy/src/splice.rs`), so both ends of that range move forward as the stream grows. With a playhead that holds still, a range that steps forward lowers the fraction in one frame, and playback then walks it back up. When `live_edge::window` rejects a reading, the rail falls back to `position / duration`, which is a different mapping.
-
-**Fix:** measure the gap to the edge over a fixed span, such as the proxy window the app already mirrors in `update_proxy`, instead of a position inside a moving span.
-
-**Test:** a `live_edge` test beside `fraction` with a fixed playhead and a range shifted forward by one segment, asserting the fraction does not fall.
-
-Whether mpv moves both ends of the range in the same update is not established from the code. A short log of the range each tick would settle it.
-
-## 2. The partly done ideas
-
-### 2.1 Followers-only and subs-only chat notes
-
-`RoomModes` (`crates/chat/src/irc.rs`) already carries `followers_only` and `subs_only`, and `room_state_from_tags` fills them from each `ROOMSTATE`. The app keeps them in `chat_modes` and uses them in one place only: the composer's emote-only note at `crates/app/src/ui.rs:23400`. A refusal does name the case, through `rejected_send_notice`, but the viewer learns nothing before a send. The follow age is dropped on the way in: `RoomStateUpdate::followers_only` is an `Option<bool>`, so a minimum follow age cannot appear without widening that field.
-
-**Fix:** one `composer_hint(&RoomModes)` beside `rejected_send_notice`, naming a subs-only room, then a followers-only room, then the emote-only note, then the plain prompt.
-
-**Test:** a `composer_hint` test for the four cases and for the order when both flags are set. The parser side is covered already by the `roomstate` tests in `crates/chat/src/irc.rs`.
-
-### 2.2 A stalled-window trigger
-
-The adaptive quality step reads frame drops only: `AdaptiveQuality::sample` (`crates/app/src/adaptive.rs`) sums the drop counters over `ASSESS` and steps on that. A picture that freezes is caught later and only as a recovery trigger, by `STALL_LIMIT_MS` in `crates/player/src/mpv.rs` through `Mpv::is_healthy`, which the poll loop uses to schedule recovery. So a decoder that holds one frame steps nothing down while the recovery is being armed.
-
-**Fix:** give `sample` the playhead, step down when `time_pos` has not moved for a short window, and record the cause on the step, as a `Cause` beside the drop count.
-
-**Test:** `a_frozen_picture_steps_down_before_the_recovery` in `crates/app/src/adaptive.rs`, one sample per second at a fixed position with no drops, expecting one step down before the recovery limit, and `a_moving_picture_is_not_a_stall`.
-
-## 3. The items that need his eyes
+## The items that need his eyes
 
 These have no cause to fix. The code path exists and the result is unknown until it runs, so each one is a check rather than a change. The steps are already written.
 
