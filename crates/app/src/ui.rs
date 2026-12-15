@@ -1558,8 +1558,9 @@ struct SpectateApp {
     controls_anim: Option<(Instant, f32)>,
     seek_preview: Option<f64>,
     /// A live rail press: the pointer's fraction along the track and the span
-    /// it maps through, both fixed until the release. The handle stays under
-    /// the pointer while the range updates, and nothing seeks before it.
+    /// it maps through. The fraction follows the pointer while the span stays
+    /// fixed, so the handle stays under the pointer while the range updates,
+    /// and nothing seeks before the release.
     seek_drag: Option<(f32, f64)>,
     pending_seek: Option<f64>,
     last_vod_save: Instant,
@@ -21902,6 +21903,11 @@ impl SpectateApp {
                     // A release outside the window arrives as a move with the
                     // button up, so a held press cannot outlive its button.
                     this.seek_drag = None;
+                } else {
+                    // The handle follows the pointer on live while the press
+                    // keeps the span it mapped through.
+                    this.seek_drag =
+                        moved_seek_drag(this.seek_drag, this.seek_fraction_at(x, window));
                 }
                 let seeking = this.seek_preview.is_some();
                 if !scrub_preview_on_move(event.dragging(), seeking) {
@@ -30933,6 +30939,13 @@ fn seek_fraction(pointer_x: f32, track_left: f32, track_width: f32) -> f32 {
     ((pointer_x - track_left) / track_width).clamp(0.0, 1.0)
 }
 
+/// Move a live rail press to the pointer's new fraction while keeping the span
+/// the press started with, so the handle follows the pointer and the target
+/// does not move when the window slides.
+fn moved_seek_drag(drag: Option<(f32, f64)>, fraction: f32) -> Option<(f32, f64)> {
+    drag.map(|(_, span)| (fraction.clamp(0.0, 1.0), span))
+}
+
 /// Character range a pointer drag selects, including both end characters and
 /// clamped so a drag past either edge is still a valid range.
 fn drag_selection(origin: usize, hovered: usize, count: usize) -> (usize, usize) {
@@ -34009,6 +34022,17 @@ mod tests {
         assert!((near - 0.05).abs() < 1e-6);
         assert_eq!(super::seek_fraction(50.0, 100.0, 200.0), 0.0);
         assert_eq!(super::seek_fraction(400.0, 100.0, 200.0), 1.0);
+    }
+
+    /// A live drag moves its handle to each pointer fraction and keeps the
+    /// span the press started with.
+    #[test]
+    fn a_live_seek_drag_follows_the_pointer_and_keeps_its_span() {
+        let held = Some((0.25, 180.0));
+        assert_eq!(super::moved_seek_drag(held, 0.75), Some((0.75, 180.0)));
+        assert_eq!(super::moved_seek_drag(held, 2.0), Some((1.0, 180.0)));
+        assert_eq!(super::moved_seek_drag(held, -1.0), Some((0.0, 180.0)));
+        assert_eq!(super::moved_seek_drag(None, 0.75), None);
     }
 
     #[test]
