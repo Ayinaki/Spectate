@@ -448,8 +448,9 @@ pub fn merge_followed(
                     .unwrap_or_default(),
                 name: user
                     .map(|user| user.display_name.clone())
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or(entry.name),
+                    .filter(|name| !name.trim().is_empty())
+                    .or_else(|| (!entry.name.trim().is_empty()).then_some(entry.name))
+                    .unwrap_or_else(|| entry.login.clone()),
                 live: stream.is_some(),
                 title: stream
                     .map(|stream| stream.title.clone())
@@ -695,5 +696,16 @@ mod tests {
         assert!(merged[0].live);
         assert_eq!(merged[0].login, "live");
         assert!(!merged[1].live);
+    }
+
+    #[test]
+    fn merge_followed_falls_back_to_the_login_when_no_display_name_arrives() {
+        let followed = vec![super::Followed {
+            id: "1".to_string(),
+            login: "pge4".to_string(),
+            name: String::new(),
+        }];
+        let merged = merge_followed(followed, Vec::new(), Vec::new());
+        assert_eq!(merged[0].name, "pge4");
     }
 }

@@ -146,14 +146,21 @@ pub(crate) fn next_channel(rows: &[Row], current: Option<usize>, delta: isize) -
     Some(channels[next as usize])
 }
 
+/// The text a followed row paints for the channel name. The followed list
+/// already carries the display name, so a row never waits on a lookup: a
+/// missing name falls back to the login and never to a placeholder.
+pub(crate) fn row_name(channel: &FollowedChannel) -> &str {
+    if channel.name.trim().is_empty() {
+        channel.login.trim()
+    } else {
+        channel.name.trim()
+    }
+}
+
 /// Tooltip for a collapsed rail avatar: the channel name and, when live, the
 /// viewer count. `viewers` is the formatted count text.
 pub(crate) fn rail_tooltip(channel: &FollowedChannel, viewers: &str) -> String {
-    let name = if channel.name.trim().is_empty() {
-        channel.login.as_str()
-    } else {
-        channel.name.as_str()
-    };
+    let name = row_name(channel);
     if channel.live {
         if viewers.is_empty() {
             name.to_string()
@@ -341,6 +348,20 @@ mod tests {
         assert!(fold_open(false, true, false));
         assert!(fold_open(false, false, true));
         assert!(!fold_open(false, false, false));
+    }
+
+    #[test]
+    fn a_row_names_the_channel_from_the_followed_list_without_a_lookup() {
+        let tarik = channel("tarik", "Tarik", true, 10);
+        assert_eq!(row_name(&tarik), "Tarik");
+    }
+
+    #[test]
+    fn a_missing_name_falls_back_to_the_login_not_a_placeholder() {
+        let unnamed = channel("tarik", "", true, 10);
+        assert_eq!(row_name(&unnamed), "tarik");
+        assert_ne!(row_name(&unnamed), "...");
+        assert_ne!(row_name(&unnamed), "\u{2026}");
     }
 
     #[test]
