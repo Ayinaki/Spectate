@@ -149,6 +149,8 @@ fn default_watch_tracking() -> bool {
 const MAX_CHAT_HIDDEN_LOGINS: usize = 512;
 /// Emote names the picker keeps in its recent section.
 pub const RECENT_EMOTES_MAX: usize = 24;
+/// Emote names the picker keeps in its favourites source.
+pub const FAVORITE_EMOTES_MAX: usize = 100;
 
 fn default_flash_live_follows() -> bool {
     DEFAULT_FLASH_LIVE_FOLLOWS
@@ -274,6 +276,10 @@ pub struct Settings {
     /// shows them as its first section.
     #[serde(default)]
     pub recent_emotes: Vec<String>,
+    /// Emote names the viewer marked as favourites, in the order added. The
+    /// picker shows them as its own source.
+    #[serde(default)]
+    pub favorite_emotes: Vec<String>,
     /// Ask before a VOD resumes at its saved position. Off always starts the
     /// VOD from the beginning.
     pub vod_resume: bool,
@@ -498,6 +504,26 @@ pub fn remember_emote(recent: &mut Vec<String>, name: &str) {
     recent.truncate(RECENT_EMOTES_MAX);
 }
 
+/// Add or remove an emote favourite. A new name goes at the end, so the list
+/// keeps the order the viewer added them in. Returns whether the name is now a
+/// favourite.
+pub fn toggle_favorite_emote(favorites: &mut Vec<String>, name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    if let Some(index) = favorites.iter().position(|existing| existing == name) {
+        favorites.remove(index);
+        false
+    } else {
+        if favorites.len() >= FAVORITE_EMOTES_MAX {
+            favorites.remove(0);
+        }
+        favorites.push(name.to_string());
+        true
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -519,6 +545,7 @@ impl Default for Settings {
             vod_position_used: HashMap::new(),
             vod_history: Vec::new(),
             recent_emotes: Vec::new(),
+            favorite_emotes: Vec::new(),
             vod_resume: true,
             vod_skip_muted: false,
             vod_chat: false,
@@ -593,6 +620,17 @@ impl Settings {
         // picker would show as an empty cell.
         self.recent_emotes.retain(|name| !name.trim().is_empty());
         self.recent_emotes.truncate(RECENT_EMOTES_MAX);
+        // Favourites keep the order they were added in, so a hand-edited file
+        // cannot duplicate a name or grow past the cap.
+        let mut favorites = Vec::new();
+        for name in self.favorite_emotes.drain(..) {
+            let name = name.trim();
+            if !name.is_empty() && !favorites.iter().any(|existing| existing == name) {
+                favorites.push(name.to_string());
+            }
+        }
+        self.favorite_emotes = favorites;
+        self.favorite_emotes.truncate(FAVORITE_EMOTES_MAX);
 
         for prefs in self.channel_prefs.values_mut() {
             if prefs
@@ -777,6 +815,7 @@ impl Settings {
             channel_prefs: kept.channel_prefs,
             channel_clock: kept.channel_clock,
             favorite_channels: kept.favorite_channels,
+            favorite_emotes: kept.favorite_emotes,
             ..Self::default()
         };
     }
@@ -909,6 +948,7 @@ pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
     capped.watch_history.truncate(MAX_WATCH_HISTORY);
     capped.watch_stats.sanitize();
     capped.recent_emotes.truncate(RECENT_EMOTES_MAX);
+    capped.favorite_emotes.truncate(FAVORITE_EMOTES_MAX);
     let json = serde_json::to_vec_pretty(&capped).map_err(io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     let mut file = fs::File::create(&tmp)?;
@@ -985,6 +1025,7 @@ mod tests {
                 game: Some("Escape from Tarkov".to_string()),
             }],
             recent_emotes: vec!["Kappa".to_string(), "Wave".to_string()],
+            favorite_emotes: vec!["Kappa".to_string()],
             vod_resume: false,
             vod_skip_muted: true,
             vod_chat: true,
@@ -1072,6 +1113,95 @@ mod tests {
 
         assert!(load(&path).unwrap().recent_emotes.is_empty());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn favorite_emotes_survive_save_and_load() {
+        let dir = temp_dir("favorite-emotes");
+        let path = dir.join("settings.json");
+        let settings = Settings {
+            favorite_emotes: vec!["Kappa".to_string(), "Wave".to_string()],
+            ..Settings::default()
+        };
+
+        save(&path, &settings).unwrap();
+
+        assert_eq!(
+            load(&path).unwrap().favorite_emotes,
+            settings.favorite_emotes
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_favorite_toggle_adds_in_order_and_removes() {
+        let mut favorites = Vec::new();
+
+        assert!(toggle_favorite_emote(&mut favorites, "Kappa"));
+        assert!(toggle_favorite_emote(&mut favorites, "Wave"));
+        assert_eq!(favorites, vec!["Kappa".to_string(), "Wave".to_string()]);
+
+        assert!(!toggle_favorite_emote(&mut favorites, "Kappa"));
+        assert_eq!(favorites, vec!["Wave".to_string()]);
+
+        assert!(!toggle_favorite_emote(&mut favorites, "  "));
+        assert_eq!(favorites, vec!["Wave".to_string()]);
+    }
+
+    #[test]
+    fn a_favorite_at_the_cap_drops_the_oldest() {
+        let mut favorites: Vec<String> = (0..FAVORITE_EMOTES_MAX)
+            .map(|index| format!("Emote{index}"))
+            .collect();
+
+        assert!(toggle_favorite_emote(&mut favorites, "New"));
+
+        assert_eq!(favorites.len(), FAVORITE_EMOTES_MAX);
+        assert_eq!(favorites[0], "Emote1");
+        assert_eq!(favorites.last().unwrap(), "New");
+    }
+
+    #[test]
+    fn a_settings_file_without_favorite_emotes_loads_an_empty_list() {
+        let dir = temp_dir("no-favorite-emotes");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"channel":"tarik"}"#).unwrap();
+
+        assert!(load(&path).unwrap().favorite_emotes.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn favorite_emotes_are_trimmed_deduped_and_capped() {
+        let mut settings = Settings {
+            favorite_emotes: vec![
+                " Kappa ".to_string(),
+                "Wave".to_string(),
+                "Kappa".to_string(),
+                "  ".to_string(),
+            ],
+            ..Settings::default()
+        };
+
+        settings.sanitize();
+
+        assert_eq!(
+            settings.favorite_emotes,
+            vec!["Kappa".to_string(), "Wave".to_string()]
+        );
+
+        for index in 0..FAVORITE_EMOTES_MAX + 5 {
+            settings.favorite_emotes.push(format!("Emote{index}"));
+        }
+        settings.sanitize();
+
+        assert_eq!(settings.favorite_emotes.len(), FAVORITE_EMOTES_MAX);
+        assert_eq!(settings.favorite_emotes[0], "Kappa");
+        assert_eq!(
+            settings.favorite_emotes.last().unwrap(),
+            &format!("Emote{}", FAVORITE_EMOTES_MAX - 3)
+        );
     }
 
     /// A settings file written before the remembered account existed loads with
@@ -2067,6 +2197,7 @@ mod tests {
                 game: Some("Escape from Tarkov".to_string()),
             }],
             recent_emotes: vec!["Kappa".to_string(), "Wave".to_string()],
+            favorite_emotes: vec!["Kappa".to_string()],
             vod_resume: false,
             vod_skip_muted: true,
             vod_chat: true,
@@ -2126,6 +2257,7 @@ mod tests {
             channel_prefs: before.channel_prefs.clone(),
             channel_clock: before.channel_clock,
             favorite_channels: before.favorite_channels.clone(),
+            favorite_emotes: before.favorite_emotes.clone(),
             ..Settings::default()
         }
     }
