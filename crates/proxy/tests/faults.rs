@@ -23,14 +23,17 @@ enum Fault {
     EmptyOnce,
     TruncatedOnce,
     BadGatewayOnce,
+    BadGatewayAlways,
     Hang(Duration),
 }
 
 struct State {
     sequence: u64,
     names: Vec<String>,
+    init: Option<String>,
     fault: Fault,
     segment_attempts: usize,
+    init_attempts: usize,
     playlist_calls: usize,
 }
 
@@ -40,12 +43,22 @@ struct FakeUpstream {
 
 impl FakeUpstream {
     fn new(sequence: u64, names: &[&str], fault: Fault) -> Arc<Self> {
+        Self::with_init(sequence, names, None, fault)
+    }
+
+    fn new_fmp4(sequence: u64, names: &[&str], init: &str, fault: Fault) -> Arc<Self> {
+        Self::with_init(sequence, names, Some(init), fault)
+    }
+
+    fn with_init(sequence: u64, names: &[&str], init: Option<&str>, fault: Fault) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State {
                 sequence,
                 names: names.iter().map(|name| (*name).to_string()).collect(),
+                init: init.map(str::to_string),
                 fault,
                 segment_attempts: 0,
+                init_attempts: 0,
                 playlist_calls: 0,
             }),
         })
@@ -61,6 +74,10 @@ impl FakeUpstream {
         self.state.lock().unwrap().segment_attempts
     }
 
+    fn init_attempts(&self) -> usize {
+        self.state.lock().unwrap().init_attempts
+    }
+
     fn playlist_calls(&self) -> usize {
         self.state.lock().unwrap().playlist_calls
     }
@@ -68,14 +85,17 @@ impl FakeUpstream {
 
 impl Upstream for FakeUpstream {
     fn media_playlist(&self, url: &Url) -> Result<MediaPlaylist, Error> {
-        let (sequence, names) = {
+        let (sequence, names, init) = {
             let mut state = self.state.lock().unwrap();
             state.playlist_calls += 1;
-            (state.sequence, state.names.clone())
+            (state.sequence, state.names.clone(), state.init.clone())
         };
 
         let mut text = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
         let _ = writeln!(text, "#EXT-X-MEDIA-SEQUENCE:{sequence}");
+        if let Some(init) = init {
+            let _ = writeln!(text, "#EXT-X-MAP:URI=\"{init}\"");
+        }
         for name in names {
             let _ = writeln!(
                 text,
@@ -87,15 +107,21 @@ impl Upstream for FakeUpstream {
     }
 
     fn bytes(&self, url: &Url) -> Result<Vec<u8>, Error> {
-        let (attempt, fault) = {
-            let mut state = self.state.lock().unwrap();
-            state.segment_attempts += 1;
-            (state.segment_attempts, state.fault)
-        };
         let name = url
             .path_segments()
             .and_then(|mut segments| segments.next_back())
             .ok_or_else(|| Error::Upstream("the segment URL has no file name".to_string()))?;
+        let (attempt, fault) = {
+            let mut state = self.state.lock().unwrap();
+            let attempt = if state.init.as_deref() == Some(name) {
+                state.init_attempts += 1;
+                state.init_attempts
+            } else {
+                state.segment_attempts += 1;
+                state.segment_attempts
+            };
+            (attempt, state.fault)
+        };
 
         match (fault, attempt) {
             (Fault::DropOnce, 1) => Err(Error::Upstream("the connection dropped".to_string())),
@@ -103,10 +129,12 @@ impl Upstream for FakeUpstream {
             (Fault::TruncatedOnce, 1) => Err(Error::Upstream(
                 "the body ended before its content length".to_string(),
             )),
-            (Fault::BadGatewayOnce, 1) => Err(Error::Status {
-                status: 502,
-                message: "Bad Gateway".to_string(),
-            }),
+            (Fault::BadGatewayOnce | Fault::BadGatewayAlways, 1) | (Fault::BadGatewayAlways, _) => {
+                Err(Error::Status {
+                    status: 502,
+                    message: "Bad Gateway".to_string(),
+                })
+            }
             (Fault::Hang(delay), 1) => {
                 std::thread::sleep(delay);
                 Ok(segment_body(name))
@@ -225,6 +253,14 @@ fn segment_paths(body: &str) -> Vec<String> {
         .collect()
 }
 
+fn init_path(body: &str) -> Option<String> {
+    body.lines().find_map(|line| {
+        line.strip_prefix("#EXT-X-MAP:URI=\"")
+            .and_then(|rest| rest.strip_suffix('"'))
+            .map(str::to_string)
+    })
+}
+
 fn extinf_count(body: &str) -> usize {
     body.matches("#EXTINF:").count()
 }
@@ -312,6 +348,88 @@ fn verify_one_segment_recovers(label: &str, fault: Fault) {
     );
 }
 
+fn verify_one_init_recovers(label: &str, fault: Fault) {
+    let upstream = FakeUpstream::new_fmp4(10, &["part-10.m4s"], "init.mp4", fault);
+    let proxy = start(upstream.clone(), Duration::from_secs(5));
+    let body = wait_for_segments(&proxy, 1, Duration::from_secs(2))
+        .unwrap_or_else(|err| panic!("{label}: {err}"));
+    let path =
+        init_path(&body).unwrap_or_else(|| panic!("{label}: the playlist named no init section"));
+
+    let started = Instant::now();
+    let (status, bytes) = fetch_segment(&proxy, &path)
+        .unwrap_or_else(|err| panic!("{label}: the init request failed: {err}"));
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        status,
+        200,
+        "{label}: expected 200 after one retry, got {status} with body {:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(bytes, segment_body("init.mp4"), "{label}: wrong init body");
+    assert_eq!(
+        upstream.init_attempts(),
+        2,
+        "{label}: expected the first init fetch to fail and one retry to succeed"
+    );
+    assert!(
+        proxy.status().fatal.is_none(),
+        "{label}: the proxy became fatal"
+    );
+    println!(
+        "{label}: recovered after 2 init attempts in {} ms; playlist calls {}",
+        elapsed.as_millis(),
+        upstream.playlist_calls()
+    );
+}
+
+#[test]
+fn dropping_an_init_once_is_retried_and_recovers() {
+    verify_one_init_recovers("init drop", Fault::DropOnce);
+}
+
+#[test]
+fn an_empty_init_once_is_retried_and_recovers() {
+    verify_one_init_recovers("init empty", Fault::EmptyOnce);
+}
+
+#[test]
+fn a_truncated_init_once_is_retried_and_recovers() {
+    verify_one_init_recovers("init truncated", Fault::TruncatedOnce);
+}
+
+#[test]
+fn segments_that_keep_failing_end_on_502() {
+    let upstream = FakeUpstream::new(10, &["part-10.ts"], Fault::BadGatewayAlways);
+    let proxy = start(upstream.clone(), Duration::from_secs(5));
+    let body = wait_for_segments(&proxy, 1, Duration::from_secs(2)).expect("a playlist");
+    let path = segment_paths(&body)
+        .into_iter()
+        .next()
+        .expect("the playlist named no segment");
+
+    let started = Instant::now();
+    let (status, bytes) = fetch_segment(&proxy, &path).expect("the segment response");
+    let elapsed = started.elapsed();
+
+    assert_eq!(status, 502, "expected the failing segment to end on 502");
+    assert_eq!(String::from_utf8_lossy(&bytes), "upstream fetch failed");
+    assert_eq!(
+        upstream.segment_attempts(),
+        2,
+        "one retry only, then the 502"
+    );
+    assert!(
+        proxy.status().fatal.is_none(),
+        "the proxy itself must stay alive after a segment 502"
+    );
+    println!(
+        "segments always failing: 502 after 2 upstream attempts in {} ms",
+        elapsed.as_millis()
+    );
+}
+
 #[test]
 fn dropping_a_segment_once_is_retried_and_recovers() {
     verify_one_segment_recovers("drop", Fault::DropOnce);
@@ -345,19 +463,26 @@ fn a_segment_hang_for_several_seconds_recovers() {
     let segment = std::thread::spawn(move || get(&url));
     std::thread::sleep(Duration::from_millis(100));
 
-    let playlist_started = Instant::now();
-    let (playlist_status, playlist_body) =
-        get(&media_url(&proxy)).expect("the media playlist while the segment hung");
-    let playlist_waited = playlist_started.elapsed();
-    assert_eq!(playlist_status, 200);
+    let mut worst = Duration::ZERO;
+    let mut polls = 0usize;
+    while !segment.is_finished() {
+        let playlist_started = Instant::now();
+        let (playlist_status, playlist_body) =
+            get(&media_url(&proxy)).expect("the media playlist while the segment hung");
+        let playlist_waited = playlist_started.elapsed();
+        assert_eq!(playlist_status, 200);
+        assert!(
+            String::from_utf8_lossy(&playlist_body).contains("#EXTINF:"),
+            "the playlist was empty while the segment hung"
+        );
+        worst = worst.max(playlist_waited);
+        polls += 1;
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(
-        String::from_utf8_lossy(&playlist_body).contains("#EXTINF:"),
-        "the playlist was empty while the segment hung"
-    );
-    assert!(
-        playlist_waited < Duration::from_secs(1),
+        worst < Duration::from_secs(1),
         "the hung segment blocked the playlist for {} ms",
-        playlist_waited.as_millis()
+        worst.as_millis()
     );
 
     let (status, bytes) = segment
@@ -379,9 +504,10 @@ fn a_segment_hang_for_several_seconds_recovers() {
     );
     assert!(proxy.status().fatal.is_none());
     println!(
-        "hang 3s: recovered after {} ms with 1 attempt; playlist served in {} ms",
+        "hang 3s: recovered after {} ms with 1 attempt; {} playlist answers, worst {} ms",
         elapsed.as_millis(),
-        playlist_waited.as_millis()
+        polls,
+        worst.as_millis()
     );
 }
 
