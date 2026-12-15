@@ -3,6 +3,12 @@
 The last missing piece of three partly shipped ideas: the followers-only and subs-only notes, the
 stalled-window trigger, and the installer smoke read-back.
 
+Status on 15 December 2026: ideas 1 and 2 are built; idea 3 is still open.
+
+- Idea 1, room notes: `bda6aff` (`composer_hint` at `crates/app/src/ui.rs:30046`, test at `ui.rs:32740`).
+- Idea 2, stalled-window trigger: `a91de8f` (`STALL` and `Cause::Stall` at `crates/app/src/adaptive.rs:34` and `:45`, tests at `:586` and `:623`).
+- Idea 3, installer `--version`: still open. The `Read the install back` step in `.github/workflows/installer.yml` (lines 155 to 181) still compares `DisplayVersion` from the uninstall key (line 176) and never runs `spectate.exe --version`.
+
 ## Where this was read
 
 The code below is from `origin/main` at `70386f6`. No file this plan cites changed on `origin/main`

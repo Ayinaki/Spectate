@@ -1,5 +1,7 @@
 # Check, 0.1.36
 
+Update on 15 December 2026: `12a9985` makes a Live press land on the Live delay margin (2, 4 or 8 seconds), and `ccc5f2f` adds the hold near the edge. Steps 1 to 3 still check the edge on current `main`, but the old one-segment settle from 0.1.34 no longer describes it.
+
 Build: 0.1.36, from `main`. These are the live-only changes since 0.1.27 that no test can settle: the settle one segment deeper at the live edge (0.1.34), the fixed slot in the LIVE readout (0.1.33), and the two emote warm changes (0.1.35, 0.1.36). Run the steps in this order. Each one names what good looks like and what a fault looks like. The whole pass is about ten minutes.
 
 Before you start:
@@ -12,7 +14,7 @@ Before you start:
 ## 1. Small: no stop at the edge after a jump
 
 1. Set Live delay to `Small`, About 2 s, and wait for the live picture.
-2. Click the `Live` control once. This reloads or settles one segment deeper than the margin.
+2. Click the `Live` control once. This reloads or seeks to the Live delay margin.
 3. Watch the picture for 30 seconds without touching anything. Then search the log for `playback waited on the demuxer end`.
 
 Correct: the picture keeps running. A jump of about 2 seconds is right, and a hitch shorter than half a second is the player's own reload. The log has no wait line, or one under 0.4 seconds, which is not written at all.
@@ -37,7 +39,7 @@ Wrong: the same 2 second freeze at the edge, with a wait line under 1 second beh
 2. Click `Live` once, then watch for 30 seconds.
 3. Search the log for the same wait line.
 
-Correct: the picture keeps running. This setting holds the most runway, so a stop here is the strongest sign that the settle is not landing one segment deeper.
+Correct: the picture keeps running. This setting holds the most runway, so a stop here is the strongest sign that the margin and hold are not holding.
 
 Wrong: a freeze of about 2 seconds, or the status line reading `Returning to live...` and a fresh tune.
 
