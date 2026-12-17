@@ -250,6 +250,12 @@ pub(super) const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         group: Group::Window,
+        keys: "V",
+        action: "Mini player: always-on-top video only",
+        bind: Some(Action::MiniPlayer),
+    },
+    Shortcut {
+        group: Group::Window,
         keys: "S",
         action: "Stats panel",
         bind: Some(Action::Stats),

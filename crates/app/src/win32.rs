@@ -1377,6 +1377,42 @@ pub fn show_video_window(owner: isize, video: isize, show: bool) {
 #[cfg(not(windows))]
 pub fn show_video_window(_: isize, _: isize, _: bool) {}
 
+/// Put the video host above other applications for the mini player, or back in
+/// the normal band. Keeps its place, size, and the shell's focus.
+#[cfg(windows)]
+pub fn set_video_topmost(video: isize, topmost: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+        SetWindowPos,
+    };
+
+    if video == 0 {
+        return;
+    }
+    let insert_after = if topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    // SAFETY: the handle belongs to this process's video host; the call only
+    // changes its z-order and reports failure without panicking.
+    unsafe {
+        let _ = SetWindowPos(
+            HWND(video),
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_video_topmost(_: isize, _: bool) {}
+
 #[cfg(windows)]
 pub fn is_window_minimized(owner: isize) -> bool {
     use windows::Win32::Foundation::HWND;

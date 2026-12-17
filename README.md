@@ -36,6 +36,7 @@ The build is unsigned, so SmartScreen may warn. Choose More info, then Run anywa
 ## What it does
 
 ### Watch a channel
+- `V` toggles the mini player: the video fills the window and stays above other applications, with no top bar, sidebar, chat, channel bar or player bar. `V` or `Esc` returns to the normal window. The player bar also has a Mini button. The mode is not saved.
 - Type a login and press Enter; a pasted Twitch URL or `#name` is reduced to the login. Channel search opens a dropdown: Up and Down move, Enter watches, Esc clears a highlight, or closes the dropdown when none is set.
 - With Reopen the last channel on, the last watched channel starts when it is live, and playback recovers after sleep or a network drop.
 
@@ -121,6 +122,7 @@ Press F1 for this list in the app. Settings, Keys rebinds the shortcuts it lists
 | `S` | Open Stats. |
 | `F11` | Borderless fullscreen. |
 | `F12` / `F` | Windowed fill. |
+| `V` | Mini player: always-on-top video only. |
 
 #### Navigation
 
@@ -130,7 +132,7 @@ Press F1 for this list in the app. Settings, Keys rebinds the shortcuts it lists
 | `Shift+Tab` | Move to the previous control. |
 | `Shift+F10` | Open the followed row's menu. |
 | `Up` / `Down` | Move through the search results and the followed list, including the Offline fold header. |
-| `Esc` | Restore the saved channel, close a panel, leave fullscreen or fill, or leave the followed list and return focus to the player. |
+| `Esc` | Restore the saved channel, close a panel, leave fullscreen, fill or the mini player, or leave the followed list and return focus to the player. |
 | `Ctrl+L` | Focus the channel search and select its text. |
 | `Ctrl+A` | Select the whole channel field. |
 | `Ctrl+C` | Copy the selection or the clicked chat message. |
