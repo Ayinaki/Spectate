@@ -19,13 +19,14 @@ pub(super) enum PlayerBarControl {
     Sleep,
     SleepOff,
     Fullscreen,
+    Mini,
     Fill,
     Chat,
 }
 
 /// Every control the bar can show, so the shell can hand each one a focus
 /// handle before the first paint knows which controls exist.
-pub(super) const ALL: [PlayerBarControl; 14] = [
+pub(super) const ALL: [PlayerBarControl; 15] = [
     PlayerBarControl::Pause,
     PlayerBarControl::GoLive,
     PlayerBarControl::BackToLive,
@@ -38,6 +39,7 @@ pub(super) const ALL: [PlayerBarControl; 14] = [
     PlayerBarControl::Sleep,
     PlayerBarControl::SleepOff,
     PlayerBarControl::Fullscreen,
+    PlayerBarControl::Mini,
     PlayerBarControl::Fill,
     PlayerBarControl::Chat,
 ];
@@ -90,6 +92,7 @@ pub(super) fn controls(shape: PlayerBarShape) -> Vec<PlayerBarControl> {
     if shape.fullscreen && shape.fullscreen_chat_available {
         order.push(PlayerBarControl::Chat);
     }
+    order.push(PlayerBarControl::Mini);
     order.push(PlayerBarControl::Fill);
 
     order
@@ -130,7 +133,7 @@ mod tests {
         for control in ALL {
             assert!(ALL.contains(&control));
         }
-        assert_eq!(ALL.len(), 14);
+        assert_eq!(ALL.len(), 15);
     }
 
     #[test]
@@ -145,6 +148,7 @@ mod tests {
                 Mute,
                 Sleep,
                 Fullscreen,
+                Mini,
                 Fill
             ]
         );
@@ -164,6 +168,7 @@ mod tests {
                 Mute,
                 Sleep,
                 Fullscreen,
+                Mini,
                 Fill
             ]
         );

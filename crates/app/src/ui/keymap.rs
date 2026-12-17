@@ -30,6 +30,7 @@ pub(super) enum Action {
     Stats,
     Fullscreen,
     Fill,
+    MiniPlayer,
     Split,
     Switcher,
     PrevChannel,
@@ -40,7 +41,7 @@ pub(super) enum Action {
 }
 
 impl Action {
-    pub(super) const ALL: [Action; 15] = [
+    pub(super) const ALL: [Action; 16] = [
         Action::Pause,
         Action::Mute,
         Action::VolumeUp,
@@ -49,6 +50,7 @@ impl Action {
         Action::Stats,
         Action::Fullscreen,
         Action::Fill,
+        Action::MiniPlayer,
         Action::Split,
         Action::Switcher,
         Action::PrevChannel,
@@ -69,6 +71,7 @@ impl Action {
             Action::Stats => "stats",
             Action::Fullscreen => "fullscreen",
             Action::Fill => "fill",
+            Action::MiniPlayer => "mini-player",
             Action::Split => "split",
             Action::Switcher => "switcher",
             Action::PrevChannel => "previous-channel",
@@ -577,6 +580,7 @@ mod tests {
         assert_eq!(bindings.caps(Action::PrevChannel), ["["]);
         assert_eq!(bindings.caps(Action::NextChannel), ["]"]);
         assert_eq!(bindings.caps(Action::Fullscreen), ["F11"]);
+        assert_eq!(bindings.caps(Action::MiniPlayer), ["V"]);
         assert_eq!(bindings.caps(Action::ChannelSearch), ["Ctrl+L"]);
     }
 

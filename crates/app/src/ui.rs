@@ -1475,6 +1475,8 @@ struct SpectateApp {
     fullscreen_chat: bool,
     /// Windowed fill: the video takes the current window without changing it.
     fill_window: bool,
+    /// Mini player: video only, always on top. Session only, never saved.
+    mini_player: bool,
     /// 0 is the normal layout, 1 is fill. Every collapsing edge follows this.
     fill_amount: f32,
     /// Start time and starting amount of the running fill transition.
@@ -2250,6 +2252,22 @@ fn focus_stop_key(stop: FocusStop) -> String {
     }
 }
 
+/// True when the video takes the whole window: fullscreen, windowed fill, or
+/// the mini player.
+fn video_takes_window(fullscreen: bool, fill_window: bool, mini_player: bool) -> bool {
+    fullscreen || fill_window || mini_player
+}
+
+/// The height the player bar reserves under the video. The mini player is video
+/// only, so it reserves none.
+fn player_bar_reserved_height(mini_player: bool, mpv_present: bool) -> f32 {
+    if mini_player || !mpv_present {
+        0.0
+    } else {
+        PLAYER_BAR_HEIGHT
+    }
+}
+
 fn player_control_id(control: PlayerBarControl) -> &'static str {
     match control {
         PlayerBarControl::Pause => "pause",
@@ -2264,6 +2282,7 @@ fn player_control_id(control: PlayerBarControl) -> &'static str {
         PlayerBarControl::Sleep => "sleep",
         PlayerBarControl::SleepOff => "sleep-off",
         PlayerBarControl::Fullscreen => "fullscreen",
+        PlayerBarControl::Mini => "mini-player",
         PlayerBarControl::Fill => "fill",
         PlayerBarControl::Chat => "chat",
     }
@@ -2298,6 +2317,7 @@ fn player_control_a11y(
             "Fullscreen"
         }
         .to_string(),
+        PlayerBarControl::Mini => "Mini player".to_string(),
         PlayerBarControl::Fill => if fill { "Exit fill" } else { "Fill" }.to_string(),
         PlayerBarControl::Chat => "Chat".to_string(),
     };
@@ -3859,6 +3879,7 @@ impl SpectateApp {
             fullscreen: false,
             fullscreen_chat: false,
             fill_window: false,
+            mini_player: false,
             fill_amount: 0.0,
             fill_anim: None,
             controls_visible: true,
@@ -7783,6 +7804,7 @@ impl SpectateApp {
             PlayerBarControl::Sleep => self.cycle_sleep_timer(cx),
             PlayerBarControl::SleepOff => self.cancel_sleep_timer(cx),
             PlayerBarControl::Fullscreen => self.toggle_fullscreen(window, cx),
+            PlayerBarControl::Mini => self.toggle_mini_player(window, cx),
             PlayerBarControl::Fill => self.toggle_fill_window(window, cx),
             PlayerBarControl::Chat => self.toggle_fullscreen_chat(cx),
         }
@@ -8598,6 +8620,17 @@ impl SpectateApp {
         ) {
             self.toggle_fullscreen(window, cx);
             cx.stop_propagation();
+        } else if (keys.matches(
+            keymap::Action::MiniPlayer,
+            &keystroke.key,
+            keystroke.modifiers.control,
+            keystroke.modifiers.shift,
+            keystroke.modifiers.alt,
+        ) && !text_field_focused)
+            || (keystroke.key == "escape" && self.mini_player)
+        {
+            self.toggle_mini_player(window, cx);
+            cx.stop_propagation();
         } else if keys.matches(
             keymap::Action::Fill,
             &keystroke.key,
@@ -9022,6 +9055,7 @@ impl SpectateApp {
             self.split.as_ref().and_then(|pane| pane.video),
         ) {
             win32::show_video_window(owner, video, true);
+            win32::set_video_topmost(video, self.mini_player);
         }
     }
 
@@ -9114,27 +9148,24 @@ impl SpectateApp {
             }
         }
         self.last_mouse_move = Instant::now();
-        if self.video_fills_window() && !self.controls_visible {
+        if self.video_fills_window() && !self.mini_player && !self.controls_visible {
             self.set_controls_visible(true, cx);
         }
     }
 
-    /// True when the video takes the whole window: real fullscreen or the
-    /// windowed fill. Both hide the top bar, sidebar, chat, and the info stack.
+    /// True when the video takes the whole window: real fullscreen, the
+    /// windowed fill, or the mini player. All three hide the top bar, sidebar,
+    /// chat, and the info stack.
     fn video_fills_window(&self) -> bool {
-        self.fullscreen || self.fill_window
+        video_takes_window(self.fullscreen, self.fill_window, self.mini_player)
     }
 
     fn fill_chrome_height(&self) -> f32 {
-        if self.mpv.is_some() {
-            PLAYER_BAR_HEIGHT
-        } else {
-            0.0
-        }
+        player_bar_reserved_height(self.mini_player, self.mpv.is_some())
     }
 
     fn fill_progress(&self) -> f32 {
-        if self.fullscreen {
+        if self.fullscreen || self.mini_player {
             1.0
         } else {
             self.fill_amount.clamp(0.0, 1.0)
@@ -9211,6 +9242,10 @@ impl SpectateApp {
 
     fn toggle_fill_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_channel_search(cx);
+        if self.mini_player {
+            self.mini_player = false;
+            self.sync_mini_topmost();
+        }
         if self.fullscreen {
             // GPUI restores the style saved on entering fullscreen, which
             // brings the hint bits back; the window procedure clears them
@@ -9243,8 +9278,58 @@ impl SpectateApp {
         self.animate_fill(cx);
     }
 
+    /// Toggle the mini player: the video fills the window and stays above other
+    /// applications, with no shell chrome around it. Fullscreen and windowed
+    /// fill are exclusive with it.
+    fn toggle_mini_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_channel_search(cx);
+        if self.fullscreen {
+            win32::request_obs_hint_clear();
+            window.toggle_fullscreen();
+            self.fullscreen = false;
+        }
+        if self.fill_window {
+            self.fill_window = false;
+            self.fill_anim = None;
+            self.fill_amount = 0.0;
+        }
+        let entering = !self.mini_player;
+        self.mini_player = entering;
+        self.follow_hover = None;
+        self.close_follow_card(cx);
+        self.close_scrub_preview(cx);
+        self.last_mouse_move = Instant::now();
+        self.sync_mini_topmost();
+        if entering {
+            self.screen_focus.focus(window);
+        } else {
+            self.set_controls_visible(true, cx);
+            self.focus_handle.focus(window);
+        }
+        self.video_fit = None;
+        self.fit_video();
+        tracing::info!(mini_player = self.mini_player, "mini player toggled");
+        cx.notify();
+    }
+
+    /// Apply the mini player's always-on-top state to every video host the
+    /// shell owns. The hosts keep their place, size, and focus.
+    fn sync_mini_topmost(&self) {
+        let videos = [
+            self.video_hwnd,
+            self.split.as_ref().and_then(|pane| pane.video),
+        ];
+        for video in videos.into_iter().flatten() {
+            win32::set_video_topmost(video, self.mini_player);
+        }
+    }
+
     fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_channel_search(cx);
+        if self.mini_player {
+            self.mini_player = false;
+            self.sync_mini_topmost();
+        }
         self.fill_window = false;
         let entering = !self.fullscreen;
         if entering {
@@ -14651,6 +14736,7 @@ impl SpectateApp {
             self.close_split(cx);
             return;
         };
+        win32::set_video_topmost(video, self.mini_player);
 
         let channel = resolved.channel.clone();
         let selected = resolved.selected.clone();
@@ -14914,6 +15000,7 @@ impl SpectateApp {
             return;
         }
         win32::show_video_window(owner, video, true);
+        win32::set_video_topmost(video, self.mini_player);
         win32::refresh_video_window(video);
     }
 
@@ -15563,6 +15650,7 @@ impl SpectateApp {
         let video = win32::create_video_window(owner)?;
         tracing::info!(video, owner, "video window created");
         self.video_hwnd = Some(video);
+        win32::set_video_topmost(video, self.mini_player);
         self.video_fit = None;
         self.fit_video();
         Some(video)
@@ -15657,6 +15745,9 @@ impl SpectateApp {
             // or the audio-only switch covers both halves.
             if let Some(second) = self.split.as_ref().and_then(|pane| pane.video) {
                 win32::show_video_window(owner, second, show);
+            }
+            if show {
+                self.sync_mini_topmost();
             }
             tracing::info!(show, minimized, "video window visibility");
         }
@@ -22894,6 +22985,15 @@ impl SpectateApp {
             })
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_split(cx))),
         );
+        buttons = buttons.child(
+            player_button("Mini")
+                .id("mini-player")
+                .track_focus(self.player_bar_handle(PlayerBarControl::Mini))
+                .focus(focus::style)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.toggle_mini_player(window, cx)
+                })),
+        );
         let fill_icon = if self.fill_window {
             icons::COLLAPSE
         } else {
@@ -27812,7 +27912,7 @@ impl Render for SpectateApp {
         let amount = self.controls_amount.clamp(0.0, 1.0);
         let chrome_height = self.fill_chrome_height();
         let content_height = (window_height - top_bar_height).max(0.0);
-        let bar_height = if self.mpv.is_some() {
+        let bar_height = if self.mpv.is_some() && !self.mini_player {
             PLAYER_BAR_HEIGHT
         } else {
             0.0
@@ -27839,7 +27939,7 @@ impl Render for SpectateApp {
             .flex_col()
             .opacity(chrome_opacity)
             .overflow_hidden();
-        if self.mpv.is_some() {
+        if self.mpv.is_some() && !self.mini_player {
             chrome = chrome.child(self.render_player_bar(window, cx));
         }
 
@@ -37106,6 +37206,17 @@ mod tests {
 
         // No frame, no picture, splash or not.
         assert!(super::video_waits_for_boot(false, 0.0));
+    }
+
+    #[test]
+    fn the_mini_player_gives_the_window_to_the_video_only() {
+        assert!(super::video_takes_window(false, false, true));
+        assert!(super::video_takes_window(true, false, false));
+        assert!(super::video_takes_window(false, true, false));
+        assert!(!super::video_takes_window(false, false, false));
+        assert_eq!(super::player_bar_reserved_height(true, true), 0.0);
+        assert_eq!(super::player_bar_reserved_height(false, true), 76.0);
+        assert_eq!(super::player_bar_reserved_height(false, false), 0.0);
     }
 
     #[test]
