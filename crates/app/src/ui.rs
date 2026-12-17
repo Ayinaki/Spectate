@@ -1384,6 +1384,15 @@ struct SpectateApp {
     /// early: the output window exists then, but it holds nothing.
     video_started: bool,
     video_visible: bool,
+    /// The last captured frame, painted on the surface while the native host
+    /// is hidden during a load or reconnect.
+    video_still: Option<Arc<RenderImage>>,
+    /// Bumped for every capture request and every terminal clear, so a late
+    /// capture cannot replace a newer still.
+    still_generation: u64,
+    /// Set on FileLoaded and consumed by the first PlaybackRestart, so one
+    /// load takes one fresh still.
+    still_refresh_pending: bool,
     loading: bool,
     /// A load that never produces `FileLoaded` must not leave "Tuning" up
     /// forever. mpv's own network timeout is ten seconds.
@@ -3651,6 +3660,9 @@ impl SpectateApp {
             video_ready: false,
             video_started: false,
             video_visible: false,
+            video_still: None,
+            still_generation: 0,
+            still_refresh_pending: false,
             loading: false,
             loading_since: None,
             loaded_at: None,
@@ -9494,7 +9506,7 @@ impl SpectateApp {
         self.failure = None;
         self.status = SharedString::from(format!("Resolving {channel}..."));
         self.status_is_error = false;
-        self.stop_playback(cx);
+        self.stop_playback_keeping_hold(cx);
         // A new channel must not pause at the old deadline.
         self.sleep_timer.channel_switched();
         self.session = None;
@@ -9593,7 +9605,7 @@ impl SpectateApp {
         self.set_channel_input(channel.clone());
         self.settings.channel = channel.clone();
         self.persist_settings("channel");
-        self.stop_playback(cx);
+        self.stop_playback_keeping_hold(cx);
         self.session = None;
         self.stop_chat(cx);
         self.chat_status = SharedString::from(crate::chat_notice::LOADING_VOD);
@@ -15057,6 +15069,17 @@ impl SpectateApp {
     }
 
     fn stop_playback(&mut self, cx: &mut Context<Self>) {
+        self.stop_playback_with(false, cx);
+    }
+
+    /// Stop the current player for a switch to another channel or a VOD. The
+    /// held frame survives, so the surface does not go flat while the next
+    /// stream resolves.
+    fn stop_playback_keeping_hold(&mut self, cx: &mut Context<Self>) {
+        self.stop_playback_with(true, cx);
+    }
+
+    fn stop_playback_with(&mut self, replacing: bool, cx: &mut Context<Self>) {
         self.save_vod_position();
         // A switch, a stream end, and a close all pass here while the channel
         // is still known, so this is where a long watch lands in the history.
@@ -15103,8 +15126,11 @@ impl SpectateApp {
                 }
             }
         }
-        if let Some(video) = self.video_hwnd {
-            win32::clear_video_frame(video);
+        if clear_hold_on_stop(replacing) {
+            if let Some(video) = self.video_hwnd {
+                win32::clear_video_frame(video);
+            }
+            self.clear_video_still();
         }
         self.reload_window = None;
         if self.vod_replay.take().is_some() {
@@ -15291,37 +15317,78 @@ impl SpectateApp {
     /// replaced. mpv holds its own last frame after an `end-file` (keep-open),
     /// so there is a picture to take; the host window paints it from the kill
     /// until the next load starts.
-    fn capture_hold_frame(&mut self) {
-        let (Some(mpv), Some(video)) = (self.mpv.as_mut(), self.video_hwnd) else {
+    fn set_video_still(&mut self, image: Arc<RenderImage>) {
+        if let Some(old) = self.video_still.replace(image) {
+            self.release_images([old]);
+        }
+    }
+
+    fn clear_video_still(&mut self) {
+        self.still_generation = self.still_generation.wrapping_add(1);
+        self.still_refresh_pending = false;
+        if let Some(old) = self.video_still.take() {
+            self.release_images([old]);
+        }
+    }
+
+    fn capture_hold_frame(&mut self, cx: &mut Context<Self>) {
+        let Some(video) = self.video_hwnd else {
             return;
         };
         let path = hold_frame_path();
+        let Some(mpv) = self.mpv.as_mut() else {
+            return;
+        };
         if let Err(err) = mpv.screenshot_to_file(&path) {
             tracing::warn!(error = %err, "could not ask mpv for the last frame");
             return;
         }
 
+        self.still_generation = self.still_generation.wrapping_add(1);
+        let generation = self.still_generation;
         // mpv writes the file and then replies, but that reply is drained on
-        // the control thread, so watch the file instead of waiting there. A
-        // slow decode must not block the event loop.
-        std::thread::spawn(move || {
-            for _ in 0..40 {
-                if let Ok(frame) = image::open(&path) {
-                    let frame = frame.to_rgba8();
-                    win32::hold_video_frame(video, frame.as_raw(), frame.width(), frame.height());
-                    tracing::info!(
-                        width = frame.width(),
-                        height = frame.height(),
-                        "holding the last frame through the reconnect"
-                    );
+        // the control thread, so watch the file from a background task instead
+        // of blocking the event loop.
+        cx.spawn(async move |this, cx| {
+            let frame = cx
+                .background_executor()
+                .spawn(async move {
+                    for _ in 0..40 {
+                        if let Ok(frame) = image::open(&path) {
+                            let rgba = frame.to_rgba8();
+                            let _ = std::fs::remove_file(&path);
+                            return Some(rgba);
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
                     let _ = std::fs::remove_file(&path);
+                    None
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let Some(frame) = frame else {
+                    tracing::warn!("mpv wrote no frame to hold");
+                    return;
+                };
+                if !still_is_current(generation, this.still_generation) {
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            let _ = std::fs::remove_file(&path);
-            tracing::warn!("mpv wrote no frame to hold");
-        });
+                let width = frame.width();
+                let height = frame.height();
+                win32::hold_video_frame(video, frame.as_raw(), width, height);
+                let image =
+                    crate::image_decode::bgra_image(smallvec::smallvec![image::Frame::new(frame),]);
+                this.set_video_still(image);
+                tracing::info!(
+                    width,
+                    height,
+                    "holding the last frame through the reconnect"
+                );
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Reload the same proxy playlist after a live end of file. A local read
@@ -15526,7 +15593,7 @@ impl SpectateApp {
         self.status_is_error = false;
         self.failure = Some(notice);
         self.video_ready = false;
-        self.capture_hold_frame();
+        self.capture_hold_frame(cx);
         if self.reload_in_place(cx) {
             self.status = SharedString::from("Reloading...");
             self.status_is_error = false;
@@ -15903,7 +15970,7 @@ impl SpectateApp {
                 self.stop_chat(cx);
             } else {
                 self.log_mpv_tail("player stopped reporting");
-                self.capture_hold_frame();
+                self.capture_hold_frame(cx);
                 self.status = SharedString::from("The player stopped.");
                 self.status_is_error = true;
                 self.schedule_recovery(cx);
@@ -16251,6 +16318,7 @@ impl SpectateApp {
                         .as_ref()
                         .is_some_and(|session| session.low_quality);
                     self.failure = None;
+                    self.still_refresh_pending = true;
                     self.status = playback_status(preview);
                     self.status_is_error = false;
                     // A move finishes here, so the bar names the channel that
@@ -16295,6 +16363,9 @@ impl SpectateApp {
                     self.show_video_first_frame();
                     if let Some(video) = self.video_hwnd {
                         win32::clear_video_frame(video);
+                    }
+                    if take_still_refresh(&mut self.still_refresh_pending) {
+                        self.capture_hold_frame(cx);
                     }
                     notify = true;
                 }
@@ -21134,6 +21205,9 @@ impl SpectateApp {
             self.persist_settings("audio only");
         }
         self.set_quality_open(false, cx);
+
+        // Keep the last picture on the shell while the new rendition loads.
+        self.capture_hold_frame(cx);
 
         // A proxy serves one rendition, so a quality change starts a new one.
         let proxy_url = if had_proxy {
@@ -26201,6 +26275,25 @@ impl Render for SpectateApp {
                 )
         });
 
+        let show_still = should_show_still(
+            self.video_still.is_some(),
+            self.video_visible,
+            self.split.is_some(),
+            self.settings.audio_only,
+        );
+        let still_layer = if show_still {
+            self.video_still.clone().map(|image| {
+                img(ImageSource::Render(image))
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+            })
+        } else {
+            None
+        };
+
         let video_surface = div()
             .id("video-surface")
             .relative()
@@ -26217,6 +26310,7 @@ impl Render for SpectateApp {
                 this.screen_focus.focus(window);
                 this.click_video_area(f32::from(event.position().x), window, cx);
             }))
+            .children(still_layer)
             .children(pane_frames)
             .child(
                 div()
@@ -32786,6 +32880,28 @@ fn host_change(event: &Event) -> HostChange {
     }
 }
 
+/// Whether the primary surface should draw the held still. The host covers
+/// the surface whenever it is visible, and a split has no per-pane still yet.
+fn should_show_still(has_still: bool, video_visible: bool, split: bool, audio_only: bool) -> bool {
+    has_still && !video_visible && !split && !audio_only
+}
+
+/// A capture from an older request must not replace the current still.
+fn still_is_current(capture: u64, current: u64) -> bool {
+    capture == current
+}
+
+/// A stop that starts a new load keeps the held frame; a terminal stop drops
+/// it.
+fn clear_hold_on_stop(replacing: bool) -> bool {
+    !replacing
+}
+
+/// One load takes one fresh still on its first PlaybackRestart.
+fn take_still_refresh(pending: &mut bool) -> bool {
+    std::mem::take(pending)
+}
+
 /// What a second-pane player event means for its host and readiness. A file
 /// that loads hides the host before the first frame; only a playback restart
 /// marks the pane ready to show.
@@ -38549,6 +38665,39 @@ mod tests {
             super::host_change(&super::Event::Other("seek".to_string())),
             super::HostChange::Keep
         );
+    }
+
+    /// The shell shows the last captured frame while the native host is
+    /// hidden, but not over a visible host, a split pane, or audio-only mode.
+    #[test]
+    fn the_still_shows_only_while_the_primary_host_is_hidden() {
+        assert!(super::should_show_still(true, false, false, false));
+        assert!(!super::should_show_still(false, false, false, false));
+        assert!(!super::should_show_still(true, true, false, false));
+        assert!(!super::should_show_still(true, false, true, false));
+        assert!(!super::should_show_still(true, false, false, true));
+    }
+
+    /// A late capture from an old load cannot replace a newer still.
+    #[test]
+    fn an_older_capture_cannot_replace_a_newer_still() {
+        assert!(super::still_is_current(4, 4));
+        assert!(!super::still_is_current(3, 4));
+    }
+
+    /// A stop with a new load keeps the held frame; a terminal stop drops it.
+    #[test]
+    fn a_stop_that_starts_again_keeps_the_held_frame() {
+        assert!(!super::clear_hold_on_stop(true));
+        assert!(super::clear_hold_on_stop(false));
+    }
+
+    /// One load takes one fresh still on its first playback restart.
+    #[test]
+    fn a_load_takes_one_still_refresh() {
+        let mut pending = true;
+        assert!(super::take_still_refresh(&mut pending));
+        assert!(!super::take_still_refresh(&mut pending));
     }
 
     /// The second pane hides its host on a new file and shows it only on the
