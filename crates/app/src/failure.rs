@@ -455,6 +455,13 @@ pub fn live_end_notice(channel: &str, reason: &str) -> Notice {
     }
 }
 
+/// A live stream ended but the automatic reconnect is still trying. The line
+/// sits over the video while the gap lasts, including in fullscreen, and Retry
+/// skips the wait.
+pub fn reconnecting(channel: &str) -> Notice {
+    Notice::new(format!("Reconnecting to {channel}."), [Action::Retry])
+}
+
 /// A working VOD is gone from Twitch. Another VOD on the channel can still play.
 pub fn vod_gone() -> Notice {
     Notice::new(
@@ -749,6 +756,16 @@ mod tests {
     }
 
     #[test]
+    fn a_live_reconnect_names_the_channel_and_offers_retry() {
+        let notice = super::reconnecting("tarik");
+
+        assert_eq!(notice.display(), "Reconnecting to tarik.");
+        assert_eq!(notice.actions(), [Action::Retry]);
+        assert!(!notice.is_offline());
+        assert!(notice.display().ends_with('.'));
+    }
+
+    #[test]
     fn a_live_end_after_a_load_failure_does_not_claim_the_stream_ended() {
         let ended = super::live_end_notice("tarik", "eof");
         let failed = super::live_end_notice("tarik", "error");
@@ -810,6 +827,7 @@ mod tests {
             super::stream_ended_in_break("tarik"),
             super::load_failed("tarik"),
             super::live_end_notice("tarik", "eof"),
+            super::reconnecting("tarik"),
             super::vod_gone(),
             super::vod_stopped(),
             super::live_end_notice("tarik", "error"),

@@ -15515,6 +15515,16 @@ impl SpectateApp {
         if reason == "eof" {
             self.log_mpv_tail(reason);
         }
+        // A non-fatal end still needs a line over the video, since the status
+        // line under the channel bar is hidden in fullscreen. The successful
+        // load clears it.
+        let channel = self
+            .current_channel()
+            .unwrap_or_else(|| self.settings.channel.clone());
+        let notice = failure::reconnecting(&channel);
+        self.status = SharedString::from(notice.display());
+        self.status_is_error = false;
+        self.failure = Some(notice);
         self.video_ready = false;
         self.capture_hold_frame();
         if self.reload_in_place(cx) {
