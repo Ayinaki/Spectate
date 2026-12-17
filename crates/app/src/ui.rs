@@ -795,6 +795,23 @@ fn second_metadata_refresh_due(
     open && metadata_refresh_due(true, minimized, idle_ticks, refreshing)
 }
 
+/// The shell and taskbar title. The stream title joins the channel when there
+/// is one, with runs of whitespace folded so a line break in a Twitch title
+/// cannot break the title bar. With no channel it stays the app name.
+fn window_title(channel: Option<&str>, stream_title: Option<&str>) -> String {
+    let Some(channel) = channel.map(str::trim).filter(|channel| !channel.is_empty()) else {
+        return "Spectate".to_string();
+    };
+    let stream_title = stream_title
+        .map(|title| title.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_default();
+    if stream_title.is_empty() {
+        format!("{channel} - Spectate")
+    } else {
+        format!("{channel} - {stream_title} - Spectate")
+    }
+}
+
 /// A live stream that never reaches `FileLoaded` is a failed attempt like any
 /// other, so it waits on the ladder. A VOD has no ladder; it just reports the
 /// failure.
@@ -7400,15 +7417,24 @@ impl SpectateApp {
         self.a11y.publish(tree);
     }
 
+    fn window_title_text(&self) -> String {
+        let stream_title = self
+            .current_vod
+            .as_ref()
+            .map(|vod| vod.title.as_str())
+            .or_else(|| {
+                self.stream_info
+                    .as_ref()
+                    .and_then(|info| info.title.as_deref())
+            });
+        window_title(self.playing_channel.as_deref(), stream_title)
+    }
+
     fn a11y_description(&self, window: &Window) -> a11y::Tree {
         let stats = self.focused_stats();
         let paused = stats.paused.unwrap_or(false);
         let mut description = a11y::Description {
-            title: self
-                .playing_channel
-                .as_ref()
-                .map(|channel| format!("{channel} - Spectate"))
-                .unwrap_or_else(|| "Spectate".to_string()),
+            title: self.window_title_text(),
             channel_field: Some(
                 a11y::Node::new("channel-field", a11y::Role::Edit, "Channel name or URL")
                     .value(self.channel_input.clone())
@@ -29154,11 +29180,7 @@ impl Render for SpectateApp {
             .on_key_down(cx.listener(Self::on_global_key));
 
         root = root.child(top_bar);
-        let title = self
-            .playing_channel
-            .as_ref()
-            .map(|channel| format!("{channel} - Spectate"))
-            .unwrap_or_else(|| "Spectate".to_string());
+        let title = self.window_title_text();
         if self.window_title.as_deref() != Some(title.as_str()) {
             window.set_window_title(&title);
             self.window_title = Some(title);
@@ -36311,6 +36333,24 @@ mod tests {
         assert_eq!(
             focus_order(&[], false, 0, false, &[]),
             vec![FocusStop::Field]
+        );
+    }
+
+    #[test]
+    fn the_window_title_names_the_channel_and_the_stream_title() {
+        use super::window_title;
+
+        assert_eq!(window_title(None, None), "Spectate");
+        assert_eq!(window_title(Some("   "), Some("A title")), "Spectate");
+        assert_eq!(window_title(Some("chan"), None), "chan - Spectate");
+        assert_eq!(window_title(Some("chan"), Some("  ")), "chan - Spectate");
+        assert_eq!(
+            window_title(Some("chan"), Some("A stream title")),
+            "chan - A stream title - Spectate"
+        );
+        assert_eq!(
+            window_title(Some(" chan "), Some("Line one\n line two")),
+            "chan - Line one line two - Spectate"
         );
     }
 
