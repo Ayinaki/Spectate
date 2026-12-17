@@ -103,9 +103,13 @@ that need one are in section 4.
   `SessionEvent`, `SessionAction`, and `PlaybackSession::apply` there, moved
   the recovery clock and ladder out of `SpectateApp`, and made a proxy stop a
   session event that drops the proxy and returns to the direct break state.
-- Screen reader provider (`docs/a11y/provider-plan.md`): steps 0 to 7 are open.
-  The cheaper route adds a second `windows` major to the lock file, and every
-  step needs a live Narrator or NVDA check.
+- Screen reader provider (`docs/a11y/provider-plan.md`): step 0 is built;
+  steps 1 to 7 are open. Step 0 is the pure description tree in
+  `crates/app/src/a11y.rs` (built in `render` from the same visibility rules as
+  the paint, published as a versioned snapshot, with unit tests for ids, roles,
+  names, values, versioning, and one node per focus stop). Steps 1 to 7 need
+  the provider adapter, a live Narrator or NVDA check, and the open decision on
+  the second `windows` major.
 - Recent channel searches (`docs/FEATURE_IDEAS_2026-12.md` idea 15): built
   (`457e744`, PR #303). Settings keeps six recent queries and the search popup
   lists them when the channel field is empty. The popup rows and keyboard flow

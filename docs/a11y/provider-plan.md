@@ -1,7 +1,7 @@
 # A Windows provider: what to offer, the order to build, and the proof
 
-Read from `origin/main` at `ed94617`, 14 December 2026. Line numbers refer to that commit. Nothing
-here is built or run. The finding and the cost comparison are in
+Read from `origin/main` at `ed94617`, 14 December 2026. Line numbers refer to that commit. Step 0
+is built; steps 1 to 7 are not built or run. The finding and the cost comparison are in
 [fixes-2026-12-14.md](fixes-2026-12-14.md) and [gpui-path.md](gpui-path.md); this page is the
 target a builder can work to.
 
@@ -10,8 +10,10 @@ target a builder can work to.
 - The shell is one window (`crates/app/src/ui.rs:500`). Its procedure is `guard_window_proc`
   (`win32.rs:340`). It handles paint, size, move, DPI, style, timer and power messages. It has no
   `WM_GETOBJECT` case.
-- Each pane's video is a second top-level window, class `STATIC`, title `Spectate video`, owned by
-  the shell (`win32.rs:753`). Its procedure `video_window_proc` (`win32.rs:653`) paints only.
+- Each pane's video is a second top-level window, class `SpectateVideoHost` (`win32.rs:761`),
+  title `Spectate video`, owned by the shell. It uses the host class registered by
+  `ensure_video_host_class` and created by `create_video_window`; the host paints itself and
+  subclassed `video_window_proc` forwards messages.
 - So Windows sees two or more windows with no provider. Each gets the default window provider: one
   node, no name, no children. That is the whole of what a reader gets.
 - The shell paints its controls as `div()`s. There is no child window and no role, name or
@@ -61,9 +63,11 @@ exist. The tree must offer exactly those.
 Each step is additive and leaves a shippable app. A bad object is then found with one group
 exposed, not with the whole interface on.
 
-0. **The description, no COM.** One `tree()` built inside `render` (`ui.rs:22598`) next to the
-   widgets, into a snapshot published once per frame with a version. This is the only part with a
-   unit test, and it carries no risk.
+0. **Built. The description, no COM.** `a11y::tree` in `crates/app/src/a11y.rs`, built by
+   `SpectateApp::a11y_description` inside `render` (`ui.rs`) from the same state and visibility
+   rules the paint uses, into a versioned `a11y::Snapshot` published once per frame. Unit tests
+   hold the node ids, roles, names and values, the version rule, and that every focus stop has
+   exactly one node. This is the only part with a unit test, and it carries no risk.
 1. **The root only.** The adapter next to the hwnd lookup (`ui.rs:3341`), one node named from the
    title, no children, updated when the title changes.
 2. **The composer.** A group, an edit field, Emotes, Send. This is where the text pattern is
@@ -137,14 +141,16 @@ reference count is wrong, not that the tree is late.
 
 ## What can be tested without a reader
 
-Nothing in the repo proves a UIA tree today, and this page adds no code. The nearest tests are
-`the_tab_order_has_no_repeats_and_no_hidden_stops` (`ui.rs:32807`), which holds the Tab walk, and
-the palette test. Neither of them sees UIA.
+Nothing in the repo proves a UIA tree today. The nearest tests are
+`the_tab_order_has_no_repeats_and_no_hidden_stops` (`ui.rs`), which holds the Tab walk, and
+`every_focus_stop_has_exactly_one_accessibility_node` (`ui.rs`), which holds the description tree
+against that same Tab walk. Neither of them sees UIA.
 
-Step 0 gives the first honest test: the node list is a value, so a test can hold its ids, roles and
-names, and that every focus stop has exactly one node. That proves our description, not what
-Windows delivers. Delivery needs a live window and a reader, and this repo has no stand-in for
-either.
+Step 0 is built and gives the first honest test: the node list is a value, so tests hold its ids,
+roles, names and values, the snapshot version, and that every focus stop has exactly one node.
+That proves our description, not what Windows delivers. Delivery needs a live window and a
+reader, and this repo has no stand-in for either. Steps 1 to 7 stay open until the adapter route
+(the second `windows` major or the hand-written route) is decided.
 
 ## What this plan does not settle
 
