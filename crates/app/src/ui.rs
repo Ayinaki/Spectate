@@ -25638,12 +25638,12 @@ impl Render for SpectateApp {
                             // A press in the field keeps the search list up: the
                             // list belongs to this field, and a press here moves
                             // the caret, not the viewer's attention.
-                            if this.channel_search_open {
-                                cx.stop_propagation();
-                            }
                             this.focus_handle.focus(window);
                             if !this.channel_search_open {
                                 this.open_recent_channel_searches(cx);
+                            }
+                            if this.channel_search_open {
+                                cx.stop_propagation();
                             }
                             // The field takes the keyboard from the list, so
                             // the card the list was wearing goes with it.
