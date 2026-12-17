@@ -1,6 +1,6 @@
 # Feature menu, December 2026
 
-A menu, not a plan. Status checked on 2026-12-11 against 0.1.19 and updated on 2026-12-15 for the
+A menu, not a plan. Status checked on 2026-12-11 against 0.1.19 and updated on 2026-12-17 for the
 backlog rows since fixed. Each idea keeps its original text and cost; a status line says what shipped.
 
 Written against 0.1.3 and checked against 0.1.19 on 2026-12-11. Every idea below cites the code or
@@ -38,7 +38,7 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 - Status on 2026-12-15: shipped. Room modes, the emote-only hint, the slow-mode countdown, and the
   followers-only and subs-only notes are in (`bda6aff`). Proof: `RoomModes` in `crates/chat/src/irc.rs`,
-  `composer_hint` at `crates/app/src/ui.rs:30046`, and its test at `ui.rs:32740`.
+  `composer_hint` at `crates/app/src/ui.rs:30102`, and its test at `ui.rs:32882`.
 - What: read emote-only, slow, and followers-only from `ROOMSTATE` and use them in the composer:
   a countdown for slow mode, a note for followers-only and subs-only, and the room's emote-only
   flag on the input hint. Emote-only text stays sendable. Twitch judges that room, and its
@@ -129,11 +129,10 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 8. `spectate --version` and an installer smoke job
 
-- Status on 2026-12-15: partly shipped, still open. `spectate --version` ships by 0.1.18, and
-  `.github/workflows/installer.yml` installs over the previous release. The `Read the install back`
-  step (line 155) still reads `DisplayVersion` from the uninstall registry (line 176), not `--version`.
-  Missing: call the executable's version in the smoke. Proof: `crates/app/src/cli.rs` and
-  `.github/workflows/installer.yml`.
+- Status on 2026-12-17: shipped. `spectate --version` ships by 0.1.18, and the installer smoke's
+  `Read --version back` step at `.github/workflows/installer.yml:155` runs the installed
+  `spectate.exe --version` and compares its first word with the workflow input (`4a6f33c`, 0.1.47).
+  Proof: `crates/app/src/cli.rs` and `.github/workflows/installer.yml`.
 - What: print the build version from the executable, then let CI install over the previous release on
   a `windows-latest` runner and read the version back.
 - Where: `crates/app/src/main.rs:23` parses no arguments, and `scripts/package-windows.sh` plus the
@@ -221,7 +220,7 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 15. Recent channel searches
 
-- Status: still open. The app keeps no search history.
+- Status on 2026-12-17: still open. The app keeps no search history.
 - What: remember the last few channel searches under the field.
 - Where: `crates/twitch/src/search.rs` returns hits and `crates/app/src/ui.rs:2961` sanitizes the
   input, but Esc clears the field and the list is gone.
@@ -296,12 +295,9 @@ returns to global preferences, and history clears in one action.
 
 ## Starting point
 
-W1, idea 1. The parser disagreement is closed and the slow countdown ships; the remaining piece is
-the followers-only and subs-only note, which shows the room's rules before Twitch has to answer a
-send.
-
-If support matters more than chat this week, W4 idea 8 is the remaining piece: make the installer
-smoke call `spectate --version`.
+All three items in "Next three" are built: the room notes (`bda6aff`), the stalled-window trigger
+(`a91de8f`), and the installer `--version` read-back (`4a6f33c`). Idea 15, recent channel searches,
+is the idea still open in this menu.
 
 ## What this menu leaves out on purpose
 
@@ -314,7 +310,7 @@ already recorded.
 ## Next three
 
 No `plans/spectate-backlog.md` exists in this branch, so this order comes from the code and the
-statuses above.
+statuses above. All three are built as of 17 December 2026.
 
 1. Idea 1: add the followers-only and subs-only notes. The parser already carries both flags, so the
    composer only needs a note that shows the room rule before a rejection.

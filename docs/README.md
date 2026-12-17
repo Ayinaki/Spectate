@@ -14,21 +14,21 @@ The dated records below describe the state on their own date and may not match `
 ## Design
 
 - [PLAN.md](PLAN.md): the live project plan, with the product scope, the nine design decisions, the crate layout and the M0 to M4 milestones.
-- [BACKLOG.md](BACKLOG.md): the live backlog, with the current state of each 11 December row, the commit and code line for each fix, the open installer check, and the checks that need a real window.
+- [BACKLOG.md](BACKLOG.md): the live backlog, with the current state of each 11 December row, the commit and code line for each fix, the open code and docs work, and the checks that need a real window.
 - [PROTOCOL.md](PROTOCOL.md): the live wire reference for Twitch playback, covering the playback access token, the usher, the media playlist, the ad break, VOD playback and the local proxy, as observed from the browser clients on 29 November 2026.
 - [RESEARCH.md](RESEARCH.md): the research notes from 29 November 2026 behind the player, recording what the two browser extensions do, what each video route costs, and what to test before a change; they are a dated record, and the decisions that followed live in `PLAN.md`.
-- [session-extraction.md](session-extraction.md): a design proposal to move one channel's playback lifecycle out of `ui.rs` into a `session.rs` module, with the boundary, the shapes and the move order written out; no code has started, so read it as a proposal.
+- [session-extraction.md](session-extraction.md): a design proposal to move one channel's playback lifecycle out of `ui.rs` into a `session.rs` module, with the boundary, the shapes and the move order written out; step 1 moved `PlaybackSession` and the break helpers to `crates/app/src/session.rs`, and steps 2 to 4 are still a plan.
 
 ## Features
 
 - [BRAINSTORM.md](../BRAINSTORM.md): a dated record from 5 December 2026, a menu of 17 ranked follow-ups and two moonshots after release 0.1.3, each with its effort, impact and first slice; many have shipped since.
-- [FEATURE_IDEAS_2026-12.md](FEATURE_IDEAS_2026-12.md): a dated record from 11 December 2026, a menu of 17 ideas in six workstreams, each with its effort, impact, code location and a status line checked against 0.1.19, with the room notes and stalled-window rows updated on 15 December 2026.
+- [FEATURE_IDEAS_2026-12.md](FEATURE_IDEAS_2026-12.md): a dated record from 11 December 2026, a menu of 17 ideas in six workstreams, each with its effort, impact, code location and a status line checked against 0.1.19, with the status lines updated on 17 December 2026.
 
 ## Plans
 
 - [PLANS_2026-12-11.md](PLANS_2026-12-11.md): a dated record from 11 December 2026, a plan for six backlog items with the cause and the proof for each, read from `origin/main` at `3871028`; all six are built, with the fixing commits listed in the file.
-- [PLAN_GRAY_SCREEN_2026-12-12.md](PLAN_GRAY_SCREEN_2026-12-12.md): a dated record from 12 December 2026, a plan for the six places the picture can go flat during a restart, a failed proxy path or a quality switch, with the smallest fix and a named test for each; nothing in it is built.
-- [PLANS_NEXT_THREE_2026-12-12.md](PLANS_NEXT_THREE_2026-12-12.md): a dated record from 12 December 2026, a plan for the last missing piece of three partly shipped ideas, the followers-only and subs-only notes, the stalled-window trigger and the installer smoke read-back, read from `origin/main` at `70386f6`; the first two are built (`bda6aff`, `a91de8f`) and the installer `--version` read-back is still open.
+- [PLAN_GRAY_SCREEN_2026-12-12.md](PLAN_GRAY_SCREEN_2026-12-12.md): a dated record from 12 December 2026, a plan for the six places the picture can go flat during a restart, a failed proxy path or a quality switch, with the smallest fix and a named test for each; the video host class, second-pane host rule, and proxy retries are built, while the GPUI still steps and step 8's non-fatal live-end notice are open.
+- [PLANS_NEXT_THREE_2026-12-12.md](PLANS_NEXT_THREE_2026-12-12.md): a dated record from 12 December 2026, a plan for the last missing piece of three partly shipped ideas, the followers-only and subs-only notes, the stalled-window trigger and the installer smoke read-back, read from `origin/main` at `70386f6`; all three are built (`bda6aff`, `a91de8f`, `4a6f33c`).
 
 ## Records
 

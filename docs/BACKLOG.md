@@ -24,7 +24,7 @@ range, so a new segment lowered the fraction in one frame. When `live_edge::wind
 rejected a reading, the rail fell back to `position / duration`, a different
 mapping.
 
-Still needs a real window: the rail under a real pointer. See section 3.
+Still needs a real window: the rail under a real pointer. See section 4.
 
 ## 2. The partly done ideas
 
@@ -32,10 +32,9 @@ Still needs a real window: the rail under a real pointer. See section 3.
 
 Fixed by `bda6aff`.
 
-`composer_hint` at `crates/app/src/ui.rs:30046` names a subs-only room, then a
-followers-only room, then an emote-only room, then the plain prompt. It is used
-in the composer at `ui.rs:27074`. Test: `a_room_mode_names_itself_in_the_composer`
-at `ui.rs:32740`.
+`composer_hint` at `crates/app/src/ui.rs:30102` names a subs-only room, then a
+followers-only room, then an emote-only room, then the plain prompt. Test:
+`a_room_mode_names_itself_in_the_composer` at `ui.rs:32882`.
 
 The old report: the app read `followers_only` and `subs_only` but only the
 emote-only note appeared before a send, and a follow age was dropped on the way in.
@@ -54,9 +53,41 @@ Tests: `a_frozen_picture_steps_down_before_the_recovery` (`adaptive.rs:586`) and
 The old report: the step read frame drops only, so a frozen picture reached the
 player's recovery path without lowering quality.
 
-Still needs a real window: the live adaptive quality step. See section 3.
+Still needs a real window: the live adaptive quality step. See section 4.
 
-## 3. Checks that need a real window
+### 2.3 Installer smoke read-back
+
+Fixed by `4a6f33c`.
+
+The `Read --version back` step at `.github/workflows/installer.yml:155` runs the
+installed `spectate.exe --version` and compares its first word with the workflow
+input, instead of reading `DisplayVersion` from the uninstall key.
+
+## 3. Open code and docs work
+
+These items are documented and can be done without a real window. The checks
+that need one are in section 4.
+
+- Grey screen removal (`docs/PLAN_GRAY_SCREEN_2026-12-12.md`): steps 2, 3, and 6
+  are built. The video host class has no system brush (`a0f85f8`, PR #298,
+  `ensure_video_host_class` at `crates/app/src/win32.rs:775`, test at `:2448`),
+  the second pane hides its host until its first frame (`ecd0a11`), and the
+  proxy retries a failed segment fetch once (`9292563`) and an init section
+  once (`c7f5b0d`). Steps 4, 5, 7, and 8 are open: the GPUI still on the video
+  surface, keeping the held frame across a restart or channel switch,
+  refreshing it on `PlaybackRestart`, and the notice on a non-fatal live end.
+  Step 1 needs a window capture.
+- Session extraction (`docs/session-extraction.md`): step 1 is built (`77c0c77`,
+  PR #299). `PlaybackSession`, `QualityChips`, and the three break helpers
+  moved to `crates/app/src/session.rs` with their tests. Steps 2 to 4 are
+  open.
+- Screen reader provider (`docs/a11y/provider-plan.md`): steps 0 to 7 are open.
+  The cheaper route adds a second `windows` major to the lock file, and every
+  step needs a live Narrator or NVDA check.
+- Recent channel searches (`docs/FEATURE_IDEAS_2026-12.md` idea 15): still
+  open. The app keeps no search history.
+
+## 4. Checks that need a real window
 
 No code change can close these. Each needs one run on Ayin's machine.
 
@@ -65,7 +96,7 @@ No code change can close these. Each needs one run on Ayin's machine.
 - Drag rail under a real pointer: press the rail, drag across the window while new segments arrive, and release. Proves it when the handle follows the pointer without jumping, keeps its span during the drag, and seeks once on release.
 - Emote images over a real 7TV channel: open a busy channel with 7TV emotes, watch chat, open the picker, and look at images seen before and images seen for the first time. Proves it when repeats draw at once, new emotes show a loading cell and then their image, and `%APPDATA%\Spectate\emote-cache` grows by well under a hundred files in two minutes. Steps in `docs/CHECK_0_1_36.md` step 6.
 
-## 4. Other checks that still need eyes
+## 5. Other checks that still need eyes
 
 - The eight hand checks in `docs/HAND_CHECK_0_1_19.md`: a seek while live and a quality switch while rewound, the step buttons, a long live pause then Live, an ad break with the proxy on, a reply quote, the chat error row, the failure line in fullscreen, and the rail handle.
 - The grey screen questions in `docs/PLAN_GRAY_SCREEN_2026-12-12.md`, which that page lists as unsettled without a run, with a suggested order that starts with no product change.

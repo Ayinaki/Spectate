@@ -2,6 +2,8 @@
 
 Facts read from `origin/main` at `dfc250d` on 11 December 2026. Every line number below is from that tree. No code, build, test, lint or format command ran for this plan.
 
+Status on 17 December 2026: step 2 is built (`a0f85f8`, PR #298), step 3 is built (`ecd0a11`), and step 6 is built (`9292563` for a failed segment fetch, `c7f5b0d` for an init section). The second pane half of step 5 is built (`ecd0a11`). Step 1 still needs a window capture. Steps 4, 5, 7, and 8 are open.
+
 The owner calls the defect a grey screen. In this tree the flat colour is near-black, not the Windows button-face grey. The literal system grey was removed earlier by subclassing the video host and painting it. This plan treats any flat, frameless picture during a gap as the same defect, whether it is the system grey, the host panel, or the GPUI surface.
 
 ## The two surfaces
