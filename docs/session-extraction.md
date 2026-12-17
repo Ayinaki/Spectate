@@ -5,8 +5,11 @@ break and the hardest part to test, because the same channel lifecycle is split
 between `PlaybackSession`, `handle_ad_poll`, `start_clean`,
 `handle_clean_resolve`, `recover`, and the proxy's own `BreakState`.
 
-This is a plan, not a started change. The extraction is an architecture call:
-it touches every playback path, so it should be one dedicated PR after 0.1.5.
+Status on 17 December 2026: step 1 of "What moves first" is built
+(`77c0c77`, PR #299). `PlaybackSession`, `QualityChips`, `needs_clean_backup`,
+`break_return_url`, and `clean_result_is_current` moved to
+`crates/app/src/session.rs` with their tests. Steps 2 to 4 are still open. The
+rest of this page is the original proposal.
 
 ## Boundary
 

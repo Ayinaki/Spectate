@@ -3,19 +3,18 @@
 The last missing piece of three partly shipped ideas: the followers-only and subs-only notes, the
 stalled-window trigger, and the installer smoke read-back.
 
-Status on 15 December 2026: ideas 1 and 2 are built; idea 3 is still open.
+Status on 17 December 2026: all three ideas are built.
 
-- Idea 1, room notes: `bda6aff` (`composer_hint` at `crates/app/src/ui.rs:30046`, test at `ui.rs:32740`).
+- Idea 1, room notes: `bda6aff` (`composer_hint` at `crates/app/src/ui.rs:30102`, test at `ui.rs:32882`).
 - Idea 2, stalled-window trigger: `a91de8f` (`STALL` and `Cause::Stall` at `crates/app/src/adaptive.rs:34` and `:45`, tests at `:586` and `:623`).
-- Idea 3, installer `--version`: still open. The `Read the install back` step in `.github/workflows/installer.yml` (lines 155 to 181) still compares `DisplayVersion` from the uninstall key (line 176) and never runs `spectate.exe --version`.
+- Idea 3, installer `--version`: `4a6f33c`. The `Read --version back` step at `.github/workflows/installer.yml:155` runs the installed `spectate.exe --version` and compares its first word with the workflow input.
 
 ## Where this was read
 
-The code below is from `origin/main` at `70386f6`. No file this plan cites changed on `origin/main`
-after `70386f6`, so every line number still holds. The status lines are from
-`87d770e` on `docs/feature-ideas-2026-12-11`; the copy of `docs/FEATURE_IDEAS_2026-12.md` on
-`origin/main` has the "Next three" section but no status lines. No cargo command ran, no test ran, no
-app or installer started.
+The code below is from `origin/main` at `70386f6`. No cargo command ran for the
+original plan, no test ran, and no app or installer started. The status lines
+were updated on 17 December 2026 against `main`, and the line numbers above are
+from that tree.
 
 ## Idea 1: Followers-only and subs-only notes
 
