@@ -2255,6 +2255,19 @@ fn focus_stop_key(stop: FocusStop) -> String {
     }
 }
 
+/// The public Twitch page for a stream: the video page for a VOD, else the
+/// channel page. None when there is neither a VOD id nor a channel name.
+fn stream_share_url(channel: Option<&str>, vod: Option<&Vod>) -> Option<String> {
+    if let Some(vod) = vod {
+        let id = vod.id.trim();
+        if !id.is_empty() {
+            return Some(format!("https://www.twitch.tv/videos/{id}"));
+        }
+    }
+    let channel = channel.map(str::trim).filter(|name| !name.is_empty())?;
+    Some(format!("https://www.twitch.tv/{channel}"))
+}
+
 /// True when the video takes the whole window: fullscreen, windowed fill, or
 /// the mini player.
 fn video_takes_window(fullscreen: bool, fill_window: bool, mini_player: bool) -> bool {
@@ -9827,8 +9840,8 @@ impl SpectateApp {
         match action {
             empty_states::Action::FindChannels => self.focus_channel_field(window, cx),
             empty_states::Action::OpenOnTwitch => {
-                if let Some(channel) = self.current_channel() {
-                    win32::open_url(&format!("https://www.twitch.tv/{channel}"));
+                if let Some(url) = stream_share_url(self.current_channel().as_deref(), None) {
+                    win32::open_url(&url);
                 }
             }
             empty_states::Action::OpenVods => {
@@ -17223,6 +17236,39 @@ impl SpectateApp {
             .or_else(|| spectate_twitch::normalize_channel(&self.settings.channel).ok())
     }
 
+    /// The public Twitch page for what the focused player is watching: the VOD
+    /// page while a VOD plays, else the focused channel's page.
+    fn focused_share_url(&self) -> Option<String> {
+        let channel = self.focused_channel();
+        let vod = if self.focus == Pane::Primary {
+            self.current_vod.as_ref()
+        } else {
+            None
+        };
+        stream_share_url(channel.as_deref(), vod)
+    }
+
+    /// Copy the focused channel or VOD page to the clipboard and say so in the
+    /// channel bar's status line.
+    fn copy_stream_url(&mut self, url: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(url));
+        self.status = SharedString::from("Stream link copied.");
+        self.status_is_error = false;
+        cx.notify();
+    }
+
+    /// Open the focused channel or VOD page in the default browser.
+    fn open_stream_url(&mut self, url: String, cx: &mut Context<Self>) {
+        if win32::open_url(&url) {
+            self.status = SharedString::from("Opened in the browser.");
+            self.status_is_error = false;
+        } else {
+            self.status = SharedString::from("Could not open the browser.");
+            self.status_is_error = true;
+        }
+        cx.notify();
+    }
+
     /// Run the action a failure offers. One press is one attempt: the retry is
     /// refused while a resolve runs, and none of these paths touches chat.
     fn run_failure_action(
@@ -17234,8 +17280,10 @@ impl SpectateApp {
         match action {
             failure::Action::Retry => self.retry_failure(cx),
             failure::Action::OpenInBrowser => {
-                if let Some(channel) = self.current_channel() {
-                    win32::open_url(&format!("https://www.twitch.tv/{channel}"));
+                if let Some(url) =
+                    stream_share_url(self.current_channel().as_deref(), self.current_vod.as_ref())
+                {
+                    win32::open_url(&url);
                 }
             }
             failure::Action::OpenVods => {
@@ -26892,6 +26940,25 @@ impl Render for SpectateApp {
                 )
                 .id("toggle-chat")
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_chat(cx))),
+            );
+        }
+        // The compact bar already runs out of room for its existing actions
+        // at the narrowest window, so the link buttons join only the full bar.
+        if !channel_compact && let Some(url) = self.focused_share_url() {
+            let copy_url = url.clone();
+            channel_actions = channel_actions.child(
+                bar_button("Copy link", false)
+                    .id("copy-stream-url")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.copy_stream_url(copy_url.clone(), cx)
+                    })),
+            );
+            channel_actions = channel_actions.child(
+                bar_button("Open on Twitch", false)
+                    .id("open-stream-url")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.open_stream_url(url.clone(), cx)
+                    })),
             );
         }
 
@@ -37303,6 +37370,41 @@ mod tests {
 
         // No frame, no picture, splash or not.
         assert!(super::video_waits_for_boot(false, 0.0));
+    }
+
+    #[test]
+    fn the_stream_link_is_the_vod_page_or_the_channel_page() {
+        use super::stream_share_url;
+        use spectate_twitch::Vod;
+
+        let vod = Vod {
+            id: "2943617316".to_string(),
+            title: "Late night raid".to_string(),
+            length_seconds: 7200,
+            published_at: "2026-11-20T02:00:00Z".to_string(),
+            thumbnail_url: "https://example.test/thumb.jpg".to_string(),
+            game: None,
+        };
+        assert_eq!(
+            stream_share_url(Some("shroud"), None).as_deref(),
+            Some("https://www.twitch.tv/shroud")
+        );
+        assert_eq!(
+            stream_share_url(Some("shroud"), Some(&vod)).as_deref(),
+            Some("https://www.twitch.tv/videos/2943617316")
+        );
+        assert_eq!(
+            stream_share_url(None, Some(&vod)).as_deref(),
+            Some("https://www.twitch.tv/videos/2943617316")
+        );
+        let mut blank = vod.clone();
+        blank.id = "  ".to_string();
+        assert_eq!(
+            stream_share_url(Some("shroud"), Some(&blank)).as_deref(),
+            Some("https://www.twitch.tv/shroud")
+        );
+        assert_eq!(stream_share_url(None, None), None);
+        assert_eq!(stream_share_url(Some("  "), None), None);
     }
 
     #[test]
