@@ -31,7 +31,7 @@ provider, and this repo cannot give it one. Treat it as an unknown until step 6 
 
 | Object | Window or painted | What the tree must say |
 | --- | --- | --- |
-| Shell | window | a window named from the title, `{channel} - Spectate` (`ui.rs:26282`) |
+| Shell | window | a window named from the title, `{channel} - {stream title} - Spectate`, or `{channel} - Spectate` with no stream title, and `Spectate` with no channel (`window_title`, `ui.rs`) |
 | Channel field | painted | an edit field named by its placeholder, Channel name or URL (`ui.rs:23121`), with the typed text as its value and a text pattern |
 | Top-bar actions | painted | one button per painted action: Watch, History, Update, Account, Log in, Settings, and the sidebar toggle |
 | Sidebar channel list | painted | a list named Followed channels; one item per row, `{login}, live, {game}` or `{login}, offline`; the channel that plays is the selected item; a favourite is a state, not part of the name. Rows already key on `followed-{id}` (`ui.rs:28952`) |
