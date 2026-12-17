@@ -39,6 +39,7 @@ use spectate_twitch::{
     StreamMetadata, TokenValidation, Variant, Vod, merge_muted,
 };
 
+use crate::a11y;
 use crate::adaptive;
 use crate::auth::{AuthFile, StoredAuth};
 use crate::channel_audio::resolve_audio;
@@ -1351,6 +1352,9 @@ struct SpectateApp {
     /// When the next automatic recovery attempt is due, the ladder that chose
     /// the delay, and whether the next load reports a recovery.
     recovery: Recovery,
+    /// The accessibility description snapshot: one tree per frame, with a
+    /// version that rises only when the tree changes.
+    a11y: a11y::Snapshot,
     /// In-place reloads of the same proxy playlist, with the moment the count
     /// started. Two inside the window then the full recovery takes over.
     reload_window: Option<(Instant, u8)>,
@@ -2214,6 +2218,117 @@ fn focus_order(
         control => FocusStop::Shell(control),
     }));
     stops
+}
+
+fn focus_stop_key(stop: FocusStop) -> String {
+    match stop {
+        FocusStop::Field => "field".to_string(),
+        FocusStop::Chat => "chat".to_string(),
+        FocusStop::Screen => "screen".to_string(),
+        FocusStop::Player(control) => format!("player-{}", player_control_id(control)),
+        FocusStop::QualityToggle => "quality-toggle".to_string(),
+        FocusStop::Chip(index) => format!("chip-{index}"),
+        FocusStop::Followed => "followed".to_string(),
+        FocusStop::Shell(control) => format!("shell-{}", shell_control_id(control)),
+    }
+}
+
+fn player_control_id(control: PlayerBarControl) -> &'static str {
+    match control {
+        PlayerBarControl::Pause => "pause",
+        PlayerBarControl::GoLive => "go-live",
+        PlayerBarControl::BackToLive => "back-to-live",
+        PlayerBarControl::SeekBack => "seek-back",
+        PlayerBarControl::SeekForward => "seek-forward",
+        PlayerBarControl::Speed => "speed",
+        PlayerBarControl::SkipMuted => "skip-muted",
+        PlayerBarControl::Replay => "replay",
+        PlayerBarControl::Mute => "mute",
+        PlayerBarControl::Sleep => "sleep",
+        PlayerBarControl::SleepOff => "sleep-off",
+        PlayerBarControl::Fullscreen => "fullscreen",
+        PlayerBarControl::Fill => "fill",
+        PlayerBarControl::Chat => "chat",
+    }
+}
+
+fn player_control_a11y(
+    control: PlayerBarControl,
+    paused: bool,
+    muted: bool,
+    fullscreen: bool,
+    fill: bool,
+    live_behind: Option<f64>,
+) -> a11y::Node {
+    let name = match control {
+        PlayerBarControl::Pause => if paused { "Play" } else { "Pause" }.to_string(),
+        PlayerBarControl::GoLive => match live_behind {
+            Some(behind) if behind >= 1.0 => format!("Live, {behind:.0} seconds behind"),
+            _ => "Live".to_string(),
+        },
+        PlayerBarControl::BackToLive => "Back to live".to_string(),
+        PlayerBarControl::SeekBack => "Back 10 seconds".to_string(),
+        PlayerBarControl::SeekForward => "Forward 10 seconds".to_string(),
+        PlayerBarControl::Speed => "Speed".to_string(),
+        PlayerBarControl::SkipMuted => "Skip muted".to_string(),
+        PlayerBarControl::Replay => "Chat replay".to_string(),
+        PlayerBarControl::Mute => if muted { "Unmute" } else { "Mute" }.to_string(),
+        PlayerBarControl::Sleep => "Sleep timer".to_string(),
+        PlayerBarControl::SleepOff => "Cancel sleep timer".to_string(),
+        PlayerBarControl::Fullscreen => if fullscreen {
+            "Exit fullscreen"
+        } else {
+            "Fullscreen"
+        }
+        .to_string(),
+        PlayerBarControl::Fill => if fill { "Exit fill" } else { "Fill" }.to_string(),
+        PlayerBarControl::Chat => "Chat".to_string(),
+    };
+    a11y::Node::new(
+        &format!("player-{}", player_control_id(control)),
+        a11y::Role::Button,
+        name,
+    )
+    .stop(focus_stop_key(FocusStop::Player(control)))
+}
+
+fn shell_control_id(control: ShellControl) -> &'static str {
+    match control {
+        ShellControl::Watch => "watch",
+        ShellControl::History => "history",
+        ShellControl::Update => "update",
+        ShellControl::LoginTitle => "login-title",
+        ShellControl::Account => "account",
+        ShellControl::LoginSide => "login-side",
+        ShellControl::SettingsLink => "settings-link",
+        ShellControl::SidebarToggle => "sidebar-toggle",
+        ShellControl::EmotePicker => "emote-picker",
+        ShellControl::ChatComposer => "chat-composer",
+        ShellControl::SendChat => "send-chat",
+        ShellControl::Volume => "volume",
+        ShellControl::CheckUpdates => "check-updates",
+        ShellControl::NoticePrimary => "notice-primary",
+        ShellControl::NoticeSecondary => "notice-secondary",
+    }
+}
+
+fn shell_control_name(control: ShellControl) -> &'static str {
+    match control {
+        ShellControl::Watch => "Watch",
+        ShellControl::History => "History",
+        ShellControl::Update => "Update",
+        ShellControl::LoginTitle | ShellControl::LoginSide => "Log in",
+        ShellControl::Account => "Account",
+        ShellControl::SettingsLink => "Settings",
+        ShellControl::SidebarToggle => "Toggle sidebar",
+        ShellControl::EmotePicker => "Emotes",
+        ShellControl::ChatComposer => "Message",
+        ShellControl::SendChat => "Send",
+        ShellControl::Volume => "Volume",
+        ShellControl::CheckUpdates => "Check for updates",
+        ShellControl::NoticePrimary => "Primary notice action",
+        ShellControl::NoticeSecondary => "Secondary notice action",
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3672,6 +3787,7 @@ impl SpectateApp {
             loaded_at: None,
             recovering: false,
             recovery: Recovery::default(),
+            a11y: a11y::Snapshot::default(),
             reload_window: None,
             live_end_retries: 0,
             wake: wake::Watch::new(),
@@ -7275,6 +7391,137 @@ impl SpectateApp {
         .into_iter()
         .map(|stop| (stop, self.stop_handle(stop).clone()))
         .collect()
+    }
+
+    /// Build the accessibility description from the same state and visibility
+    /// rules the paint uses, and publish it with its version.
+    fn publish_a11y(&mut self, window: &Window) {
+        let tree = self.a11y_description(window);
+        self.a11y.publish(tree);
+    }
+
+    fn a11y_description(&self, window: &Window) -> a11y::Tree {
+        let stats = self.focused_stats();
+        let paused = stats.paused.unwrap_or(false);
+        let mut description = a11y::Description {
+            title: self
+                .playing_channel
+                .as_ref()
+                .map(|channel| format!("{channel} - Spectate"))
+                .unwrap_or_else(|| "Spectate".to_string()),
+            channel_field: Some(
+                a11y::Node::new("channel-field", a11y::Role::Edit, "Channel name or URL")
+                    .value(self.channel_input.clone())
+                    .stop(focus_stop_key(FocusStop::Field)),
+            ),
+            chat: Some(a11y::Node::new("chat", a11y::Role::List, "Chat")),
+            status: Some(
+                a11y::Node::new("status", a11y::Role::Text, "Status")
+                    .value(self.status.to_string())
+                    .live(),
+            ),
+            video: Some(a11y::Node::new("video", a11y::Role::Image, "Video")),
+            ..Default::default()
+        };
+        let shape = self.player_bar_shape(window);
+        let player = player_bar_keys::controls(shape);
+        for control in player {
+            description.player.push(player_control_a11y(
+                control,
+                paused,
+                self.muted,
+                self.fullscreen,
+                self.fill_window,
+                self.live_behind,
+            ));
+        }
+        if self.session.is_some() {
+            let position = stats.time_pos.unwrap_or(0.0);
+            let duration = stats.duration.unwrap_or(0.0);
+            description.player.push(
+                a11y::Node::new("seek", a11y::Role::Slider, "Seek")
+                    .value(format!("{position:.0} of {duration:.0} seconds")),
+            );
+            description.quality.push(
+                a11y::Node::new("quality-toggle", a11y::Role::Button, "Quality")
+                    .stop(focus_stop_key(FocusStop::QualityToggle)),
+            );
+            if self.quality_open {
+                let ids = self.quality_ids();
+                let count = self.painted_quality_chips().min(ids.len());
+                for (index, id) in ids.iter().enumerate().take(count) {
+                    let name = if id == quality_drawer::BEST_AVAILABLE {
+                        "Best available".to_string()
+                    } else {
+                        id.clone()
+                    };
+                    description.quality.push(
+                        a11y::Node::new(&format!("quality-chip-{index}"), a11y::Role::Button, name)
+                            .stop(focus_stop_key(FocusStop::Chip(index))),
+                    );
+                }
+            }
+        }
+        for control in self.visible_shell_controls(window) {
+            match control {
+                ShellControl::ChatComposer => description.composer.push(
+                    a11y::Node::new("composer-field", a11y::Role::Edit, "Message")
+                        .value(self.chat_composer.text())
+                        .stop(focus_stop_key(FocusStop::Chat)),
+                ),
+                ShellControl::EmotePicker => description.composer.push(
+                    a11y::Node::new("emotes", a11y::Role::Button, "Emotes")
+                        .stop(focus_stop_key(FocusStop::Shell(control))),
+                ),
+                ShellControl::SendChat => description.composer.push(
+                    a11y::Node::new("send", a11y::Role::Button, "Send")
+                        .stop(focus_stop_key(FocusStop::Shell(control))),
+                ),
+                ShellControl::Volume => description.player.push(
+                    a11y::Node::new("volume", a11y::Role::Slider, "Volume")
+                        .value(format!("{:.0}", self.last_volume))
+                        .stop(focus_stop_key(FocusStop::Shell(control))),
+                ),
+                _ => description.top_bar.push(
+                    a11y::Node::new(
+                        &format!("shell-{}", shell_control_id(control)),
+                        a11y::Role::Button,
+                        shell_control_name(control),
+                    )
+                    .stop(focus_stop_key(FocusStop::Shell(control))),
+                ),
+            }
+        }
+        if self.auth.is_some() && !self.followed.is_empty() {
+            let mut list = a11y::Node::new("followed", a11y::Role::List, "Followed channels")
+                .stop(focus_stop_key(FocusStop::Followed));
+            for channel in &self.followed {
+                let name = if channel.live {
+                    format!(
+                        "{}, live, {}",
+                        channel.login,
+                        channel.game.as_deref().unwrap_or("no category")
+                    )
+                } else {
+                    format!("{}, offline", channel.login)
+                };
+                let mut item = a11y::Node::new(
+                    &format!("followed-{}", channel.id),
+                    a11y::Role::ListItem,
+                    name,
+                );
+                if self
+                    .playing_channel
+                    .as_deref()
+                    .is_some_and(|playing| playing.eq_ignore_ascii_case(&channel.login))
+                {
+                    item = item.value("selected");
+                }
+                list = list.child(item);
+            }
+            description.followed = Some(list);
+        }
+        a11y::tree(&description)
     }
 
     fn stop_handle(&self, stop: FocusStop) -> &FocusHandle {
@@ -24942,6 +25189,7 @@ impl Render for SpectateApp {
             }
         }
         self.window_bounds = window.bounds();
+        self.publish_a11y(window);
         let window_width = f32::from(self.window_bounds.size.width);
         let window_height = f32::from(self.window_bounds.size.height);
         let chat_visible = self.chat_visible_for(window_width);
@@ -36064,6 +36312,117 @@ mod tests {
             focus_order(&[], false, 0, false, &[]),
             vec![FocusStop::Field]
         );
+    }
+
+    /// Step 0 of the accessibility provider plan: every Tab stop has exactly
+    /// one node in the description tree, and no node claims a stop that the
+    /// Tab order does not visit.
+    #[test]
+    fn every_focus_stop_has_exactly_one_accessibility_node() {
+        use super::{
+            FocusStop, ShellControl, a11y, focus_order, focus_stop_key, player_bar_keys,
+            player_control_a11y, shell_control_id, shell_control_name,
+        };
+
+        let player = player_bar_keys::ALL;
+        let mut description = a11y::Description {
+            title: "chan - Spectate".to_string(),
+            channel_field: Some(
+                a11y::Node::new("channel-field", a11y::Role::Edit, "Channel name or URL")
+                    .value("chan")
+                    .stop(focus_stop_key(FocusStop::Field)),
+            ),
+            chat: Some(a11y::Node::new("chat", a11y::Role::List, "Chat")),
+            status: Some(
+                a11y::Node::new("status", a11y::Role::Text, "Status")
+                    .value("Live")
+                    .live(),
+            ),
+            video: Some(a11y::Node::new("video", a11y::Role::Image, "Video")),
+            ..Default::default()
+        };
+        for control in player {
+            description.player.push(player_control_a11y(
+                control, false, false, false, false, None,
+            ));
+        }
+        description
+            .player
+            .push(a11y::Node::new("seek", a11y::Role::Slider, "Seek").value("0 of 0 seconds"));
+        description.quality.push(
+            a11y::Node::new("quality-toggle", a11y::Role::Button, "Quality")
+                .stop(focus_stop_key(FocusStop::QualityToggle)),
+        );
+        for index in 0..3 {
+            description.quality.push(
+                a11y::Node::new(
+                    &format!("quality-chip-{index}"),
+                    a11y::Role::Button,
+                    format!("chip {index}"),
+                )
+                .stop(focus_stop_key(FocusStop::Chip(index))),
+            );
+        }
+        description.followed = Some(
+            a11y::Node::new("followed", a11y::Role::List, "Followed channels")
+                .stop(focus_stop_key(FocusStop::Followed))
+                .child(a11y::Node::new(
+                    "followed-1",
+                    a11y::Role::ListItem,
+                    "one, live, Game",
+                )),
+        );
+        for control in ShellControl::ALL {
+            match control {
+                ShellControl::ChatComposer => description.composer.push(
+                    a11y::Node::new("composer-field", a11y::Role::Edit, "Message")
+                        .value("")
+                        .stop(focus_stop_key(FocusStop::Chat)),
+                ),
+                ShellControl::EmotePicker => description.composer.push(
+                    a11y::Node::new("emotes", a11y::Role::Button, "Emotes")
+                        .stop(focus_stop_key(FocusStop::Shell(control))),
+                ),
+                ShellControl::SendChat => description.composer.push(
+                    a11y::Node::new("send", a11y::Role::Button, "Send")
+                        .stop(focus_stop_key(FocusStop::Shell(control))),
+                ),
+                ShellControl::Volume => description.player.push(
+                    a11y::Node::new("volume", a11y::Role::Slider, "Volume")
+                        .value("80")
+                        .stop(focus_stop_key(FocusStop::Shell(control))),
+                ),
+                _ => description.top_bar.push(
+                    a11y::Node::new(
+                        &format!("shell-{}", shell_control_id(control)),
+                        a11y::Role::Button,
+                        shell_control_name(control),
+                    )
+                    .stop(focus_stop_key(FocusStop::Shell(control))),
+                ),
+            }
+        }
+
+        let tree = a11y::tree(&description);
+        let stops = focus_order(&player, true, 3, true, &ShellControl::ALL);
+        for stop in &stops {
+            let key = focus_stop_key(*stop);
+            assert_eq!(
+                tree.focused(&key).len(),
+                1,
+                "{stop:?} should have one node for {key}"
+            );
+        }
+        let focused_keys: Vec<String> = tree
+            .nodes()
+            .into_iter()
+            .filter_map(|node| node.stop.clone())
+            .collect();
+        assert_eq!(focused_keys.len(), stops.len());
+        for key in &focused_keys {
+            assert!(stops.iter().any(|stop| focus_stop_key(*stop) == *key));
+        }
+        assert_eq!(tree.root.name, "chan - Spectate");
     }
 
     #[test]
