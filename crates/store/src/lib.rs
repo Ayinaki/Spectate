@@ -155,6 +155,10 @@ const MAX_CHAT_HIDDEN_LOGINS: usize = 512;
 pub const RECENT_EMOTES_MAX: usize = 24;
 /// Emote names the picker keeps in its favourites source.
 pub const FAVORITE_EMOTES_MAX: usize = 100;
+/// Channel search queries the dropdown keeps as recent rows.
+pub const RECENT_SEARCHES_MAX: usize = 6;
+/// A public channel search accepts at most this many characters.
+const MAX_SEARCH_CHARS: usize = 40;
 
 fn default_flash_live_follows() -> bool {
     DEFAULT_FLASH_LIVE_FOLLOWS
@@ -285,6 +289,10 @@ pub struct Settings {
     /// picker shows them as its own source.
     #[serde(default)]
     pub favorite_emotes: Vec<String>,
+    /// Channel search queries the viewer picked a result from, newest first.
+    /// The dropdown shows them when the field is empty.
+    #[serde(default)]
+    pub recent_searches: Vec<String>,
     /// Ask before a VOD resumes at its saved position. Off always starts the
     /// VOD from the beginning.
     pub vod_resume: bool,
@@ -509,6 +517,20 @@ pub fn remember_emote(recent: &mut Vec<String>, name: &str) {
     recent.truncate(RECENT_EMOTES_MAX);
 }
 
+/// Put `query` at the front of the recent channel searches. A repeat moves up
+/// instead of appearing twice, and the oldest entry goes past the cap. A blank
+/// query or one with control characters is ignored.
+pub fn remember_search(recent: &mut Vec<String>, query: &str) {
+    let query = query.trim();
+    if query.is_empty() || query.chars().any(char::is_control) {
+        return;
+    }
+    let query: String = query.chars().take(MAX_SEARCH_CHARS).collect();
+    recent.retain(|existing| !existing.eq_ignore_ascii_case(&query));
+    recent.insert(0, query);
+    recent.truncate(RECENT_SEARCHES_MAX);
+}
+
 /// Add or remove an emote favourite. A new name goes at the end, so the list
 /// keeps the order the viewer added them in. Returns whether the name is now a
 /// favourite.
@@ -551,6 +573,7 @@ impl Default for Settings {
             vod_history: Vec::new(),
             recent_emotes: Vec::new(),
             favorite_emotes: Vec::new(),
+            recent_searches: Vec::new(),
             vod_resume: true,
             vod_skip_muted: false,
             vod_chat: false,
@@ -636,6 +659,13 @@ impl Settings {
         // picker would show as an empty cell.
         self.recent_emotes.retain(|name| !name.trim().is_empty());
         self.recent_emotes.truncate(RECENT_EMOTES_MAX);
+        // Recent searches are trimmed, deduplicated without case, and capped
+        // through the same rule the UI records them with.
+        let mut searches = Vec::new();
+        for query in self.recent_searches.drain(..).rev() {
+            remember_search(&mut searches, &query);
+        }
+        self.recent_searches = searches;
         // Favourites keep the order they were added in, so a hand-edited file
         // cannot duplicate a name or grow past the cap.
         let mut favorites = Vec::new();
@@ -965,6 +995,7 @@ pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
     capped.watch_stats.sanitize();
     capped.recent_emotes.truncate(RECENT_EMOTES_MAX);
     capped.favorite_emotes.truncate(FAVORITE_EMOTES_MAX);
+    capped.recent_searches.truncate(RECENT_SEARCHES_MAX);
     let json = serde_json::to_vec_pretty(&capped).map_err(io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     let mut file = fs::File::create(&tmp)?;
@@ -1042,6 +1073,7 @@ mod tests {
             }],
             recent_emotes: vec!["Kappa".to_string(), "Wave".to_string()],
             favorite_emotes: vec!["Kappa".to_string()],
+            recent_searches: vec!["tarik".to_string(), "shroud".to_string()],
             vod_resume: false,
             vod_skip_muted: true,
             vod_chat: true,
@@ -1175,6 +1207,67 @@ mod tests {
         assert_eq!(favorites.len(), FAVORITE_EMOTES_MAX);
         assert_eq!(favorites[0], "Emote1");
         assert_eq!(favorites.last().unwrap(), "New");
+    }
+
+    #[test]
+    fn recent_searches_move_to_front_dedupe_and_cap() {
+        let mut recent = vec!["Wave".to_string(), "Kappa".to_string()];
+
+        remember_search(&mut recent, "  kappa ");
+        assert_eq!(
+            recent,
+            vec!["kappa".to_string(), "Wave".to_string()],
+            "a case-insensitive repeat moves to the front"
+        );
+
+        remember_search(&mut recent, "   ");
+        remember_search(&mut recent, "bad\nquery");
+        assert_eq!(recent.len(), 2, "blank and control rows are ignored");
+
+        for index in 0..RECENT_SEARCHES_MAX + 5 {
+            remember_search(&mut recent, &format!("query{index}"));
+        }
+        assert_eq!(recent.len(), RECENT_SEARCHES_MAX);
+        assert_eq!(recent[0], format!("query{}", RECENT_SEARCHES_MAX + 4));
+
+        remember_search(&mut recent, &"x".repeat(MAX_SEARCH_CHARS + 10));
+        assert_eq!(recent[0].chars().count(), MAX_SEARCH_CHARS);
+    }
+
+    #[test]
+    fn recent_searches_survive_save_and_load_and_sanitize() {
+        let dir = temp_dir("recent-searches");
+        let path = dir.join("settings.json");
+        let settings = Settings {
+            recent_searches: vec![
+                " Tarik ".to_string(),
+                "tarik".to_string(),
+                "".to_string(),
+                "bad\nline".to_string(),
+                "shroud".to_string(),
+            ],
+            ..Settings::default()
+        };
+
+        save(&path, &settings).unwrap();
+        let loaded = load(&path).unwrap();
+
+        assert_eq!(
+            loaded.recent_searches,
+            vec!["Tarik".to_string(), "shroud".to_string()]
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_settings_file_without_recent_searches_loads_an_empty_list() {
+        let dir = temp_dir("no-recent-searches");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"channel":"tarik"}"#).unwrap();
+
+        assert!(load(&path).unwrap().recent_searches.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2224,6 +2317,7 @@ mod tests {
             }],
             recent_emotes: vec!["Kappa".to_string(), "Wave".to_string()],
             favorite_emotes: vec!["Kappa".to_string()],
+            recent_searches: vec!["tarik".to_string(), "shroud".to_string()],
             vod_resume: false,
             vod_skip_muted: true,
             vod_chat: true,

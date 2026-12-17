@@ -1813,6 +1813,9 @@ struct SpectateApp {
     /// above the native video window and does not reserve shell space.
     channel_search_open: bool,
     channel_search_busy: bool,
+    /// The dropdown shows recent queries instead of search hits. Only while
+    /// the field is empty.
+    channel_search_recent: bool,
     channel_search_cancel: Option<Arc<AtomicBool>>,
     /// The dropdown's own window, above the video window.
     channel_search_window: Option<WindowHandle<ChannelSearchView>>,
@@ -3148,6 +3151,9 @@ impl Render for ChatMenuView {
 struct ChannelSearchView {
     app: Entity<SpectateApp>,
     hits: Vec<ChannelHit>,
+    /// Recent queries shown when the field is empty. Empty in result mode.
+    recent_queries: Vec<String>,
+    recent: bool,
     selected: usize,
     /// The keyboard is in the list, so the selected row wears the focus mark.
     active: bool,
@@ -3155,12 +3161,24 @@ struct ChannelSearchView {
 }
 
 impl ChannelSearchView {
-    fn sync(&mut self, hits: Vec<ChannelHit>, selected: usize, active: bool, busy: bool) -> bool {
+    fn sync(
+        &mut self,
+        hits: Vec<ChannelHit>,
+        recent_queries: Vec<String>,
+        recent: bool,
+        selected: usize,
+        active: bool,
+        busy: bool,
+    ) -> bool {
         let changed = self.hits != hits
+            || self.recent_queries != recent_queries
+            || self.recent != recent
             || self.selected != selected
             || self.active != active
             || self.busy != busy;
         self.hits = hits;
+        self.recent_queries = recent_queries;
+        self.recent = recent;
         self.selected = selected;
         self.active = active;
         self.busy = busy;
@@ -3170,7 +3188,12 @@ impl ChannelSearchView {
 
 impl Render for ChannelSearchView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let panel_height = channel_search_popup_height(self.hits.len());
+        let rows = if self.recent {
+            self.recent_queries.len()
+        } else {
+            self.hits.len()
+        };
+        let panel_height = channel_search_popup_height(rows);
         let mut panel = div()
             .w_full()
             .h(px(panel_height))
@@ -3184,7 +3207,7 @@ impl Render for ChannelSearchView {
             .border_1()
             .border_color(rgb(BORDER));
 
-        if self.hits.is_empty() {
+        if rows == 0 {
             return panel.child(
                 div()
                     .flex()
@@ -3194,12 +3217,52 @@ impl Render for ChannelSearchView {
                     .rounded(px(4.0))
                     .text_size(px(11.0))
                     .text_color(rgb(MUTED))
-                    .child(if self.busy {
+                    .child(if self.recent {
+                        "No recent searches."
+                    } else if self.busy {
                         "Searching channels..."
                     } else {
                         "No channels found. Check the spelling."
                     }),
             );
+        }
+
+        if self.recent {
+            for (index, query) in self.recent_queries.iter().enumerate() {
+                let selected = index == self.selected;
+                let marked = selected && self.active;
+                let app = self.app.clone();
+                let query = query.clone();
+                let value = query.clone();
+                let mut row = div()
+                    .id(SharedString::from(format!("channel-search-recent-{index}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .h(px(SEARCH_ROW_HEIGHT))
+                    .px(px(10.0))
+                    .rounded(px(4.0))
+                    .bg(if selected { rgb(RAISED) } else { rgb(PANEL) })
+                    .hover(|style| style.bg(rgb(HOVER)))
+                    .cursor_pointer()
+                    .on_click(move |_, _window, cx| {
+                        app.update(cx, |app, cx| app.use_recent_search(value.clone(), cx));
+                    })
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(rgb(TEXT))
+                            .child(query),
+                    );
+                if marked {
+                    row = row.border_1().border_color(rgb(ACCENT_RING));
+                }
+                panel = panel.child(row);
+            }
+            return panel;
         }
 
         for (index, hit) in self.hits.iter().enumerate() {
@@ -3245,7 +3308,7 @@ impl Render for ChannelSearchView {
                     if !enabled {
                         return;
                     }
-                    app.update(cx, |app, cx| app.watch_channel(login.clone(), cx));
+                    app.update(cx, |app, cx| app.choose_search_hit(login.clone(), cx));
                     window.remove_window();
                 })
                 .child(
@@ -3881,6 +3944,7 @@ impl SpectateApp {
             channel_search_generation: 0,
             channel_search_open: false,
             channel_search_busy: false,
+            channel_search_recent: false,
             channel_search_cancel: None,
             channel_search_window: None,
             window_title: None,
@@ -6613,9 +6677,12 @@ impl SpectateApp {
             cancel.store(true, Ordering::Release);
         }
         let Some(query) = channel_search_query(&self.channel_input) else {
-            self.close_channel_search(cx);
+            if !self.open_recent_channel_searches(cx) {
+                self.close_channel_search(cx);
+            }
             return;
         };
+        self.channel_search_recent = false;
 
         // Keep the previous rows visible while the debounce and request run.
         // Clearing them here makes the popup collapse and grow on every
@@ -6667,6 +6734,42 @@ impl SpectateApp {
         .detach();
     }
 
+    /// Show the recent search queries when the field is empty. Returns whether
+    /// the list opened.
+    fn open_recent_channel_searches(&mut self, cx: &mut Context<Self>) -> bool {
+        if !can_show_recent_searches(&self.channel_input, &self.settings.recent_searches) {
+            return false;
+        }
+        self.channel_search_generation += 1;
+        if let Some(cancel) = self.channel_search_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.channel_search.clear();
+        self.channel_search_highlight.clear();
+        self.channel_search_busy = false;
+        self.channel_search_recent = true;
+        self.channel_search_open = true;
+        self.sync_channel_search_window(cx);
+        true
+    }
+
+    /// Put a recent query back in the field and search for it again.
+    fn use_recent_search(&mut self, query: String, cx: &mut Context<Self>) {
+        self.set_channel_input(query);
+        self.channel_search_recent = false;
+        self.queue_channel_search(cx);
+        cx.notify();
+    }
+
+    /// Record the typed query and tune one of its results. Only a result the
+    /// viewer chose from the search list reaches the recent list.
+    fn choose_search_hit(&mut self, login: String, cx: &mut Context<Self>) {
+        let query = self.channel_input.clone();
+        spectate_store::remember_search(&mut self.settings.recent_searches, &query);
+        self.persist_settings("recent searches");
+        self.watch_channel(login, cx);
+    }
+
     /// A press anywhere in the shell puts the channel search away. The list is
     /// a window of its own, so a press here never lands on a row, and the press
     /// still reaches the control under the pointer. Without this the list would
@@ -6693,6 +6796,7 @@ impl SpectateApp {
         self.channel_search_generation += 1;
         self.channel_search_open = false;
         self.channel_search_busy = false;
+        self.channel_search_recent = false;
     }
 
     /// Keep the dropdown rows in step with the field. The window hugs the
@@ -6703,14 +6807,25 @@ impl SpectateApp {
             return;
         }
         let hits = self.channel_search.clone();
+        let recent = self.channel_search_recent;
+        let recent_queries = if recent {
+            self.settings.recent_searches.clone()
+        } else {
+            Vec::new()
+        };
+        let rows = if recent {
+            recent_queries.len()
+        } else {
+            hits.len()
+        };
         let selected = self.channel_search_highlight.index();
         let active = self.channel_search_highlight.active();
         let busy = self.channel_search_busy;
-        let height = channel_search_popup_height(self.channel_search.len());
+        let height = channel_search_popup_height(rows);
         if let Some(handle) = self.channel_search_window.as_ref() {
             let update = handle
                 .update(cx, |view, window, cx| {
-                    if view.sync(hits, selected, active, busy) {
+                    if view.sync(hits, recent_queries, recent, selected, active, busy) {
                         cx.notify();
                     }
                     let hwnd = win32::window_handle(window);
@@ -6761,7 +6876,18 @@ impl SpectateApp {
         // The window hugs the panel, which starts one row tall while a search
         // runs and grows with the results. The clamp below still reserves all
         // six rows, so growing never runs past the display bottom.
-        let popup_height = channel_search_popup_height(self.channel_search.len());
+        let recent = self.channel_search_recent;
+        let recent_queries = if recent {
+            self.settings.recent_searches.clone()
+        } else {
+            Vec::new()
+        };
+        let rows = if recent {
+            recent_queries.len()
+        } else {
+            self.channel_search.len()
+        };
+        let popup_height = channel_search_popup_height(rows);
         let clamp_height = channel_search_popup_height(SEARCH_ROWS);
         let origin = self.window_bounds.origin;
         let mut left = f32::from(origin.x) + left_inside;
@@ -6815,6 +6941,8 @@ impl SpectateApp {
             cx.new(|_| ChannelSearchView {
                 app,
                 hits,
+                recent_queries,
+                recent,
                 selected,
                 active,
                 busy,
@@ -7627,30 +7755,42 @@ impl SpectateApp {
         // to run on any keystroke while the query had results, so a focused
         // control never saw them: with the drawer open, Down stepped the search
         // highlight instead of the rendition cursor.
-        if self.focus_handle.is_focused(window) && !self.channel_search.is_empty() {
-            match keystroke.key.to_ascii_lowercase().as_str() {
-                "down" | "up" => {
-                    self.channel_search_highlight.step(
-                        keystroke.key.eq_ignore_ascii_case("up"),
-                        self.channel_search.len(),
-                    );
-                    self.sync_channel_search_window(cx);
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                "enter" if !self.channel_search_busy => {
-                    if let Some(login) = self
-                        .channel_search
-                        .get(self.channel_search_highlight.index())
-                        .map(|hit| hit.login.clone())
-                    {
-                        self.watch_channel(login, cx);
+        if self.focus_handle.is_focused(window) && self.channel_search_open {
+            let rows = if self.channel_search_recent {
+                self.settings.recent_searches.len()
+            } else {
+                self.channel_search.len()
+            };
+            if rows > 0 {
+                match keystroke.key.to_ascii_lowercase().as_str() {
+                    "down" | "up" => {
+                        self.channel_search_highlight
+                            .step(keystroke.key.eq_ignore_ascii_case("up"), rows);
+                        self.sync_channel_search_window(cx);
+                        cx.notify();
                         cx.stop_propagation();
                         return;
                     }
+                    "enter" if !self.channel_search_busy => {
+                        if self.channel_search_recent {
+                            let index = self.channel_search_highlight.index();
+                            if let Some(query) = self.settings.recent_searches.get(index).cloned() {
+                                self.use_recent_search(query, cx);
+                                cx.stop_propagation();
+                                return;
+                            }
+                        } else if let Some(login) = self
+                            .channel_search
+                            .get(self.channel_search_highlight.index())
+                            .map(|hit| hit.login.clone())
+                        {
+                            self.choose_search_hit(login, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
 
@@ -9371,6 +9511,9 @@ impl SpectateApp {
         self.follow_on_header = false;
         self.focus_handle.focus(window);
         self.select_channel_all();
+        if self.channel_input.trim().is_empty() {
+            self.open_recent_channel_searches(cx);
+        }
         self.sync_follow_cursor_card(window, cx);
         cx.notify();
     }
@@ -25495,10 +25638,13 @@ impl Render for SpectateApp {
                             // A press in the field keeps the search list up: the
                             // list belongs to this field, and a press here moves
                             // the caret, not the viewer's attention.
+                            this.focus_handle.focus(window);
+                            if !this.channel_search_open {
+                                this.open_recent_channel_searches(cx);
+                            }
                             if this.channel_search_open {
                                 cx.stop_propagation();
                             }
-                            this.focus_handle.focus(window);
                             // The field takes the keyboard from the list, so
                             // the card the list was wearing goes with it.
                             this.sidebar_search_editing = false;
@@ -32959,6 +33105,11 @@ fn hls_proxy_enabled(settings: &Settings) -> bool {
             && std::env::var("SPECTATE_HLS_PROXY").is_ok_and(|value| value == "1"))
 }
 
+/// Recent queries open only into an empty field with something to show.
+fn can_show_recent_searches(input: &str, recent: &[String]) -> bool {
+    input.trim().is_empty() && !recent.is_empty()
+}
+
 /// A top-bar value that can be a public channel search. A URL, a channel path,
 /// and a single character stay on Enter, where the resolver accepts them.
 fn channel_search_query(input: &str) -> Option<String> {
@@ -33669,6 +33820,14 @@ mod tests {
         for id in ["delete_message_success", "slow_on", "subs_on", "tos_ban"] {
             assert!(!super::rejected_send_notice(id), "{id}");
         }
+    }
+
+    #[test]
+    fn recent_searches_open_only_for_an_empty_field_with_history() {
+        let recent = vec!["tarik".to_string()];
+        assert!(super::can_show_recent_searches("  ", &recent));
+        assert!(!super::can_show_recent_searches("", &[]));
+        assert!(!super::can_show_recent_searches("tarik", &recent));
     }
 
     #[test]
