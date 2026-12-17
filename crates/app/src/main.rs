@@ -39,6 +39,7 @@ mod playback_wait;
 mod profiles;
 mod release_notes;
 mod resume;
+mod session;
 mod shortcuts;
 mod sidebar;
 mod sleep_timer;

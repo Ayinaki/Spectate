@@ -68,6 +68,9 @@ use crate::playback_wait;
 use crate::profiles;
 use crate::release_notes;
 use crate::resume::{self, LaunchCheck};
+use crate::session::{
+    PlaybackSession, break_return_url, clean_result_is_current, needs_clean_backup,
+};
 use crate::shortcuts::{PanelAction, TransportAction, live_neighbour, toggled_pause};
 use crate::sidebar;
 use crate::sleep_timer;
@@ -184,27 +187,6 @@ fn channel_search_left(compact: bool) -> f32 {
     padding + brand + if compact { 8.0 } else { 12.0 }
 }
 
-/// A clean backup is worth opening only when there is none, or when a preview
-/// still needs upgrading. Polling the original list must not restart it.
-fn needs_clean_backup(has_clean_backup: bool, low_quality: bool) -> bool {
-    !has_clean_backup || low_quality
-}
-
-/// A break end returns to the stream the viewer was watching, never to the
-/// clean backup's URL or 360p preview URL.
-fn break_return_url(normal_url: &Url, had_clean_backup: bool) -> Option<Url> {
-    had_clean_backup.then(|| normal_url.clone())
-}
-
-fn clean_result_is_current(
-    session_generation: u64,
-    generation: u64,
-    session_attempt: u64,
-    attempt: u64,
-    in_break: bool,
-) -> bool {
-    in_break && session_generation == generation && session_attempt == attempt
-}
 /// The channel bar drops the long VOD action labels once the video pane is
 /// narrow, even when the whole window still has room for the full top bar.
 const CHANNEL_BAR_COMPACT_WIDTH: f32 = 900.0;
@@ -754,52 +736,16 @@ struct WatchTicker {
     pending: f64,
 }
 
-#[derive(Debug, Clone)]
-struct PlaybackSession {
-    channel: String,
-    master: MasterPlaylist,
-    /// Kept for the local proxy's master rewrite on a quality change.
-    master_text: String,
-    selected: String,
-    normal_url: Url,
-    /// A clean backup is playing while the normal list is in a break. The
-    /// direct poller keeps watching `normal_url`, so it switches once per
-    /// break and returns when the normal list is clean again.
-    clean_backup: bool,
-    /// Bumped for every clean lookup and every break end, so a slow response
-    /// from an older break cannot become this break's backup.
-    clean_attempt: u64,
-    in_break: bool,
-    low_quality: bool,
-    clean_pending: bool,
-    clean_retry_at: Option<Instant>,
-    ad_generation: u64,
-    ad_errors: u32,
-    vod: bool,
-    muted: Vec<MutedSegment>,
-    /// Whether the current master came from a web viewer session. A saved web
-    /// token that Twitch rejects falls back to anonymous and clears this.
-    web_session: bool,
-    /// The sorted rendition chips for the drawer, built once per session.
-    quality_chips: QualityChips,
-}
-
 /// The rendition chips in display order. A session's master playlist is fixed,
 /// so the list is built on the first paint and lives with the session instead
 /// of being cloned, sorted and labelled again on every render.
 #[derive(Default, Clone, Debug)]
-struct QualityChips {
+pub(crate) struct QualityChips {
     built: OnceCell<Arc<Vec<(String, String)>>>,
 }
 
-impl PlaybackSession {
-    fn quality_chips(&self) -> Arc<Vec<(String, String)>> {
-        self.quality_chips.get(&self.master.variants)
-    }
-}
-
 impl QualityChips {
-    fn get(&self, variants: &[Variant]) -> Arc<Vec<(String, String)>> {
+    pub(crate) fn get(&self, variants: &[Variant]) -> Arc<Vec<(String, String)>> {
         Arc::clone(self.built.get_or_init(|| {
             let mut ordered = variants.to_vec();
             ordered.sort_by_key(|variant| std::cmp::Reverse(quality_rank(variant)));
@@ -33597,28 +33543,6 @@ mod tests {
         for id in ["delete_message_success", "slow_on", "subs_on", "tos_ban"] {
             assert!(!super::rejected_send_notice(id), "{id}");
         }
-    }
-
-    #[test]
-    fn a_clean_backup_is_not_reopened_on_every_poll() {
-        let clean = super::Url::parse("https://video-edge.example/clean.m3u8").unwrap();
-
-        assert!(super::needs_clean_backup(false, false));
-        assert!(!super::needs_clean_backup(true, false));
-        assert!(super::needs_clean_backup(true, true));
-
-        let normal = super::Url::parse("https://video-edge.example/normal.m3u8").unwrap();
-        assert_eq!(super::break_return_url(&normal, true), Some(normal.clone()));
-        assert_eq!(super::break_return_url(&normal, false), None);
-        assert_ne!(super::break_return_url(&normal, true), Some(clean));
-    }
-
-    #[test]
-    fn a_late_clean_result_cannot_cross_a_break_boundary() {
-        assert!(super::clean_result_is_current(4, 4, 2, 2, true));
-        assert!(!super::clean_result_is_current(4, 4, 2, 1, true));
-        assert!(!super::clean_result_is_current(4, 4, 2, 2, false));
-        assert!(!super::clean_result_is_current(4, 5, 2, 2, true));
     }
 
     #[test]
