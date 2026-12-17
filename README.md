@@ -155,6 +155,7 @@ A change to the local proxy or live delay restarts live playback; the DVR window
 | Reopen the last channel and Resume VODs | Starts the last watched channel when it is live; asks whether to continue a VOD from its saved position. |
 | Flash the taskbar and Windows notification | Alerts for a followed channel going live while the window is in the background; the notification shows the channel, game, and viewers. |
 | Move to the next live channel and Record watch history | Plays the next live followed channel when the current one goes offline; adds a channel to History after 30 seconds. |
+| Global mute hotkey | Mute or unmute the focused player with Ctrl+Alt+M while Spectate is in the background. Off by default. The status line says when another app owns the chord. |
 
 ### Profiles
 

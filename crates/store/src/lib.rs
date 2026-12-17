@@ -330,6 +330,10 @@ pub struct Settings {
     /// channel goes live while the window is out of sight. One per live session.
     #[serde(default = "default_notify_live_toasts")]
     pub notify_live_toasts: bool,
+    /// Mute or unmute the focused player with Ctrl+Alt+M while Spectate is in
+    /// the background. Off by default, so Spectate claims no chord until the
+    /// viewer asks.
+    pub global_mute_hotkey: bool,
     /// Per-channel choices, keyed by the normalized channel login. A load
     /// prunes it, and a save writes at most `MAX_CHANNEL_PREFS` of it.
     #[serde(default)]
@@ -585,6 +589,7 @@ impl Default for Settings {
             resume_last_channel: true,
             flash_live_follows: DEFAULT_FLASH_LIVE_FOLLOWS,
             notify_live_toasts: DEFAULT_NOTIFY_LIVE_TOASTS,
+            global_mute_hotkey: false,
             auto_next: false,
             record_history: default_record_history(),
             watch_history: Vec::new(),
@@ -1031,6 +1036,25 @@ mod tests {
     }
 
     #[test]
+    fn a_settings_file_without_the_global_mute_key_keeps_the_hotkey_off() {
+        let mut value = serde_json::to_value(Settings::default()).expect("settings serialize");
+        value
+            .as_object_mut()
+            .expect("settings are an object")
+            .remove("global_mute_hotkey");
+        let loaded: Settings = serde_json::from_value(value).expect("old file loads");
+        assert!(!loaded.global_mute_hotkey);
+
+        let on = Settings {
+            global_mute_hotkey: true,
+            ..Settings::default()
+        };
+        let text = serde_json::to_string(&on).expect("settings serialize");
+        let back: Settings = serde_json::from_str(&text).expect("settings load");
+        assert!(back.global_mute_hotkey);
+    }
+
+    #[test]
     fn round_trips_settings() {
         let dir = temp_dir("round-trip");
         let path = dir.join("settings.json");
@@ -1084,6 +1108,7 @@ mod tests {
             resume_last_channel: false,
             flash_live_follows: false,
             notify_live_toasts: true,
+            global_mute_hotkey: true,
             record_history: true,
             watch_history: vec![WatchEntry {
                 channel: "shroud".to_string(),
@@ -2328,6 +2353,7 @@ mod tests {
             resume_last_channel: false,
             flash_live_follows: false,
             notify_live_toasts: true,
+            global_mute_hotkey: true,
             record_history: true,
             watch_history: vec![WatchEntry {
                 channel: "shroud".to_string(),

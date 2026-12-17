@@ -1110,7 +1110,7 @@ impl SettingsSection {
         match self {
             Self::Account => "Your Twitch login and the settings file.",
             Self::Playback => {
-                "Quality, decoding, startup, the local proxy, taskbar alerts, live notifications, and what happens when a stream ends."
+                "Quality, decoding, startup, the local proxy, taskbar alerts, live notifications, the global mute hotkey, and what happens when a stream ends."
             }
             Self::Profiles => {
                 "Watch activity by day and time per streamer. Stored on this PC, with a switch to turn tracking off or clear it."
@@ -1180,9 +1180,9 @@ fn settings_control_slots(
             // Painted top to bottom: the quality memory row, then hardware
             // decode with its reset, then the proxy, the DVR window, the live
             // delay, the startup switch, the VOD resume switch, the taskbar
-            // switch, the live notification switch, the stream end move, and
-            // the watch history switch. A reset that would change nothing is
-            // inert and so not a tab stop.
+            // switch, the live notification switch, the stream end move, the
+            // watch history switch, and the global mute hotkey switch. A reset
+            // that would change nothing is inert and so not a tab stop.
             let mut slots = vec![0, 1];
             if SettingReset::HardwareDecode.changes(settings) {
                 slots.push(2);
@@ -1196,6 +1196,7 @@ fn settings_control_slots(
             slots.push(9);
             slots.push(10);
             slots.push(11);
+            slots.push(12);
             slots
         }
         SettingsSection::Profiles => {
@@ -1256,6 +1257,8 @@ fn settings_slot_keyboard_focus(focus: usize, slots: &[usize], slot: usize) -> b
 struct SpectateApp {
     settings: Settings,
     settings_path: PathBuf,
+    /// True while the shell window owns the Ctrl+Alt+M global hotkey.
+    global_mute_registered: bool,
     channel_input: String,
     channel_caret: usize,
     channel_anchor: Option<usize>,
@@ -3756,6 +3759,7 @@ impl SpectateApp {
         let mut app = Self {
             settings,
             settings_path,
+            global_mute_registered: false,
             channel_caret: channel_input.chars().count(),
             channel_anchor: None,
             channel_drag: None,
@@ -4152,6 +4156,7 @@ impl SpectateApp {
         };
 
         app.restore_auth(cx);
+        app.sync_global_mute_hotkey(false, cx);
         app.start_follow_refresh(window, cx);
         app.start_metadata_refresh(window, cx);
         app.start_update_check(cx, false);
@@ -10693,6 +10698,7 @@ impl SpectateApp {
                     None => format!("Imported {}.", path.display()),
                 });
                 this.status_is_error = false;
+                this.sync_global_mute_hotkey(true, cx);
                 cx.notify();
             })
             .ok();
@@ -10737,6 +10743,7 @@ impl SpectateApp {
         let live_delay_was = self.settings.live_delay;
         self.settings = next;
         self.adopt_imported_settings();
+        self.sync_global_mute_hotkey(true, cx);
         if self.playing_channel.is_none() {
             self.last_volume = self.settings.sane_volume();
             self.muted = self.settings.muted;
@@ -16422,6 +16429,14 @@ impl SpectateApp {
         // can see why the stream stopped, so it retries once by itself.
         if win32::take_resume() {
             self.wake_retry(wake::Wake::Resume, cx);
+            notify = true;
+        }
+        // The global mute chord posts a mark from the window procedure, so the
+        // toggle runs on the UI thread like a press of M.
+        if win32::take_global_mute() {
+            if self.mpv.is_some() {
+                self.toggle_mute(cx);
+            }
             notify = true;
         }
         if self
@@ -22159,6 +22174,59 @@ impl SpectateApp {
         self.set_volume(target, cx);
     }
 
+    /// Register or release the fixed Ctrl+Alt+M chord to match the setting.
+    /// A refusal from Windows is shown in the status line and the log; the
+    /// setting stays as the viewer set it, so the next launch tries again.
+    fn sync_global_mute_hotkey(&mut self, announce: bool, cx: &mut Context<Self>) {
+        match win32::global_hotkey_step(
+            self.settings.global_mute_hotkey,
+            self.global_mute_registered,
+        ) {
+            win32::GlobalHotkeyStep::Keep => {
+                // Switching off after a failed registration has nothing to
+                // release, but the old error must not stay in the status line.
+                if announce && !self.settings.global_mute_hotkey {
+                    self.status = SharedString::from("Global mute hotkey is off.");
+                    self.status_is_error = false;
+                }
+            }
+            win32::GlobalHotkeyStep::Register => {
+                let result = self
+                    .hwnd
+                    .ok_or_else(|| "no window".to_string())
+                    .and_then(win32::register_global_mute);
+                match result {
+                    Ok(()) => {
+                        self.global_mute_registered = true;
+                        if announce {
+                            self.status =
+                                SharedString::from("Global mute hotkey is on: Ctrl+Alt+M.");
+                            self.status_is_error = false;
+                        }
+                        tracing::info!("global mute hotkey registered");
+                    }
+                    Err(err) => {
+                        self.status =
+                            SharedString::from(format!("Could not register Ctrl+Alt+M: {err}"));
+                        self.status_is_error = true;
+                        tracing::warn!(error = %err, "could not register the global mute hotkey");
+                    }
+                }
+            }
+            win32::GlobalHotkeyStep::Unregister => {
+                if let Some(hwnd) = self.hwnd {
+                    win32::unregister_global_mute(hwnd);
+                }
+                self.global_mute_registered = false;
+                if announce {
+                    self.status = SharedString::from("Global mute hotkey is off.");
+                    self.status_is_error = false;
+                }
+            }
+        }
+        cx.notify();
+    }
+
     /// Show the brand-purple muted speaker over the video while the playhead
     /// is in a Twitch-muted VOD range and automatic skipping is off.
     fn sync_muted_badge(&mut self) {
@@ -23687,6 +23755,7 @@ impl SpectateApp {
         let notify_live = self.settings.notify_live_toasts;
         let auto_next = self.settings.auto_next;
         let record_history = self.settings.record_history;
+        let global_mute_hotkey = self.settings.global_mute_hotkey;
         let remember_focus = self.settings_body_focus[0].clone();
         let hardware_focus = self.settings_body_focus[1].clone();
         let hardware_reset_focus = self.settings_body_focus[2].clone();
@@ -23699,6 +23768,7 @@ impl SpectateApp {
         let notify_focus = self.settings_body_focus[9].clone();
         let auto_next_focus = self.settings_body_focus[10].clone();
         let record_history_focus = self.settings_body_focus[11].clone();
+        let global_mute_focus = self.settings_body_focus[12].clone();
 
         let hardware_reset = settings_reset(
             SettingReset::HardwareDecode,
@@ -24045,6 +24115,31 @@ impl SpectateApp {
                             cx.notify();
                         })),
                         &record_history_focus,
+                    )
+                    .into_any_element(),
+                ],
+            ))
+            .child(settings_group(
+                "HOTKEYS",
+                vec![
+                    settings_focusable(
+                        setting_row(
+                            "Global mute hotkey",
+                            Some(
+                                "Mute or unmute the focused player from anywhere with Ctrl+Alt+M while Spectate is in the background. Off by default. If another app already owns the chord, the status line says so.",
+                            ),
+                            settings_control(None, settings_switch(global_mute_hotkey)),
+                        )
+                        .id("settings-global-mute")
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(RAISED)))
+                        .active(|style| style.bg(rgb(HOVER)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.settings.global_mute_hotkey = !this.settings.global_mute_hotkey;
+                            this.persist_settings("global mute hotkey");
+                            this.sync_global_mute_hotkey(true, cx);
+                        })),
+                        &global_mute_focus,
                     )
                     .into_any_element(),
                 ],
@@ -35584,6 +35679,7 @@ mod tests {
                 "settings-notify-live",
                 "settings-auto-next",
                 "settings-record-history",
+                "settings-global-mute",
             ],
         );
         let playback_rows = [
@@ -35598,6 +35694,7 @@ mod tests {
             "settings-notify-live",
             "settings-auto-next",
             "settings-record-history",
+            "settings-global-mute",
         ];
         assert_tab_order_matches_paint(
             SettingsSection::Playback,
@@ -35607,13 +35704,13 @@ mod tests {
         );
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &settings, signed_in),
-            [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
         let mut hardware_off = settings.clone();
         hardware_off.hardware_decode = !spectate_store::DEFAULT_HARDWARE_DECODE;
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &hardware_off, signed_in),
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
         assert_tab_order_matches_paint(
             SettingsSection::Playback,
