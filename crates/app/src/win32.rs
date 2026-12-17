@@ -750,24 +750,80 @@ pub fn clear_video_frame(video: isize) {
 pub fn clear_video_frame(_: isize) {}
 
 #[cfg(windows)]
+unsafe extern "system" {
+    fn GetModuleHandleW(module_name: *const u16) -> isize;
+}
+
+/// The class the video host is created from. It has no background brush, so
+/// Windows has no system gray to erase the host with before the paint hook
+/// runs. The host paints itself on every erase and paint.
+#[cfg(windows)]
+const VIDEO_HOST_CLASS: windows::core::PCWSTR = windows::core::w!("SpectateVideoHost");
+
+#[cfg(windows)]
+unsafe extern "system" fn video_host_default_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    // SAFETY: passes the window's own message to the default procedure.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(windows)]
+fn ensure_video_host_class() -> bool {
+    use std::sync::OnceLock;
+
+    use windows::Win32::Foundation::HINSTANCE;
+    use windows::Win32::Graphics::Gdi::HBRUSH;
+    use windows::Win32::UI::WindowsAndMessaging::{RegisterClassW, WNDCLASSW};
+
+    static REGISTERED: OnceLock<bool> = OnceLock::new();
+    *REGISTERED.get_or_init(|| {
+        // SAFETY: a null module name asks for this process's module.
+        let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(video_host_default_proc),
+            hInstance: HINSTANCE(module),
+            hbrBackground: HBRUSH(0),
+            lpszClassName: VIDEO_HOST_CLASS,
+            ..Default::default()
+        };
+        // SAFETY: the class is fully set and lives through the call.
+        let atom = unsafe { RegisterClassW(&class) };
+        if atom == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "could not register the video host class"
+            );
+        }
+        atom != 0
+    })
+}
+
+#[cfg(windows)]
 pub fn create_video_window(owner: isize) -> Option<isize> {
     use std::sync::atomic::Ordering;
 
     use windows::Win32::Foundation::{HINSTANCE, HWND};
-    use windows::Win32::System::SystemServices::SS_BLACKRECT;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, GWLP_WNDPROC, HMENU, SetWindowLongPtrW, WINDOW_STYLE, WS_CLIPCHILDREN,
         WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
     };
     use windows::core::w;
 
-    let style = WINDOW_STYLE(WS_POPUP.0 | WS_CLIPCHILDREN.0 | WS_CLIPSIBLINGS.0 | SS_BLACKRECT.0);
+    if !ensure_video_host_class() {
+        return None;
+    }
+
+    let style = WINDOW_STYLE(WS_POPUP.0 | WS_CLIPCHILDREN.0 | WS_CLIPSIBLINGS.0);
     let ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
 
     let hwnd = unsafe {
         CreateWindowExW(
             ex_style,
-            w!("STATIC"),
+            VIDEO_HOST_CLASS,
             w!("Spectate video"),
             style,
             0,
@@ -786,8 +842,8 @@ pub fn create_video_window(owner: isize) -> Option<isize> {
         return None;
     }
 
-    // Paint the host from this point on. The static style would erase to the
-    // system gray, which is what showed when mpv took its output window down.
+    // Paint the host from this point on. The host class has no background
+    // brush, so no class paint can erase it to gray before this hook runs.
     // SAFETY: the window was just created and the procedure outlives it.
     let previous = unsafe {
         SetWindowLongPtrW(
@@ -2386,6 +2442,23 @@ mod work_area_tests {
         // 0x000E0E10 is dark with a blue bias; a COLORREF names blue first.
         assert_eq!(super::colorref(0x000E_0E10), 0x0010_0E0E);
         assert_eq!(super::colorref(0x00FF_0000), 0x0000_00FF);
+    }
+
+    #[test]
+    fn the_video_host_class_has_no_system_brush() {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, GCLP_HBRBACKGROUND, GetClassLongPtrW,
+        };
+
+        let video = super::create_video_window(0).expect("the video host should be created");
+        // SAFETY: the window was just created here and is alive for the read.
+        let brush = unsafe { GetClassLongPtrW(HWND(video), GCLP_HBRBACKGROUND) };
+        assert_eq!(brush, 0, "the host class must not paint a background brush");
+        // SAFETY: this test owns the window and destroys it once.
+        unsafe {
+            let _ = DestroyWindow(HWND(video));
+        }
     }
 
     /// The paint path, checked by pixels rather than by reading the code: a
