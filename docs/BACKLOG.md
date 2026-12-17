@@ -63,6 +63,22 @@ The `Read --version back` step at `.github/workflows/installer.yml:155` runs the
 installed `spectate.exe --version` and compares its first word with the workflow
 input, instead of reading `DisplayVersion` from the uninstall key.
 
+### 2.4 Emote picker grid, search, favourites, and keyboard access
+
+Fixed by `049b56f`, `c239341`, and `5fd2880`. The picker was the old backlog
+item 4, "The emote picker should be a grid, in his order", and its fixed entry
+was dropped when the backlog was rewritten.
+
+The picker is a wrapping grid with recent picks first, then the channel's 7TV
+set, its Twitch emotes, and the viewer's own and sub emotes (`emote_picker` in
+`crates/chat/src/emote_picker.rs`). It has a search field, a source rail,
+persisted favourites, loading and retry cells, and a 512-cell budget shared
+across the sections. Keyboard access opens it into the search field, traps Tab
+between the field and the grid, keeps the selected cell visible, inserts with
+Enter, and closes with Escape (`crates/app/src/ui/picker_keys.rs`). Proof and
+the remaining screen-reader gap are in `docs/a11y/fixes-2026-12-14.md`
+findings 6, 7, 9, and 10.
+
 ## 3. Open code and docs work
 
 These items are documented and can be done without a real window. The checks
@@ -80,10 +96,12 @@ that need one are in section 4.
   each `FileLoaded`. Step 1 needs a window capture. The still paint, the notice
   in fullscreen, and the real-mpv last-frame check in section 4 still need a
   window run.
-- Session extraction (`docs/session-extraction.md`): step 1 is built (`77c0c77`,
-  PR #299). `PlaybackSession`, `QualityChips`, and the three break helpers
-  moved to `crates/app/src/session.rs` with their tests. Steps 2 to 4 are
-  open.
+- Session extraction (`docs/session-extraction.md`): steps 1 to 4 are built.
+  Step 1 (`77c0c77`, PR #299) moved `PlaybackSession`, `QualityChips`, and the
+  break helpers to `crates/app/src/session.rs`. Steps 2 to 4 added
+  `SessionEvent`, `SessionAction`, and `PlaybackSession::apply` there, moved
+  the recovery clock and ladder out of `SpectateApp`, and made a proxy stop a
+  session event that drops the proxy and returns to the direct break state.
 - Screen reader provider (`docs/a11y/provider-plan.md`): steps 0 to 7 are open.
   The cheaper route adds a second `windows` major to the lock file, and every
   step needs a live Narrator or NVDA check.

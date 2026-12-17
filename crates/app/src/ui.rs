@@ -35,8 +35,8 @@ use spectate_store::{
 };
 use spectate_twitch::{
     AccessToken, ChannelHit, ChannelProfile, Client, Credentials, DevicePoll, FollowedChannel,
-    MasterPlaylist, MediaPlaylist, MutedSegment, NormalFailure, Resolved, Storyboard,
-    StoryboardTile, StreamMetadata, TokenValidation, Variant, Vod, merge_muted, normal_failure,
+    MasterPlaylist, MediaPlaylist, MutedSegment, Resolved, Storyboard, StoryboardTile,
+    StreamMetadata, TokenValidation, Variant, Vod, merge_muted,
 };
 
 use crate::adaptive;
@@ -69,7 +69,8 @@ use crate::profiles;
 use crate::release_notes;
 use crate::resume::{self, LaunchCheck};
 use crate::session::{
-    PlaybackSession, break_return_url, clean_result_is_current, needs_clean_backup,
+    PlaybackSession, Recovery, RecoveryBackoff, RecoveryStep, SessionAction, SessionEvent,
+    recovery_step,
 };
 use crate::shortcuts::{PanelAction, TransportAction, live_neighbour, toggled_pause};
 use crate::sidebar;
@@ -759,60 +760,6 @@ impl QualityChips {
     }
 }
 
-/// The recovery ladder. One failed resolve must not end playback, and a
-/// stream that keeps failing must not turn into a resolve loop.
-#[derive(Default)]
-struct RecoveryBackoff {
-    attempt: u32,
-}
-
-impl RecoveryBackoff {
-    fn next_delay(&mut self) -> Duration {
-        const DELAYS: [u64; 5] = [1, 2, 5, 10, 30];
-        let index = (self.attempt as usize).min(DELAYS.len() - 1);
-        self.attempt = self.attempt.saturating_add(1);
-        Duration::from_secs(DELAYS[index])
-    }
-
-    fn attempt(&self) -> u32 {
-        self.attempt
-    }
-
-    fn reset(&mut self) {
-        self.attempt = 0;
-    }
-}
-
-/// What a recovery whose timer expired does next.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RecoveryStep {
-    /// The live session can be retried now.
-    Run,
-    /// A resolve is already working on the next attempt.
-    Wait,
-    /// The channel is still known, so the attempt goes back on the ladder.
-    Retry,
-    /// A VOD or a stopped session: nothing will retry.
-    Retire,
-}
-
-/// A due recovery must not disappear because it cannot run on this tick. A
-/// resolve in flight owns its own retry, a live session runs, and a session
-/// whose channel is still known goes back on the ladder. A VOD never joins
-/// the ladder, and a stopped session has nothing to play, so both retire the
-/// attempt instead of leaving a retry on screen that will not happen.
-fn recovery_step(resolving: bool, live: bool, vod: bool, channel_known: bool) -> RecoveryStep {
-    if resolving {
-        RecoveryStep::Wait
-    } else if live && !vod {
-        RecoveryStep::Run
-    } else if vod || !channel_known {
-        RecoveryStep::Retire
-    } else {
-        RecoveryStep::Retry
-    }
-}
-
 /// How many minute ticks a window can sit out of focus before the channel bar
 /// stops asking for a title nobody is looking at.
 const METADATA_IDLE_TICKS: u8 = 5;
@@ -1401,21 +1348,15 @@ struct SpectateApp {
     /// only once this is `HEALTHY_PLAYBACK` old.
     loaded_at: Option<Instant>,
     recovering: bool,
-    /// When the next automatic recovery attempt is due.
-    recover_at: Option<Instant>,
+    /// When the next automatic recovery attempt is due, the ladder that chose
+    /// the delay, and whether the next load reports a recovery.
+    recovery: Recovery,
     /// In-place reloads of the same proxy playlist, with the moment the count
     /// started. Two inside the window then the full recovery takes over.
     reload_window: Option<(Instant, u8)>,
     /// Live ends since the last healthy stretch. A stream that keeps ending
     /// without playing for `HEALTHY_PLAYBACK` stops after `LIVE_END_RETRIES`.
     live_end_retries: u8,
-    /// The retry ladder for recovery and mpv restarts.
-    recovery_backoff: RecoveryBackoff,
-    /// The last scheduled attempt and the delay that led to it.
-    recovery_attempt: u32,
-    recovery_delay: Duration,
-    /// Set when a recovery attempt starts, consumed by the next FileLoaded.
-    recovery_resume_pending: bool,
     /// The network side of a wake, so a stopped stream is retried once when
     /// its host answers again.
     wake: wake::Watch,
@@ -3730,13 +3671,9 @@ impl SpectateApp {
             loading_since: None,
             loaded_at: None,
             recovering: false,
-            recover_at: None,
+            recovery: Recovery::default(),
             reload_window: None,
             live_end_retries: 0,
-            recovery_backoff: RecoveryBackoff::default(),
-            recovery_attempt: 0,
-            recovery_delay: Duration::ZERO,
-            recovery_resume_pending: false,
             wake: wake::Watch::new(),
             wake_retry: false,
             playing_channel: None,
@@ -9654,9 +9591,7 @@ impl SpectateApp {
         self.sleep_timer.channel_switched();
         self.session = None;
         // A channel switch is a fresh session, not a retry of the old one.
-        self.recovery_backoff.reset();
-        self.recover_at = None;
-        self.recovery_resume_pending = false;
+        self.recovery.reset_for_session();
         self.stop_chat(cx);
         self.set_vods_open(false);
         self.vods_loading = false;
@@ -11193,7 +11128,7 @@ impl SpectateApp {
         let generation = self.resolve_generation;
         // A manual resolve supersedes any scheduled recovery, and a resolve
         // starts as a normal one; `wake_retry` marks the one wake attempt.
-        self.recover_at = None;
+        self.recovery.clear_due();
         self.wake_retry = false;
         // A manual start gets a fresh reconnect allowance. A recovery keeps
         // the count, so a stream that keeps ending still gives up.
@@ -11243,7 +11178,7 @@ impl SpectateApp {
                             bitrate_kbps = resolved.selected.bitrate_kbps,
                             "channel resolved"
                         );
-                        this.recover_at = None;
+                        this.recovery.clear_due();
                         this.wake_retry = false;
                         this.begin_session(resolved, None, cx);
                     }
@@ -11267,8 +11202,8 @@ impl SpectateApp {
                             // One quiet attempt per wake. A second automatic
                             // one would repeat the same failure, so name the
                             // cause and leave Retry as the way back.
-                            this.recover_at = None;
-                            this.recovery_backoff.reset();
+                            this.recovery.clear_due();
+                            this.recovery.reset_ladder();
                             let kind = wake::wake_failure(&err);
                             failure::wake_failed(
                                 matches!(kind, wake::WakeFailure::Expired),
@@ -11278,10 +11213,7 @@ impl SpectateApp {
                             failure::from_twitch(&err, &channel_name)
                         };
                         let notice = if was_recovering && !woke && !definitive {
-                            let delay = this.recovery_backoff.next_delay();
-                            this.recovery_attempt = this.recovery_backoff.attempt();
-                            this.recovery_delay = delay;
-                            this.recover_at = Some(Instant::now() + delay);
+                            let delay = this.recovery.schedule(Instant::now());
                             failure::with_retry(notice, delay.as_secs())
                         } else {
                             notice
@@ -13690,7 +13622,7 @@ impl SpectateApp {
         }
         self.drop_proxy(cx);
         self.proxy_note = None;
-        self.recover_at = None;
+        self.recovery.clear_due();
         let channel = resolved.channel.clone();
         // A new channel starts with a full retry budget. A restart of the same
         // channel keeps it, so a failing proxy cannot retry forever.
@@ -14000,11 +13932,7 @@ impl SpectateApp {
         // The proxy owns the break from here and reports its own state. The
         // direct poll's break flags must not outlive it.
         if let Some(session) = self.session.as_mut() {
-            session.in_break = false;
-            session.clean_backup = false;
-            session.low_quality = false;
-            session.clean_pending = false;
-            session.clean_retry_at = None;
+            session.hand_break_to_proxy();
         }
         tracing::info!(channel = %channel, "local HLS proxy retried during an ad break");
         if self.mpv.is_some() {
@@ -14130,12 +14058,29 @@ impl SpectateApp {
 
         if let Some(fatal) = status.fatal.clone() {
             tracing::warn!(error = %fatal, "local HLS proxy stopped; streaming directly");
-            self.drop_proxy(cx);
             self.proxy_retry.failed();
             // The direct start below is this attempt. A ladder retry that was
             // already queued would fire a moment later and resolve over it, so
             // it goes the way `retry_failure` clears one before its attempt.
-            self.recover_at = None;
+            self.recovery.clear_due();
+            // The fallback plays the break the proxy died in. Marking it stops
+            // the direct poll from treating that same break as new and spending
+            // a retry on it.
+            let actions = self
+                .session
+                .as_mut()
+                .map(|session| {
+                    session.apply(
+                        SessionEvent::ProxyStopped {
+                            in_break: status.in_break,
+                        },
+                        Instant::now(),
+                    )
+                })
+                .unwrap_or_default();
+            if actions.contains(&SessionAction::DropProxy) {
+                self.drop_proxy(cx);
+            }
             let Some((url, channel)) = self
                 .session
                 .as_ref()
@@ -14143,12 +14088,6 @@ impl SpectateApp {
             else {
                 return false;
             };
-            // The fallback plays the break the proxy died in. Marking it stops
-            // the direct poll from treating that same break as new and spending
-            // a retry on it.
-            if let Some(session) = self.session.as_mut() {
-                session.in_break = status.in_break;
-            }
             self.start_playback(&url, &channel, cx);
             self.watch_ads(cx);
             // The switch runs here so a playing stream is not left on a dead
@@ -15187,10 +15126,7 @@ impl SpectateApp {
                 self.show_video(false);
                 self.status_is_error = true;
                 let notice = if self.session.as_ref().is_some_and(|session| !session.vod) {
-                    let delay = self.recovery_backoff.next_delay();
-                    self.recovery_attempt = self.recovery_backoff.attempt();
-                    self.recovery_delay = delay;
-                    self.recover_at = Some(Instant::now() + delay);
+                    let delay = self.recovery.schedule(Instant::now());
                     failure::with_retry(failure::player_stopped(), delay.as_secs())
                 } else {
                     failure::player_stopped()
@@ -15579,10 +15515,7 @@ impl SpectateApp {
     /// Put the app in its offline state: no player, no ladder, no retries. The
     /// caller sets the notice that names the channel.
     fn stop_offline(&mut self, cx: &mut Context<Self>) {
-        self.recover_at = None;
-        self.recovery_backoff.reset();
-        self.recovery_attempt = 0;
-        self.recovery_delay = Duration::ZERO;
+        self.recovery.reset_all();
         self.recovering = false;
         live_end_reset(&mut self.live_end_retries);
         // The channel is gone, so the player goes too. Left running it reports
@@ -15697,7 +15630,7 @@ impl SpectateApp {
                 attempts = self.live_end_retries,
                 "live stream did not come back; stopping the reconnect"
             );
-            self.recover_at = None;
+            self.recovery.clear_due();
             // Stop the player too. A dead stream that keeps its file open
             // reports the end again, which would re-enter this branch every
             // few seconds and read as a retry loop.
@@ -16010,7 +15943,7 @@ impl SpectateApp {
             );
         }
 
-        if self.recover_at.is_some_and(|at| Instant::now() >= at) {
+        if self.recovery.is_due(Instant::now()) {
             self.recover_due(cx);
             notify = true;
         }
@@ -16192,7 +16125,7 @@ impl SpectateApp {
                 .is_some_and(|at| playback_is_healthy(at.elapsed()))
             {
                 self.loaded_at = None;
-                self.recovery_backoff.reset();
+                self.recovery.reset_ladder();
                 live_end_reset(&mut self.live_end_retries);
             }
         } else {
@@ -16449,7 +16382,7 @@ impl SpectateApp {
                     // A load is not a recovery yet. The ladder resets in the
                     // background poll once the stream has actually played.
                     self.loaded_at = Some(Instant::now());
-                    self.recover_at = None;
+                    self.recovery.clear_due();
                     self.note_watch_start();
                     let stats = self.mpv.as_ref().map(|mpv| mpv.stats()).unwrap_or_default();
                     self.fps_log_pending = stats.fps.is_none();
@@ -16481,7 +16414,7 @@ impl SpectateApp {
                         chat_channels = self.chat_history.channels(),
                         "playback started"
                     );
-                    if std::mem::take(&mut self.recovery_resume_pending) {
+                    if self.recovery.take_resume_pending() {
                         tracing::warn!(
                             channel = self.playing_channel.as_deref().unwrap_or("?"),
                             "playback resumed after recovery"
@@ -16823,13 +16756,13 @@ impl SpectateApp {
     /// cannot run this tick: the attempt is either taken, left to a resolve
     /// already in flight, put back on the ladder, or retired outright.
     fn recover_due(&mut self, cx: &mut Context<Self>) {
-        let Some(at) = self.recover_at else {
+        let Some(at) = self.recovery.due_at() else {
             return;
         };
         if Instant::now() < at {
             return;
         }
-        self.recover_at = None;
+        self.recovery.clear_due();
 
         let live = self.session.as_ref().is_some_and(|session| !session.vod);
         let vod = self.session.as_ref().is_some_and(|session| session.vod);
@@ -16840,8 +16773,8 @@ impl SpectateApp {
                 let channel = self.current_channel().unwrap_or_else(|| "?".to_string());
                 tracing::warn!(
                     channel = %channel,
-                    attempt = self.recovery_attempt,
-                    delay_seconds = self.recovery_delay.as_secs(),
+                    attempt = self.recovery.attempt(),
+                    delay_seconds = self.recovery.delay().as_secs(),
                     "playback recovery attempt"
                 );
                 self.recover(cx)
@@ -16850,7 +16783,7 @@ impl SpectateApp {
             RecoveryStep::Wait => {}
             RecoveryStep::Retry => self.schedule_recovery(cx),
             RecoveryStep::Retire => {
-                self.recovery_backoff.reset();
+                self.recovery.reset_ladder();
                 if self.session.is_none() {
                     self.status = SharedString::from("Playback stopped.");
                     self.status_is_error = false;
@@ -16865,16 +16798,13 @@ impl SpectateApp {
     /// one second forever; the ladder only resets after `FileLoaded`.
     fn schedule_recovery(&mut self, cx: &mut Context<Self>) {
         if self.recovering
-            || self.recover_at.is_some()
+            || self.recovery.has_due()
             || self.session.as_ref().is_some_and(|session| session.vod)
         {
             return;
         }
 
-        let delay = self.recovery_backoff.next_delay();
-        self.recovery_attempt = self.recovery_backoff.attempt();
-        self.recovery_delay = delay;
-        self.recover_at = Some(Instant::now() + delay);
+        let delay = self.recovery.schedule(Instant::now());
         if let Some(notice) = self.failure.as_ref() {
             let notice = failure::with_retry(notice.clone(), delay.as_secs());
             self.status = SharedString::from(notice.display());
@@ -16895,8 +16825,7 @@ impl SpectateApp {
         };
 
         self.recovering = true;
-        self.recover_at = None;
-        self.recovery_resume_pending = true;
+        self.recovery.begin_attempt();
         if let Some(notice) = self.failure.as_mut() {
             notice.clear_retry();
         }
@@ -16961,8 +16890,7 @@ impl SpectateApp {
         self.status_is_error = false;
         self.failure = Some(notice);
         self.recovering = true;
-        self.recover_at = None;
-        self.recovery_resume_pending = true;
+        self.recovery.begin_attempt();
         self.start_resolve(channel, cx);
         cx.notify();
     }
@@ -16985,10 +16913,8 @@ impl SpectateApp {
         self.failure = None;
         self.status = SharedString::from("Trying the direct stream...");
         self.status_is_error = false;
-        self.recover_at = None;
+        self.recovery.reset_all();
         self.recovering = false;
-        self.recovery_resume_pending = false;
-        self.recovery_backoff.reset();
         if let Some(cancel) = self.resolve_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -17019,7 +16945,7 @@ impl SpectateApp {
 
         // A pending ladder attempt is replaced, not joined, so only one
         // attempt can run.
-        self.recover_at = None;
+        self.recovery.clear_due();
         self.recover(cx);
         if !self.recovering {
             return;
@@ -20682,119 +20608,63 @@ impl SpectateApp {
         if session.ad_generation != generation {
             return false;
         }
-
-        match result {
-            Ok(media) => {
-                if let Some(session) = self.session.as_mut() {
-                    session.ad_errors = 0;
+        if let Err(err) = &result {
+            match err {
+                spectate_twitch::Error::Cancelled => {
+                    tracing::debug!("ad playlist poll cancelled");
                 }
-
-                if media.ends_with_ad() {
-                    let start_break = !self
-                        .session
-                        .as_ref()
-                        .is_some_and(|session| session.in_break);
-                    if start_break {
-                        tracing::info!("ad break detected");
-                        if let Some(session) = self.session.as_mut() {
-                            session.in_break = true;
-                            session.clean_backup = false;
-                            session.clean_pending = false;
-                            session.clean_retry_at = None;
-                        }
-                        self.status =
-                            SharedString::from("Ad break. Finding a clean full-quality stream...");
-                        self.status_is_error = false;
-                        cx.notify();
-                        // This block runs on the false-to-true edge of the
-                        // break, so one break spends at most one attempt. A
-                        // running proxy takes the break over and the direct
-                        // ad poll stops.
-                        if self.proxy.is_none()
-                            && self.proxy_retry.can_retry()
-                            && self.retry_hls_proxy(cx)
-                        {
-                            return false;
-                        }
+                _ => {
+                    tracing::warn!(error = %err, "ad playlist poll failed");
+                }
+            }
+        }
+        let event = SessionEvent::PlaylistPolled { generation, result };
+        let actions = self
+            .session
+            .as_mut()
+            .map(|session| session.apply(event, Instant::now()))
+            .unwrap_or_default();
+        for action in actions {
+            match action {
+                SessionAction::BreakStarted => {
+                    tracing::info!("ad break detected");
+                    self.status =
+                        SharedString::from("Ad break. Finding a clean full-quality stream...");
+                    self.status_is_error = false;
+                    cx.notify();
+                    // This block runs on the false-to-true edge of the break,
+                    // so one break spends at most one attempt. A running proxy
+                    // takes the break over and the direct ad poll stops.
+                    if self.proxy.is_none()
+                        && self.proxy_retry.can_retry()
+                        && self.retry_hls_proxy(cx)
+                    {
+                        return false;
                     }
-
-                    // Once a clean backup is playing, polling the original
-                    // list must not open another session every second. Wait
-                    // for this break to end, or try to upgrade a preview.
-                    if self.session.as_ref().is_some_and(|session| {
-                        needs_clean_backup(session.clean_backup, session.low_quality)
-                    }) {
-                        self.start_clean(generation, cx);
-                    }
+                }
+                SessionAction::ResolveClean {
+                    generation,
+                    attempt,
+                    wanted,
+                    preview,
+                } => {
+                    self.start_clean(generation, attempt, &wanted, preview, cx);
+                }
+                SessionAction::LoadUrl { url, label, paused } => {
+                    tracing::info!("ad break over; returning to the original stream");
+                    self.status = SharedString::from(label);
+                    self.status_is_error = false;
+                    self.load_url(&url, label, paused, cx);
                     return true;
                 }
-
-                let (was_in_break, had_clean_backup) = self
-                    .session
-                    .as_mut()
-                    .map(|session| {
-                        let was = session.in_break;
-                        session.in_break = false;
-                        session.clean_attempt += 1;
-                        session.clean_pending = false;
-                        session.clean_retry_at = None;
-                        session.low_quality = false;
-                        let had_clean_backup = session.clean_backup;
-                        session.clean_backup = false;
-                        (was, had_clean_backup)
-                    })
-                    .unwrap_or((false, false));
-                if was_in_break {
-                    let normal_url = self.session.as_ref().and_then(|session| {
-                        break_return_url(&session.normal_url, had_clean_backup)
-                    });
-                    if let Some(url) = normal_url {
-                        tracing::info!("ad break over; returning to the original stream");
-                        self.status = SharedString::from(
-                            "Ad break over. Returning to the original stream...",
-                        );
-                        self.status_is_error = false;
-                        self.load_url(
-                            &url,
-                            "Ad break over. Returning to the original stream...",
-                            false,
-                            cx,
-                        );
-                    } else {
-                        tracing::info!("ad break over");
-                        self.status = SharedString::from("Ad break over.");
-                        self.status_is_error = false;
-                        cx.notify();
-                    }
+                SessionAction::AdBreakOver => {
+                    tracing::info!("ad break over");
+                    self.status = SharedString::from("Ad break over.");
+                    self.status_is_error = false;
+                    cx.notify();
                     return true;
                 }
-
-                true
-            }
-            // A cancelled poll was replaced on purpose, usually by a break or
-            // a session change. It is not a failure, and counting it would walk
-            // the error budget into a recovery that nobody asked for.
-            Err(spectate_twitch::Error::Cancelled) => {
-                tracing::debug!("ad playlist poll cancelled");
-                true
-            }
-            Err(err) => {
-                let message = err.to_string();
-                tracing::warn!(error = %message, "ad playlist poll failed");
-
-                let fatal = err.is_fatal_playlist();
-                let clean_backup = self
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| session.clean_backup);
-                let in_break = self
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| session.in_break);
-                if in_break
-                    && !clean_backup
-                    && matches!(&err, spectate_twitch::Error::Status(404, _))
-                {
+                SessionAction::StopOffline => {
                     let channel = self
                         .session
                         .as_ref()
@@ -20808,69 +20678,32 @@ impl SpectateApp {
                     cx.notify();
                     return false;
                 }
-                // A clean backup has its own token, so a normal-list failure
-                // does not count against the ladder that decides recovery.
-                let errors = if clean_backup {
-                    self.session
-                        .as_ref()
-                        .map(|session| session.ad_errors)
-                        .unwrap_or(0)
-                } else {
-                    self.session
-                        .as_mut()
-                        .map(|session| {
-                            session.ad_errors += 1;
-                            session.ad_errors
-                        })
-                        .unwrap_or(0)
-                };
-
-                if normal_failure(clean_backup, fatal, errors) == NormalFailure::Recover {
+                SessionAction::Recover => {
                     self.recover(cx);
                     return false;
                 }
-                if clean_backup {
+                SessionAction::KeepCleanBackup => {
                     tracing::info!("keeping the clean backup through the normal-list failure");
                 }
-                true
+                _ => {}
             }
         }
+        true
     }
 
-    fn start_clean(&mut self, generation: u64, cx: &mut Context<Self>) {
+    fn start_clean(
+        &mut self,
+        generation: u64,
+        attempt: u64,
+        wanted: &Variant,
+        preview_active: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        if session.clean_pending {
-            return;
-        }
-        if session
-            .clean_retry_at
-            .is_some_and(|retry| Instant::now() < retry)
-        {
-            return;
-        }
-
-        let Some(wanted) = session
-            .master
-            .variants
-            .iter()
-            .find(|variant| variant.id == session.selected)
-            .cloned()
-            .or_else(|| session.master.variants.first().cloned())
-        else {
-            return;
-        };
         let channel = session.channel.clone();
-        let preview_active = session.low_quality;
-        let attempt = if let Some(session) = self.session.as_mut() {
-            session.clean_pending = true;
-            session.clean_retry_at = None;
-            session.clean_attempt += 1;
-            session.clean_attempt
-        } else {
-            return;
-        };
+        let wanted = wanted.clone();
 
         self.status = SharedString::from(if preview_active {
             "Ad break. Trying to restore full quality..."
@@ -21013,36 +20846,34 @@ impl SpectateApp {
         result: Result<(Resolved, bool), spectate_twitch::Error>,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        if !clean_result_is_current(
-            session.ad_generation,
-            generation,
-            session.clean_attempt,
-            attempt,
-            session.in_break,
-        ) {
+        if self.session.is_none() {
             return;
         }
-        session.clean_pending = false;
-
-        match result {
-            Ok((resolved, preview)) => {
-                let url = resolved.selected.url.clone();
-                session.clean_retry_at = None;
-
-                if preview {
-                    let was_preview = session.low_quality;
-                    session.low_quality = true;
-                    session.clean_retry_at = Some(Instant::now() + Duration::from_secs(5));
-                    let label = variant_label(&resolved.selected);
+        let failure = result.as_ref().err().map(|err| err.to_string());
+        let event = SessionEvent::CleanResolved {
+            generation,
+            attempt,
+            result: Box::new(result),
+        };
+        let actions = self
+            .session
+            .as_mut()
+            .map(|session| session.apply(event, Instant::now()))
+            .unwrap_or_default();
+        for action in actions {
+            match action {
+                SessionAction::CleanPreview {
+                    url,
+                    variant,
+                    was_preview,
+                } => {
+                    let label = variant_label(&variant);
                     self.status = SharedString::from(format!(
                         "Ad break. Full quality unavailable; playing {label} preview."
                     ));
                     tracing::info!(
-                        variant = %resolved.selected.id,
-                        resolution = ?resolved.selected.resolution,
+                        variant = %variant.id,
+                        resolution = ?variant.resolution,
                         "clean preview resolved"
                     );
                     // A preview that is already playing is the fallback; do
@@ -21060,12 +20891,10 @@ impl SpectateApp {
                     if loaded {
                         self.status_is_error = false;
                     }
-                    if let Some(session) = self.session.as_mut() {
-                        session.clean_backup = true;
-                    }
-                } else {
+                }
+                SessionAction::CleanBackup { url, variant } => {
                     tracing::info!(
-                        variant = %resolved.selected.id,
+                        variant = %variant.id,
                         "clean full-quality backup resolved"
                     );
                     // The original list is still the poll target. Keep the
@@ -21073,27 +20902,28 @@ impl SpectateApp {
                     // return path restores the exact stream the viewer left.
                     // The break flag stays until that list reports a clean
                     // tail.
-                    session.low_quality = false;
                     // The playing URL changes under the picker; close it so a
                     // stale click cannot switch renditions mid-break.
                     self.close_quality_now();
                     self.status = SharedString::from("Ad break. Switched to a clean stream.");
                     let loaded =
                         self.load_url(&url, "Ad break. Switched to a clean stream...", false, cx);
-                    if loaded && let Some(session) = self.session.as_mut() {
-                        session.clean_backup = true;
+                    if loaded {
                         self.status_is_error = false;
+                    } else if let Some(session) = self.session.as_mut() {
+                        session.clean_backup = false;
                     }
                 }
-            }
-            Err(err) => {
-                session.clean_retry_at = Some(Instant::now() + Duration::from_secs(5));
-                self.status = SharedString::from("Ad break. Still waiting for a clean stream.");
-                self.status_is_error = false;
-                tracing::warn!(error = %err, "could not resolve a clean stream");
+                SessionAction::CleanFailed => {
+                    self.status = SharedString::from("Ad break. Still waiting for a clean stream.");
+                    self.status_is_error = false;
+                    if let Some(err) = failure.as_deref() {
+                        tracing::warn!(error = %err, "could not resolve a clean stream");
+                    }
+                }
+                _ => {}
             }
         }
-
         cx.notify();
     }
 
@@ -21255,10 +21085,8 @@ impl SpectateApp {
     fn apply_quality(&mut self, id: String, remember: bool, cx: &mut Context<Self>) {
         // A new rendition is a new playback choice. It replaces a queued
         // recovery and invalidates a resolve that is still in flight.
-        self.recover_at = None;
+        self.recovery.reset_all();
         self.recovering = false;
-        self.recovery_resume_pending = false;
-        self.recovery_backoff.reset();
         if let Some(cancel) = self.resolve_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -33662,32 +33490,6 @@ mod tests {
             None
         );
         assert_eq!(super::channel_search_query("shroud/videos"), None);
-    }
-
-    #[test]
-    fn recovery_backoff_grows_then_resets_after_a_load() {
-        let mut backoff = super::RecoveryBackoff::default();
-        let delays: Vec<u64> = (0..8).map(|_| backoff.next_delay().as_secs()).collect();
-
-        assert_eq!(delays, vec![1, 2, 5, 10, 30, 30, 30, 30]);
-        assert_eq!(backoff.attempt(), 8);
-        backoff.reset();
-        assert_eq!(backoff.next_delay(), Duration::from_secs(1));
-    }
-
-    #[test]
-    fn a_due_recovery_is_never_dropped_silently() {
-        use super::RecoveryStep::{Retire, Retry, Run, Wait};
-
-        // A resolve in flight owns the next attempt.
-        assert_eq!(super::recovery_step(true, true, false, true), Wait);
-        // A live session retries now.
-        assert_eq!(super::recovery_step(false, true, false, true), Run);
-        // A session that is not live but still names a channel is rescheduled.
-        assert_eq!(super::recovery_step(false, false, false, true), Retry);
-        // A VOD has no ladder, and a stopped session has nothing to play.
-        assert_eq!(super::recovery_step(false, false, true, true), Retire);
-        assert_eq!(super::recovery_step(false, false, false, false), Retire);
     }
 
     #[test]
