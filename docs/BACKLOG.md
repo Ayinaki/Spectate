@@ -93,9 +93,10 @@ that need one are in section 4.
   PR #302): the held frame is a GPUI still drawn while the host is hidden, kept
   across a restart or channel switch and cleared on a terminal stop, captured
   before a quality switch, and refreshed on the first `PlaybackRestart` after
-  each `FileLoaded`. Step 1 needs a window capture. The still paint, the notice
-  in fullscreen, and the real-mpv last-frame check in section 4 still need a
-  window run.
+  each `FileLoaded`. Step 7's ignored real-mpv test
+  `a_segment_failure_keeps_the_last_frame` is in `crates/player/tests/last_frame.rs`
+  and runs headlessly with the pinned mpv and ffmpeg. Step 1 needs a window
+  capture. The still paint and the notice in fullscreen still need a window run.
 - Session extraction (`docs/session-extraction.md`): steps 1 to 4 are built.
   Step 1 (`77c0c77`, PR #299) moved `PlaybackSession`, `QualityChips`, and the
   break helpers to `crates/app/src/session.rs`. Steps 2 to 4 added
@@ -118,7 +119,7 @@ No code change can close these. Each needs one run on Ayin's machine.
 - Live delay runway and adaptive quality step: jump to live at Small, Normal and Large, and freeze the picture. Proves it when the picture does not stop at the edge, the log has no demuxer wait under 0.4 seconds, and Stats shows `stepped down to <quality>: stalled picture` before the reconnect. Steps in `docs/CHECK_0_1_36.md` steps 1 to 3.
 - Drag rail under a real pointer: press the rail, drag across the window while new segments arrive, and release. Proves it when the handle follows the pointer without jumping, keeps its span during the drag, and seeks once on release.
 - Emote images over a real 7TV channel: open a busy channel with 7TV emotes, watch chat, open the picker, and look at images seen before and images seen for the first time. Proves it when repeats draw at once, new emotes show a loading cell and then their image, and `%APPDATA%\Spectate\emote-cache` grows by well under a hundred files in two minutes. Steps in `docs/CHECK_0_1_36.md` step 6.
-- Grey-screen still and reconnect notice: switch quality and channel while live, then force a non-fatal live end in fullscreen. Proves it when the last frame stays on the surface instead of black during the reload, the reconnect notice with Retry is readable over the video in fullscreen, and the real-mpv last-frame check gets a non-empty screenshot after a segment failure. Steps 4, 5, 7, and 8 are built (`6e9ad47`, PR #302; `5774384`, PR #301); none of these has been seen in a window.
+- Grey-screen still and reconnect notice: switch quality and channel while live, then force a non-fatal live end in fullscreen. Proves it when the last frame stays on the surface instead of black during the reload, and the reconnect notice with Retry is readable over the video in fullscreen. Steps 4, 5, 7, and 8 are built (`6e9ad47`, PR #302; `5774384`, PR #301); none of these has been seen in a window. The real-mpv last-frame screenshot after a segment failure is covered by the ignored `a_segment_failure_keeps_the_last_frame` test.
 - Recent channel searches: clear the channel field and click it or press Ctrl+L, choose a recent query, then pick a result. Proves it when recent rows show only with an empty field and existing history, Enter or a click returns the query to the field and searches, and choosing a result moves that query to the top (`457e744`, PR #303).
 
 ## 5. Other checks that still need eyes
