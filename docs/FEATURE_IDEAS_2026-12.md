@@ -220,7 +220,7 @@ Each entry: what it is, where it plugs in, effort (S, M, L), impact, and why now
 
 ### 15. Recent channel searches
 
-- Status on 2026-12-17: still open. The app keeps no search history.
+- Status on 2026-12-17: built (`457e744`, PR #303). `Settings::recent_searches` keeps up to six queries, newest first, and the search popup lists them when the channel field is empty. Choosing a result records its query; Enter or a click on a recent row puts it back in the field and searches again. The popup rows and keyboard flow still need a window check.
 - What: remember the last few channel searches under the field.
 - Where: `crates/twitch/src/search.rs` returns hits and `crates/app/src/ui.rs:2961` sanitizes the
   input, but Esc clears the field and the list is gone.
@@ -297,7 +297,7 @@ returns to global preferences, and history clears in one action.
 
 All three items in "Next three" are built: the room notes (`bda6aff`), the stalled-window trigger
 (`a91de8f`), and the installer `--version` read-back (`4a6f33c`). Idea 15, recent channel searches,
-is the idea still open in this menu.
+is built too (`457e744`, PR #303). No idea in this menu is open.
 
 ## What this menu leaves out on purpose
 
