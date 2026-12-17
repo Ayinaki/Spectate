@@ -5,11 +5,19 @@ break and the hardest part to test, because the same channel lifecycle is split
 between `PlaybackSession`, `handle_ad_poll`, `start_clean`,
 `handle_clean_resolve`, `recover`, and the proxy's own `BreakState`.
 
-Status on 17 December 2026: step 1 of "What moves first" is built
-(`77c0c77`, PR #299). `PlaybackSession`, `QualityChips`, `needs_clean_backup`,
-`break_return_url`, and `clean_result_is_current` moved to
-`crates/app/src/session.rs` with their tests. Steps 2 to 4 are still open. The
-rest of this page is the original proposal.
+Status on 17 December 2026: steps 1 to 4 of "What moves first" are built.
+Step 1 (`77c0c77`, PR #299) moved `PlaybackSession`, `QualityChips`,
+`needs_clean_backup`, `break_return_url`, and `clean_result_is_current` into
+`crates/app/src/session.rs`. Steps 2 to 4 built `SessionEvent`,
+`SessionAction`, and `PlaybackSession::apply` there: the ad poll and the clean
+resolve become one event sequence returning shell actions, and the tests cover
+the break, preview upgrade, return, retry, and offline paths without a window.
+`RecoveryBackoff`, `RecoveryStep`, `recovery_step`, and the new `Recovery`
+clock moved to `session.rs`, so `recover_at` and the ladder are no longer
+fields on `SpectateApp`. A proxy stop is a `SessionEvent::ProxyStopped` that
+drops the proxy and returns to the direct break state. The shell still executes
+`Proxy::start` and `load_url` around the video window, as the boundary above
+requires. The rest of this page is the original proposal.
 
 ## Boundary
 
