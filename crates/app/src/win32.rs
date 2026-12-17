@@ -260,6 +260,99 @@ pub fn take_resume() -> bool {
     false
 }
 
+/// The hotkey id Spectate registers for the global mute chord. It stays below
+/// 0xC000, the range Windows reserves for application hotkeys.
+const MUTE_HOTKEY_ID: i32 = 0x5350;
+/// The hotkey chord: Ctrl+Alt+M.
+#[cfg(windows)]
+const WM_HOTKEY: u32 = 0x0312;
+/// Set by the window procedure when the global mute hotkey fires, taken once by
+/// the app's poll.
+static GLOBAL_MUTE_PRESSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Record one press of the global mute hotkey. The window procedure calls this;
+/// the poll takes the mark and toggles mute once.
+#[cfg(any(windows, test))]
+fn note_global_mute() {
+    use std::sync::atomic::Ordering;
+
+    GLOBAL_MUTE_PRESSED.store(true, Ordering::SeqCst);
+}
+
+/// Take the pending global mute press. True once per key press.
+pub fn take_global_mute() -> bool {
+    use std::sync::atomic::Ordering;
+
+    GLOBAL_MUTE_PRESSED.swap(false, Ordering::SeqCst)
+}
+
+/// What a settings change should do to the global mute registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlobalHotkeyStep {
+    Register,
+    Unregister,
+    Keep,
+}
+
+/// Register the chord only when it becomes wanted, and release it only when it
+/// is held, so an unrelated settings change never re-registers a live chord.
+pub fn global_hotkey_step(enabled: bool, registered: bool) -> GlobalHotkeyStep {
+    match (enabled, registered) {
+        (true, false) => GlobalHotkeyStep::Register,
+        (false, true) => GlobalHotkeyStep::Unregister,
+        _ => GlobalHotkeyStep::Keep,
+    }
+}
+
+/// Register Ctrl+Alt+M as a system-wide hotkey owned by the shell window. The
+/// error text goes to the status line and the log.
+#[cfg(windows)]
+pub fn register_global_mute(hwnd: isize) -> Result<(), String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, VK_M,
+    };
+
+    if hwnd == 0 {
+        return Err("no window".to_string());
+    }
+    // SAFETY: the handle is this process's shell window; Windows reports a
+    // chord owned by another process as an error instead of stealing it.
+    unsafe {
+        RegisterHotKey(
+            HWND(hwnd),
+            MUTE_HOTKEY_ID,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            VK_M.0 as u32,
+        )
+    }
+    .map_err(|err| err.to_string())
+}
+
+#[cfg(not(windows))]
+pub fn register_global_mute(_: isize) -> Result<(), String> {
+    Err("the global mute hotkey needs Windows".to_string())
+}
+
+/// Release the global mute chord when the shell window holds it. Windows also
+/// releases it on its own when the window is destroyed.
+#[cfg(windows)]
+pub fn unregister_global_mute(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
+
+    if hwnd == 0 {
+        return;
+    }
+    // SAFETY: releasing a chord this window does not hold only reports an
+    // error that the caller has nothing to do with.
+    let _ = unsafe { UnregisterHotKey(HWND(hwnd), MUTE_HOTKEY_ID) };
+}
+
+#[cfg(not(windows))]
+pub fn unregister_global_mute(_: isize) {}
+
 /// OBS only checks the window style while it scans for a fullscreen game.
 #[cfg(windows)]
 const OBS_HINT_ACTIVE: u8 = 1;
@@ -360,6 +453,11 @@ unsafe extern "system" fn guard_window_proc(
         // window behind. Returning 0 keeps the proposed rectangle, the
         // whole window, so fullscreen has no gap; the style bits stay for
         // OBS.
+        return LRESULT(0);
+    }
+
+    if msg == WM_HOTKEY && wparam.0 == MUTE_HOTKEY_ID as usize {
+        note_global_mute();
         return LRESULT(0);
     }
 
@@ -2788,4 +2886,29 @@ pub fn gpu_name() -> String {
 #[cfg(not(windows))]
 pub fn memory_summary() -> String {
     "unknown memory".to_string()
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+
+    #[test]
+    fn a_global_mute_press_is_taken_once() {
+        let _ = take_global_mute();
+        assert!(!take_global_mute());
+        note_global_mute();
+        assert!(take_global_mute());
+        assert!(!take_global_mute());
+    }
+
+    #[test]
+    fn the_global_hotkey_only_changes_when_the_wanted_state_differs() {
+        assert_eq!(global_hotkey_step(false, false), GlobalHotkeyStep::Keep);
+        assert_eq!(
+            global_hotkey_step(false, true),
+            GlobalHotkeyStep::Unregister
+        );
+        assert_eq!(global_hotkey_step(true, false), GlobalHotkeyStep::Register);
+        assert_eq!(global_hotkey_step(true, true), GlobalHotkeyStep::Keep);
+    }
 }
