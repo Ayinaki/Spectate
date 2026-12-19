@@ -74,6 +74,7 @@ fn keep_selected_visible(app: &mut SpectateApp) {
         sections.as_slice(),
         selected,
         columns,
+        app.emote_picker_panel.get(),
         app.emote_picker_scroll.offset(),
     );
     app.emote_picker_selected = selected;
@@ -189,19 +190,20 @@ mod tests {
     use super::super::{
         COMPOSER_LINE_HEIGHT, COMPOSER_MAX_LINES, COMPOSER_PAD_Y, PICKER_FOOTER_HEIGHT, PICKER_GAP,
         PICKER_HEADER_HEIGHT, PICKER_INSET, PICKER_NAME_HEIGHT, PICKER_NOTICE_HEIGHT,
-        PICKER_PADDING, PICKER_PANEL_HEIGHT, PICKER_RAIL_WIDTH, PICKER_SEARCH_HEIGHT,
-        PickerSection,
+        PICKER_PADDING, PICKER_PANEL_HEIGHT, PICKER_RAIL_WIDTH, PICKER_ROWS, PICKER_ROWS_MAX,
+        PICKER_SEARCH_HEIGHT, PickerSection, picker_rows,
     };
     use super::*;
     use crate::layout::TOP_BAR_HEIGHT;
 
-    /// The popup's full height: search row, main padding, the six-row grid, the
-    /// selected name line, the optional notice line, and the footer hints.
-    fn panel_height(notice: bool) -> f32 {
+    /// The popup's full height: search row, main padding, the grid at the rows
+    /// this column gets, the selected name line, the optional notice line, and
+    /// the footer hints.
+    fn panel_height(chat_height: f32, composer_row_height: f32, notice: bool) -> f32 {
         PICKER_PADDING
             + PICKER_SEARCH_HEIGHT
             + PICKER_PADDING * 2.0
-            + PICKER_PANEL_HEIGHT
+            + PICKER_CELL * picker_rows(chat_height, composer_row_height) as f32
             + PICKER_NAME_HEIGHT
             + if notice { PICKER_NOTICE_HEIGHT } else { 0.0 }
             + PICKER_FOOTER_HEIGHT
@@ -210,7 +212,9 @@ mod tests {
     /// The top edge of the picker in a chat column of `chat_height`, relative
     /// to the column top. A negative value means the top of the popup is clipped.
     fn panel_top(chat_height: f32, composer_row_height: f32, notice: bool) -> f32 {
-        chat_height - (composer_row_height + PICKER_INSET + PICKER_GAP) - panel_height(notice)
+        chat_height
+            - (composer_row_height + PICKER_INSET + PICKER_GAP)
+            - panel_height(chat_height, composer_row_height, notice)
     }
 
     #[test]
@@ -245,6 +249,18 @@ mod tests {
         }
     }
 
+    /// A taller column gets a taller grid, never fewer rows than the minimum
+    /// and never more than the maximum.
+    #[test]
+    fn the_picker_grows_with_the_chat_column() {
+        let composer = worst_composer_row();
+        let small = picker_rows(480.0 - TOP_BAR_HEIGHT, composer);
+        let large = picker_rows(720.0 - TOP_BAR_HEIGHT, composer);
+        assert_eq!(picker_rows(100.0, composer), PICKER_ROWS);
+        assert!(large > small, "{large} rows at 720 vs {small} at 480");
+        assert_eq!(picker_rows(4000.0, composer), PICKER_ROWS_MAX);
+    }
+
     #[test]
     fn the_selected_cell_stays_visible_in_the_narrow_picker() {
         let mut set = spectate_chat::EmoteSet::default();
@@ -268,7 +284,13 @@ mod tests {
         );
         assert!(columns > 0);
         for selected in 0..60 {
-            let top = picker_scroll_top(&sections, selected, columns, point(px(0.0), px(0.0)));
+            let top = picker_scroll_top(
+                &sections,
+                selected,
+                columns,
+                PICKER_PANEL_HEIGHT,
+                point(px(0.0), px(0.0)),
+            );
             let cell_top = PICKER_HEADER_HEIGHT + (selected / columns) as f32 * PICKER_CELL;
             assert!(
                 cell_top >= top && cell_top + PICKER_CELL <= top + PICKER_PANEL_HEIGHT,

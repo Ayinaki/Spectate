@@ -59,8 +59,8 @@ pub(crate) struct Signals {
     pub offline: bool,
 }
 
-/// What the top bar says about the connection. None means nothing is open and
-/// nothing is happening, so the top bar shows no state.
+/// What the player bar's live readout says about the connection. None means
+/// nothing is open and nothing is happening.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Connection {
     Live,
