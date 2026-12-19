@@ -252,9 +252,12 @@ const DEFERRED_IMAGES_LIMIT: usize = 256;
 /// channel's set, then the globals. The cache holds 400 images, and a
 /// prefetched key that the cache drops loads again when its cell is visible.
 const PREFETCH_EMOTES: usize = 256;
-/// The picker grid's visible rows. Each row is one cell high, and the grid
-/// scrolls instead of growing, so an open picker costs one page of cells.
+/// The picker grid's visible rows: at least the minimum, and more while the
+/// chat column has room above the composer, up to the maximum. Each row is one
+/// cell high, and the grid scrolls instead of growing past that, so an open
+/// picker costs one page of cells.
 const PICKER_ROWS: usize = 6;
+const PICKER_ROWS_MAX: usize = 10;
 const PICKER_PANEL_HEIGHT: f32 = PICKER_CELL * PICKER_ROWS as f32;
 /// The picker overlay's side inset from the chat column, its left source rail,
 /// and the gap above the composer row it floats over.
@@ -1583,6 +1586,8 @@ struct SpectateApp {
     /// a shell event, so the poll notices the change and paints the new rows.
     emote_picker_scroll_y: f32,
     emote_picker_columns: Cell<usize>,
+    /// The grid's visible height from the last paint, for keyboard scrolling.
+    emote_picker_panel: Cell<f32>,
     /// The grid's own focus, so Tab can walk its cells.
     emote_picker_focus: FocusHandle,
     /// The stop Escape returns to when the grid closes.
@@ -1939,12 +1944,12 @@ struct SpectateApp {
     /// True once the debug-only login confirmation opened, so it opens once.
     #[cfg(debug_assertions)]
     fake_login_confirm_done: bool,
-    /// The card stack's own window. The video window covers the client area,
-    /// so nothing painted in the shell would show above the video.
-    toast_window: Option<WindowHandle<LiveToastView>>,
-    /// How many cards that window was opened for, so a count change reopens it
-    /// at the new height instead of leaving empty space over the video.
-    toast_window_count: usize,
+    /// One window per card in the stack. The video window covers the client
+    /// area, so nothing painted in the shell would show above the video, and
+    /// Windows draws its border and shadow around each popup window, so a card
+    /// sharing a window with another would share its frame too. A count change
+    /// reopens the stack at the new height.
+    toast_windows: Vec<WindowHandle<LiveToastView>>,
     /// The fullscreen or fill state the stack was last placed for.
     toast_suppressed: bool,
     /// The expiry clock runs while a card is up.
@@ -2823,18 +2828,32 @@ impl PickerSource {
         }
     }
 
-    fn icon(self) -> &'static str {
+    /// The rail mark. Plain sources get an icon; the third-party providers get
+    /// their short name, since there is no plain glyph for them that reads at
+    /// rail size.
+    fn mark(self) -> PickerMark {
         match self {
-            Self::Recent => icons::PICKER_RECENT,
-            Self::Favorites => icons::STAR,
-            Self::Channel7tv => icons::PICKER_7TV,
-            Self::Global7tv => icons::PICKER_7TV_GLOBAL,
-            Self::ChannelTwitch => icons::PICKER_TWITCH,
-            Self::SubEmotes => icons::PICKER_SUB,
-            Self::GlobalFfz => icons::PICKER_FFZ,
-            Self::GlobalBttv => icons::PICKER_BTTV,
+            Self::Recent => PickerMark::Icon(icons::PICKER_RECENT),
+            Self::Favorites => PickerMark::Icon(icons::STAR),
+            Self::ChannelTwitch => PickerMark::Icon(icons::PICKER_TWITCH),
+            Self::SubEmotes => PickerMark::Icon(icons::PICKER_SUB),
+            Self::Channel7tv | Self::Global7tv => PickerMark::Name("7TV"),
+            Self::GlobalFfz => PickerMark::Name("FFZ"),
+            Self::GlobalBttv => PickerMark::Name("BTTV"),
         }
     }
+
+    /// A global set carries a small globe under its name, which is what tells
+    /// the channel and global 7TV marks apart.
+    fn global(self) -> bool {
+        matches!(self, Self::Global7tv | Self::GlobalFfz | Self::GlobalBttv)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerMark {
+    Icon(&'static str),
+    Name(&'static str),
 }
 
 /// The first source the picker shows: recent picks when there are any, else
@@ -2984,6 +3003,19 @@ fn viewer_emote_outcome(
     }
 }
 
+/// The rows the picker grid shows in a chat column of `chat_height`. The popup
+/// keeps one inset of room at the top of the column, with the notice line
+/// counted, so it never clips.
+fn picker_rows(chat_height: f32, composer_row_height: f32) -> usize {
+    let chrome = PICKER_PADDING * 3.0
+        + PICKER_SEARCH_HEIGHT
+        + PICKER_NAME_HEIGHT
+        + PICKER_NOTICE_HEIGHT
+        + PICKER_FOOTER_HEIGHT;
+    let room = chat_height - composer_row_height - PICKER_INSET * 2.0 - PICKER_GAP - chrome;
+    ((room / PICKER_CELL).floor().max(0.0) as usize).clamp(PICKER_ROWS, PICKER_ROWS_MAX)
+}
+
 /// The grid's scroll top that keeps `selected` inside the panel. It moves by
 /// the least it can: a cell above the view goes to the top, a cell below it
 /// rests on the bottom edge. `current` is the grid's offset, which is negative
@@ -2992,6 +3024,7 @@ fn picker_scroll_top(
     sections: &[PickerSection],
     selected: usize,
     columns: usize,
+    panel: f32,
     current: Point<Pixels>,
 ) -> f32 {
     let columns = columns.max(1);
@@ -3010,15 +3043,15 @@ fn picker_scroll_top(
     }
 
     let content = (top - PICKER_SECTION_GAP).max(0.0);
-    let limit = (content - PICKER_PANEL_HEIGHT).max(0.0);
+    let limit = (content - panel).max(0.0);
     let current = (-f32::from(current.y)).clamp(0.0, limit);
     let Some((cell_top, cell_bottom)) = target else {
         return current;
     };
     let wanted = if cell_top < current {
         cell_top
-    } else if cell_bottom > current + PICKER_PANEL_HEIGHT {
-        cell_bottom - PICKER_PANEL_HEIGHT
+    } else if cell_bottom > current + panel {
+        cell_bottom - panel
     } else {
         current
     };
@@ -3567,22 +3600,22 @@ struct ToastCard {
     game: Option<String>,
 }
 
-/// The stack of cards for followed channels that just went live. It is its own
+/// One card for a followed channel that just went live. It is its own
 /// non-activating window, like the hover card, because the video window sits
 /// over the client area and nothing painted in the shell would show there.
 struct LiveToastView {
-    cards: Vec<ToastCard>,
+    card: ToastCard,
     app: Entity<SpectateApp>,
 }
 
 impl LiveToastView {
-    /// Replace the cards. False when they are the same, so a sync that only
-    /// raised the window paints nothing.
-    fn sync(&mut self, cards: Vec<ToastCard>) -> bool {
-        if self.cards == cards {
+    /// Replace the card. False when it is the same, so a sync that only raised
+    /// the window paints nothing.
+    fn sync(&mut self, card: ToastCard) -> bool {
+        if self.card == card {
             return false;
         }
-        self.cards = cards;
+        self.card = card;
         true
     }
 }
@@ -3590,16 +3623,8 @@ impl LiveToastView {
 impl Render for LiveToastView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .justify_end()
-            .gap(px(TOAST_GAP))
-            .children(
-                self.cards
-                    .iter()
-                    .map(|card| live_toast_card(card, &self.app)),
-            )
+            .size_full()
+            .child(live_toast_card(&self.card, &self.app))
     }
 }
 
@@ -3955,6 +3980,7 @@ impl SpectateApp {
             emote_picker_scroll: ScrollHandle::new(),
             emote_picker_scroll_y: 0.0,
             emote_picker_columns: Cell::new(1),
+            emote_picker_panel: Cell::new(PICKER_PANEL_HEIGHT),
             emote_picker_focus: cx.focus_handle(),
             emote_picker_return: None,
             channel_twitch_emotes: EmoteSet::default(),
@@ -4136,8 +4162,7 @@ impl SpectateApp {
             fake_login_done: false,
             #[cfg(debug_assertions)]
             fake_login_confirm_done: false,
-            toast_window: None,
-            toast_window_count: 0,
+            toast_windows: Vec::new(),
             toast_suppressed: false,
             toast_clock_running: false,
             toast_clock_generation: 0,
@@ -12977,23 +13002,23 @@ impl SpectateApp {
             })
             .collect();
 
-        if self.toast_window_count == count
-            && let Some(handle) = self.toast_window.as_ref()
-        {
-            let raised = handle.update(cx, |view, window, cx| {
-                if view.sync(cards) {
-                    cx.notify();
+        if self.toast_windows.len() == count {
+            for (handle, card) in self.toast_windows.iter().zip(cards) {
+                let raised = handle.update(cx, |view, window, cx| {
+                    if view.sync(card) {
+                        cx.notify();
+                    }
+                    win32::window_handle(window)
+                });
+                if let Ok(Some(hwnd)) = raised {
+                    win32::raise_without_activating(hwnd);
                 }
-                win32::window_handle(window)
-            });
-            if let Ok(Some(hwnd)) = raised {
-                win32::raise_without_activating(hwnd);
             }
             return;
         }
 
         self.close_live_toasts(cx);
-        let bounds = self.toast_stack_bounds(count);
+        let stack = self.toast_stack_bounds(count);
         let origin = self.window_bounds.origin;
         let display_id = cx
             .displays()
@@ -13006,52 +13031,53 @@ impl SpectateApp {
                     && origin.y < display_bounds.origin.y + display_bounds.size.height
             })
             .map(|display| display.id());
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            display_id,
-            focus: false,
-            show: true,
-            kind: WindowKind::PopUp,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
-            titlebar: None,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            ..Default::default()
-        };
-        let app = cx.entity();
         let previous_foreground = win32::foreground_window();
-        let opened = cx.open_window(options, move |window, cx| {
-            if let Some(hwnd) = win32::window_handle(window) {
-                win32::make_preview_window(hwnd);
-            }
-            window.set_window_title("Spectate live");
-            cx.new(|_| LiveToastView { cards, app })
-        });
-
-        match opened {
-            Ok(handle) => {
-                if let Some(previous) = previous_foreground {
-                    win32::restore_foreground_window(previous);
+        for (index, card) in cards.into_iter().enumerate() {
+            let top = stack.origin.y + px(index as f32 * (TOAST_HEIGHT + TOAST_GAP));
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(stack.origin.x, top),
+                    size: size(stack.size.width, px(TOAST_HEIGHT)),
+                })),
+                display_id,
+                focus: false,
+                show: true,
+                kind: WindowKind::PopUp,
+                window_background: WindowBackgroundAppearance::Transparent,
+                window_decorations: Some(WindowDecorations::Client),
+                titlebar: None,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            };
+            let app = cx.entity();
+            let opened = cx.open_window(options, move |window, cx| {
+                if let Some(hwnd) = win32::window_handle(window) {
+                    win32::make_preview_window(hwnd);
                 }
-                if let Some(hwnd) = handle
-                    .update(cx, |_, window, _| win32::window_handle(window))
-                    .ok()
-                    .flatten()
-                {
-                    win32::raise_without_activating(hwnd);
-                }
-                self.toast_window = Some(handle);
-                self.toast_window_count = count;
+                window.set_window_title("Spectate live");
+                cx.new(|_| LiveToastView { card, app })
+            });
+            match opened {
+                Ok(handle) => self.toast_windows.push(handle),
+                Err(err) => tracing::warn!(error = %err, "could not open a live toast window"),
             }
-            Err(err) => tracing::warn!(error = %err, "could not open the live toast window"),
+        }
+        // Giving the foreground back raises the shell and its video window, so
+        // it goes first and every card is raised over them after.
+        if let Some(previous) = previous_foreground {
+            win32::restore_foreground_window(previous);
+        }
+        for handle in &self.toast_windows {
+            if let Ok(Some(hwnd)) = handle.update(cx, |_, window, _| win32::window_handle(window)) {
+                win32::raise_without_activating(hwnd);
+            }
         }
     }
 
     fn close_live_toasts(&mut self, cx: &mut Context<Self>) {
-        self.toast_window_count = 0;
-        if let Some(handle) = self.toast_window.take() {
+        for handle in self.toast_windows.drain(..) {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
     }
@@ -13456,14 +13482,20 @@ impl SpectateApp {
             self.go_live(cx);
             return;
         }
-        // A paused player stops reading once its cache fills, so the range it
-        // reports ends at that cache and not at the live edge. A seek to that
-        // end lands a cache length behind live, and the pause holds it there.
-        // A reload of the same playlist starts on the Live delay offset, which
-        // is where a stream start lands. It keeps only a pause the viewer set,
-        // so a catch-up seek that hit the buffered end plays on.
+        // mpv's range ends where its forward cache ends, not at the live edge.
+        // After a pause, or any gap longer than that cache, a seek to the end
+        // lands a cache length short and the control needs another press. A
+        // reload of the same playlist starts on the Live delay offset, which
+        // is where a stream start lands, so one press always reaches live. It
+        // keeps only a pause the viewer set, so a catch-up seek that hit the
+        // buffered end plays on. The second pane has no load path of its own,
+        // so its fresh resolve does the same job.
+        if self.focus == Pane::Second && self.focused_proxy().is_some() {
+            self.go_live(cx);
+            return;
+        }
         let viewer_paused = self.live_pause.is_some();
-        let reload_url = if live_edge::jump_reloads(stats.paused) && self.focus == Pane::Primary {
+        let reload_url = if self.focus == Pane::Primary {
             self.proxy
                 .as_ref()
                 .filter(|proxy| proxy.status().fatal.is_none())
@@ -17787,6 +17819,7 @@ impl SpectateApp {
             sections.as_slice(),
             selected,
             columns,
+            self.emote_picker_panel.get(),
             self.emote_picker_scroll.offset(),
         );
         self.emote_picker_selected = selected;
@@ -17958,8 +17991,12 @@ impl SpectateApp {
             (chat_width - PICKER_INSET * 2.0 - PICKER_RAIL_WIDTH - PICKER_PADDING * 2.0).max(1.0),
         );
         self.emote_picker_columns.set(columns);
+        let chat_height = f32::from(window.viewport_size().height) - TOP_BAR_HEIGHT;
+        let panel_height = PICKER_CELL * picker_rows(chat_height, composer_row_height) as f32;
+        self.emote_picker_panel.set(panel_height);
         let selected = self.emote_picker_selected.min(total.saturating_sub(1));
         let scroll_top = (-f32::from(self.emote_picker_scroll.offset().y)).max(0.0);
+        let phase = self.chat_epoch.elapsed();
         let mut content = div().flex().flex_col().w_full();
         let mut index = 0usize;
         let mut selected_name = String::new();
@@ -17982,7 +18019,7 @@ impl SpectateApp {
                 let cell_top =
                     section_top + PICKER_HEADER_HEIGHT + (local / columns) as f32 * PICKER_CELL;
                 let visible =
-                    grid_cell_visible(cell_top, scroll_top, PICKER_PANEL_HEIGHT, PICKER_OVERDRAW);
+                    grid_cell_visible(cell_top, scroll_top, panel_height, PICKER_OVERDRAW);
                 if visible {
                     // Protect the cells on screen so LRU eviction takes the
                     // offscreen set and the prefetch first, and promote a
@@ -18049,6 +18086,13 @@ impl SpectateApp {
                         .border_b_2();
                 }
                 cell = cell.child(match image {
+                    // Only cells on screen animate, so a long scrolled-away
+                    // set costs no frame wakes.
+                    Some(image) if visible && image.frame_count() > 1 => div()
+                        .w_full()
+                        .h_full()
+                        .child(self.animated_emote(&key, &image, phase, cx))
+                        .into_any_element(),
                     Some(image) => div()
                         .w_full()
                         .h_full()
@@ -18164,7 +18208,7 @@ impl SpectateApp {
                     div()
                         .id("emote-picker-grid")
                         .w_full()
-                        .h(px(PICKER_PANEL_HEIGHT))
+                        .h(px(panel_height))
                         .overflow_y_scroll()
                         .track_scroll(&self.emote_picker_scroll)
                         .track_focus(&self.emote_picker_focus)
@@ -18196,7 +18240,7 @@ impl SpectateApp {
                     div()
                         .id("emote-picker-grid")
                         .w_full()
-                        .h(px(PICKER_PANEL_HEIGHT))
+                        .h(px(panel_height))
                         .track_focus(&self.emote_picker_focus)
                         .focus(focus::style)
                         .on_key_down(cx.listener(Self::on_emote_picker_key))
@@ -18296,16 +18340,35 @@ impl SpectateApp {
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.select_emote_source(candidate, cx);
                     }))
-                    .child(icon_svg(
-                        candidate.icon(),
-                        if active { TEXT } else { MUTED },
-                        16.0,
-                    )),
+                    .child(match candidate.mark() {
+                        PickerMark::Icon(path) => {
+                            icon_svg(path, if active { TEXT } else { MUTED }, 16.0)
+                                .into_any_element()
+                        }
+                        PickerMark::Name(name) => div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(1.0))
+                            .text_size(px(9.0))
+                            .line_height(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(if active { TEXT } else { MUTED }))
+                            .child(name)
+                            .children(candidate.global().then(|| {
+                                icon_svg(icons::PICKER_GLOBAL, if active { TEXT } else { DIM }, 8.0)
+                            }))
+                            .into_any_element(),
+                    }),
             );
         }
 
         div()
             .id("emote-picker-panel")
+            // The backdrop under the panel closes the picker on a press. The
+            // panel blocks it, so a press on a cell, the rail, or the search
+            // reaches that control instead of closing the picker first.
+            .occlude()
             .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| {
                 this.close_emote_picker(window, cx);
                 // The press that dismisses the picker must not also hit the
@@ -18942,9 +19005,10 @@ impl SpectateApp {
             }
         }
 
-        if let Some(login) = crate::fake_input::toast_login() {
-            self.announce_live(std::slice::from_ref(&login), cx);
-            tracing::info!(login = %login, "fake live card added");
+        let logins = crate::fake_input::toast_logins();
+        if !logins.is_empty() {
+            self.announce_live(&logins, cx);
+            tracing::info!(count = logins.len(), "fake live cards added");
         }
 
         if crate::fake_input::person_card_demo() {
@@ -20236,41 +20300,7 @@ impl SpectateApp {
                                     .h_full(),
                             );
                         } else {
-                            // Paint every copy from the chat's one clock.
-                            // GPUI's img owns a private clock per element, so
-                            // duplicates would start at different frames.
-                            let timing =
-                                self.chat_frame_timings
-                                    .get(key)
-                                    .cloned()
-                                    .unwrap_or_else(|| {
-                                        Arc::new(FrameTiming::new(image.frame_count(), |index| {
-                                            Duration::from(image.delay(index))
-                                        }))
-                                    });
-                            let frame = timing.frame_at(phase);
-                            // Wake on this frame's deadline instead of asking
-                            // for every display frame while the row is visible.
-                            if let Some(remaining) = timing.next_delay(phase) {
-                                self.schedule_emote_frame(self.chat_epoch + phase + remaining, cx);
-                            }
-                            let painted = image.clone();
-                            slot = slot.child(
-                                canvas(
-                                    move |_, _, _| frame,
-                                    move |bounds, frame, window, _| {
-                                        let _ = window.paint_image(
-                                            bounds,
-                                            Corners::default(),
-                                            painted.clone(),
-                                            frame,
-                                            false,
-                                        );
-                                    },
-                                )
-                                .w_full()
-                                .h_full(),
-                            );
+                            slot = slot.child(self.animated_emote(key, &image, phase, cx));
                         }
                     } else if face == ChatEmoteFace::Loading {
                         // A loading emote keeps its reserved width and draws a
@@ -20709,6 +20739,44 @@ impl SpectateApp {
             };
             self.ensure_image(key, url, cx);
         }
+    }
+
+    /// A multi-frame emote painted from the chat's one clock. GPUI's img owns
+    /// a private clock per element, so duplicates would start at different
+    /// frames, and it does not animate a rendered image at all.
+    fn animated_emote(
+        &self,
+        key: &str,
+        image: &Arc<RenderImage>,
+        phase: Duration,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let timing = self
+            .chat_frame_timings
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| {
+                Arc::new(FrameTiming::new(image.frame_count(), |index| {
+                    Duration::from(image.delay(index))
+                }))
+            });
+        let frame = timing.frame_at(phase);
+        // Wake on this frame's deadline instead of asking for every display
+        // frame while the emote is visible.
+        if let Some(remaining) = timing.next_delay(phase) {
+            self.schedule_emote_frame(self.chat_epoch + phase + remaining, cx);
+        }
+        let painted = image.clone();
+        canvas(
+            move |_, _, _| frame,
+            move |bounds, frame, window, _| {
+                let _ =
+                    window.paint_image(bounds, Corners::default(), painted.clone(), frame, false);
+            },
+        )
+        .w_full()
+        .h_full()
+        .into_any_element()
     }
 
     /// Wake the shell when the chat's animated emotes change frame. A paint
@@ -22971,16 +23039,52 @@ impl SpectateApp {
                 self.time_display,
             )));
         } else {
-            // The word and the gap sit on one line. The gap sits in a fixed
-            // slot, so the number appearing cannot widen the readout and shift
-            // the buttons beside it.
-            let (word, gap) = live_edge::time_parts(behind);
-            time_label = time_label.child(word).child(
-                div()
-                    .flex_none()
-                    .w(px(PLAYER_BAR_LIVE_SECONDS_WIDTH))
-                    .child(gap),
-            );
+            // The readout carries the real playback state, so a stream that is
+            // still connecting or retrying never reads as live. The gap sits in
+            // a fixed slot beside it, so the number appearing cannot widen the
+            // readout and shift the buttons beside it.
+            let connection = top_bar::Connection::from_signals(top_bar::Signals {
+                watching: match self.focus {
+                    Pane::Second => self.split.is_some(),
+                    Pane::Primary => self.playing_channel.is_some(),
+                },
+                vod: false,
+                paused,
+                playing: match self.focus {
+                    Pane::Second => self.split.as_ref().is_some_and(|pane| pane.ready),
+                    Pane::Primary => self.video_ready,
+                },
+                recovering: self.recovering,
+                failed: self.failure.is_some() && !self.recovering,
+                offline: self
+                    .failure
+                    .as_ref()
+                    .is_some_and(failure::Notice::is_offline),
+            })
+            .unwrap_or(top_bar::Connection::Connecting);
+            let (dot, text_color) = match connection.tone() {
+                top_bar::Tone::Live => (LIVE_TEXT, LIVE_TEXT),
+                top_bar::Tone::Progress => (ACCENT_ON_DARK, TEXT),
+                top_bar::Tone::Muted => (MUTED, MUTED),
+                top_bar::Tone::Error => (ERROR, TEXT),
+            };
+            let gap = if connection == top_bar::Connection::Live {
+                live_edge::time_gap(behind)
+            } else {
+                String::new()
+            };
+            time_label = time_label
+                .gap(px(5.0))
+                .text_color(rgb(text_color))
+                .font_weight(FontWeight::BOLD)
+                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(rgb(dot)))
+                .child(connection.label())
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(PLAYER_BAR_LIVE_SECONDS_WIDTH))
+                        .child(gap),
+                );
         }
         if is_vod {
             time_label = time_label
@@ -25703,53 +25807,6 @@ impl Render for SpectateApp {
             top_bar::Location::Home
         };
         let location_label = location.label();
-        let player_ready = match self.focus {
-            Pane::Second => self.split.as_ref().is_some_and(|pane| pane.ready),
-            Pane::Primary => self.video_ready,
-        };
-        let connection = top_bar::Connection::from_signals(top_bar::Signals {
-            watching: watching
-                || self.split.as_ref().is_some_and(|pane| pane.ready)
-                || current_vod.is_some(),
-            vod: current_vod.is_some() && self.focus == Pane::Primary,
-            paused,
-            playing: player_ready,
-            recovering: self.recovering,
-            failed: self.failure.is_some() && !self.recovering,
-            offline: self
-                .failure
-                .as_ref()
-                .is_some_and(failure::Notice::is_offline),
-        });
-        let connection_chip = connection.map(|connection| {
-            let (dot, text_color) = match connection.tone() {
-                top_bar::Tone::Live => (LIVE_TEXT, TEXT),
-                top_bar::Tone::Progress => (ACCENT_ON_DARK, TEXT),
-                top_bar::Tone::Muted => (MUTED, MUTED),
-                top_bar::Tone::Error => (ERROR, TEXT),
-            };
-            div()
-                .id("top-connection")
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .h(px(24.0))
-                .px(px(8.0))
-                .rounded(px(4.0))
-                .bg(rgb(BG))
-                .border_1()
-                .border_color(rgb(BORDER))
-                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(rgb(dot)))
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(text_color))
-                        .child(connection.label()),
-                )
-        });
-
         let live_count = self.followed.iter().filter(|channel| channel.live).count();
         let account = if self.auth.is_some() {
             // The account row lives in the sidebar footer. Keeping an empty
@@ -26054,8 +26111,7 @@ impl Render for SpectateApp {
                             .child(SharedString::from(location_label))
                     } else {
                         div().id("top-location-empty").flex_1()
-                    })
-                    .children(if wide_context { connection_chip } else { None }),
+                    }),
             )
             .children(update_button)
             .child(
@@ -38598,24 +38654,40 @@ mod tests {
         let at_top = point(px(0.0), px(0.0));
 
         // The first cell leaves the scroll where it is.
-        assert_eq!(super::picker_scroll_top(&sections, 0, 8, at_top), 0.0);
+        assert_eq!(
+            super::picker_scroll_top(&sections, 0, 8, super::PICKER_PANEL_HEIGHT, at_top),
+            0.0
+        );
         // A cell already in the page does not move it either. Cell 10 is the
         // first cell of the second row, which the offset of 38 shows in full.
         assert_eq!(
-            super::picker_scroll_top(&sections, 10, 8, point(px(0.0), px(-38.0))),
+            super::picker_scroll_top(
+                &sections,
+                10,
+                8,
+                super::PICKER_PANEL_HEIGHT,
+                point(px(0.0), px(-38.0))
+            ),
             38.0
         );
         // A cell past the page scrolls the least distance that shows it, and
         // never past the end of the content.
-        let far = super::picker_scroll_top(&sections, 45, 8, at_top);
+        let far = super::picker_scroll_top(&sections, 45, 8, super::PICKER_PANEL_HEIGHT, at_top);
         assert!(far > 0.0);
         let last = 12 + 40 - 1;
-        let bottom = super::picker_scroll_top(&sections, last, 8, at_top);
+        let bottom =
+            super::picker_scroll_top(&sections, last, 8, super::PICKER_PANEL_HEIGHT, at_top);
         assert!(bottom >= far);
         // A stale offset from a longer list clamps back into this one and
         // brings the first cell below its section heading.
         assert_eq!(
-            super::picker_scroll_top(&sections, 0, 8, point(px(0.0), px(-100_000.0))),
+            super::picker_scroll_top(
+                &sections,
+                0,
+                8,
+                super::PICKER_PANEL_HEIGHT,
+                point(px(0.0), px(-100_000.0))
+            ),
             16.0
         );
     }
@@ -38938,7 +39010,10 @@ mod tests {
     fn the_favourites_source_uses_the_star() {
         use super::PickerSource;
         assert_eq!(PickerSource::Favorites.label(), "Favourites");
-        assert_eq!(PickerSource::Favorites.icon(), crate::icons::STAR);
+        assert_eq!(
+            PickerSource::Favorites.mark(),
+            super::PickerMark::Icon(crate::icons::STAR)
+        );
     }
 
     #[test]
@@ -38969,14 +39044,14 @@ mod tests {
     }
 
     #[test]
-    fn every_picker_source_has_its_own_icon() {
+    fn every_picker_source_has_its_own_mark() {
         use super::PickerSource;
         for (index, source) in PickerSource::ALL.iter().enumerate() {
             assert!(
-                !PickerSource::ALL[..index]
-                    .iter()
-                    .any(|earlier| earlier.icon() == source.icon()),
-                "{source:?} reuses an icon"
+                !PickerSource::ALL[..index].iter().any(|earlier| {
+                    earlier.mark() == source.mark() && earlier.global() == source.global()
+                }),
+                "{source:?} reuses a mark"
             );
         }
     }

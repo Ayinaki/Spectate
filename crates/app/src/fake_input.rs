@@ -2,7 +2,7 @@
 //!
 //! `SPECTATE_FAKE_MENTION` adds one chat row from the named login that
 //! mentions the signed-in viewer, and `SPECTATE_FAKE_TOAST` pushes one live
-//! card for the named login. `SPECTATE_FAKE_LOGIN_TOKEN` opens the Session
+//! card for each comma separated login, all at once. `SPECTATE_FAKE_LOGIN_TOKEN` opens the Session
 //! token panel with a fake value, then its confirmation, for the warning check.
 //! Each variable is read when its path runs, so an unset variable leaves the
 //! normal path untouched. A release build does not compile this module.
@@ -12,9 +12,15 @@ pub fn mention_login() -> Option<String> {
     login("SPECTATE_FAKE_MENTION")
 }
 
-/// The login for the one fake live card, when the override is set.
-pub fn toast_login() -> Option<String> {
-    login("SPECTATE_FAKE_TOAST")
+/// The logins for the fake live cards, when the override is set. Several
+/// logins arrive together, the way channels going live in one refresh do.
+pub fn toast_logins() -> Vec<String> {
+    login("SPECTATE_FAKE_TOAST").map_or_else(Vec::new, |raw| {
+        raw.split(',')
+            .map(|login| login.trim().trim_start_matches('#').to_string())
+            .filter(|login| !login.is_empty())
+            .collect()
+    })
 }
 
 /// The login that the debug-only Windows toast hook treats as newly live.

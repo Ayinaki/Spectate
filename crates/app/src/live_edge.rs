@@ -74,18 +74,6 @@ pub fn hold(range: Option<SeekableRange>, time_pos: Option<f64>, margin: f64) ->
     (target < time_pos).then_some(target)
 }
 
-/// Whether a jump to live has to reload the playlist instead of seeking to the
-/// end of the range.
-///
-/// A playing player keeps reading, so its range end is the live edge and a seek
-/// there lands on the margin. A paused player stops reading when its cache
-/// fills, so its range end is the tail of that cache: a seek there lands a
-/// cache length behind live, and the pause leaves it there however often the
-/// control is pressed. A reload starts on the delay offset a stream start uses.
-pub fn jump_reloads(paused: Option<bool>) -> bool {
-    paused.unwrap_or(false)
-}
-
 /// The pause a reload after the live file ends starts with, and whether the
 /// pause hold ends there. mpv sets its own pause when keep-open reaches the
 /// end of the file, so the reported pause is not the viewer's. Only a pause
@@ -272,14 +260,11 @@ pub fn control_parts(delay: Option<u32>) -> (&'static str, String) {
     }
 }
 
-/// The live readout at the end of the bar in two parts: its word and the gap.
-/// The word never changes, and the gap sits in a fixed slot, so the button
-/// beside the readout stays put when the number appears or clears.
-pub fn time_parts(delay: Option<u32>) -> (&'static str, String) {
-    match delay {
-        Some(seconds) => ("LIVE", format!(" -{seconds}s")),
-        None => ("LIVE", String::new()),
-    }
+/// The gap the live readout shows beside the playback state. It sits in a
+/// fixed slot, so the button beside the readout stays put when the number
+/// appears or clears.
+pub fn time_gap(delay: Option<u32>) -> String {
+    delay.map_or_else(String::new, |seconds| format!(" -{seconds}s"))
 }
 
 #[cfg(test)]
@@ -288,8 +273,8 @@ mod tests {
         Resume::{Clamped, Kept},
         Settle,
         Step::{self, Edge, Target},
-        behind, control_parts, delay, fraction, hold, jump_reloads, position_at, relative_jump,
-        reload_pause, resume, settle, span, step, target, time_parts, window,
+        behind, control_parts, delay, fraction, hold, position_at, relative_jump, reload_pause,
+        resume, settle, span, step, target, time_gap, window,
     };
     use spectate_player::SeekableRange;
 
@@ -431,7 +416,7 @@ mod tests {
         assert_eq!(step(window, 25.0, 10.0, MARGIN), Edge);
         assert_eq!(delay(range(0.0, 30.0), None, Some(29.0), MARGIN), None);
         assert_eq!(control_parts(None), ("Live", String::new()));
-        assert_eq!(time_parts(None), ("LIVE", String::new()));
+        assert_eq!(time_gap(None), "");
     }
 
     #[test]
@@ -458,22 +443,9 @@ mod tests {
     #[test]
     fn the_labels_carry_the_measured_gap() {
         assert_eq!(control_parts(Some(12)), ("Live", " 12s".to_string()));
-        assert_eq!(time_parts(Some(12)), ("LIVE", " -12s".to_string()));
+        assert_eq!(time_gap(Some(12)), " -12s");
         // A player with no range keeps the label the press count gives it.
-        assert_eq!(time_parts(Some(30)), ("LIVE", " -30s".to_string()));
-    }
-
-    /// The readout keeps its word, so the slot the gap sits in is the only
-    /// part the number can change, and the line reads as it did before.
-    #[test]
-    fn the_time_readout_keeps_its_word_and_puts_the_gap_apart() {
-        let (word, gap) = time_parts(Some(45));
-        assert_eq!(word, "LIVE");
-        assert_eq!(format!("{word}{gap}"), "LIVE -45s");
-        assert_eq!(time_parts(None), ("LIVE", String::new()));
-        for seconds in [0, 2, 12, 999, 3600] {
-            assert_eq!(time_parts(Some(seconds)).0, "LIVE");
-        }
+        assert_eq!(time_gap(Some(30)), " -30s");
     }
 
     #[test]
@@ -518,22 +490,11 @@ mod tests {
         assert_eq!(resume(range(10.0, 10.0), 60.0, MARGIN), None);
     }
 
-    /// A paused player cannot reach the live edge with a seek, because its
-    /// demuxer stopped at the end of its cache.
-    #[test]
-    fn only_a_playing_player_reaches_the_edge_with_a_seek() {
-        assert!(jump_reloads(Some(true)));
-        assert!(!jump_reloads(Some(false)));
-        // The same reading a proxy retry uses: no reported pause is playing.
-        assert!(!jump_reloads(None));
-    }
-
     /// A catch-up seek that reaches the end of the buffered range reloads
     /// playing. mpv's keep-open pause is not the viewer's, so it does not
     /// keep the next load stopped; a viewer pause does survive.
     #[test]
     fn a_catch_up_that_ends_the_file_reloads_playing_unless_the_viewer_paused() {
-        assert!(jump_reloads(Some(true)), "an end-of-file pause reloads");
         assert_eq!(reload_pause(false), (false, true));
         assert_eq!(reload_pause(true), (true, false));
     }
