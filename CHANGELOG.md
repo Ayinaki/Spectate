@@ -2,6 +2,30 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.50 - 2026-12-19
+
+### Playback
+
+- The readout at the right of the player bar shows the real playback state with a coloured dot: Live, Connecting, Paused, Reconnecting, Offline or Stopped. While playing behind the edge, the gap sits beside it. It replaces the fixed LIVE word, and the matching chip in the top bar is gone.
+- Live returns to the live edge in one press, however long playback was paused or rewound. The player only knows the stream up to the end of its buffer, so after a pause a jump used to land that far short and needed more presses. The jump now reloads the stream at the selected Live delay.
+- Mini player: V or the player bar's Mini button shows only the video in an always-on-top window. V or Esc returns.
+- An optional global mute hotkey, Ctrl+Alt+M, mutes or unmutes playback while Spectate is in the background. It is off by default and lives in the Playback settings.
+- A reconnect notice shows over the live video while the stream reconnects, and the last frame stays on screen while the video reloads.
+
+### Chat
+
+- Clicks inside the emote picker reach the emote, the source rail or the search field instead of closing the picker.
+- Emotes in the picker animate.
+- The picker grows from six to ten rows of emotes when the chat column has room.
+- The picker's source rail has new icons: a clock for Recent, a star for Favourites, the Twitch logo, a crown for sub emotes, and the short names 7TV, FFZ and BTTV, with a small globe under the global sets.
+
+### Window and controls
+
+- Each live notification card has its own border and shadow. Cards that arrived close together used to share one frame.
+- The channel bar has Copy link and Open on Twitch buttons for the channel, or for the VOD while one plays.
+- The window and taskbar title show the stream title.
+- The channel search popup remembers recent searches and stays open when its field is clicked.
+
 ## 0.1.49 - 2026-12-15
 
 ### Sidebar

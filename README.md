@@ -3,7 +3,7 @@
 <p align="center">
   <img src="assets/LOGO@2x.png" alt="Spectate" width="96"><br>
   Spectate is a native Windows Twitch viewer: live channels and VODs, chat, and the channels you follow in one window, with no browser.<br>
-  <a href="https://github.com/Ayinaki/Spectate/releases/latest">Download</a> | <a href="https://github.com/Ayinaki/Spectate/releases/tag/v0.1.49">Latest release</a> | <a href="docs/PLAN.md">Documentation</a><br>
+  <a href="https://github.com/Ayinaki/Spectate/releases/latest">Download</a> | <a href="https://github.com/Ayinaki/Spectate/releases/tag/v0.1.50">Latest release</a> | <a href="docs/PLAN.md">Documentation</a><br>
   Contents: <a href="#download-and-install">Download</a> | <a href="#quick-start">Quick start</a> | <a href="#what-it-does">Features</a> | <a href="#keyboard-shortcuts">Keys</a> | <a href="#settings-reference">Settings</a> | <a href="#files-and-data">Files</a> | <a href="#troubleshooting">Troubleshooting</a> | <a href="#performance">Performance</a> | <a href="#build-from-source">Build</a> | <a href="#documentation">Docs</a>
 </p>
 
@@ -18,11 +18,11 @@
 ## Download and install
 Spectate needs Windows 10 or newer on x86_64.
 
-1. Download `Spectate-Setup-0.1.49.exe` from the [latest release](https://github.com/Ayinaki/Spectate/releases/latest).
-2. Compare it with `Spectate-Setup-0.1.49.exe.sha256` from the same release. In Command Prompt, in the download folder, run `certutil -hashfile Spectate-Setup-0.1.49.exe SHA256`. The two hashes must match.
+1. Download `Spectate-Setup-0.1.50.exe` from the [latest release](https://github.com/Ayinaki/Spectate/releases/latest).
+2. Compare it with `Spectate-Setup-0.1.50.exe.sha256` from the same release. In Command Prompt, in the download folder, run `certutil -hashfile Spectate-Setup-0.1.50.exe SHA256`. The two hashes must match.
 3. Run the installer. It is per user, asks for no administrator rights, installs to `%LOCALAPPDATA%\Programs\Spectate`, and includes mpv. The desktop shortcut is off by default.
 
-The portable copy is `spectate-v0.1.49-windows-x86_64.zip`. Unpack it and run `spectate.exe`. The folder holds `portable.txt`, which keeps settings, logs, and history in `config` beside the executable instead of `%APPDATA%`.
+The portable copy is `spectate-v0.1.50-windows-x86_64.zip`. Unpack it and run `spectate.exe`. The folder holds `portable.txt`, which keeps settings, logs, and history in `config` beside the executable instead of `%APPDATA%`.
 
 The build is unsigned, so SmartScreen may warn. Choose More info, then Run anyway. Release builds check the latest release on launch and show an update button when a newer installer exists. The installer is downloaded over HTTPS and checked against the release SHA-256. Starting the update stops playback and then runs the installer.
 
