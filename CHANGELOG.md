@@ -2,6 +2,13 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.51 - 2026-12-20
+
+### Window and controls
+
+- Fill mode: moving the mouse brings the hidden player bar back, and the resize pointer shows only on the thin outer border, not over the video.
+- Mini player: the Exit mini bar, V, and Esc leave mini mode, including when mini starts from fullscreen.
+
 ## 0.1.50 - 2026-12-19
 
 ### Playback
