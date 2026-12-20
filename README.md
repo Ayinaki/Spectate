@@ -36,7 +36,7 @@ The build is unsigned, so SmartScreen may warn. Choose More info, then Run anywa
 ## What it does
 
 ### Watch a channel
-- `V` toggles the mini player: the video fills the window and stays above other applications, with no top bar, sidebar, chat, channel bar or player bar. `V` or `Esc` returns to the normal window. The player bar also has a Mini button. The mode is not saved.
+- `V` toggles the mini player: the video fills the window and stays above other applications, with no top bar, sidebar, chat, channel bar or player bar. A slim bar at the top holds an Exit mini button, and `V` or `Esc` returns to the normal window from anywhere. The player bar also has a Mini button. The mode is not saved.
 - Type a login and press Enter; a pasted Twitch URL or `#name` is reduced to the login. Channel search opens a dropdown: Up and Down move, Enter watches, Esc clears a highlight, or closes the dropdown when none is set.
 - On the full-width channel bar, Copy link copies the focused channel's page, or the VOD's page while a VOD plays, and Open on Twitch opens the same link in the default browser. The compact bar leaves them out to keep the other actions in view.
 - With Reopen the last channel on, the last watched channel starts when it is live, and playback recovers after sleep or a network drop.
