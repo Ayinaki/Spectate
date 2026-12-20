@@ -353,6 +353,111 @@ pub fn unregister_global_mute(hwnd: isize) {
 #[cfg(not(windows))]
 pub fn unregister_global_mute(_: isize) {}
 
+/// What the shell's own hit test answers while the video fills the window:
+/// windowed fill, or the mini player. The interior is client area so every
+/// pointer move reaches the shell and wakes the playback bar; only the thin
+/// outer frame resizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoHit {
+    Client,
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+/// The window state the shell's fill hit test needs besides the point and the
+/// outer window size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoHitFrame {
+    /// Resize frame thickness at the window's DPI, in physical pixels.
+    pub border: i32,
+    /// Windowed fill or the mini player is on.
+    pub fill_mode: bool,
+    pub maximized: bool,
+    pub fullscreen: bool,
+}
+
+/// The shell's hit-test rule in windowed fill and in the mini player. `x` and
+/// `y` are physical pixels from the outer window's top-left corner, and
+/// `width` and `height` are its outer size. `None` leaves the normal frame to
+/// GPUI and Windows, with its caption and window buttons. A maximized or
+/// fullscreen window has no resize border, so every point inside it is client
+/// area.
+pub fn video_hit_test(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    frame: VideoHitFrame,
+) -> Option<VideoHit> {
+    if !frame.fill_mode || x < 0 || y < 0 || x >= width || y >= height {
+        return None;
+    }
+    let border = frame.border;
+    if frame.fullscreen
+        || frame.maximized
+        || border <= 0
+        || width <= border * 2
+        || height <= border * 2
+    {
+        return Some(VideoHit::Client);
+    }
+    let left = x < border;
+    let right = x >= width - border;
+    let top = y < border;
+    let bottom = y >= height - border;
+    Some(match (left, right, top, bottom) {
+        (true, _, true, _) => VideoHit::TopLeft,
+        (_, true, true, _) => VideoHit::TopRight,
+        (true, _, _, true) => VideoHit::BottomLeft,
+        (_, true, _, true) => VideoHit::BottomRight,
+        (true, ..) => VideoHit::Left,
+        (_, true, ..) => VideoHit::Right,
+        (_, _, true, _) => VideoHit::Top,
+        (_, _, _, true) => VideoHit::Bottom,
+        _ => VideoHit::Client,
+    })
+}
+
+#[cfg(windows)]
+fn video_hit_code(hit: VideoHit) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+        HTTOPRIGHT,
+    };
+
+    LRESULT(match hit {
+        VideoHit::Client => HTCLIENT as isize,
+        VideoHit::Left => HTLEFT as isize,
+        VideoHit::Right => HTRIGHT as isize,
+        VideoHit::Top => HTTOP as isize,
+        VideoHit::Bottom => HTBOTTOM as isize,
+        VideoHit::TopLeft => HTTOPLEFT as isize,
+        VideoHit::TopRight => HTTOPRIGHT as isize,
+        VideoHit::BottomLeft => HTBOTTOMLEFT as isize,
+        VideoHit::BottomRight => HTBOTTOMRIGHT as isize,
+    })
+}
+
+/// True while windowed fill or the mini player owns the shell's hit test.
+#[cfg(windows)]
+static VIDEO_HIT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Switch the shell between the normal frame and the fill hit-test rule.
+#[cfg(windows)]
+pub fn set_video_hit_test(active: bool) {
+    VIDEO_HIT_ACTIVE.store(active, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(not(windows))]
+pub fn set_video_hit_test(_: bool) {}
+
 /// OBS only checks the window style while it scans for a fullscreen game.
 #[cfg(windows)]
 const OBS_HINT_ACTIVE: u8 = 1;
@@ -440,9 +545,54 @@ unsafe extern "system" fn guard_window_proc(
     use std::time::Duration;
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVE, WM_NCCALCSIZE, WM_PAINT,
-        WM_SIZE, WM_STYLECHANGING, WM_TIMER,
+        WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST,
+        WM_PAINT, WM_SIZE, WM_STYLECHANGING, WM_TIMER,
     };
+
+    if msg == WM_NCHITTEST && VIDEO_HIT_ACTIVE.load(Ordering::SeqCst) {
+        // In windowed fill and in the mini player the shell answers the hit
+        // test itself: the whole interior is client area so a pointer move
+        // over the video reaches the reveal zone, and only the thin outer
+        // border resizes. GPUI's cached hit boxes and the top strip's default
+        // caption answer never win over that zone.
+        use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowRect, IsZoomed, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
+        };
+
+        // lparam packs the screen x and y as signed 16-bit values.
+        let x = i32::from((lparam.0 & 0xffff) as u16 as i16);
+        let y = i32::from(((lparam.0 >> 16) & 0xffff) as u16 as i16);
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        // SAFETY: hwnd is the shell window this procedure is installed on,
+        // and rect is a live out pointer.
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+            // SAFETY: both calls only read system metrics and window state.
+            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+            let border = unsafe {
+                GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)
+                    + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+            };
+            // SAFETY: hwnd is the shell window this procedure is installed on.
+            let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+            let fullscreen = OBS_HINT_STATE.load(Ordering::SeqCst) & OBS_HINT_ACTIVE != 0;
+            let frame = VideoHitFrame {
+                border,
+                fill_mode: true,
+                maximized,
+                fullscreen,
+            };
+            if let Some(hit) = video_hit_test(
+                x - rect.left,
+                y - rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                frame,
+            ) {
+                return video_hit_code(hit);
+            }
+        }
+    }
 
     if msg == WM_NCCALCSIZE
         && wparam.0 != 0
@@ -758,8 +908,18 @@ unsafe extern "system" fn video_window_proc(
     use windows::Win32::Foundation::{LRESULT, RECT};
     use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, PAINTSTRUCT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, DefWindowProcW, GetClientRect, WM_ERASEBKGND, WM_PAINT, WNDPROC,
+        CallWindowProcW, DefWindowProcW, GetClientRect, HTTRANSPARENT, WM_ERASEBKGND, WM_NCHITTEST,
+        WM_PAINT, WNDPROC,
     };
+
+    if msg == WM_NCHITTEST {
+        // The host never takes the mouse. Its owner, the GPUI shell, is in
+        // the same thread underneath it, so Windows passes the hit test down
+        // to the shell: the reveal zone, clicks, and the resize border belong
+        // there. Without this the default procedure reports the top strip of
+        // the popup as a caption.
+        return LRESULT(HTTRANSPARENT as isize);
+    }
 
     if msg == WM_ERASEBKGND || msg == WM_PAINT {
         let mut rect = RECT::default();
@@ -1076,6 +1236,42 @@ pub fn raise_without_activating(hwnd: isize) {
 
 #[cfg(not(windows))]
 pub fn raise_without_activating(_: isize) {}
+
+/// Keep the shell above other applications while the mini player is on, so
+/// its exit bar over the topmost video host stays visible and clickable. The
+/// call never activates the window and leaves its place and size alone.
+#[cfg(windows)]
+pub fn set_shell_topmost(hwnd: isize, topmost: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    };
+
+    if hwnd == 0 {
+        return;
+    }
+    let insert_after = if topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    // SAFETY: the handle is the shell window this process created; the call
+    // only changes its z-order band and reports failure without panicking.
+    unsafe {
+        let _ = SetWindowPos(
+            HWND(hwnd),
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_shell_topmost(_: isize, _: bool) {}
 
 /// GPUI 0.2.2 never reads `WindowOptions::focus` on Windows, so a new window
 /// activates itself while it is created. The hover card remembers who had the
@@ -2910,5 +3106,94 @@ mod hotkey_tests {
         );
         assert_eq!(global_hotkey_step(true, false), GlobalHotkeyStep::Register);
         assert_eq!(global_hotkey_step(true, true), GlobalHotkeyStep::Keep);
+    }
+}
+
+#[cfg(test)]
+mod hit_tests {
+    use super::{VideoHit, VideoHitFrame, video_hit_test};
+
+    const BORDER: i32 = 8;
+
+    fn frame(fill_mode: bool, maximized: bool, fullscreen: bool) -> VideoHitFrame {
+        VideoHitFrame {
+            border: BORDER,
+            fill_mode,
+            maximized,
+            fullscreen,
+        }
+    }
+
+    #[test]
+    fn the_normal_frame_keeps_its_own_hit_test() {
+        let normal = frame(false, false, false);
+        assert_eq!(video_hit_test(5, 5, 800, 600, normal), None);
+        assert_eq!(video_hit_test(400, 300, 800, 600, normal), None);
+    }
+
+    #[test]
+    fn fill_mode_resizes_only_on_the_thin_outer_border() {
+        let fill = frame(true, false, false);
+        let hit = |x, y| video_hit_test(x, y, 800, 600, fill);
+
+        // The interior is client area, including the top strip where the
+        // hidden title bar's drag and window buttons used to sit.
+        assert_eq!(hit(8, 8), Some(VideoHit::Client));
+        assert_eq!(hit(400, 20), Some(VideoHit::Client));
+        assert_eq!(hit(400, 300), Some(VideoHit::Client));
+        assert_eq!(hit(791, 591), Some(VideoHit::Client));
+
+        // One pixel into the border on any side, the border owns the point.
+        assert_eq!(hit(400, 7), Some(VideoHit::Top));
+        assert_eq!(hit(400, 8), Some(VideoHit::Client));
+        assert_eq!(hit(7, 300), Some(VideoHit::Left));
+        assert_eq!(hit(792, 300), Some(VideoHit::Right));
+        assert_eq!(hit(400, 592), Some(VideoHit::Bottom));
+        assert_eq!(hit(0, 300), Some(VideoHit::Left));
+        assert_eq!(hit(799, 300), Some(VideoHit::Right));
+        assert_eq!(hit(400, 0), Some(VideoHit::Top));
+        assert_eq!(hit(400, 599), Some(VideoHit::Bottom));
+
+        // Corners belong to their two edges together.
+        assert_eq!(hit(0, 0), Some(VideoHit::TopLeft));
+        assert_eq!(hit(7, 7), Some(VideoHit::TopLeft));
+        assert_eq!(hit(792, 0), Some(VideoHit::TopRight));
+        assert_eq!(hit(0, 592), Some(VideoHit::BottomLeft));
+        assert_eq!(hit(799, 599), Some(VideoHit::BottomRight));
+
+        // Points outside the window are not ours to answer.
+        assert_eq!(hit(-1, 300), None);
+        assert_eq!(hit(800, 300), None);
+        assert_eq!(hit(400, -1), None);
+        assert_eq!(hit(400, 600), None);
+    }
+
+    #[test]
+    fn a_maximized_or_fullscreen_window_has_no_resize_border() {
+        for (maximized, fullscreen) in [(true, false), (false, true), (true, true)] {
+            let state = frame(true, maximized, fullscreen);
+            for (x, y) in [(0, 0), (400, 300), (799, 599)] {
+                assert_eq!(
+                    video_hit_test(x, y, 800, 600, state),
+                    Some(VideoHit::Client),
+                    "({x}, {y}) maximized={maximized} fullscreen={fullscreen}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_without_room_for_a_border_is_all_client_area() {
+        let no_border = VideoHitFrame {
+            border: 0,
+            ..frame(true, false, false)
+        };
+        assert_eq!(
+            video_hit_test(0, 0, 800, 600, no_border),
+            Some(VideoHit::Client)
+        );
+        let fill = frame(true, false, false);
+        assert_eq!(video_hit_test(1, 1, 10, 10, fill), Some(VideoHit::Client));
+        assert_eq!(video_hit_test(10, 0, 10, 10, fill), None);
     }
 }

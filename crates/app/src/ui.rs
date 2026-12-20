@@ -108,6 +108,8 @@ const CHANNEL_MAX_LEN: usize = 25;
 const TOKEN_MAX_LEN: usize = 200;
 const CLIENT_ID_MAX_LEN: usize = 64;
 const PLAYER_BAR_HEIGHT: f32 = 76.0;
+/// The strip the mini player leaves above the video for its exit bar.
+const MINI_EXIT_BAR_HEIGHT: f32 = 34.0;
 /// The notice panel sits at the top of the video area, away from the player
 /// bar at the bottom.
 const NOTICE_PANEL_TOP: f32 = 8.0;
@@ -1502,6 +1504,10 @@ struct SpectateApp {
     /// Rate limit for automatic muted-range skips.
     muted_skip_at: Option<Instant>,
     last_mouse_move: Instant,
+    /// Last cursor sample the fill-mode poll saw. A pointer that moves inside
+    /// the window wakes the playback bar even if the native video host took
+    /// the mouse message.
+    fill_pointer: Option<(i32, i32)>,
     /// Window origin and pointer position during a title bar drag.
     window_drag: Option<(i32, i32, i32, i32)>,
     /// A caption press that Windows has not taken over yet.
@@ -2286,6 +2292,62 @@ fn player_bar_reserved_height(mini_player: bool, mpv_present: bool) -> f32 {
         0.0
     } else {
         PLAYER_BAR_HEIGHT
+    }
+}
+
+/// The stored fill amount when windowed fill is not running a transition.
+/// Fullscreen and the mini player collapse the chrome through fill_progress
+/// on their own, so the stored amount belongs only to windowed fill. Leaving
+/// fullscreen or mini with a stale 1.0 left the normal window chromeless.
+fn resting_fill_amount(fill_window: bool) -> f32 {
+    if fill_window { 1.0 } else { 0.0 }
+}
+
+/// How far the chrome is collapsed: fullscreen and the mini player always
+/// collapse it, and windowed fill follows its animated amount.
+fn fill_progress_for(fullscreen: bool, mini_player: bool, fill_amount: f32) -> f32 {
+    if fullscreen || mini_player {
+        1.0
+    } else {
+        fill_amount.clamp(0.0, 1.0)
+    }
+}
+
+/// The top of the video below the shell chrome, in logical pixels: the mini
+/// player leaves its exit bar at the top; otherwise the top bar's visible
+/// height applies.
+fn video_top_inset(mini_player: bool, visible_top_bar: f32) -> f32 {
+    if mini_player {
+        MINI_EXIT_BAR_HEIGHT
+    } else {
+        visible_top_bar.round()
+    }
+}
+
+/// True when a key press leaves the mini player. In mini the top bar, the
+/// player bar, and every text field are off screen, so Esc and the bound
+/// mini-player key both leave whatever held the keyboard before.
+fn mini_exit_press(key: &str, bound: bool, mini_player: bool) -> bool {
+    mini_player && (key.eq_ignore_ascii_case("escape") || bound)
+}
+
+/// True when the fill-mode poll should wake the playback bar: windowed fill is
+/// on and the real cursor is inside the shell at a different spot than the
+/// last sample, or has just entered it. The poll only reads the cursor
+/// position and never moves it.
+fn fill_pointer_moved(
+    fill_window: bool,
+    mini_player: bool,
+    last: Option<(i32, i32)>,
+    now: Option<(i32, i32)>,
+) -> bool {
+    if !fill_window || mini_player {
+        return false;
+    }
+    match (last, now) {
+        (Some(before), Some(after)) => before != after,
+        (None, Some(_)) => true,
+        _ => false,
     }
 }
 
@@ -3933,6 +3995,7 @@ impl SpectateApp {
             last_vod_save: Instant::now(),
             muted_skip_at: None,
             last_mouse_move: Instant::now(),
+            fill_pointer: None,
             window_drag: None,
             pending_drag: None,
             move_requested_at: None,
@@ -8651,6 +8714,13 @@ impl SpectateApp {
             cx.stop_propagation();
             return;
         }
+        let mini_press = keys.matches(
+            keymap::Action::MiniPlayer,
+            &keystroke.key,
+            keystroke.modifiers.control,
+            keystroke.modifiers.shift,
+            keystroke.modifiers.alt,
+        );
         if keystroke.key.eq_ignore_ascii_case("f1") {
             self.open_shortcuts(window, cx);
             cx.stop_propagation();
@@ -8663,14 +8733,8 @@ impl SpectateApp {
         ) {
             self.toggle_fullscreen(window, cx);
             cx.stop_propagation();
-        } else if (keys.matches(
-            keymap::Action::MiniPlayer,
-            &keystroke.key,
-            keystroke.modifiers.control,
-            keystroke.modifiers.shift,
-            keystroke.modifiers.alt,
-        ) && !text_field_focused)
-            || (keystroke.key == "escape" && self.mini_player)
+        } else if mini_exit_press(&keystroke.key, mini_press, self.mini_player)
+            || (mini_press && !text_field_focused)
         {
             self.toggle_mini_player(window, cx);
             cx.stop_propagation();
@@ -9208,11 +9272,7 @@ impl SpectateApp {
     }
 
     fn fill_progress(&self) -> f32 {
-        if self.fullscreen || self.mini_player {
-            1.0
-        } else {
-            self.fill_amount.clamp(0.0, 1.0)
-        }
+        fill_progress_for(self.fullscreen, self.mini_player, self.fill_amount)
     }
 
     /// Keep the GPUI rows and the mpv child on the same bottom edge. The
@@ -9317,13 +9377,15 @@ impl SpectateApp {
         } else {
             self.focus_handle.focus(window);
         }
+        self.fill_pointer = None;
+        win32::set_video_hit_test(self.fill_window || self.mini_player);
         tracing::info!(fill_window = self.fill_window, "window fill toggled");
         self.animate_fill(cx);
     }
 
     /// Toggle the mini player: the video fills the window and stays above other
-    /// applications, with no shell chrome around it. Fullscreen and windowed
-    /// fill are exclusive with it.
+    /// applications, with only a slim exit bar above it. Fullscreen and
+    /// windowed fill are exclusive with it.
     fn toggle_mini_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_channel_search(cx);
         if self.fullscreen {
@@ -9331,11 +9393,9 @@ impl SpectateApp {
             window.toggle_fullscreen();
             self.fullscreen = false;
         }
-        if self.fill_window {
-            self.fill_window = false;
-            self.fill_anim = None;
-            self.fill_amount = 0.0;
-        }
+        self.fill_window = false;
+        self.fill_anim = None;
+        self.fill_amount = resting_fill_amount(self.fill_window);
         let entering = !self.mini_player;
         self.mini_player = entering;
         self.follow_hover = None;
@@ -9343,6 +9403,8 @@ impl SpectateApp {
         self.close_scrub_preview(cx);
         self.last_mouse_move = Instant::now();
         self.sync_mini_topmost();
+        self.fill_pointer = None;
+        win32::set_video_hit_test(self.fill_window || self.mini_player);
         if entering {
             self.screen_focus.focus(window);
         } else {
@@ -9355,9 +9417,13 @@ impl SpectateApp {
         cx.notify();
     }
 
-    /// Apply the mini player's always-on-top state to every video host the
-    /// shell owns. The hosts keep their place, size, and focus.
+    /// Apply the mini player's always-on-top state to the shell and every
+    /// video host it owns, so the exit bar above the topmost video stays
+    /// visible and clickable. Place, size, and focus stay as they are.
     fn sync_mini_topmost(&self) {
+        if let Some(owner) = self.hwnd {
+            win32::set_shell_topmost(owner, self.mini_player);
+        }
         let videos = [
             self.video_hwnd,
             self.split.as_ref().and_then(|pane| pane.video),
@@ -9395,7 +9461,9 @@ impl SpectateApp {
         }
         window.toggle_fullscreen();
         self.fill_anim = None;
-        self.fill_amount = if entering { 1.0 } else { 0.0 };
+        self.fill_amount = resting_fill_amount(self.fill_window);
+        self.fill_pointer = None;
+        win32::set_video_hit_test(self.fill_window || self.mini_player);
         self.follow_hover = None;
         self.close_follow_card(cx);
         self.close_scrub_preview(cx);
@@ -16120,7 +16188,7 @@ impl SpectateApp {
         let visible = 1.0 - fill;
         let width = f32::from(self.window_bounds.size.width);
         let left = (self.sidebar_width_for(width) * visible).round();
-        let top = (TOP_BAR_HEIGHT * visible).round();
+        let top = video_top_inset(self.mini_player, TOP_BAR_HEIGHT * visible);
         let right = if self.fullscreen {
             self.right_panel_width_for(width).round()
         } else {
@@ -16760,6 +16828,31 @@ impl SpectateApp {
                     cx.notify();
                 }
             });
+        }
+
+        // A pointer that moves inside the window wakes the playback bar in
+        // fill mode, even if the native video host swallowed the mouse
+        // message. The poll only reads the cursor position.
+        if self.fill_window && !self.mini_player {
+            let sample = match self.hwnd {
+                Some(hwnd) if win32::cursor_in_client(hwnd) => win32::cursor_position(),
+                _ => None,
+            };
+            if fill_pointer_moved(
+                self.fill_window,
+                self.mini_player,
+                self.fill_pointer,
+                sample,
+            ) {
+                self.last_mouse_move = Instant::now();
+                if !self.controls_visible {
+                    self.set_controls_visible(true, cx);
+                    notify = true;
+                }
+            }
+            self.fill_pointer = sample;
+        } else {
+            self.fill_pointer = None;
         }
 
         if self.video_fills_window()
@@ -29504,6 +29597,39 @@ impl Render for SpectateApp {
             self.window_title = Some(title);
         }
         root = root.child(content);
+        if self.mini_player {
+            // The mini player keeps one control on screen: a slim bar at the
+            // top, above the video, with the exit button. The video host is
+            // fitted below this strip, and the whole shell is topmost in mini
+            // so the bar stays visible over other applications.
+            let exit = bar_button("Exit mini", false)
+                .id("exit-mini")
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.toggle_mini_player(window, cx);
+                    cx.stop_propagation();
+                }));
+            root = root.child(
+                div()
+                    .id("mini-exit-bar")
+                    .occlude()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .h(px(MINI_EXIT_BAR_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .bg(rgb(BG))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .text_size(px(11.0))
+                    .text_color(rgb(MUTED))
+                    .child("Mini player")
+                    .child(exit),
+            );
+        }
         if let Some(card) = self.render_person_card(cx) {
             root = root.child(card);
         }
@@ -37472,6 +37598,90 @@ mod tests {
         assert_eq!(super::player_bar_reserved_height(true, true), 0.0);
         assert_eq!(super::player_bar_reserved_height(false, true), 76.0);
         assert_eq!(super::player_bar_reserved_height(false, false), 0.0);
+    }
+
+    #[test]
+    fn the_mini_exit_bar_sits_above_the_video() {
+        assert_eq!(
+            super::video_top_inset(true, 0.0),
+            super::MINI_EXIT_BAR_HEIGHT
+        );
+        assert_eq!(
+            super::video_top_inset(true, 56.0),
+            super::MINI_EXIT_BAR_HEIGHT
+        );
+        assert_eq!(super::video_top_inset(false, 0.0), 0.0);
+        assert_eq!(super::video_top_inset(false, 40.4), 40.0);
+    }
+
+    #[test]
+    fn leaving_mini_and_fullscreen_restores_the_normal_layout() {
+        use super::{fill_progress_for, resting_fill_amount};
+
+        // Fullscreen collapses the chrome through fill_progress without
+        // writing the stored fill amount, so leaving it restores the normal
+        // layout.
+        let stored = resting_fill_amount(false);
+        assert_eq!(stored, 0.0);
+        assert_eq!(fill_progress_for(true, false, stored), 1.0);
+        assert_eq!(fill_progress_for(false, false, stored), 0.0);
+        // Mini entered from fullscreen or fill leaves the stored amount at 0,
+        // so leaving mini shows the normal window instead of a collapsed one.
+        assert_eq!(fill_progress_for(false, true, 0.0), 1.0);
+        assert_eq!(fill_progress_for(false, false, stored), 0.0);
+        // Windowed fill is the only mode that stores 1.0.
+        assert_eq!(resting_fill_amount(true), 1.0);
+        assert_eq!(
+            fill_progress_for(false, false, resting_fill_amount(true)),
+            1.0
+        );
+    }
+
+    #[test]
+    fn mini_mode_leaves_on_esc_or_its_bound_key_whatever_holds_focus() {
+        use super::mini_exit_press;
+
+        assert!(mini_exit_press("escape", false, true));
+        assert!(mini_exit_press("v", true, true));
+        assert!(mini_exit_press("escape", true, true));
+        assert!(!mini_exit_press("escape", false, false));
+        assert!(!mini_exit_press("v", true, false));
+        assert!(!mini_exit_press("v", false, true));
+        assert!(!mini_exit_press("space", false, true));
+        assert!(!mini_exit_press("f12", false, true));
+    }
+
+    #[test]
+    fn the_fill_poll_wakes_only_when_the_cursor_moves_inside() {
+        use super::fill_pointer_moved;
+
+        assert!(fill_pointer_moved(
+            true,
+            false,
+            Some((10, 10)),
+            Some((11, 10))
+        ));
+        assert!(fill_pointer_moved(true, false, None, Some((10, 10))));
+        assert!(!fill_pointer_moved(
+            true,
+            false,
+            Some((10, 10)),
+            Some((10, 10))
+        ));
+        assert!(!fill_pointer_moved(true, false, Some((10, 10)), None));
+        assert!(!fill_pointer_moved(true, false, None, None));
+        assert!(!fill_pointer_moved(
+            true,
+            true,
+            Some((10, 10)),
+            Some((11, 10))
+        ));
+        assert!(!fill_pointer_moved(
+            false,
+            false,
+            Some((10, 10)),
+            Some((11, 10))
+        ));
     }
 
     #[test]
