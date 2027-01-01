@@ -2,6 +2,25 @@
 
 What changed in each Spectate build, newest first.
 
+## 0.1.52 - 2027-01-01
+
+### Playback
+
+- Returning from an ad break skips segments you already watched. When the buffer runs low, Spectate can adjust playback speed without seeking backwards.
+- The DVR timeline follows the available seek range. Seeking a VOD in split view affects only the pane playing it.
+- Turn on closed captions in Playback settings and adjust their size and position for both panes.
+
+### Sidebar
+
+- History groups repeated visits by channel and shows when you last watched and how long you watched in total. Removing a channel asks for confirmation and keeps your saved VOD positions.
+- Followed channels refresh as streams start and end. Hovering a collapsed channel shows one preview.
+
+### Window and controls
+
+- The picture stays centred as panels slide. Channel buttons keep a single layout while chat opens or closes.
+- In Fill mode, a stationary pointer no longer keeps waking the player controls.
+- Settings scrolls smoothly and the player shows fewer duplicate quality and live indicators.
+
 ## 0.1.51 - 2026-12-20
 
 ### Window and controls
