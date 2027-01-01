@@ -95,6 +95,20 @@ where
         _ => LiveDelay::Normal,
     })
 }
+
+fn deserialize_caption_size<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u8, D::Error> {
+    Ok(i64::deserialize(input)?.clamp(50, 200) as u8)
+}
+
+fn caption_choice<'de, const DEFAULT: u8, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<u8, D::Error> {
+    Ok(match i64::deserialize(input)? {
+        choice @ 0..=2 => choice as u8,
+        _ => DEFAULT,
+    })
+}
+
 /// A followed channel that goes live flashes the taskbar button, because the
 /// window is often behind something else while the viewer waits.
 pub const DEFAULT_FLASH_LIVE_FOLLOWS: bool = true;
@@ -253,6 +267,16 @@ pub struct Settings {
     /// without the key get Normal, which keeps the old 4 s.
     #[serde(default, deserialize_with = "deserialize_live_delay")]
     pub live_delay: LiveDelay,
+    pub captions: bool,
+    /// Vertical placement, from top (0) through center (1) to bottom (2).
+    #[serde(deserialize_with = "caption_choice::<2, _>")]
+    pub caption_position: u8,
+    /// Percentage of the default caption size.
+    #[serde(deserialize_with = "deserialize_caption_size")]
+    pub caption_size: u8,
+    /// Horizontal alignment, from left (0) through center (1) to right (2).
+    #[serde(deserialize_with = "caption_choice::<1, _>")]
+    pub caption_alignment: u8,
     /// Hide the video window and decode audio only, keeping chat visible.
     pub audio_only: bool,
     /// The viewer's own Twitch app client id. It is not a secret. Empty uses
@@ -566,6 +590,10 @@ impl Default for Settings {
             hls_proxy: !cfg!(debug_assertions),
             dvr_window: DEFAULT_DVR_WINDOW,
             live_delay: LiveDelay::Normal,
+            captions: false,
+            caption_position: 2,
+            caption_size: 100,
+            caption_alignment: 1,
             audio_only: false,
             twitch_client_id: String::new(),
             last_identity: None,
@@ -741,21 +769,12 @@ impl Settings {
         self.watch_stats.clear();
     }
 
-    /// Drop the one entry for this channel. Logins are case insensitive, and a
-    /// channel watched twice has one entry per session, so this removes the
-    /// first match only and leaves every other row alone.
-    pub fn remove_watch_entry(&mut self, channel: &str) -> bool {
-        let found = self
-            .watch_history
-            .iter()
-            .position(|entry| entry.channel.eq_ignore_ascii_case(channel));
-        match found {
-            Some(index) => {
-                self.watch_history.remove(index);
-                true
-            }
-            None => false,
-        }
+    /// Remove all sidebar sessions for one channel, keeping VOD positions.
+    pub fn remove_watch_channel(&mut self, channel: &str) -> bool {
+        let before = self.watch_history.len();
+        self.watch_history
+            .retain(|entry| !entry.channel.eq_ignore_ascii_case(channel));
+        self.watch_history.len() != before
     }
 
     /// Past the cap the position watched longest ago goes, so a video the
@@ -1073,6 +1092,10 @@ mod tests {
             hls_proxy: false,
             dvr_window: 300,
             live_delay: LiveDelay::Large,
+            captions: true,
+            caption_position: 0,
+            caption_size: 150,
+            caption_alignment: 2,
             audio_only: true,
             twitch_client_id: "abc123".to_string(),
             last_identity: Some(LastIdentity {
@@ -1404,6 +1427,10 @@ mod tests {
         assert!(!settings.muted);
         assert!(settings.hardware_decode);
         assert_eq!(settings.dvr_window, DEFAULT_DVR_WINDOW);
+        assert!(!settings.captions);
+        assert_eq!(settings.caption_position, 2);
+        assert_eq!(settings.caption_size, 100);
+        assert_eq!(settings.caption_alignment, 1);
         assert!(settings.twitch_client_id.is_empty());
         assert_eq!(settings.client_id(), DEFAULT_TWITCH_CLIENT_ID);
         assert!(!settings.sidebar_collapsed);
@@ -1956,6 +1983,10 @@ mod tests {
         let mut original = Settings {
             channel: "tarik".to_string(),
             volume: 40.0,
+            captions: true,
+            caption_position: 1,
+            caption_size: 75,
+            caption_alignment: 0,
             ..Settings::default()
         };
         original.channel_prefs.insert(
@@ -1973,6 +2004,25 @@ mod tests {
         let imported = load(&exported).unwrap();
         assert_eq!(imported, original);
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn imported_captions_keep_valid_placement_and_size() {
+        let dir = temp_dir("caption-import");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &path,
+            r#"{"caption_position":-1,"caption_alignment":300,"caption_size":300}"#,
+        )
+        .unwrap();
+        let settings = load(&path).unwrap();
+        assert_eq!(settings.caption_position, 2);
+        assert_eq!(settings.caption_alignment, 1);
+        assert_eq!(settings.caption_size, 200);
+        fs::write(&path, r#"{"caption_size":-10}"#).unwrap();
+        assert_eq!(load(&path).unwrap().caption_size, 50);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2318,6 +2368,10 @@ mod tests {
             hls_proxy: false,
             dvr_window: 300,
             live_delay: LiveDelay::Large,
+            captions: true,
+            caption_position: 1,
+            caption_size: 200,
+            caption_alignment: 0,
             audio_only: true,
             twitch_client_id: "abc123".to_string(),
             last_identity: Some(LastIdentity {
@@ -2464,7 +2518,7 @@ mod tests {
     }
 
     #[test]
-    fn removing_one_entry_leaves_the_others() {
+    fn removing_a_watch_channel_leaves_other_sessions_in_order() {
         let mut settings = Settings::default();
         settings.record_watch(watch_entry("a", 1, 60));
         settings.record_watch(watch_entry("b", 2, 90));
@@ -2472,7 +2526,8 @@ mod tests {
         let newest = settings.watch_history[0].clone();
         let oldest = settings.watch_history[2].clone();
 
-        assert!(settings.remove_watch_entry("B"));
+        settings.record_watch(watch_entry("B", 4, 120));
+        assert!(settings.remove_watch_channel("B"));
 
         assert_eq!(settings.watch_history.len(), 2);
         assert_eq!(settings.watch_history[0].channel, "c");
@@ -2482,7 +2537,7 @@ mod tests {
         assert_eq!(settings.watch_history[1].started_at, oldest.started_at);
         assert_eq!(settings.watch_history[1].seconds, oldest.seconds);
 
-        assert!(!settings.remove_watch_entry("b"));
+        assert!(!settings.remove_watch_channel("b"));
         assert_eq!(settings.watch_history.len(), 2);
     }
 

@@ -25,7 +25,8 @@ use spectate_chat::{
     next_page_offset, probe_page_offset, resolve, split_links,
 };
 use spectate_player::{
-    BackendStats, Event, Mpv, MpvOptions, Url, VideoBackend, compact_label, next_speed,
+    BackendStats, CaptionOptions, Event, Mpv, MpvOptions, Url, VideoBackend, compact_label,
+    next_speed,
 };
 use spectate_proxy::{Proxy, ProxyConfig, ProxyMetrics};
 use spectate_store::{
@@ -129,10 +130,8 @@ const WATCH_RECORD_MIN: Duration = Duration::from_secs(30);
 /// Rows the sidebar history holds open before it scrolls. The store keeps
 /// two hundred entries, and the list scrolls through all of them; this only
 /// sets the height the section takes from the followed list.
-const HISTORY_ROWS: usize = 12;
-/// One history row: its 24 px box and the 1 px gap under it. The scroll box
-/// is this many rows tall.
-const HISTORY_ROW_STEP: f32 = 25.0;
+const HISTORY_ROWS: usize = 7;
+const HISTORY_ROW_STEP: f32 = 42.0;
 /// Letters the filter takes. A login is short, and a bound keeps one stuck key
 /// from filling the field.
 const HISTORY_FILTER_MAX: usize = 24;
@@ -141,11 +140,7 @@ const SIDEBAR_FILTER_MAX: usize = 40;
 /// Streamers the Profiles page lists before its Show all toggle.
 const PROFILES_TOP: usize = 8;
 const PLAYER_BAR_PADDING: f32 = 12.0;
-/// The slot the live gap sits in, in the player bar's button and in the readout
-/// at its end: the measure of " 9999s" at the button's text size and of
-/// " -999s" at the readout's. The slot keeps its width when the playhead is at
-/// the edge, so the seconds appearing cannot widen either one and shift the
-/// controls beside it.
+/// Reserve the delay width so the controls stay put when playback falls behind.
 const PLAYER_BAR_LIVE_SECONDS_WIDTH: f32 = 34.0;
 /// The control row keeps every labelled action above this width.
 const PLAYER_BAR_FULL_WIDTH: f32 = 980.0;
@@ -306,6 +301,7 @@ const CHAT_OVERDRAW: f32 = 320.0;
 /// so a small overdraw covers a scroll step without measuring the whole archive.
 const VOD_ROW_OVERDRAW: f32 = 120.0;
 const SETTINGS_SAVE_DELAY: Duration = Duration::from_millis(500);
+const WATCH_SAVE_INTERVAL: Duration = Duration::from_secs(5);
 const CONTROLS_IDLE: Duration = Duration::from_millis(2500);
 /// The switcher's public search waits this long after the last key, so a typed
 /// word is one request, and only asks when the local lists had no match.
@@ -486,6 +482,16 @@ const fn mix(color: u32, toward: u32, percent: u32) -> u32 {
 /// `color` laid over `base` at `part`, which keeps the base's darkness.
 const fn over(color: u32, base: u32, part: u32) -> u32 {
     mix(base, color, part)
+}
+
+fn activity_color(level: u8) -> u32 {
+    match level {
+        0 => 0x1a1a1c,
+        1 => over(ACCENT, PANEL, 16),
+        2 => over(ACCENT, PANEL, 35),
+        3 => over(ACCENT, PANEL, 63),
+        _ => ACCENT,
+    }
 }
 
 /// The accent as text or an icon on `surface`: lifted toward white on the
@@ -896,6 +902,7 @@ enum Confirmation {
     ClearHistory,
     /// Remove every entry from the sidebar history. Saved playheads stay.
     ClearWatchHistory,
+    RemoveWatchChannel(String),
     /// Remove the Profiles totals: the activity days and streamer times.
     ClearProfileStats,
     /// A pasted session token, waiting for the viewer to accept the access it
@@ -915,6 +922,10 @@ enum Pane {
 }
 
 impl Pane {
+    fn is_vod(self, primary_vod: bool) -> bool {
+        self == Self::Primary && primary_vod
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Primary => "1",
@@ -1117,9 +1128,7 @@ impl SettingsSection {
             Self::Playback => {
                 "Quality, decoding, startup, the local proxy, taskbar alerts, live notifications, the global mute hotkey, and what happens when a stream ends."
             }
-            Self::Profiles => {
-                "Watch activity by day and time per streamer. Stored on this PC, with a switch to turn tracking off or clear it."
-            }
+            Self::Profiles => "Watch time by day and streamer, saved on this PC.",
             Self::Chat => "Text size, column width, send times, and filters.",
             Self::Keys => "The chords the player and the shell answer to.",
             Self::Diagnostics => "Build, updates, and log files.",
@@ -1186,22 +1195,13 @@ fn settings_control_slots(
             // decode with its reset, then the proxy, the DVR window, the live
             // delay, the startup switch, the VOD resume switch, the taskbar
             // switch, the live notification switch, the stream end move, the
-            // watch history switch, and the global mute hotkey switch. A reset
+            // watch history switch, global mute hotkey and caption controls. A reset
             // that would change nothing is inert and so not a tab stop.
             let mut slots = vec![0, 1];
             if SettingReset::HardwareDecode.changes(settings) {
                 slots.push(2);
             }
-            slots.push(3);
-            slots.push(4);
-            slots.push(5);
-            slots.push(6);
-            slots.push(7);
-            slots.push(8);
-            slots.push(9);
-            slots.push(10);
-            slots.push(11);
-            slots.push(12);
+            slots.extend(3..=16);
             slots
         }
         SettingsSection::Profiles => {
@@ -1439,9 +1439,9 @@ struct SpectateApp {
     proxy_retry: proxy_retry::ProxyRetry,
     /// The estimated distance behind live after a relative DVR step.
     live_behind: Option<f64>,
-    /// The playhead reading of the last live-edge hold seek, so a stalled
-    /// player is not sent the same seek every tick.
-    live_hold_from: Option<f64>,
+    /// Correct the delay at most once per buffered end, even if playback stalls.
+    live_hold_end: Option<f64>,
+    live_buffer: live_edge::LiveBuffer,
     /// The seekable end of the live edge and when it last moved, so the hold
     /// does not run against a playlist that has stopped advancing.
     live_edge_end: Option<(f64, Instant)>,
@@ -1493,6 +1493,8 @@ struct SpectateApp {
     /// 0 hides the fill-mode bottom chrome, 1 shows it.
     controls_amount: f32,
     controls_anim: Option<(Instant, f32)>,
+    /// Last painted position. Seek targets always use the player's timeline.
+    playhead: Option<(Pane, Instant, f32)>,
     seek_preview: Option<f64>,
     /// A live rail press: the pointer's fraction along the track and the span
     /// it maps through. The fraction follows the pointer while the span stays
@@ -1504,7 +1506,7 @@ struct SpectateApp {
     /// Rate limit for automatic muted-range skips.
     muted_skip_at: Option<Instant>,
     last_mouse_move: Instant,
-    /// Last cursor sample the fill-mode poll saw. A pointer that moves inside
+    /// Last cursor sample shared by mouse events and the fill-mode poll. A pointer that moves inside
     /// the window wakes the playback bar even if the native video host took
     /// the mouse message.
     fill_pointer: Option<(i32, i32)>,
@@ -1547,6 +1549,7 @@ struct SpectateApp {
     /// The settings body's scroll position, so the sheet can draw its own
     /// scrollbar and keep it between section switches.
     settings_scroll: ScrollHandle,
+    settings_scroll_anim: Option<(Instant, f32, f32)>,
     chat: Option<ChatConnection>,
     chat_channel: Option<String>,
     /// When a failed chat connect may be tried again.
@@ -1870,6 +1873,7 @@ struct SpectateApp {
     /// The last poll's playhead for the Profiles watch-time totals. Only
     /// playback that actually advanced between polls counts.
     watch_ticker: Option<WatchTicker>,
+    watch_dirty_since: Option<Instant>,
     /// Whether the Profiles page lists every streamer instead of the top few.
     profiles_show_all: bool,
     /// The first-launch tour and its current step. It sits above the shell
@@ -1880,7 +1884,7 @@ struct SpectateApp {
     history_open: bool,
     /// The sidebar history list's scroll position. Keeping it across renders
     /// stops the list from snapping back to the top while it is being read.
-    history_scroll: ScrollHandle,
+    history_scroll: UniformListScrollHandle,
     /// The sidebar history filter text. Not saved: a filter is a way to look at
     /// the list, not a setting.
     history_filter: String,
@@ -1917,6 +1921,7 @@ struct SpectateApp {
     /// The running width transition: start time, starting width, and target.
     /// `None` means the sidebar is already at its target.
     sidebar_anim: Option<(Instant, f32, f32)>,
+    sidebar_frame_width: f32,
     chat_forced_open: bool,
     channel_profile: Option<ChannelProfile>,
     follow_hover: Option<FollowHover>,
@@ -2005,8 +2010,15 @@ struct SpectateApp {
     update_preview: Option<(String, String)>,
 }
 
+// Smaller insets give the live surface room for both ends of the slide.
+// Keep that surface when a toggle reverses halfway through.
+fn slide_host(previous: [f32; 4], view: [f32; 4], target: [f32; 4]) -> [f32; 4] {
+    std::array::from_fn(|i| previous[i].min(view[i]).min(target[i]))
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct VideoFit {
+    hosts: Option<[[f32; 4]; 2]>,
     dpi: u32,
     window_x: f32,
     window_y: f32,
@@ -2320,7 +2332,7 @@ fn video_top_inset(mini_player: bool, visible_top_bar: f32) -> f32 {
     if mini_player {
         MINI_EXIT_BAR_HEIGHT
     } else {
-        visible_top_bar.round()
+        visible_top_bar
     }
 }
 
@@ -2331,24 +2343,8 @@ fn mini_exit_press(key: &str, bound: bool, mini_player: bool) -> bool {
     mini_player && (key.eq_ignore_ascii_case("escape") || bound)
 }
 
-/// True when the fill-mode poll should wake the playback bar: windowed fill is
-/// on and the real cursor is inside the shell at a different spot than the
-/// last sample, or has just entered it. The poll only reads the cursor
-/// position and never moves it.
-fn fill_pointer_moved(
-    fill_window: bool,
-    mini_player: bool,
-    last: Option<(i32, i32)>,
-    now: Option<(i32, i32)>,
-) -> bool {
-    if !fill_window || mini_player {
-        return false;
-    }
-    match (last, now) {
-        (Some(before), Some(after)) => before != after,
-        (None, Some(_)) => true,
-        _ => false,
-    }
+fn fill_pointer_moved(last: &mut Option<(i32, i32)>, now: (i32, i32)) -> bool {
+    last.replace(now) != Some(now)
 }
 
 fn player_control_id(control: PlayerBarControl) -> &'static str {
@@ -2385,7 +2381,7 @@ fn player_control_a11y(
             Some(behind) if behind >= 1.0 => format!("Live, {behind:.0} seconds behind"),
             _ => "Live".to_string(),
         },
-        PlayerBarControl::BackToLive => "Back to live".to_string(),
+        PlayerBarControl::BackToLive => "Back 10 seconds".to_string(),
         PlayerBarControl::SeekBack => "Back 10 seconds".to_string(),
         PlayerBarControl::SeekForward => "Forward 10 seconds".to_string(),
         PlayerBarControl::Speed => "Speed".to_string(),
@@ -3488,7 +3484,7 @@ impl Render for ChannelSearchView {
                     .text_color(rgb(TEXT))
                     .child(hit.display_name.clone()),
             );
-            if hit.display_name != hit.login {
+            if !hit.display_name.eq_ignore_ascii_case(&hit.login) {
                 identity = identity.child(
                     div()
                         .truncate()
@@ -3702,7 +3698,7 @@ fn live_toast_card(card: &ToastCard, app: &Entity<SpectateApp>) -> impl IntoElem
     let hover_app = app.clone();
     let hover_login = card.login.clone();
 
-    let game = card.game.clone().unwrap_or_else(|| "Live now".to_string());
+    let game = card.game.clone().unwrap_or_default();
 
     div()
         .id(ElementId::Name(format!("toast-{}", card.login).into()))
@@ -3961,7 +3957,8 @@ impl SpectateApp {
             proxy_note: None,
             proxy_retry: proxy_retry::ProxyRetry::default(),
             live_behind: None,
-            live_hold_from: None,
+            live_hold_end: None,
+            live_buffer: live_edge::LiveBuffer::default(),
             live_edge_end: None,
             live_resume: None,
             adaptive: adaptive::AdaptiveQuality::default(),
@@ -3989,6 +3986,7 @@ impl SpectateApp {
             controls_visible: true,
             controls_amount: 1.0,
             controls_anim: None,
+            playhead: None,
             seek_preview: None,
             seek_drag: None,
             pending_seek: None,
@@ -4014,7 +4012,7 @@ impl SpectateApp {
                 .iter()
                 .map(|_| cx.focus_handle())
                 .collect(),
-            settings_body_focus: (0..(keymap::Action::ALL.len() + 1).max(10))
+            settings_body_focus: (0..(keymap::Action::ALL.len() + 1).max(17))
                 .map(|_| cx.focus_handle())
                 .collect(),
             keys_capture: None,
@@ -4022,6 +4020,7 @@ impl SpectateApp {
             settings_close_focus: cx.focus_handle(),
             local_utc_offset: win32::local_utc_offset_seconds(),
             settings_scroll: ScrollHandle::new(),
+            settings_scroll_anim: None,
             chat: None,
             chat_channel: None,
             chat_retry_at: None,
@@ -4183,11 +4182,12 @@ impl SpectateApp {
             move_notice: None,
             watch_started: None,
             watch_ticker: None,
+            watch_dirty_since: None,
             profiles_show_all: false,
             onboarding_open,
             onboarding_step: 0,
             history_open: false,
-            history_scroll: ScrollHandle::new(),
+            history_scroll: UniformListScrollHandle::new(),
             history_filter: String::new(),
             history_filter_editing: false,
             history_scroll_at: None,
@@ -4203,6 +4203,7 @@ impl SpectateApp {
             sidebar_collapsed,
             sidebar_forced_open: false,
             sidebar_anim: None,
+            sidebar_frame_width: 0.0,
             chat_forced_open: false,
             channel_profile: None,
             follow_hover: None,
@@ -4258,7 +4259,7 @@ impl SpectateApp {
 
         app.restore_auth(cx);
         app.sync_global_mute_hotkey(false, cx);
-        app.start_follow_refresh(window, cx);
+        app.start_follow_refresh(cx);
         app.start_metadata_refresh(window, cx);
         app.start_update_check(cx, false);
         if release_notes::should_show(release_notes::VERSION, &app.settings.notes_version) {
@@ -4402,8 +4403,12 @@ impl SpectateApp {
     }
 
     fn flush_settings_if_idle(&mut self, cx: &mut Context<Self>) {
+        // Watch ticks share the next settings write without restarting its debounce.
+        let watch_due = self
+            .watch_dirty_since
+            .is_some_and(|at| at.elapsed() >= WATCH_SAVE_INTERVAL);
         if !settings_save_due(
-            self.settings_dirty,
+            self.settings_dirty || watch_due,
             self.settings_saving,
             self.settings_dirty_at.elapsed(),
             SETTINGS_SAVE_DELAY,
@@ -4412,6 +4417,7 @@ impl SpectateApp {
         }
 
         self.settings_dirty = false;
+        self.watch_dirty_since = None;
         self.settings_saving = true;
         let settings = self.settings.clone();
         let path = self.settings_path.clone();
@@ -4647,21 +4653,15 @@ impl SpectateApp {
     /// The animated width, used by the shell, the video fit, and the card
     /// anchor so they move together during a toggle.
     fn sidebar_width_for(&self, width: f32) -> f32 {
-        let Some((started, from, to)) = self.sidebar_anim else {
-            return self.sidebar_target_width_for(width);
-        };
-        slide_amount(started, from, to, SIDEBAR_ANIMATION).0
+        if self.sidebar_anim.is_some() {
+            self.sidebar_frame_width
+        } else {
+            self.sidebar_target_width_for(width)
+        }
     }
 
     fn sidebar_width(&self) -> f32 {
         self.sidebar_width_for(f32::from(self.window_bounds.size.width))
-    }
-
-    /// The sidebar is drawn at the animated width cut by the fill transition,
-    /// the same two values the shell uses. A hidden rail or a filled window
-    /// stops the follow poll with it.
-    fn sidebar_shown(&self) -> bool {
-        self.sidebar_width() * (1.0 - self.fill_progress()) > 0.5
     }
 
     fn chat_width_for(&self, width: f32) -> f32 {
@@ -4805,6 +4805,7 @@ impl SpectateApp {
             self.sidebar_collapsed = false;
         }
         let target = self.sidebar_target_width_for(width);
+        self.sidebar_frame_width = from;
         self.sidebar_anim = if (target - from).abs() > 0.5 {
             Some((Instant::now(), from, target))
         } else {
@@ -6402,6 +6403,7 @@ impl SpectateApp {
         }
         tracing::debug!("settings closed");
         self.settings_open = false;
+        self.settings_scroll_anim = None;
         self.settings_anim = Some((Instant::now(), self.settings_amount));
         self.settings_slider_drag = None;
         self.settings_reset_press = ResetPress::default();
@@ -6479,30 +6481,18 @@ impl SpectateApp {
         }
     }
 
-    fn start_follow_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |this, cx| {
+    fn start_follow_refresh(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_secs(60))
                     .await;
 
-                // A sidebar nobody can see, or a window in the background, is
-                // not worth ten Helix requests for a list that rarely moves.
-                let focused = cx
-                    .update(|window, _| window.is_window_active())
-                    .unwrap_or(false);
-                let alive = this
-                    .update(cx, |this, cx| {
-                        if focused
-                            && this.sidebar_shown()
-                            && this.auth.as_ref().is_some_and(|auth| auth.can_follow)
-                        {
-                            this.refresh_follows(cx);
-                        }
-                        true
-                    })
-                    .unwrap_or(false);
-                if !alive {
+                // Live notifications also need updates while another window has focus.
+                if this
+                    .update(cx, |this, cx| this.refresh_follows(cx))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -7444,7 +7434,7 @@ impl SpectateApp {
     /// controls the viewer can see.
     fn player_bar_shape(&self, window: &Window) -> player_bar_keys::PlayerBarShape {
         player_bar_keys::PlayerBarShape {
-            is_vod: self.current_vod.is_some(),
+            is_vod: self.focus.is_vod(self.current_vod.is_some()),
             dvr_seekable: self.focused_dvr_seekable(),
             dvr_pending: self.focused_proxy().is_some() && !self.focused_dvr_seekable(),
             tiny: player_bar_layout(self.video_pane_width(window)) == PlayerBarLayout::Tiny,
@@ -7577,6 +7567,7 @@ impl SpectateApp {
             ..Default::default()
         };
         let shape = self.player_bar_shape(window);
+        let behind = self.live_control_delay(&stats).map(f64::from);
         let player = player_bar_keys::controls(shape);
         for control in player {
             description.player.push(player_control_a11y(
@@ -7585,7 +7576,7 @@ impl SpectateApp {
                 self.muted,
                 self.fullscreen,
                 self.fill_window,
-                self.live_behind,
+                behind,
             ));
         }
         if self.session.is_some() {
@@ -7674,7 +7665,7 @@ impl SpectateApp {
             }
             description.followed = Some(list);
         }
-        a11y::tree(&description)
+        a11y::tree(description)
     }
 
     fn stop_handle(&self, stop: FocusStop) -> &FocusHandle {
@@ -7902,6 +7893,9 @@ impl SpectateApp {
             PlayerBarControl::GoLive => self.jump_to_live(cx),
             PlayerBarControl::BackToLive => self.live_seek_back(cx),
             PlayerBarControl::SeekBack => self.nudge_seek(-10.0, cx),
+            PlayerBarControl::SeekForward if !self.focus.is_vod(self.current_vod.is_some()) => {
+                self.live_seek_forward(cx)
+            }
             PlayerBarControl::SeekForward => self.nudge_seek(10.0, cx),
             PlayerBarControl::Speed => self.cycle_vod_speed(cx),
             PlayerBarControl::SkipMuted => self.toggle_skip_muted(cx),
@@ -8390,12 +8384,62 @@ impl SpectateApp {
             match keystroke.key.as_str() {
                 "escape" => self.close_settings(window, cx),
                 "tab" => self.advance_settings_focus(keystroke.modifiers.shift, window, cx),
-                "left" | "right" | "home" | "end" => self.adjust_settings_slider(
-                    keystroke.key.as_str(),
-                    keystroke.modifiers.shift,
-                    window,
-                    cx,
-                ),
+                "left" | "right" | "home" | "end"
+                    if self.focused_settings_slider(window).is_some() =>
+                {
+                    self.adjust_settings_slider(
+                        keystroke.key.as_str(),
+                        keystroke.modifiers.shift,
+                        window,
+                        cx,
+                    )
+                }
+                key @ ("left" | "right")
+                    if self.settings_section == SettingsSection::Playback && !event.is_held =>
+                {
+                    if self.settings_body_focus[4].is_focused(window) {
+                        let next = playback_choice(
+                            spectate_store::DVR_WINDOW_SECONDS,
+                            self.settings.dvr_window,
+                            key,
+                        );
+                        self.set_dvr_window(next, cx);
+                    } else if self.settings_body_focus[5].is_focused(window) {
+                        let next = playback_choice(
+                            [LiveDelay::Small, LiveDelay::Normal, LiveDelay::Large],
+                            self.settings.live_delay,
+                            key,
+                        );
+                        self.set_live_delay(next, cx);
+                    } else if self.settings_body_focus[13].is_focused(window) {
+                        self.settings.captions = key == "right";
+                        self.save_captions(cx);
+                    } else {
+                        for (slot, control) in [
+                            (14, CaptionControl::Position),
+                            (15, CaptionControl::Alignment),
+                            (16, CaptionControl::Size),
+                        ] {
+                            if self.settings_body_focus[slot].is_focused(window) {
+                                control.step(&mut self.settings, key);
+                                self.save_captions(cx);
+                                break;
+                            }
+                        }
+                    }
+                }
+                key @ ("pageup" | "pagedown" | "home" | "end") => {
+                    self.settings_scroll_anim = None;
+                    let scroll = &self.settings_scroll;
+                    let offset = settings_page_offset(
+                        key,
+                        -f32::from(scroll.offset().y),
+                        f32::from(scroll.bounds().size.height),
+                        f32::from(scroll.max_offset().height),
+                    );
+                    scroll.set_offset(point(px(0.0), px(-offset)));
+                    cx.notify();
+                }
                 _ => {
                     if self.settings_section == SettingsSection::Chat
                         && self.settings_body_focus[9].is_focused(window)
@@ -8860,7 +8904,7 @@ impl SpectateApp {
                     }
                 }
                 TransportAction::Seek(delta) => {
-                    if self.current_vod.is_some() {
+                    if self.focus.is_vod(self.current_vod.is_some()) {
                         self.nudge_seek(delta, cx);
                     }
                 }
@@ -9254,8 +9298,27 @@ impl SpectateApp {
                 self.window_drag = None;
             }
         }
-        self.last_mouse_move = Instant::now();
-        if self.video_fills_window() && !self.mini_player && !self.controls_visible {
+        self.sample_controls_pointer(cx);
+    }
+
+    // Resizing the native video can send mouse moves under a stationary cursor.
+    // Both event delivery and polling must compare the same screen coordinates.
+    fn sample_controls_pointer(&mut self, cx: &mut Context<Self>) {
+        if !self.video_fills_window() || self.mini_player {
+            return;
+        }
+        let Some(hwnd) = self.hwnd else {
+            return;
+        };
+        if !win32::cursor_in_client(hwnd) {
+            self.fill_pointer = None;
+            return;
+        }
+        let Some(cursor) = win32::cursor_position() else {
+            return;
+        };
+        if fill_pointer_moved(&mut self.fill_pointer, cursor) {
+            self.last_mouse_move = Instant::now();
             self.set_controls_visible(true, cx);
         }
     }
@@ -9514,8 +9577,12 @@ impl SpectateApp {
         if collapsed || self.settings.watch_history.is_empty() {
             return None;
         }
-        let count = self.settings.watch_history.len();
         let open = self.history_open;
+        let shown = if open {
+            history_channels(&self.settings.watch_history, &self.history_filter)
+        } else {
+            Vec::new()
+        };
 
         // The fold lives on the title, not the header, so a Clear click does
         // not also fold the section.
@@ -9540,29 +9607,32 @@ impl SpectateApp {
             .child(
                 div()
                     .w(px(8.0))
-                    .text_size(px(9.0))
+                    .text_size(px(13.0))
                     .text_color(rgb(MUTED))
-                    .child(if open { "v" } else { ">" }),
+                    .child(if open { "\u{2304}" } else { "\u{203a}" }),
             )
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(11.0))
+                    .text_size(px(12.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(TEXT))
                     .child("History"),
             )
-            .child(
-                div()
-                    .text_size(px(10.0))
-                    .text_color(rgb(DIM))
-                    .child(count.to_string()),
-            );
+            .when(open, |title| {
+                title.child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(MUTED))
+                        .child(counted(shown.len(), "channel")),
+                )
+            });
 
         let header = div().flex().items_center().gap(px(6.0)).child(title).child(
             div()
                 .id("history-clear")
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.history_filter_editing = false;
                     this.request_clear_watch_history(cx);
                 }))
                 .h(px(20.0))
@@ -9574,7 +9644,7 @@ impl SpectateApp {
                 .text_color(rgb(MUTED))
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-                .child("Clear"),
+                .child("Clear all"),
         );
 
         let mut section = div()
@@ -9587,7 +9657,6 @@ impl SpectateApp {
             .child(header);
 
         if open {
-            let filter = self.history_filter.trim().to_string();
             // The field paints its own text: this codebase has no text input
             // widget, and the settings sheet's login field does the same.
             let field = div()
@@ -9596,7 +9665,7 @@ impl SpectateApp {
                     this.history_filter_editing = true;
                     cx.notify();
                 }))
-                .h(px(22.0))
+                .h(px(26.0))
                 .mb(px(3.0))
                 .flex()
                 .items_center()
@@ -9625,22 +9694,6 @@ impl SpectateApp {
 
             section = section.child(field);
 
-            let shown: Vec<(usize, String, u64, u64)> = self
-                .settings
-                .watch_history
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| history_matches(&entry.channel, &filter))
-                .map(|(index, entry)| {
-                    (
-                        index,
-                        entry.channel.clone(),
-                        entry.started_at,
-                        entry.seconds,
-                    )
-                })
-                .collect();
-
             if shown.is_empty() {
                 section = section.child(
                     div()
@@ -9652,104 +9705,125 @@ impl SpectateApp {
                 );
             } else {
                 let now = unix_now().unwrap_or(0);
-                let rows: Vec<AnyElement> = shown
-                    .into_iter()
-                    .map(|(index, login, started_at, seconds)| {
-                        let target = login.clone();
-                        let removed = login.clone();
-                        div()
-                            .id(ElementId::Name(
-                                format!("history-row-{index}-{login}").into(),
-                            ))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.play_history_entry(target.clone(), cx);
-                            }))
-                            .h(px(24.0))
-                            .flex_none()
-                            .px(px(6.0))
-                            .rounded(px(4.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(RAISED)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(TEXT))
-                                    .child(login.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .text_color(rgb(DIM))
-                                    .child(history_ago(now, started_at)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .text_color(rgb(MUTED))
-                                    .child(history_played(seconds)),
-                            )
-                            .child(
-                                div()
-                                    .id(ElementId::Name(
-                                        format!("history-remove-{index}-{login}").into(),
-                                    ))
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        // The row opens the channel, so this
-                                        // click must not reach the row.
-                                        cx.stop_propagation();
-                                        if this.settings.remove_watch_entry(&removed) {
-                                            tracing::info!(
-                                                channel = %removed,
-                                                "removed a watch history entry"
-                                            );
-                                            this.persist_settings("watch history");
-                                            if this.settings.watch_history.is_empty() {
-                                                this.reset_history_filter();
-                                            }
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .w(px(16.0))
-                                    .h(px(16.0))
-                                    .flex_none()
-                                    .rounded(px(3.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(MUTED))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-                                    .child("x"),
-                            )
-                            .into_any_element()
-                    })
-                    .collect();
-                // Every matching entry is in the list. The box is one row per
-                // entry, up to HISTORY_ROWS rows tall, and scrolls for the
-                // rest, so a long history never squeezes the followed list out
-                // of the sidebar. The height is definite because that is what
-                // makes a box scroll; a max height alone grew with the rows.
-                let box_rows = rows.len().min(HISTORY_ROWS);
-                section = section.child(
-                    div()
-                        .id("history-list")
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.0))
-                        .h(px(box_rows as f32 * HISTORY_ROW_STEP))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.history_scroll)
-                        .children(rows),
-                );
+                let count = shown.len();
+                let rows = uniform_list(
+                    "history-list",
+                    count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .map(|i| this.history_row(&shown[i], now, cx))
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(self.history_scroll.clone())
+                .h(px(count.min(HISTORY_ROWS) as f32 * HISTORY_ROW_STEP));
+                section = section.child(rows);
             }
         }
         Some(section.into_any_element())
+    }
+
+    fn history_row(
+        &mut self,
+        row: &HistoryChannel,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let login = &row.channel;
+        let avatar = self
+            .followed
+            .iter()
+            .find(|channel| channel.login.eq_ignore_ascii_case(login))
+            .map(|channel| channel.avatar_url.clone())
+            .and_then(|url| {
+                self.request_avatar_image(&url);
+                self.images.get(&avatar_key(&url)).cloned()
+            });
+        let playing = history_row_is_running(self.playing_channel.as_deref(), login);
+        let target = login.clone();
+        let removed = login.clone();
+        let time = history_played(row.seconds);
+        let detail = if row.sessions == 1 {
+            format!("{time} watched")
+        } else {
+            format!("{time} over {} visits", row.sessions)
+        };
+        div()
+            .id(ElementId::Name(format!("history-row-{login}").into()))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.play_history_entry(target.clone(), cx);
+            }))
+            .h(px(HISTORY_ROW_STEP))
+            .px(px(5.0))
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(RAISED)))
+            .child(round_avatar(avatar, initial(login), 26.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(if playing { ACCENT_ON_DARK } else { TEXT }))
+                                    .child(login.clone()),
+                            )
+                            .when(row.last_seen > 0 && now > 0, |line| {
+                                line.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(MUTED))
+                                        .child(history_ago(now, row.last_seen)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(10.5))
+                            .text_color(rgb(MUTED))
+                            .child(detail),
+                    ),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(format!("history-remove-{login}").into()))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.history_filter_editing = false;
+                        this.confirm = Some(Confirmation::RemoveWatchChannel(removed.clone()));
+                        cx.notify();
+                    }))
+                    .size(px(18.0))
+                    .flex_none()
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.0))
+                    .text_color(rgb(MUTED))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                    .child("\u{d7}"),
+            )
+            .into_any_element()
     }
 
     /// Drop the filter text, its saved offset, and the key grab. The section
@@ -9998,10 +10072,12 @@ impl SpectateApp {
         if self.history_filter.is_empty() {
             // A cleared filter puts the list back on the row the viewer left.
             if let Some(saved) = self.history_scroll_at.take() {
-                self.history_scroll.set_offset(saved);
+                self.history_scroll.0.borrow().base_handle.set_offset(saved);
             }
         } else if self.history_scroll_at.is_none() {
-            self.history_scroll_at = Some(self.history_scroll.offset());
+            let scroll = self.history_scroll.0.borrow();
+            self.history_scroll_at = Some(scroll.base_handle.offset());
+            scroll.base_handle.set_offset(point(px(0.), px(0.)));
         }
         cx.notify();
     }
@@ -10379,7 +10455,12 @@ impl SpectateApp {
             return;
         }
         if open {
-            let from = self.chat_amount.clamp(0.0, 1.0);
+            let from = if self.vods_anim.is_some() {
+                self.vods_amount
+            } else {
+                self.chat_amount
+            }
+            .clamp(0.0, 1.0);
             self.vods_open = true;
             self.vods_amount = from;
             self.vods_anim = (from < 0.999).then_some((Instant::now(), from));
@@ -10489,6 +10570,10 @@ impl SpectateApp {
     /// buffer, or a missing player counts nothing. Returns true when seconds
     /// landed and the settings need a save.
     fn tick_watch_time(&mut self) -> bool {
+        if !self.settings.watch_tracking {
+            self.watch_ticker = None;
+            return false;
+        }
         let now = Instant::now();
         let Some(channel) = self.playing_channel.clone() else {
             self.watch_ticker = None;
@@ -10553,6 +10638,7 @@ impl SpectateApp {
     fn apply_clear_watch_stats(&mut self, cx: &mut Context<Self>) {
         let total = self.settings.watch_stats.total_seconds();
         self.settings.clear_watch_stats();
+        self.watch_ticker = None;
         self.profiles_show_all = false;
         self.persist_settings("watch stats");
         tracing::info!(seconds = total, "cleared the watch stats");
@@ -10565,6 +10651,9 @@ impl SpectateApp {
     /// same channel keeps the clock it already has, so a reconnect does not
     /// lose the seconds before it.
     fn note_watch_start(&mut self) {
+        if !self.settings.watch_tracking || !self.settings.record_history {
+            return;
+        }
         let Some(channel) = self.playing_channel.clone() else {
             return;
         };
@@ -10816,6 +10905,7 @@ impl SpectateApp {
     /// The playing session is left running; the file's choices apply to what
     /// can change without restarting playback.
     fn adopt_imported_settings(&mut self) {
+        self.apply_captions();
         self.time_display = TimeDisplay::from_remaining(self.settings.time_remaining);
         self.chat_density = ChatDensity::new(self.settings.chat_density);
         self.sidebar_collapsed = self.settings.sidebar_collapsed;
@@ -10892,6 +10982,15 @@ impl SpectateApp {
         match self.confirm.take() {
             Some(Confirmation::ClearHistory) => self.apply_clear_history(cx),
             Some(Confirmation::ClearWatchHistory) => self.apply_clear_watch_history(cx),
+            Some(Confirmation::RemoveWatchChannel(channel)) => {
+                if self.settings.remove_watch_channel(&channel) {
+                    if self.settings.watch_history.is_empty() {
+                        self.reset_history_filter();
+                    }
+                    self.persist_settings("watch history");
+                }
+                cx.notify();
+            }
             Some(Confirmation::ClearProfileStats) => self.apply_clear_watch_stats(cx),
             Some(Confirmation::Import { path, settings, .. }) => {
                 self.apply_import(path, *settings, cx)
@@ -12223,21 +12322,7 @@ impl SpectateApp {
             return None;
         }
         if self.chat_search_hits.is_empty() {
-            return Some(
-                div()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .text_size(px(10.0))
-                    .text_color(rgb(MUTED))
-                    .child(SharedString::from(chat_search::status(
-                        0,
-                        self.chat_rows.len(),
-                        &self.chat_search_query,
-                    )))
-                    .into_any_element(),
-            );
+            return None;
         }
         let mut panel = div()
             .id("chat-search-hits")
@@ -12495,6 +12580,11 @@ impl SpectateApp {
             .max_h(px(34.0))
             .overflow_hidden();
         for badge in &card.badges {
+            if (card.broadcaster && badge == "broadcaster")
+                || (!card.broadcaster && card.moderator && badge == "moderator")
+            {
+                continue;
+            }
             badges = badges.child(
                 div()
                     .px(px(4.0))
@@ -13480,11 +13570,10 @@ impl SpectateApp {
     /// long pause can outlive the URL from the original resolve. The resolver
     /// returns a fresh edge, and start_chat keeps the same channel connected.
     fn go_live(&mut self, cx: &mut Context<Self>) {
-        if self.current_vod.is_some() {
+        if self.focus.is_vod(self.current_vod.is_some()) {
             return;
         }
-        // The second pane has no proxy and no playlist poll, so its way back
-        // to a live edge is a fresh resolve of its own channel.
+        // The second pane resolves its own channel.
         if self.focus == Pane::Second
             && let Some(channel) = self.split.as_ref().map(|pane| pane.channel.clone())
         {
@@ -13522,7 +13611,7 @@ impl SpectateApp {
     /// same place a stream load starts. A player with no range steps forward by
     /// the gap the rewind control counted, less that margin.
     fn jump_to_live(&mut self, cx: &mut Context<Self>) {
-        if self.current_vod.is_some() || self.session.is_none() {
+        if self.focus.is_vod(self.current_vod.is_some()) || self.session.is_none() {
             return;
         }
         // Each pane jumps inside its own proxy playlist. A relative step back
@@ -13595,8 +13684,10 @@ impl SpectateApp {
         };
         match result {
             Some(Ok(())) => {
-                self.live_behind = None;
-                self.live_resume = None;
+                if self.focus == Pane::Primary {
+                    self.live_behind = None;
+                    self.live_resume = None;
+                }
                 self.status = SharedString::from("Back at the live edge.");
                 self.status_is_error = false;
                 cx.notify();
@@ -13605,7 +13696,6 @@ impl SpectateApp {
                 // A range the playlist cannot seek inside is the one case for
                 // the full reload: a fresh resolve lands on the newest segment.
                 tracing::warn!(error = %err, "could not seek to the live edge; reloading");
-                self.live_behind = None;
                 self.go_live(cx);
             }
             None => {}
@@ -13633,7 +13723,7 @@ impl SpectateApp {
     /// stops at the oldest point. A player without a range keeps the old
     /// relative step, counted from the presses this bar saw.
     fn live_seek_back(&mut self, cx: &mut Context<Self>) {
-        if self.current_vod.is_some() {
+        if self.focus.is_vod(self.current_vod.is_some()) {
             return;
         }
         // The focused pane owns the controls, so its proxy window and its
@@ -13646,7 +13736,9 @@ impl SpectateApp {
         };
         let stats = self.focused_stats();
         let margin = self.settings.live_delay.edge_margin_seconds();
-        if let Some(range) = live_edge::window(stats.seekable, stats.time_pos, margin) {
+        if let Some(mut range) = live_edge::window(stats.seekable, stats.time_pos, margin) {
+            let span = live_edge::span(self.focused_dvr_window_seconds(), range);
+            range.start = range.end - span;
             let position = stats
                 .time_pos
                 .filter(|value| value.is_finite())
@@ -13663,7 +13755,11 @@ impl SpectateApp {
             }
             return;
         }
-        let Some(behind) = live_seek_target(seekable, behind, self.focused_dvr_window_seconds())
+        let current = live_edge::behind(None, stats.duration, stats.time_pos, margin)
+            .or(behind)
+            .unwrap_or(margin);
+        let Some((behind, delta)) =
+            live_seek_target(seekable, current, self.focused_dvr_window_seconds())
         else {
             self.status = SharedString::from(if seekable {
                 "This is the oldest point you can rewind to."
@@ -13674,9 +13770,7 @@ impl SpectateApp {
             cx.notify();
             return;
         };
-        let result = self
-            .focused_mpv_mut()
-            .map(|mpv| mpv.seek_relative(-live_edge::STEP_SECONDS));
+        let result = self.focused_mpv_mut().map(|mpv| mpv.seek_relative(delta));
         match result {
             Some(Ok(())) => {
                 if self.focus == Pane::Primary {
@@ -13703,7 +13797,7 @@ impl SpectateApp {
     /// Step toward the live edge. A step that would pass the edge goes there
     /// through the same jump the live control uses.
     fn live_seek_forward(&mut self, cx: &mut Context<Self>) {
-        if self.current_vod.is_some() {
+        if self.focus.is_vod(self.current_vod.is_some()) {
             return;
         }
         let stats = self.focused_stats();
@@ -13774,6 +13868,9 @@ impl SpectateApp {
     }
 
     fn update_scrub_preview(&mut self, pointer_x: f32, window: &Window, cx: &mut Context<Self>) {
+        if self.focus != Pane::Primary {
+            return;
+        }
         let Some(time) = self.seek_preview_at(pointer_x, window) else {
             return;
         };
@@ -13926,7 +14023,7 @@ impl SpectateApp {
     /// The popup renders on its own window, so an image that was still loading
     /// when it opened is wired in once the fetch finishes.
     fn sync_scrub_preview(&mut self, cx: &mut Context<Self>) {
-        if self.current_vod.is_none() || self.scrub_hover.is_none() {
+        if !self.focus.is_vod(self.current_vod.is_some()) || self.scrub_hover.is_none() {
             if self.scrub_preview.is_some() {
                 self.close_scrub_preview(cx);
             }
@@ -14584,6 +14681,13 @@ impl SpectateApp {
             return window_changed;
         }
         self.proxy_shown = Some(shown);
+        tracing::info!(
+            in_break = status.in_break,
+            preview = status.preview,
+            "live proxy source changed"
+        );
+        // A source switch resets the baseline for dropped frames and stalls.
+        self.adaptive.reload();
         self.status = if status.in_break && status.preview {
             tracing::info!("low-quality preview is playing");
             SharedString::from("Ad break. Full quality unavailable; playing a low-quality preview.")
@@ -14721,6 +14825,7 @@ impl SpectateApp {
         // instance and keeps running.
         retire_second_proxy(&mut pane, cx);
         tracing::info!(channel = %pane.channel, "second pane closed");
+        self.cancel_scrub(cx);
         self.focus = Pane::Primary;
         if let Some(channel) = self.playing_channel.clone() {
             self.apply_channel_volume(&channel);
@@ -14903,6 +15008,7 @@ impl SpectateApp {
             pane.load_since = Some(Instant::now());
         }
         self.start_second_metadata(channel.clone(), cx);
+        self.cancel_scrub(cx);
         self.focus = Pane::Second;
         self.apply_channel_volume(&channel);
         self.set_channel_input(channel.clone());
@@ -15220,6 +15326,7 @@ impl SpectateApp {
         if self.focus == pane || (pane == Pane::Second && self.split.is_none()) {
             return;
         }
+        self.cancel_scrub(cx);
         self.focus = pane;
         if let Some(channel) = self.focused_channel() {
             self.apply_channel_volume(&channel);
@@ -15372,7 +15479,7 @@ impl SpectateApp {
             }
         }
         for event in events {
-            match second_pane_event(&event) {
+            match second_pane_event(&event, pane.ready) {
                 SecondPaneEvent::Loaded => {
                     pane.ready = false;
                     if let (Some(owner), Some(video)) = (self.hwnd, pane.video) {
@@ -15393,11 +15500,13 @@ impl SpectateApp {
                     }
                 }
                 SecondPaneEvent::Ended => {
-                    if let Event::EndFile { reason } = event {
-                        tracing::warn!(reason = %reason, channel = %pane.channel, pane = 2, "second pane ended the file");
-                        pane.ready = false;
-                        stopped = true;
-                    }
+                    let reason = match &event {
+                        Event::EndFile { reason } => reason.as_str(),
+                        _ => "eof-reached",
+                    };
+                    tracing::warn!(reason, channel = %pane.channel, pane = 2, "second pane ended the file");
+                    pane.ready = false;
+                    stopped = true;
                 }
                 SecondPaneEvent::Other => {}
             }
@@ -15447,7 +15556,7 @@ impl SpectateApp {
         // under a hidden window.
         let restart = second_pane_restart(
             self.playing_channel.is_some(),
-            pane.mpv.is_none(),
+            pane.mpv.is_some(),
             pane.retry_at.is_some_and(|at| at <= Instant::now()),
         );
         let channel = pane.channel.clone();
@@ -15460,6 +15569,7 @@ impl SpectateApp {
     }
 
     fn start_playback(&mut self, url: &Url, channel: &str, cx: &mut Context<Self>) {
+        self.playhead = None;
         self.playing_channel = Some(channel.to_string());
         self.failure = None;
         self.status = if self.current_vod.is_some() {
@@ -15473,7 +15583,8 @@ impl SpectateApp {
         self.arm_load_watchdog();
         self.muted_skip_at = None;
         self.live_behind = None;
-        self.live_hold_from = None;
+        self.live_hold_end = None;
+        self.live_buffer = live_edge::LiveBuffer::default();
         self.live_edge_end = None;
         self.live_resume = None;
         self.adaptive.reset();
@@ -15702,6 +15813,8 @@ impl SpectateApp {
         self.current_vod = None;
         self.close_quality_now();
         self.seek_preview = None;
+        self.seek_drag = None;
+        self.playhead = None;
         self.pending_seek = None;
         self.muted_badge = false;
         self.storyboard = None;
@@ -15730,6 +15843,7 @@ impl SpectateApp {
         if let Some(mpv) = self.mpv.as_mut() {
             match mpv.load(url, start_paused) {
                 Ok(()) => {
+                    self.playhead = None;
                     // A new file is a new window: the load's own drops are not
                     // the stream's, and the cooldown from an earlier step runs
                     // on.
@@ -15832,6 +15946,7 @@ impl SpectateApp {
         // stays hidden; its close path restores the frame, and that needs
         // video_started, which the first-frame path sets first.
         let panel = self.settings_open
+            || self.settings_anim.is_some()
             || self.login_open
             || self.shortcuts_open
             || self.switcher_open
@@ -16187,17 +16302,88 @@ impl SpectateApp {
         let fill = self.fill_progress();
         let visible = 1.0 - fill;
         let width = f32::from(self.window_bounds.size.width);
-        let left = (self.sidebar_width_for(width) * visible).round();
+        let left = self.sidebar_width_for(width) * visible;
         let top = video_top_inset(self.mini_player, TOP_BAR_HEIGHT * visible);
         let right = if self.fullscreen {
-            self.right_panel_width_for(width).round()
+            self.right_panel_width_for(width)
         } else {
-            (self.right_panel_width_for(width) * visible).round()
+            self.right_panel_width_for(width) * visible
         };
         let bottom = self.bottom_margin(fill);
 
         let split = self.split.as_ref().and_then(|pane| pane.video).is_some();
+        let sliding = self.sidebar_anim.is_some()
+            || self.chat_anim.is_some()
+            || self.vods_anim.is_some()
+            || self.controls_anim.is_some()
+            || self.fill_anim.is_some()
+            || self.quality_anim.is_some();
+        let panes = |left, top, right, bottom| {
+            let sides = if split {
+                crate::layout::split_insets(left, right, width, PANE_GAP)
+            } else {
+                [(left, right), (0.0, 0.0)]
+            };
+            let border = if split { PANE_BORDER } else { 0.0 };
+            sides.map(|(l, r)| [l + border, top + border, r + border, bottom + border])
+        };
+        let view = panes(left, top, right, bottom);
+        let hosts = sliding.then(|| {
+            let height = f32::from(self.window_bounds.size.height);
+            let visible = 1.0
+                - fill_progress_for(
+                    self.fullscreen,
+                    self.mini_player,
+                    resting_fill_amount(self.fill_window),
+                );
+            let right_open = if self.fullscreen {
+                self.fullscreen_chat_column() && self.chat_open
+            } else {
+                self.vods_open || self.chat_open
+            };
+            let right = if right_open {
+                self.chat_width_for(width)
+            } else {
+                0.0
+            };
+            let drawer = if self.quality_open {
+                self.quality_drawer_target_height()
+            } else {
+                0.0
+            };
+            let controls = if self.controls_visible {
+                self.fill_chrome_height()
+            } else {
+                0.0
+            };
+            let target = panes(
+                self.sidebar_target_width_for(width) * visible,
+                video_top_inset(self.mini_player, TOP_BAR_HEIGHT * visible),
+                if self.fullscreen {
+                    right
+                } else {
+                    right * visible
+                },
+                controls
+                    + (self.shell_layout(width, height).channel_bar_height
+                        + drawer
+                        + self.tags_height_for(height))
+                        * visible,
+            );
+            let previous = self
+                .video_fit
+                .filter(|fit| {
+                    fit.split == split && fit.window_width == width && fit.window_height == height
+                })
+                .map(|fit| {
+                    fit.hosts
+                        .unwrap_or_else(|| panes(fit.left, fit.top, fit.right, fit.bottom))
+                })
+                .unwrap_or(view);
+            std::array::from_fn(|i| slide_host(previous[i], view[i], target[i]))
+        });
         let fit = VideoFit {
+            hosts,
             dpi: win32::window_dpi(owner),
             window_x: f32::from(self.window_bounds.origin.x),
             window_y: f32::from(self.window_bounds.origin.y),
@@ -16214,24 +16400,16 @@ impl SpectateApp {
             return;
         }
 
-        // A split gives each pane half the surface with one fixed divider, so
-        // the focused pane never grows at the other's cost. Each video sits a
-        // few pixels inside its half, and GPUI paints that margin as the pane's
-        // frame: the accent for the focused pane, the border for the other.
-        let insets = if split {
-            crate::layout::split_insets(left, right, width, PANE_GAP)
-        } else {
-            [(left, right), (0.0, 0.0)]
+        let dimensions = |player: Option<&Mpv>| {
+            let stats = player?.stats();
+            stats.width.zip(stats.height)
         };
-        let border = if split { PANE_BORDER } else { 0.0 };
-
         if let Some(rect) = win32::fit_video_window(
             owner,
             video,
-            insets[0].0 + border,
-            top + border,
-            insets[0].1 + border,
-            bottom + border,
+            view[0],
+            hosts.map(|h| h[0]),
+            hosts.and_then(|_| dimensions(self.mpv.as_ref())),
         ) {
             if !self.video_fitted {
                 tracing::info!(
@@ -16253,13 +16431,12 @@ impl SpectateApp {
             && let Some(rect) = win32::fit_video_window(
                 owner,
                 second,
-                insets[1].0 + border,
-                top + border,
-                insets[1].1 + border,
-                bottom + border,
+                view[1],
+                hosts.map(|h| h[1]),
+                hosts.and_then(|_| dimensions(self.split.as_ref()?.mpv.as_ref())),
             )
         {
-            tracing::info!(
+            tracing::debug!(
                 x = rect.x,
                 y = rect.y,
                 width = rect.width,
@@ -16624,9 +16801,14 @@ impl SpectateApp {
             self.loaded_at = None;
         }
 
-        notify |= self.apply_live_resume(cx);
-        notify |= self.hold_live_edge();
-        notify |= self.adaptive_quality(cx);
+        self.adjust_live_buffer();
+        // The same player sample cannot confirm a seek we just issued.
+        if self.apply_live_resume(cx) {
+            notify = true;
+        } else {
+            notify |= self.hold_live_edge();
+            notify |= self.adaptive_quality(cx);
+        }
         notify |= self.close_pointer_previews(cx);
         notify |= std::mem::take(&mut self.chat_images_dirty);
         self.retry_due_images();
@@ -16830,30 +17012,8 @@ impl SpectateApp {
             });
         }
 
-        // A pointer that moves inside the window wakes the playback bar in
-        // fill mode, even if the native video host swallowed the mouse
-        // message. The poll only reads the cursor position.
-        if self.fill_window && !self.mini_player {
-            let sample = match self.hwnd {
-                Some(hwnd) if win32::cursor_in_client(hwnd) => win32::cursor_position(),
-                _ => None,
-            };
-            if fill_pointer_moved(
-                self.fill_window,
-                self.mini_player,
-                self.fill_pointer,
-                sample,
-            ) {
-                self.last_mouse_move = Instant::now();
-                if !self.controls_visible {
-                    self.set_controls_visible(true, cx);
-                    notify = true;
-                }
-            }
-            self.fill_pointer = sample;
-        } else {
-            self.fill_pointer = None;
-        }
+        // The video host can consume the mouse message before GPUI sees it.
+        self.sample_controls_pointer(cx);
 
         if self.video_fills_window()
             && self.controls_visible
@@ -16905,7 +17065,7 @@ impl SpectateApp {
                     self.fps_log_pending = stats.fps.is_none();
                     self.waits = playback_wait::Waits::default();
                     // A successful load clears the identity block's status line;
-                    // the player bar and Stats carry the decoded resolution.
+                    // Stats carries the decoded resolution.
                     let preview = self
                         .session
                         .as_ref()
@@ -16946,7 +17106,7 @@ impl SpectateApp {
                         // A resume is a seek like any other, so it lands inside
                         // the VOD through the same clamp.
                         tracing::info!(seconds, "resuming VOD");
-                        self.commit_seek(seconds, cx);
+                        self.seek_vod(seconds, cx);
                     }
                     notify = true;
                 }
@@ -17260,7 +17420,8 @@ impl SpectateApp {
         self.sync_muted_badge();
         self.sync_scrub_preview(cx);
         if self.tick_watch_time() {
-            self.persist_settings("watch stats");
+            self.watch_dirty_since.get_or_insert_with(Instant::now);
+            notify |= self.settings_open && self.settings_section == SettingsSection::Profiles;
         }
         self.flush_settings_if_idle(cx);
 
@@ -21882,7 +22043,47 @@ impl SpectateApp {
         }
     }
 
-    /// Keep the live playhead off the buffered end. A player sitting on the
+    fn adjust_live_buffer(&mut self) {
+        let observe = self.proxy.is_some()
+            && self.video_ready
+            && self.live_resume.is_none()
+            && self.live_pause.is_none()
+            && self.live_behind.is_none()
+            && self.current_vod.is_none();
+        let adjust = observe && self.adaptive_applies();
+        let Some(mpv) = self.mpv.as_mut() else {
+            self.live_buffer = live_edge::LiveBuffer::default();
+            return;
+        };
+        let margin = self.settings.live_delay.edge_margin_seconds();
+        let stats = observe.then(|| mpv.stats());
+        let playing = stats.as_ref().filter(|s| s.paused == Some(false));
+        let position = playing.and_then(|s| s.time_pos);
+        let cache = playing.and_then(|s| s.cache_duration);
+        let eligible = adjust
+            && playing.is_some_and(|s| {
+                !s.paused_for_cache
+                    && live_edge::behind(s.seekable, s.duration, position, margin).is_none()
+            });
+        let (slow, rewind) = self
+            .live_buffer
+            .sample(position, cache.filter(|_| eligible), margin);
+        if let Some(seconds) = rewind {
+            tracing::warn!(seconds, ?position, ?cache, "live playhead moved backwards");
+        }
+        if slow != self.live_buffer.slowed {
+            let speed = if slow { 0.98 } else { 1.0 };
+            match mpv.set_speed(speed) {
+                Ok(()) => {
+                    self.live_buffer.slowed = slow;
+                    tracing::info!(speed, ?cache, "live playback speed changed");
+                }
+                Err(err) => tracing::warn!(error = %err, "could not adjust live speed"),
+            }
+        }
+    }
+
+    /// Keep the direct stream off the buffered end. A player sitting on the
     /// edge has no runway for the next segment and can stop waiting for it, so
     /// a gap under the hold floor moves it back to the live delay margin. A
     /// VOD, a break session, a rewind and a quality-switch restore are left
@@ -21896,7 +22097,7 @@ impl SpectateApp {
         let Some(stats) = self.mpv.as_ref().map(|mpv| mpv.stats()) else {
             return false;
         };
-        if stats.paused.unwrap_or(false) || self.live_hold_from == stats.time_pos {
+        if stats.paused.unwrap_or(false) {
             return false;
         }
         let now = Instant::now();
@@ -21904,6 +22105,9 @@ impl SpectateApp {
             self.live_edge_end = None;
             return false;
         };
+        if self.live_hold_end == Some(range.end) {
+            return false;
+        }
         if self.live_edge_end.is_none_or(|(end, _)| end != range.end) {
             self.live_edge_end = Some((range.end, now));
         }
@@ -21914,10 +22118,12 @@ impl SpectateApp {
             return false;
         }
         let margin = self.settings.live_delay.edge_margin_seconds();
-        let Some(position) = live_edge::hold(stats.seekable, stats.time_pos, margin) else {
+        let Some(position) =
+            live_edge::hold(self.proxy.is_some(), stats.seekable, stats.time_pos, margin)
+        else {
             return false;
         };
-        self.live_hold_from = stats.time_pos;
+        self.live_hold_end = Some(range.end);
         let result = self.mpv.as_mut().map(|mpv| mpv.seek(position));
         match result {
             Some(Ok(())) => {
@@ -21926,7 +22132,7 @@ impl SpectateApp {
                     .zip(stats.time_pos)
                     .map(|(range, position)| range.end - position)
                     .unwrap_or(0.0);
-                tracing::debug!(
+                tracing::info!(
                     position,
                     gap_seconds = gap,
                     "holding the live playhead off the edge"
@@ -21948,6 +22154,7 @@ impl SpectateApp {
         // A viewer who rewound is not watching the live edge, and a step would
         // restart the proxy at it.
         self.live_behind.is_none()
+            && !matches!(self.proxy_shown, Some((true, _)))
             && self.session.as_ref().is_some_and(|session| {
                 !session.vod && !session.in_break && !session.clean_backup && !session.low_quality
             })
@@ -22006,9 +22213,17 @@ impl SpectateApp {
         let Some(stats) = self.mpv.as_ref().map(|mpv| mpv.stats()) else {
             return false;
         };
-        // A paused player decodes nothing, so its clean counters say nothing
-        // about a stream nobody is watching, and a pause is not a stall.
-        if stats.paused.unwrap_or(false) {
+        // An automatic quality switch replaces the proxy and its DVR history.
+        if stats.paused.unwrap_or(false)
+            || self.live_resume.is_some()
+            || live_edge::behind(
+                stats.seekable,
+                stats.duration,
+                stats.time_pos,
+                self.settings.live_delay.edge_margin_seconds(),
+            )
+            .is_some()
+        {
             self.adaptive.pause();
             return false;
         }
@@ -22507,9 +22722,16 @@ impl SpectateApp {
         })
     }
 
+    fn cancel_scrub(&mut self, cx: &mut Context<Self>) {
+        self.playhead = None;
+        self.seek_preview = None;
+        self.seek_drag = None;
+        self.close_scrub_preview(cx);
+    }
+
     fn seek_preview_at(&self, pointer_x: f32, window: &Window) -> Option<f64> {
         let fraction = self.seek_fraction_at(pointer_x, window);
-        if self.current_vod.is_some() {
+        if self.focus.is_vod(self.current_vod.is_some()) {
             let duration = self.duration_seconds();
             if duration <= 0.0 {
                 return None;
@@ -22530,20 +22752,15 @@ impl SpectateApp {
         Some(live_edge::position_at(range, fraction, span, margin))
     }
 
-    fn commit_seek(&mut self, target: f64, cx: &mut Context<Self>) {
+    fn seek_vod(&mut self, target: f64, cx: &mut Context<Self>) {
         self.pending_seek = None;
-        if self.current_vod.is_some() {
-            let target = clamp_seek_target(target, self.duration_seconds());
-            if let Some(mpv) = self.mpv.as_mut()
-                && let Err(err) = mpv.seek(target)
-            {
-                tracing::warn!(error = %err, "could not seek VOD");
-            }
-            cx.notify();
-            return;
+        let target = clamp_seek_target(target, self.duration_seconds());
+        if let Some(mpv) = self.mpv.as_mut()
+            && let Err(err) = mpv.seek(target)
+        {
+            tracing::warn!(error = %err, "could not seek VOD");
         }
-        // A live rail click lands inside the window mpv reports.
-        self.live_seek_to(target, cx);
+        cx.notify();
     }
 
     fn nudge_seek(&mut self, delta: f64, cx: &mut Context<Self>) {
@@ -22554,7 +22771,7 @@ impl SpectateApp {
             .and_then(|mpv| mpv.stats().time_pos)
             .unwrap_or(0.0);
         if let Some(target) = seek_target(position, delta, self.duration_seconds()) {
-            self.commit_seek(target, cx);
+            self.seek_vod(target, cx);
         }
     }
 
@@ -22669,7 +22886,21 @@ impl SpectateApp {
             .copied()
     }
 
-    fn render_player_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn live_control_delay(&self, stats: &BackendStats) -> Option<u32> {
+        let primary = self.focus == Pane::Primary;
+        if stats.paused == Some(true) || (!primary && self.focused_proxy().is_none()) {
+            return None;
+        }
+        live_edge::delay(
+            stats.seekable,
+            stats.duration,
+            stats.time_pos,
+            self.settings.live_delay.edge_margin_seconds(),
+        )
+        .or_else(|| self.live_behind.filter(|_| primary).map(|s| s as u32))
+    }
+
+    fn render_player_bar(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         // The bar, the transport, and the volume slider read the focused pane.
         let stats = self.focused_stats();
         let paused = stats.paused.unwrap_or(false);
@@ -22679,13 +22910,20 @@ impl SpectateApp {
         } else {
             stats.volume.unwrap_or(self.last_volume)
         };
-        let is_vod = self.focus == Pane::Primary && self.current_vod.is_some();
+        let is_vod = self.focus.is_vod(self.current_vod.is_some());
         let pane_width = self.video_pane_width(window);
         let layout = player_bar_layout(pane_width);
         let full = layout == PlayerBarLayout::Full;
         let short = layout == PlayerBarLayout::Short;
         let tiny = layout == PlayerBarLayout::Tiny;
-        let duration = self.duration_seconds();
+        let duration = if is_vod {
+            self.duration_seconds()
+        } else {
+            stats
+                .duration
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(0.0)
+        };
         // The window mpv reports on live, when there is one to seek inside.
         let live_margin = self.settings.live_delay.edge_margin_seconds();
         let live_range = if is_vod {
@@ -22703,13 +22941,12 @@ impl SpectateApp {
             .unwrap_or(0.0)
             .clamp(0.0, position_limit);
         let track_width = (pane_width - PLAYER_BAR_PADDING * 2.0).max(1.0);
-        // The live rail stands for the focused pane's DVR window. That length
-        // stays the same as segments arrive, so the handle keeps its place.
+        // A fresh player may have less history than the proxy.
         let live_span = live_range.map_or(0.0, |range| {
             live_edge::span(self.focused_dvr_window_seconds(), range)
         });
         let held_fraction = self.seek_drag.map(|(fraction, _)| fraction);
-        let progress = if is_vod && duration > 0.0 {
+        let target = if is_vod && duration > 0.0 {
             (position / duration) as f32
         } else if let Some(fraction) = held_fraction {
             // A press owns the handle, so a range that moves under the pointer
@@ -22722,15 +22959,33 @@ impl SpectateApp {
         } else {
             0.0
         };
-        // Seconds behind the edge mpv reports, or None at the edge.
-        let measured_delay =
-            live_edge::delay(stats.seekable, stats.duration, stats.time_pos, live_margin);
-        let resolution = if full {
-            decoded_resolution(&stats).map(SharedString::from)
+        let span = if live_range.is_some() {
+            live_span
         } else {
-            None
+            duration
         };
-
+        let previous = self.playhead.take();
+        let mut progress = target;
+        if self.controls_amount > 0.0
+            && !self.settings_open
+            && !paused
+            && self.seek_preview.is_none()
+            && held_fraction.is_none()
+            && stats.time_pos.is_some_and(f64::is_finite)
+            && span > 0.0
+        {
+            let now = Instant::now();
+            if let Some((pane, at, shown)) = previous
+                && pane == self.focus
+            {
+                progress =
+                    smooth_playhead(shown, target, span, track_width, now.duration_since(at));
+                if progress != target {
+                    window.request_animation_frame();
+                }
+            }
+            self.playhead = Some((self.focus, now, progress));
+        }
         let mut rail = div()
             .absolute()
             .left(px(0.0))
@@ -22809,7 +23064,7 @@ impl SpectateApp {
                     let preview = this.seek_preview_at(x, window);
                     // A press owns the handle and the span it maps through
                     // until the release. Only the release seeks.
-                    if preview.is_some() && this.current_vod.is_none() {
+                    if preview.is_some() && !this.focus.is_vod(this.current_vod.is_some()) {
                         this.seek_drag = Some((fraction, this.seek_span()));
                     }
                     this.seek_preview = preview;
@@ -22822,6 +23077,9 @@ impl SpectateApp {
                     // A release outside the window arrives as a move with the
                     // button up, so a held press cannot outlive its button.
                     this.seek_drag = None;
+                    if this.seek_preview.take().is_some() {
+                        cx.notify();
+                    }
                 } else {
                     // The handle follows the pointer on live while the press
                     // keeps the span it mapped through.
@@ -22872,16 +23130,28 @@ impl SpectateApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                    let target = this
-                        .seek_preview
-                        .take()
-                        .or_else(|| this.seek_preview_at(f32::from(event.position.x), window));
-                    // The release ends the press, so the next frame follows the
-                    // playhead again.
-                    this.seek_drag = None;
+                    // Resolve against the latest live edge while the drag still owns its span.
+                    if this.seek_preview.is_none() {
+                        return;
+                    }
+                    let target = this.seek_preview_at(f32::from(event.position.x), window);
+                    this.cancel_scrub(cx);
                     if let Some(target) = target {
-                        this.commit_seek(target, cx);
+                        if this.focus.is_vod(this.current_vod.is_some()) {
+                            this.seek_vod(target, cx);
+                        } else {
+                            this.live_seek_to(target, cx);
+                        }
                     } else {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.seek_preview.is_some() {
+                        this.cancel_scrub(cx);
                         cx.notify();
                     }
                 }),
@@ -22904,39 +23174,62 @@ impl SpectateApp {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pause(cx))),
             );
         if !is_vod {
-            // The gap comes from mpv: `duration` is the end of the seekable
-            // range and `time-pos` is the playhead. A paused player hides the
-            // number, because it would only stand still.
-            // Each pane measures its own live edge through its own proxy. A
-            // pane whose proxy is down has no edge it can back up, so it shows
-            // the label without a number.
             let primary = self.focus == Pane::Primary;
             let measured = primary || self.focused_proxy().is_some();
-            let shown_delay = if paused || !measured {
-                None
-            } else {
-                measured_delay
+            let connection = top_bar::Connection::from_signals(top_bar::Signals {
+                watching: match self.focus {
+                    Pane::Second => self.split.is_some(),
+                    Pane::Primary => self.playing_channel.is_some(),
+                },
+                vod: false,
+                paused,
+                playing: match self.focus {
+                    Pane::Second => self.split.as_ref().is_some_and(|pane| pane.ready),
+                    Pane::Primary => self.video_ready,
+                },
+                recovering: primary && self.recovering,
+                failed: primary && self.failure.is_some() && !self.recovering,
+                offline: self
+                    .failure
+                    .as_ref()
+                    .is_some_and(failure::Notice::is_offline),
+            })
+            .unwrap_or(top_bar::Connection::Connecting);
+            let (dot, text_color) = match connection.tone() {
+                top_bar::Tone::Live => (LIVE_TEXT, LIVE_TEXT),
+                top_bar::Tone::Progress => (ACCENT_ON_DARK, TEXT),
+                top_bar::Tone::Muted => (MUTED, MUTED),
+                top_bar::Tone::Error => (ERROR, TEXT),
             };
             // With no range to measure the control cannot tell the edge from
             // the gap, so it stays clickable and reloads, as it used to.
-            let range_known = live_edge::window(stats.seekable, stats.time_pos, live_margin)
-                .is_some()
-                || (stats.duration.is_some() && stats.time_pos.is_some());
             let can_jump = measured
-                && (measured_delay.is_some()
-                    || (primary && self.live_behind.is_some())
-                    || !range_known);
+                && live_edge::settle(
+                    stats.seekable,
+                    stats.duration,
+                    stats.time_pos,
+                    if primary { self.live_behind } else { None },
+                    live_margin,
+                ) != live_edge::Settle::Stay;
             // The gap sits in a fixed slot, so the seconds appearing cannot
             // widen the button and shift the row beside it.
-            let (word, seconds) = live_edge::control_parts(shown_delay);
             let mut live = player_control()
                 .px(px(6.0))
-                .child(word)
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(PLAYER_BAR_LIVE_SECONDS_WIDTH))
-                        .child(seconds),
+                .gap(px(4.0))
+                .text_color(rgb(text_color))
+                .child(div().size(px(6.0)).rounded(px(3.0)).bg(rgb(dot)))
+                .child(connection.label())
+                .when(connection == top_bar::Connection::Live, |control| {
+                    control.child(
+                        div()
+                            .flex_none()
+                            .w(px(PLAYER_BAR_LIVE_SECONDS_WIDTH))
+                            .child(live_edge::time_gap(self.live_control_delay(&stats))),
+                    )
+                })
+                .when(
+                    connection == top_bar::Connection::Paused && can_jump,
+                    |control| control.child("Go live"),
                 )
                 .id("go-live")
                 .track_focus(self.player_bar_handle(PlayerBarControl::GoLive))
@@ -22946,10 +23239,7 @@ impl SpectateApp {
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.jump_to_live(cx)));
             } else {
-                // At the edge the control is a label: muted, a default cursor,
-                // and no click. It keeps the shared hover that player_control
-                // already sets, because gpui allows one hover style per element.
-                live = live.text_color(rgb(MUTED)).cursor_default();
+                live = live.cursor_default();
             }
             buttons = buttons.child(live);
             let seekable = self.focused_dvr_seekable();
@@ -23100,94 +23390,24 @@ impl SpectateApp {
                 );
         }
         buttons = buttons.child(div().flex_1());
-        if let Some(resolution) = resolution {
-            buttons = buttons.child(
-                div()
-                    .flex_none()
-                    .text_size(px(10.0))
-                    .text_color(rgb(MUTED))
-                    .child(resolution),
-            );
-        }
-        // The measured gap is the true distance. The press count only labels
-        // a primary pane whose player reports no range.
-        let behind = measured_delay.or_else(|| {
-            if self.focus == Pane::Primary {
-                self.live_behind.map(|behind| behind.max(0.0) as u32)
-            } else {
-                None
-            }
-        });
-        let mut time_label = div()
-            .id("time-display")
-            .flex_none()
-            .flex()
-            .items_center()
-            .text_size(px(10.0))
-            .text_color(if is_vod { rgb(MUTED) } else { rgb(LIVE_TEXT) });
         if is_vod {
-            time_label = time_label.child(SharedString::from(format_time_label(
-                position,
-                duration,
-                self.time_display,
-            )));
-        } else {
-            // The readout carries the real playback state, so a stream that is
-            // still connecting or retrying never reads as live. The gap sits in
-            // a fixed slot beside it, so the number appearing cannot widen the
-            // readout and shift the buttons beside it.
-            let connection = top_bar::Connection::from_signals(top_bar::Signals {
-                watching: match self.focus {
-                    Pane::Second => self.split.is_some(),
-                    Pane::Primary => self.playing_channel.is_some(),
-                },
-                vod: false,
-                paused,
-                playing: match self.focus {
-                    Pane::Second => self.split.as_ref().is_some_and(|pane| pane.ready),
-                    Pane::Primary => self.video_ready,
-                },
-                recovering: self.recovering,
-                failed: self.failure.is_some() && !self.recovering,
-                offline: self
-                    .failure
-                    .as_ref()
-                    .is_some_and(failure::Notice::is_offline),
-            })
-            .unwrap_or(top_bar::Connection::Connecting);
-            let (dot, text_color) = match connection.tone() {
-                top_bar::Tone::Live => (LIVE_TEXT, LIVE_TEXT),
-                top_bar::Tone::Progress => (ACCENT_ON_DARK, TEXT),
-                top_bar::Tone::Muted => (MUTED, MUTED),
-                top_bar::Tone::Error => (ERROR, TEXT),
-            };
-            let gap = if connection == top_bar::Connection::Live {
-                live_edge::time_gap(behind)
-            } else {
-                String::new()
-            };
-            time_label = time_label
-                .gap(px(5.0))
-                .text_color(rgb(text_color))
-                .font_weight(FontWeight::BOLD)
-                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(rgb(dot)))
-                .child(connection.label())
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(PLAYER_BAR_LIVE_SECONDS_WIDTH))
-                        .child(gap),
-                );
-        }
-        if is_vod {
-            time_label = time_label
+            let time_label = div()
+                .id("time-display")
+                .flex_none()
+                .text_size(px(10.0))
+                .text_color(rgb(MUTED))
+                .child(SharedString::from(format_time_label(
+                    position,
+                    duration,
+                    self.time_display,
+                )))
                 .cursor_pointer()
                 .hover(|style| style.text_color(rgb(TEXT)))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.toggle_time_display(cx);
                 }));
+            buttons = buttons.child(time_label);
         }
-        buttons = buttons.child(time_label);
         // The sleep timer cycles Off, 15, 30, 60, and 90 minutes. Off appears
         // as its own button while a timer runs so it can be cancelled at once.
         let sleep = self.sleep_timer.label(Instant::now());
@@ -23487,7 +23707,7 @@ impl SpectateApp {
     }
 
     /// The in-app settings sheet: sections down the left, the chosen one on
-    /// the right. The card fades, scales, and rises into place over a backdrop
+    /// the right. The card fades and rises into place over a backdrop
     /// that dims the shell. The video window is separate and sits above the
     /// shell, so it stays hidden until the close animation settles.
     fn settings_modal(&mut self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -23531,6 +23751,7 @@ impl SpectateApp {
                 .active(|style| style.bg(rgb(if active { SELECTED } else { RAISED })))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.settings_section = section;
+                    this.settings_scroll_anim = None;
                     this.settings_focus = section.nav_index();
                     this.settings_scroll.set_offset(point(px(0.0), px(0.0)));
                     // The new section's height is measured in this frame's
@@ -23592,7 +23813,14 @@ impl SpectateApp {
                     )),
             );
 
-        let body = self.settings_body(cx);
+        // Measure wrapped labels at their final width so the scroll range matches the rows.
+        let padding = 20.0;
+        let right_padding = 12.0;
+        let body_width =
+            f32::from(card.size.width) - 2.0 - SETTINGS_NAV_WIDTH - padding - right_padding;
+        let body = self
+            .settings_body(cx)
+            .w(px(body_width.min(SETTINGS_CONTENT_MAX)));
         let scroll = self.settings_scroll.clone();
         let (thumb_top, thumb_height) = settings_scroll_thumb(
             f32::from(scroll.bounds().size.height),
@@ -23658,12 +23886,42 @@ impl SpectateApp {
                         div()
                             .id("settings-body")
                             .flex_1()
+                            .flex()
+                            .flex_col()
                             .min_w(px(0.0))
                             .min_h(px(0.0))
-                            .overflow_y_scroll()
+                            .overflow_hidden()
                             .track_scroll(&scroll)
-                            .p(px(20.0))
-                            .pr(px(12.0))
+                            .on_scroll_wheel(cx.listener(
+                                |this, event: &gpui::ScrollWheelEvent, window, cx| {
+                                    let dy =
+                                        f32::from(event.delta.pixel_delta(window.line_height()).y);
+                                    if dy == 0.0 {
+                                        return;
+                                    }
+                                    let scroll = &this.settings_scroll;
+                                    let from = f32::from(scroll.offset().y);
+                                    let pending =
+                                        this.settings_scroll_anim.take().map(|(_, _, to)| to);
+                                    let max = f32::from(scroll.max_offset().height);
+                                    if matches!(event.delta, gpui::ScrollDelta::Pixels(_)) {
+                                        scroll.set_offset(point(
+                                            px(0.0),
+                                            px((from + dy).clamp(-max, 0.0)),
+                                        ));
+                                    } else {
+                                        let to = settings_wheel_target(from, pending, dy, max);
+                                        if to != from {
+                                            this.settings_scroll_anim =
+                                                Some((Instant::now(), from, to));
+                                        }
+                                    }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                },
+                            ))
+                            .p(px(padding))
+                            .pr(px(right_padding))
                             .child(body),
                     ),
                 )
@@ -23693,8 +23951,7 @@ impl SpectateApp {
             SettingsSection::Diagnostics => self.settings_diagnostics(cx),
         };
         div()
-            .w_full()
-            .max_w(px(SETTINGS_CONTENT_MAX))
+            .flex_none()
             .flex()
             .flex_col()
             .child(settings_section_header(section))
@@ -23984,8 +24241,23 @@ impl SpectateApp {
             .flex()
             .flex_col()
             .child(settings_group("TWITCH", rows))
-            .child(settings_group("SETTINGS FILE", vec![export_row]))
-            .child(settings_group("RESET", vec![reset_row]))
+            .child(settings_group("SETTINGS FILE", vec![export_row, reset_row]))
+    }
+
+    fn apply_captions(&mut self) {
+        let captions = caption_options(&self.settings);
+        let second = self.split.as_mut().and_then(|pane| pane.mpv.as_mut());
+        for player in self.mpv.iter_mut().chain(second) {
+            if let Err(err) = player.set_captions(captions) {
+                tracing::warn!(error = %err, "could not update closed captions");
+            }
+        }
+    }
+
+    fn save_captions(&mut self, cx: &mut Context<Self>) {
+        self.apply_captions();
+        self.persist_settings("closed captions");
+        cx.notify();
     }
 
     fn settings_playback(&mut self, cx: &mut Context<Self>) -> Div {
@@ -24014,6 +24286,10 @@ impl SpectateApp {
         let auto_next_focus = self.settings_body_focus[10].clone();
         let record_history_focus = self.settings_body_focus[11].clone();
         let global_mute_focus = self.settings_body_focus[12].clone();
+        let captions_focus = self.settings_body_focus[13].clone();
+        let position_focus = self.settings_body_focus[14].clone();
+        let alignment_focus = self.settings_body_focus[15].clone();
+        let size_focus = self.settings_body_focus[16].clone();
 
         let hardware_reset = settings_reset(
             SettingReset::HardwareDecode,
@@ -24073,9 +24349,7 @@ impl SpectateApp {
             .border_color(rgba(0x00000000))
             .child(setting_label(
                 "DVR window",
-                Some(
-                    "How far back live playback can go. Each choice has its own cache: 64 MiB for Short, 192 MiB for Normal, 320 MiB for Long. Changing this restarts live playback.",
-                ),
+                Some("Longer windows use more memory. Changing the window restarts live playback."),
             ))
             .child(
                 div()
@@ -24084,21 +24358,21 @@ impl SpectateApp {
                     .child(settings_dvr_choice(
                         60,
                         "Short",
-                        "About 60 s back. 213 MB in use, 64 MiB cache.",
+                        "213 MB in use, 64 MiB cache.",
                         dvr == 60,
                         cx,
                     ))
                     .child(settings_dvr_choice(
                         180,
                         "Normal",
-                        "About 180 s back. 328 MB in use, 192 MiB cache.",
+                        "328 MB in use, 192 MiB cache.",
                         dvr == 180,
                         cx,
                     ))
                     .child(settings_dvr_choice(
                         300,
                         "Long",
-                        "About 300 s back. 415 MB in use, 320 MiB cache.",
+                        "415 MB in use, 320 MiB cache.",
                         dvr == 300,
                         cx,
                     )),
@@ -24116,7 +24390,7 @@ impl SpectateApp {
             .child(setting_label(
                 "Live delay",
                 Some(
-                    "How far behind the live edge playback runs. Twitch sends 2 second segments, and the player starts two, three or five segments back, so a load lands about 2, 4 or 8 seconds behind the edge. A jump to live lands on the same margin. Changing this restarts live playback.",
+                    "Applies when starting a stream or jumping to live. Changing the delay restarts live playback.",
                 ),
             ))
             .child(
@@ -24356,6 +24630,10 @@ impl SpectateApp {
                         .active(|style| style.bg(rgb(HOVER)))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.settings.record_history = !this.settings.record_history;
+                            this.watch_started = None;
+                            if this.video_ready {
+                                this.note_watch_start();
+                            }
                             this.persist_settings("record watch history");
                             cx.notify();
                         })),
@@ -24389,6 +24667,22 @@ impl SpectateApp {
                     .into_any_element(),
                 ],
             ))
+            .child(settings_group("CLOSED CAPTIONS", vec![
+                settings_focusable(
+                    setting_row("Show captions", Some("Applies to both players when the video includes captions."), settings_control(None, settings_switch(self.settings.captions)))
+                        .id("settings-captions")
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(RAISED)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.settings.captions = !this.settings.captions;
+                            this.save_captions(cx);
+                        })),
+                    &captions_focus,
+                ).into_any_element(),
+                settings_focusable(CaptionControl::Position.row(&self.settings, cx).id("settings-caption-position"), &position_focus).into_any_element(),
+                settings_focusable(CaptionControl::Alignment.row(&self.settings, cx).id("settings-caption-alignment"), &alignment_focus).into_any_element(),
+                settings_focusable(CaptionControl::Size.row(&self.settings, cx).id("settings-caption-size"), &size_focus).into_any_element(),
+            ]))
     }
 
     /// The Profiles page: the per-day activity grid with a tooltip on each
@@ -24401,20 +24695,21 @@ impl SpectateApp {
         let clear_focus = self.settings_body_focus[2].clone();
         let replay_focus = self.settings_body_focus[3].clone();
 
-        let stats = self.settings.watch_stats.clone();
+        let stats = &self.settings.watch_stats;
         let ranked = stats.sorted_channels();
         let total = stats.total_seconds();
         let today = unix_now().unwrap_or(0);
-        let columns =
-            profiles::activity_grid(&stats, today, self.local_utc_offset, profiles::WEEKS);
+        let columns = profiles::activity_grid(stats, today, self.local_utc_offset, profiles::WEEKS);
 
         let tracking_row = settings_focusable(
             setting_row(
-                "Watch tracking",
-                Some(
-                    "Counts the video that actually played, per day and per streamer, and lets the sidebar history record channels. Off records nothing new; totals you already have stay until you clear them.",
-                ),
-                settings_control(None, settings_switch(tracking)),
+                "Track watch time",
+                Some(if tracking {
+                    "Counts playback by day and streamer. Excludes pauses and buffering."
+                } else {
+                    "Tracking and watch history are paused. Your saved totals stay here."
+                }),
+                settings_switch(tracking),
             )
             .id("settings-profiles-tracking")
             .cursor_pointer()
@@ -24422,6 +24717,11 @@ impl SpectateApp {
             .active(|style| style.bg(rgb(HOVER)))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.settings.watch_tracking = !this.settings.watch_tracking;
+                this.watch_ticker = None;
+                this.watch_started = None;
+                if this.video_ready {
+                    this.note_watch_start();
+                }
                 this.persist_settings("watch tracking");
                 cx.notify();
             })),
@@ -24429,53 +24729,82 @@ impl SpectateApp {
         )
         .into_any_element();
 
-        let mut tracking_rows = vec![tracking_row];
-        if !tracking {
-            tracking_rows.push(
+        let (today_seconds, week) = profiles::recent_time(&columns);
+        let today_key = profiles::day_key(today, self.local_utc_offset);
+        let mut totals = div().w_full().flex().px(px(8.0)).py(px(8.0));
+        for (label, seconds) in [
+            ("Today", today_seconds),
+            ("Last 7 days", week),
+            ("Saved total", total),
+        ] {
+            totals = totals.child(
                 div()
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(8.0))
+                    .flex_1()
+                    .flex()
+                    .flex_col()
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(10.0))
                             .text_color(rgb(MUTED))
-                            .child("Watch tracking is off. Nothing new is recorded."),
+                            .child(label),
                     )
-                    .into_any_element(),
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child(SharedString::from(profiles::format_watch_time(seconds))),
+                    ),
             );
         }
-
-        let level_color = |level: u8| match level {
-            0 => 0x1a1a1c,
-            1 => over(ACCENT, PANEL, 40),
-            2 => over(ACCENT, PANEL, 90),
-            3 => over(ACCENT, PANEL, 160),
-            _ => ACCENT,
-        };
-        let mut grid = div().flex().gap(px(3.0));
+        let mut weekdays = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .pt(px(19.0))
+            .w(px(26.0));
+        for label in ["", "Mon", "", "Wed", "", "Fri", ""] {
+            weekdays = weekdays.child(
+                div()
+                    .h(px(16.0))
+                    .text_size(px(9.5))
+                    .text_color(rgb(MUTED))
+                    .child(label),
+            );
+        }
+        let mut grid = div().w_full().flex().gap(px(3.0)).child(weekdays);
         for column in columns {
-            let mut day_column = div().flex().flex_col().gap(px(3.0));
+            let mut day_column = div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .h(px(16.0))
+                        .text_size(px(9.5))
+                        .text_color(rgb(MUTED))
+                        .whitespace_nowrap()
+                        .child(profiles::month_label(&column)),
+                );
             for cell in column {
                 if cell.empty {
-                    day_column = day_column.child(
-                        div()
-                            .w(px(13.0))
-                            .h(px(13.0))
-                            .rounded(px(2.0))
-                            .bg(rgb(0x18181a)),
-                    );
+                    day_column = day_column.child(div().h(px(16.0)));
                     continue;
                 }
                 let tooltip = profiles::tooltip_text(&cell);
-                let fill = level_color(cell.level);
+                let fill = activity_color(cell.level);
                 day_column = day_column.child(
                     div()
                         .id(SharedString::from(format!("profile-day-{}", cell.key)))
-                        .w(px(13.0))
-                        .h(px(13.0))
-                        .rounded(px(2.0))
+                        .w_full()
+                        .h(px(16.0))
+                        .rounded(px(3.0))
                         .bg(rgb(fill))
+                        .when(cell.key == today_key, |day| {
+                            day.border_1().border_color(rgb(TEXT))
+                        })
+                        .hover(|day| day.border_1().border_color(rgb(MUTED)))
                         .tooltip({
                             let tooltip = tooltip.clone();
                             move |_, cx| {
@@ -24490,47 +24819,37 @@ impl SpectateApp {
             grid = grid.child(day_column);
         }
 
-        let mut legend = div().flex().items_center().gap(px(4.0));
-        for level in 0..=4u8 {
+        let mut legend = div().w_full().flex().items_center().justify_between();
+        for (level, label) in ["None", "<15 min", "15 min+", "1 h+", "3 h+"]
+            .into_iter()
+            .enumerate()
+        {
             legend = legend.child(
-                div()
-                    .w(px(10.0))
-                    .h(px(10.0))
-                    .rounded(px(2.0))
-                    .bg(rgb(level_color(level))),
-            );
-        }
-        let chart_note = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .px(px(8.0))
-            .pb(px(8.0))
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(rgb(MUTED))
-                    .child(SharedString::from(format!(
-                        "{} watched in total",
-                        profiles::format_watch_time(total)
-                    ))),
-            )
-            .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
-                    .child(div().text_size(px(9.0)).text_color(rgb(DIM)).child("Less"))
-                    .child(legend)
-                    .child(div().text_size(px(9.0)).text_color(rgb(DIM)).child("More")),
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .w(px(10.0))
+                            .h(px(10.0))
+                            .rounded(px(2.0))
+                            .bg(rgb(activity_color(level as u8))),
+                    )
+                    .child(div().text_size(px(9.5)).text_color(rgb(MUTED)).child(label)),
             );
+        }
         let chart_rows = vec![
-            chart_note.into_any_element(),
+            totals.into_any_element(),
             div()
                 .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
                 .px(px(8.0))
-                .pb(px(10.0))
+                .py(px(10.0))
                 .child(grid)
+                .child(legend)
                 .into_any_element(),
         ];
 
@@ -24652,8 +24971,8 @@ impl SpectateApp {
 
         let replay_row = settings_focusable(
             setting_row(
-                "Show the tour again",
-                Some("Replays the four-step tour of the main parts of the app."),
+                "Getting started tour",
+                None,
                 settings_control(
                     None,
                     bar_button("Replay", false)
@@ -24672,11 +24991,10 @@ impl SpectateApp {
         div()
             .flex()
             .flex_col()
-            .child(settings_group("WATCH TRACKING", tracking_rows))
+            .child(settings_group("WATCH TRACKING", vec![tracking_row]))
             .child(settings_group("ACTIVITY", chart_rows))
             .child(settings_group("STREAMERS", streamer_rows))
-            .child(settings_group("WATCH STATS", vec![clear_row]))
-            .child(settings_group("TOUR", vec![replay_row]))
+            .child(settings_group("ACTIONS", vec![clear_row, replay_row]))
     }
 
     /// Begin the first-launch tour from step one. It takes the keyboard until
@@ -25288,18 +25606,18 @@ impl SpectateApp {
             .items_center()
             .gap(px(12.0))
             .child(setting_label(
-                "Open the folder",
+                "Spectate data folder",
                 Some("Holds the log, the settings file, and the sealed login."),
             ))
             .child(settings_focusable(
-                bar_button("Open log folder", false)
+                bar_button("Open", false)
                     .id("settings-open-log")
                     .on_click(cx.listener(|_, _: &ClickEvent, _, _| {
-                        let dir = spectate_store::config_dir();
-                        if !win32::open_url(&dir.display().to_string()) {
-                            tracing::warn!(path = %dir.display(), "could not open the config folder");
-                        }
-                    })),
+                    let dir = spectate_store::config_dir();
+                    if !win32::open_url(&dir.display().to_string()) {
+                        tracing::warn!(path = %dir.display(), "could not open the config folder");
+                    }
+                })),
                 &folder_focus,
             ))
             .into_any_element();
@@ -25317,11 +25635,11 @@ impl SpectateApp {
                     .items_center()
                     .gap(px(12.0))
                     .child(setting_label(
-                        "Copy diagnostics",
+                        "Diagnostic report",
                         Some("Build, system, playback and the last 20 log lines, with secrets redacted."),
                     ))
                     .child(settings_focusable(
-                        bar_button("Copy diagnostics", false)
+                        bar_button("Copy", false)
                             .id("settings-copy-diagnostics")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.copy_diagnostics(cx)
@@ -25383,9 +25701,7 @@ impl SpectateApp {
     fn copy_diagnostics(&mut self, cx: &mut Context<Self>) {
         let report = self.diagnostics_report();
         cx.write_to_clipboard(ClipboardItem::new_string(report));
-        self.diagnostics_notice = SharedString::from(
-            "Copied build, system, playback and the last 20 log lines, with secrets redacted. It is safe to paste.",
-        );
+        self.diagnostics_notice = SharedString::from("Diagnostic report copied to the clipboard.");
         cx.notify();
     }
 
@@ -25517,7 +25833,10 @@ impl SpectateApp {
         if targets.is_empty() {
             return;
         }
-        let current = self.settings_focus.min(targets.len() - 1);
+        let current = targets
+            .iter()
+            .position(|handle| handle.is_focused(window))
+            .unwrap_or_else(|| self.settings_focus.min(targets.len() - 1));
         self.settings_focus = if back {
             (current + targets.len() - 1) % targets.len()
         } else {
@@ -25593,66 +25912,60 @@ impl Render for SpectateApp {
         // Every panel transition advances on the painted frame clock. This is
         // the same clock GPUI's own animation elements use, so the sidebar,
         // right column, drawer, chrome, and mpv child move together.
-        let chat_phase = self.chat_epoch.elapsed();
+        let frame = Instant::now();
+        let chat_phase = frame.saturating_duration_since(self.chat_epoch);
         self.images.clear_protected();
-        let mut animating = false;
-        if let Some((started, from)) = self.fill_anim {
-            let to = if self.fill_window { 1.0 } else { 0.0 };
-            let (value, done) = slide_amount(started, from, to, FILL_ANIMATION);
-            self.fill_amount = value;
-            if done {
-                self.fill_amount = to;
-                self.fill_anim = None;
+        let mut animating = advance_slide(
+            frame,
+            &mut self.fill_anim,
+            &mut self.fill_amount,
+            self.fill_window,
+            FILL_ANIMATION,
+        );
+        animating |= advance_slide(
+            frame,
+            &mut self.quality_anim,
+            &mut self.quality_amount,
+            self.quality_open,
+            QUALITY_ANIMATION,
+        );
+        animating |= advance_slide(
+            frame,
+            &mut self.controls_anim,
+            &mut self.controls_amount,
+            self.controls_visible,
+            CONTROLS_ANIMATION,
+        );
+        if let Some((started, from, to)) = self.settings_scroll_anim {
+            let t = frame.saturating_duration_since(started).as_secs_f32() / 0.15;
+            let done = t >= 1.0;
+            let y = if done {
+                to
             } else {
-                animating = true;
-            }
-        }
-        // The drawer and the margins the video sits above use the same frame
-        // clock, so the player moves with the bar instead of a frame behind.
-        if let Some((started, from)) = self.quality_anim {
-            let to = if self.quality_open { 1.0 } else { 0.0 };
-            let (value, done) = slide_amount(started, from, to, QUALITY_ANIMATION);
-            self.quality_amount = value;
-            if done {
-                self.quality_amount = to;
-                self.quality_anim = None;
-            } else {
-                animating = true;
-            }
-        }
-        if let Some((started, from)) = self.controls_anim {
-            let to = if self.controls_visible { 1.0 } else { 0.0 };
-            let (value, done) = slide_amount(started, from, to, CONTROLS_ANIMATION);
-            self.controls_amount = value;
-            if done {
-                self.controls_amount = to;
-                self.controls_anim = None;
-            } else {
-                animating = true;
-            }
-        }
-        // The sheet's presence: the card, its backdrop, and the native video
-        // restore all follow this one value on the painted frame clock.
-        if let Some((started, from)) = self.settings_anim {
-            let to = if self.settings_open { 1.0 } else { 0.0 };
-            let duration = if self.settings_open {
-                SETTINGS_OPEN_ANIMATION
-            } else {
-                SETTINGS_CLOSE_ANIMATION
+                from + (to - from) * ease_out_cubic(t)
             };
-            let (value, done) = slide_amount(started, from, to, duration);
-            self.settings_amount = value;
+            self.settings_scroll.set_offset(point(px(0.0), px(y)));
             if done {
-                self.settings_amount = to;
-                self.settings_anim = None;
-                // The video hides while the sheet is up. Restoring on the
-                // settled close covers a close during the open animation.
-                if to == 0.0 {
-                    self.restore_video();
-                }
+                self.settings_scroll_anim = None;
             } else {
                 animating = true;
             }
+        }
+        let closing = !self.settings_open && self.settings_anim.is_some();
+        let duration = if self.settings_open {
+            SETTINGS_OPEN_ANIMATION
+        } else {
+            SETTINGS_CLOSE_ANIMATION
+        };
+        animating |= advance_slide(
+            frame,
+            &mut self.settings_anim,
+            &mut self.settings_amount,
+            self.settings_open,
+            duration,
+        );
+        if closing && self.settings_anim.is_none() {
+            self.restore_video();
         }
         self.window_bounds = window.bounds();
         self.publish_a11y(window);
@@ -25661,38 +25974,36 @@ impl Render for SpectateApp {
         let chat_visible = self.chat_visible_for(window_width);
         if chat_visible != self.chat_open {
             self.chat_open = chat_visible;
-            self.chat_anim = Some((Instant::now(), self.chat_amount));
+            self.chat_anim = Some((frame, self.chat_amount));
         }
-        if let Some((started, from)) = self.chat_anim {
-            let to = if self.chat_open { 1.0 } else { 0.0 };
-            let (value, done) = slide_amount(started, from, to, CHAT_ANIMATION);
-            self.chat_amount = value;
-            if done {
-                self.chat_amount = to;
-                self.chat_anim = None;
-            } else {
-                animating = true;
-            }
-        }
-        if let Some((started, from)) = self.vods_anim {
-            let to = if self.vods_open { 1.0 } else { 0.0 };
-            let (value, done) = slide_amount(started, from, to, CHAT_ANIMATION);
-            self.vods_amount = value;
-            if done {
-                self.vods_amount = to;
-                self.vods_anim = None;
-            } else {
-                animating = true;
-            }
-        }
+        animating |= advance_slide(
+            frame,
+            &mut self.chat_anim,
+            &mut self.chat_amount,
+            self.chat_open,
+            CHAT_ANIMATION,
+        );
+        animating |= advance_slide(
+            frame,
+            &mut self.vods_anim,
+            &mut self.vods_amount,
+            self.vods_open,
+            CHAT_ANIMATION,
+        );
         if let Some((started, from, to)) = self.sidebar_anim {
             let target = self.sidebar_target_width_for(window_width);
-            let (current, done) = slide_amount(started, from, to, SIDEBAR_ANIMATION);
+            let (current, done) = slide_amount(
+                frame.saturating_duration_since(started),
+                from,
+                to,
+                SIDEBAR_ANIMATION,
+            );
+            self.sidebar_frame_width = current;
             if (target - to).abs() > 0.5 {
                 // A resize can change the target while the slide is running.
                 // Start a new slide from where the sidebar is now instead of
                 // jumping to the new line at the old progress.
-                self.sidebar_anim = Some((Instant::now(), current, target));
+                self.sidebar_anim = Some((frame, current, target));
                 animating = true;
             } else if done {
                 self.sidebar_anim = None;
@@ -25703,9 +26014,7 @@ impl Render for SpectateApp {
         if animating {
             window.request_animation_frame();
         }
-        // Move the mpv child in the same frame that paints these margins.
-        // Moving it from an animation timer let it lead the panels by a frame,
-        // which showed as a shimmer along the video edges.
+        // Clip the video to the same margins that GPUI paints this frame.
         self.fit_video();
         // Animate the wrapper geometry, not the panel layouts. Laying the
         // panels out at every intermediate size makes the first transition
@@ -25887,15 +26196,8 @@ impl Render for SpectateApp {
             top_bar::Location::Vods {
                 channel: self.vods_channel.as_str(),
             }
-        } else if let Some(vod) = current_vod {
-            top_bar::Location::Vod {
-                channel: channel_label.as_str(),
-                title: vod.title.as_str(),
-            }
-        } else if watching {
-            top_bar::Location::Live {
-                channel: channel_label.as_str(),
-            }
+        } else if watching || current_vod.is_some() {
+            top_bar::Location::Playback
         } else {
             top_bar::Location::Home
         };
@@ -26193,7 +26495,7 @@ impl Render for SpectateApp {
                     .items_center()
                     .gap(px(8.0))
                     .overflow_hidden()
-                    .child(if wide_context {
+                    .child(if wide_context && !location_label.is_empty() {
                         div()
                             .id("top-location")
                             .flex_1()
@@ -26331,11 +26633,11 @@ impl Render for SpectateApp {
                     });
                 }
             } else {
-                let visible = self.sidebar_rows();
-                let visible_rows = visible.clone();
+                let visible_rows = self.sidebar_rows();
+                let count = visible_rows.len();
                 let rows = uniform_list(
                     "followed-list",
-                    visible.len(),
+                    count,
                     cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                         let cursor = this.follow_cursor.clone();
                         let keyboard = this.follow_focus.is_focused(window);
@@ -26392,7 +26694,7 @@ impl Render for SpectateApp {
                     .min_h(px(0.0))
                     .flex()
                     .flex_col();
-                if visible.is_empty() && !collapsed {
+                if count == 0 && !collapsed {
                     keys = keys.child(
                         div()
                             .px(px(10.0))
@@ -27021,8 +27323,20 @@ impl Render for SpectateApp {
 
         // The day buttons share this row with the quality and VODs actions, so
         // all of them keep one height and one baseline.
-        let channel_compact = channel_bar_is_compact(self.video_pane_width(window));
-        let mut channel_actions = div().flex_none().flex().items_center().gap(px(6.0));
+        // Reserve the full column until it has slid out. Otherwise the link
+        // buttons come and go as the animated width crosses the breakpoint.
+        let channel_compact = channel_bar_is_compact(
+            window_width - sidebar_width,
+            chat_width,
+            chat_visible || self.vods_open,
+            self.chat_anim.is_some() || self.vods_anim.is_some(),
+        );
+        let mut channel_actions = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .whitespace_nowrap()
+            .gap(px(6.0));
         let (older_vod, newer_vod) = self.vod_neighbors();
         if let Some(older) = older_vod {
             channel_actions =
@@ -27087,6 +27401,7 @@ impl Render for SpectateApp {
                     channel_chat_label(channel_compact, chat_visible),
                     chat_visible,
                 )
+                .when(!channel_compact, |button| button.min_w(px(84.0)))
                 .id("toggle-chat")
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_chat(cx))),
             );
@@ -27229,7 +27544,6 @@ impl Render for SpectateApp {
                 } else {
                     div()
                 })
-                .child(if live { pill("LIVE", LIVE) } else { div() })
                 .child(if in_break {
                     outline_pill("AD BREAK")
                 } else {
@@ -27467,7 +27781,13 @@ impl Render for SpectateApp {
                             .truncate()
                             .text_size(px(9.0))
                             .text_color(rgb(MUTED))
-                            .child(self.chat_status.clone()),
+                            .child(
+                                if self.chat_status.as_ref() == crate::chat_notice::OFFLINE {
+                                    SharedString::from("Offline")
+                                } else {
+                                    self.chat_status.clone()
+                                },
+                            ),
                     )
                     .child(if let Some(user) = self.chat_highlight.user() {
                         div().min_w(px(0.0)).child(
@@ -27553,7 +27873,7 @@ impl Render for SpectateApp {
         let search_panel = self.search_panel(cx);
 
         // The panel is read-only now: its switches moved to the settings sheet.
-        let stats_panel = {
+        let mut stats_panel = self.stats_open.then(|| {
             let resolution = decoded_resolution(&stats).unwrap_or_else(|| "-".to_string());
             let fps = stats
                 .fps
@@ -27669,11 +27989,10 @@ impl Render for SpectateApp {
                 stats_panel = stats_panel.child(stat_row("DVR", note.to_string()));
             }
             stats_panel
-        };
+        });
         // One open state for every layout. Its home follows what the shell
         // draws: the chat column, the archive column that replaces it, or the
         // video when neither column has any width.
-        let mut stats_panel = self.stats_open.then_some(stats_panel);
         let archive_open = self.vods_open || self.vods_anim.is_some();
         let right_width = self.right_panel_width_for(window_width);
         let right_clip = if self.fullscreen_chat_column() {
@@ -29299,10 +29618,16 @@ impl Render for SpectateApp {
                     "Clear the sidebar history",
                     format!(
                         "Remove {} from the sidebar history? Saved playback positions stay.",
-                        counted(self.settings.watch_history.len(), "entry")
+                        counted(self.settings.watch_history.len(), "session")
                     ),
                     "Cancel",
                     "Clear history",
+                ),
+                Confirmation::RemoveWatchChannel(channel) => (
+                    "Remove channel from history?",
+                    format!("This removes all visits to {channel} from sidebar history. Saved video positions and watch stats stay."),
+                    "Cancel",
+                    "Remove",
                 ),
                 Confirmation::ClearProfileStats => (
                     "Clear watch stats",
@@ -29729,7 +30054,7 @@ impl Drop for SpectateApp {
             self.settings.window = Some(next);
             self.settings_dirty = true;
         }
-        if !self.settings_dirty && !self.settings_saving {
+        if !self.settings_dirty && !self.settings_saving && self.watch_dirty_since.is_none() {
             return;
         }
         // Order this against a debounced write: the in-flight snapshot must
@@ -29822,15 +30147,8 @@ fn settings_sheet_size(width: f32, height: f32) -> (f32, f32) {
     )
 }
 
-/// The card's progress curves. The open animation eases the amount with the
-/// app's shared cubic, so these stay linear and land exactly on their ends:
-/// no half-faded or half-grown sheet is left behind at rest.
 fn settings_card_opacity(amount: f32) -> f32 {
     amount.clamp(0.0, 1.0)
-}
-
-fn settings_card_scale(amount: f32) -> f32 {
-    1.0 - 0.04 * (1.0 - amount.clamp(0.0, 1.0))
 }
 
 fn settings_card_lift(amount: f32) -> f32 {
@@ -29848,10 +30166,8 @@ fn settings_backdrop(amount: f32) -> Rgba {
 /// click-outside hit test both call this, so they cannot disagree about where
 /// the card is.
 fn settings_card_bounds(width: f32, height: f32, amount: f32) -> Bounds<Pixels> {
-    let (sheet_width, sheet_height) = settings_sheet_size(width, height);
-    let scale = settings_card_scale(amount);
-    let card_width = sheet_width * scale;
-    let card_height = sheet_height * scale;
+    // Keep text wrapping stable while the sheet moves.
+    let (card_width, card_height) = settings_sheet_size(width, height);
     Bounds {
         origin: point(
             px((width - card_width) * 0.5),
@@ -30068,6 +30384,112 @@ fn settings_section_header(section: SettingsSection) -> Div {
                 .text_color(rgb(MUTED))
                 .child(section.blurb()),
         )
+}
+
+#[derive(Clone, Copy)]
+enum CaptionControl {
+    Position,
+    Alignment,
+    Size,
+}
+
+impl CaptionControl {
+    fn step(self, settings: &mut Settings, key: &str) {
+        match self {
+            Self::Position => {
+                settings.caption_position =
+                    playback_choice([0, 1, 2], settings.caption_position, key)
+            }
+            Self::Alignment => {
+                settings.caption_alignment =
+                    playback_choice([0, 1, 2], settings.caption_alignment, key)
+            }
+            Self::Size => {
+                settings.caption_size = match key {
+                    "left" => settings.caption_size.saturating_sub(10).max(50),
+                    "right" => settings.caption_size.saturating_add(10).min(200),
+                    _ => settings.caption_size,
+                }
+            }
+        }
+    }
+
+    fn row(self, settings: &Settings, cx: &mut Context<SpectateApp>) -> Div {
+        let (label, value, index) = match self {
+            Self::Position => (
+                "Vertical position",
+                ["Top", "Middle", "Bottom"][settings.caption_position as usize].to_owned(),
+                0,
+            ),
+            Self::Alignment => (
+                "Horizontal position",
+                ["Left", "Center", "Right"][settings.caption_alignment as usize].to_owned(),
+                1,
+            ),
+            Self::Size => ("Text size", format!("{}%", settings.caption_size), 2),
+        };
+        let button = |key: &'static str, symbol: &'static str| {
+            bar_button(symbol, false)
+                .id((key, index as usize))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    self.step(&mut this.settings, key);
+                    this.save_captions(cx);
+                }))
+        };
+        setting_row(
+            label,
+            None,
+            div()
+                .flex()
+                .items_center()
+                .child(button(
+                    "left",
+                    if matches!(self, Self::Size) { "-" } else { "<" },
+                ))
+                .child(
+                    div()
+                        .w(px(68.0))
+                        .text_center()
+                        .text_size(px(11.0))
+                        .text_color(rgb(TEXT))
+                        .child(value),
+                )
+                .child(button(
+                    "right",
+                    if matches!(self, Self::Size) { "+" } else { ">" },
+                )),
+        )
+    }
+}
+
+fn playback_choice<T: Copy + Eq>(choices: [T; 3], current: T, key: &str) -> T {
+    let Some(index) = choices.iter().position(|choice| *choice == current) else {
+        return current;
+    };
+    match key {
+        "left" => choices[index.saturating_sub(1)],
+        "right" => choices[(index + 1).min(choices.len() - 1)],
+        _ => current,
+    }
+}
+
+fn settings_page_offset(key: &str, offset: f32, viewport: f32, max: f32) -> f32 {
+    // Leave one line visible between pages.
+    let page = (viewport - 20.0).max(0.0);
+    match key {
+        "home" => 0.0,
+        "end" => max,
+        "pageup" => offset - page,
+        "pagedown" => offset + page,
+        _ => offset,
+    }
+    .clamp(0.0, max)
+}
+
+fn settings_wheel_target(from: f32, pending: Option<f32>, dy: f32, max: f32) -> f32 {
+    let base = pending.filter(|to| (*to - from) * dy > 0.0).unwrap_or(from);
+    (base + dy).clamp(-max, 0.0)
 }
 
 /// Where the sheet's scrollbar thumb starts and how tall it is inside a
@@ -30644,6 +31066,10 @@ fn import_label(key: &str, value: &serde_json::Value) -> String {
         "hls_proxy" => "Local proxy".to_string(),
         "dvr_window" => "DVR window".to_string(),
         "live_delay" => "Live delay".to_string(),
+        "captions" => "Show captions".to_string(),
+        "caption_position" => "Caption position".to_string(),
+        "caption_alignment" => "Caption alignment".to_string(),
+        "caption_size" => "Caption size".to_string(),
         "audio_only" => "Audio only".to_string(),
         "twitch_client_id" => "app client id".to_string(),
         "last_identity" => "last account".to_string(),
@@ -30912,17 +31338,13 @@ fn seek_target(position: f64, delta: f64, duration: f64) -> Option<f64> {
     Some((position + delta).clamp(0.0, duration))
 }
 
-/// The DVR offset after one step back, or None when the proxy window cannot
-/// step back yet or its oldest segment is reached.
-fn live_seek_target(seekable: bool, behind: Option<f64>, window_seconds: f64) -> Option<f64> {
-    if !seekable || window_seconds <= 0.0 {
+/// The new gap and the relative seek that reaches it, in seconds.
+fn live_seek_target(seekable: bool, behind: f64, window_seconds: f64) -> Option<(f64, f64)> {
+    if !seekable || !window_seconds.is_finite() || behind >= window_seconds {
         return None;
     }
-    let behind = behind.unwrap_or(0.0);
-    if behind >= window_seconds {
-        return None;
-    }
-    Some((behind + 10.0).min(window_seconds))
+    let target = (behind + live_edge::STEP_SECONDS).min(window_seconds);
+    Some((target, behind - target))
 }
 
 /// A jump of more than a few seconds is a seek, so the replay restarts from
@@ -31593,7 +32015,7 @@ fn slider_action(key: &str, large: bool) -> Option<SliderAction> {
 }
 
 /// The slider a key moves, and that move. A key reaches only the slider that
-/// holds focus, so Home and End on any other row do nothing.
+/// holds focus. Elsewhere Home and End scroll the settings page.
 fn slider_key_move(
     focused: Option<SettingsSlider>,
     key: &str,
@@ -31962,6 +32384,20 @@ fn clamp_seek_target(target: f64, duration: f64) -> f64 {
     target.clamp(0.0, duration.max(0.0))
 }
 
+/// Ease small player updates in either direction. A seek or a return to a
+/// hidden bar should land immediately, and subpixel differences need no frame.
+fn smooth_playhead(shown: f32, target: f32, span: f64, width: f32, elapsed: Duration) -> f32 {
+    let distance = (target - shown).abs();
+    if distance * width <= 0.15
+        || f64::from(distance) * span > 3.0
+        || elapsed > Duration::from_secs(1)
+    {
+        return target;
+    }
+    let weight = 1.0 - (-elapsed.as_secs_f32().min(0.05) / 0.14).exp();
+    shown + (target - shown) * weight
+}
+
 fn seek_fraction(pointer_x: f32, track_left: f32, track_width: f32) -> f32 {
     if track_width <= 0.0 {
         return 0.0;
@@ -32034,7 +32470,8 @@ fn notice_panel_clears_controls(video_area_height: f32, panel_height: f32) -> bo
 
 /// The channel bar's VOD actions and viewer block follow the video pane, not the
 /// whole window, so a wide window with chat open still leaves the title room.
-fn channel_bar_is_compact(pane_width: f32) -> bool {
+fn channel_bar_is_compact(available: f32, column_width: f32, open: bool, sliding: bool) -> bool {
+    let pane_width = available - if open || sliding { column_width } else { 0.0 };
     pane_width < CHANNEL_BAR_COMPACT_WIDTH
 }
 
@@ -32422,7 +32859,7 @@ enum FollowRowAvatar {
 /// flex row so its truncating label gets the row's width; a truncating child
 /// of the vertical stack gets measured at zero width by the uniform list's
 /// min-content pass, and GPUI keeps that lone ellipsis for the row.
-fn follow_row_lines(name: impl IntoElement, detail: impl IntoElement, live: bool) -> Div {
+fn follow_row_lines(name: impl IntoElement, detail: Option<impl IntoElement>, live: bool) -> Div {
     div()
         .flex_1()
         .min_w(px(0.0))
@@ -32445,13 +32882,13 @@ fn follow_row_lines(name: impl IntoElement, detail: impl IntoElement, live: bool
                     .child(name),
             ),
         )
-        .child(
+        .children(detail.map(|detail| {
             div()
                 .text_size(px(10.0))
                 .text_color(rgb(MUTED))
                 .truncate()
-                .child(detail),
-        )
+                .child(detail)
+        }))
 }
 
 /// One row of the followed list. The uniform list renders only the visible rows,
@@ -32465,11 +32902,6 @@ fn follow_row(
     collapsed: bool,
     cx: &mut Context<SpectateApp>,
 ) -> Stateful<Div> {
-    let detail = if channel.live {
-        channel.game.clone().unwrap_or_else(|| "Live".to_string())
-    } else {
-        "Offline".to_string()
-    };
     let name = sidebar::row_name(channel).to_string();
     let login = channel.login.clone();
     let live = channel.live;
@@ -32526,7 +32958,6 @@ fn follow_row(
         let move_login = hover_login.clone();
         let menu_login = channel.login.clone();
         let menu_name = name.clone();
-        let tip = sidebar::rail_tooltip(channel, &format_viewers(channel.viewers));
         let mut button = div()
             .id(SharedString::from(format!("followed-{}", channel.id)))
             .on_mouse_down(
@@ -32564,12 +32995,6 @@ fn follow_row(
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                 this.hover_follow(&move_login, f32::from(event.position.y), cx);
             }))
-            .tooltip(move |_, cx| {
-                cx.new(|_| TitleTooltip {
-                    text: SharedString::from(tip.clone()),
-                })
-                .into()
-            })
             .relative()
             .w_full()
             .h(px(48.0))
@@ -32693,7 +33118,11 @@ fn follow_row(
         })
         .child(follow_row_lines(
             SharedString::from(name.clone()),
-            SharedString::from(detail),
+            channel
+                .game
+                .clone()
+                .filter(|game| live && !game.trim().is_empty())
+                .map(SharedString::from),
             live,
         ))
         .child(if live {
@@ -32994,22 +33423,9 @@ fn follow_card(
                         .child(
                             div()
                                 .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap(px(3.0))
-                                .child(
-                                    div()
-                                        .w(px(4.0))
-                                        .h(px(4.0))
-                                        .rounded(px(2.0))
-                                        .bg(rgb(LIVE_TEXT)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(rgb(MUTED))
-                                        .child(SharedString::from(format_viewers(channel.viewers))),
-                                ),
+                                .text_size(px(10.0))
+                                .text_color(rgb(MUTED))
+                                .child(SharedString::from(format_viewers(channel.viewers))),
                         ),
                 ),
         )
@@ -33127,7 +33543,6 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
-/// One animation clock for panels, chrome, and the video margins.
 /// Whether the settings sheet still has a frame to draw: open, or closing
 /// inside the close animation. A close that lost its last frame must not keep
 /// the backdrop, which covers the whole window, in the tree.
@@ -33135,16 +33550,73 @@ fn settings_sheet_shown(open: bool, closing: Option<(Instant, f32)>) -> bool {
     open || closing.is_some_and(|(started, _)| started.elapsed() < SETTINGS_CLOSE_ANIMATION)
 }
 
-fn slide_amount(started: Instant, from: f32, to: f32, duration: Duration) -> (f32, bool) {
-    let t = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0);
+/// Returns true while the transition needs another frame.
+fn advance_slide(
+    frame: Instant,
+    animation: &mut Option<(Instant, f32)>,
+    amount: &mut f32,
+    open: bool,
+    duration: Duration,
+) -> bool {
+    let Some((started, from)) = *animation else {
+        return false;
+    };
+    let to = if open { 1.0 } else { 0.0 };
+    let (value, done) = slide_amount(frame.saturating_duration_since(started), from, to, duration);
+    *amount = value;
+    if done {
+        *animation = None;
+    }
+    !done
+}
+
+fn slide_amount(elapsed: Duration, from: f32, to: f32, duration: Duration) -> (f32, bool) {
+    let t = elapsed.as_secs_f32() / duration.as_secs_f32();
     if t >= 1.0 {
         return (to, true);
     }
-    (from + (to - from) * ease_out_cubic(t), false)
+    (from + (to - from) * ease_in_out(t), false)
 }
 
 fn format_duration(seconds: u64) -> String {
     crate::time_display::format_duration_label(seconds as f64)
+}
+
+struct HistoryChannel {
+    channel: String,
+    last_seen: u64,
+    seconds: u64,
+    sessions: usize,
+}
+
+// Stored sessions are newest first. Keep the first occurrence's position.
+fn history_channels(entries: &[spectate_store::WatchEntry], filter: &str) -> Vec<HistoryChannel> {
+    let mut rows = Vec::new();
+    let mut indices = HashMap::new();
+    for entry in entries {
+        if !history_matches(&entry.channel, filter) {
+            continue;
+        }
+        let index = *indices
+            .entry(entry.channel.to_ascii_lowercase())
+            .or_insert_with(|| {
+                rows.push(HistoryChannel {
+                    channel: entry.channel.clone(),
+                    last_seen: if entry.started_at == 0 {
+                        0
+                    } else {
+                        entry.started_at.saturating_add(entry.seconds)
+                    },
+                    seconds: 0,
+                    sessions: 0,
+                });
+                rows.len() - 1
+            });
+        let row = &mut rows[index];
+        row.seconds = row.seconds.saturating_add(entry.seconds);
+        row.sessions += 1;
+    }
+    rows
 }
 
 /// Whether a history row survives the filter. An empty filter keeps every
@@ -33176,32 +33648,23 @@ fn watch_entry(
     })
 }
 
-/// How long ago a watch started, in the shortest form that reads.
+/// Time since the most recent session ended.
 fn history_ago(now: u64, then: u64) -> String {
     let seconds = now.saturating_sub(then);
     match seconds {
         0..=59 => "just now".to_string(),
-        60..=3_599 => format!("{}m", seconds / 60),
-        3_600..=86_399 => format!("{}h", seconds / 3_600),
-        _ => format!("{}d", seconds / 86_400),
+        60..=3_599 => format!("{}m ago", seconds / 60),
+        3_600..=86_399 => format!("{}h ago", seconds / 3_600),
+        _ => format!("{}d ago", seconds / 86_400),
     }
 }
 
-/// How long a channel played, in the same short form.
 fn history_played(seconds: u64) -> String {
     match seconds {
         0..=59 => format!("{seconds}s"),
         60..=3_599 => format!("{}m", seconds / 60),
-        3_600..=86_399 => {
-            let hours = seconds / 3_600;
-            let minutes = (seconds % 3_600) / 60;
-            if minutes == 0 {
-                format!("{hours}h")
-            } else {
-                format!("{hours}h {minutes}m")
-            }
-        }
-        _ => format!("{}d", seconds / 86_400),
+        _ if seconds % 3_600 < 60 => format!("{}h", seconds / 3_600),
+        _ => format!("{}h {}m", seconds / 3_600, seconds % 3_600 / 60),
     }
 }
 
@@ -33235,7 +33698,13 @@ fn played_seconds(advanced: f64, wall: f64, speed: f64) -> f64 {
     } else {
         1.0
     };
-    advanced.min(wall * speed * 1.5 + 0.5)
+    let expected = wall * speed;
+    // Allow uneven player updates, but cap a forward seek at time actually played.
+    if advanced > expected * 1.5 + 0.5 {
+        expected
+    } else {
+        advanced
+    }
 }
 
 #[cfg(test)]
@@ -33262,7 +33731,8 @@ mod watch_time_tests {
     fn real_playback_counts_its_advance_and_a_jump_is_clamped() {
         assert!((played_seconds(0.25, 0.25, 1.0) - 0.25).abs() < 1e-9);
         // A forward seek cannot claim more than the wall time that passed.
-        assert!((played_seconds(300.0, 0.25, 1.0) - (0.25 * 1.5 + 0.5)).abs() < 1e-9);
+        assert_eq!(played_seconds(300.0, 0.25, 1.0), 0.25);
+        assert_eq!(played_seconds(10.0, 0.25, 2.0), 0.5);
         // Double speed advances media twice as fast as the wall clock.
         assert!((played_seconds(0.5, 0.25, 2.0) - 0.5).abs() < 1e-9);
         // A junk speed falls back to 1x.
@@ -33601,11 +34071,16 @@ enum SecondPaneEvent {
     Other,
 }
 
-fn second_pane_event(event: &Event) -> SecondPaneEvent {
+fn second_pane_event(event: &Event, ready: bool) -> SecondPaneEvent {
     match event {
         Event::FileLoaded => SecondPaneEvent::Loaded,
         Event::PlaybackRestart => SecondPaneEvent::FirstFrame,
         Event::EndFile { .. } => SecondPaneEvent::Ended,
+        Event::PropertyChange { name, value }
+            if live_end_reached(name, value.as_bool() == Some(true), false, false, ready) =>
+        {
+            SecondPaneEvent::Ended
+        }
         _ => SecondPaneEvent::Other,
     }
 }
@@ -33628,10 +34103,19 @@ fn chat_column_width(settings: &Settings, fallback: f32) -> f32 {
     }
 }
 
-/// The options every playback start uses. Hardware decode is the one setting
-/// mpv reads before it spawns; the rest are set on the running player.
+fn caption_options(settings: &Settings) -> CaptionOptions {
+    CaptionOptions {
+        enabled: settings.captions,
+        position: settings.caption_position,
+        alignment: settings.caption_alignment,
+        size: settings.caption_size,
+    }
+}
+
+/// The options every playback start uses.
 fn playback_options(path: PathBuf, wid: u64, settings: &Settings) -> MpvOptions {
     let mut options = MpvOptions::new(path);
+    options.captions = caption_options(settings);
     options.wid = Some(wid);
     options.hardware_decode = settings.hardware_decode;
     options.live_start_index = settings.live_delay.start_index();
@@ -34657,11 +35141,37 @@ mod tests {
     }
 
     #[test]
+    fn history_channels_group_visits_without_changing_sessions() {
+        let visit = |login: &str, started_at, seconds| spectate_store::WatchEntry {
+            channel: login.into(),
+            started_at,
+            seconds,
+            vod_position: None,
+        };
+        let entries = [
+            visit("A", 600, 120),
+            visit("b", 300, 60),
+            visit("a", 100, 45),
+        ];
+        let rows = super::history_channels(&entries, "");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].channel, "A");
+        assert_eq!(
+            (rows[0].last_seen, rows[0].seconds, rows[0].sessions),
+            (720, 165, 2)
+        );
+        assert_eq!(rows[1].channel, "b");
+        assert_eq!(super::history_channels(&entries, " a ")[0].seconds, 165);
+        assert!(super::history_channels(&entries, "missing").is_empty());
+        assert_eq!(super::history_played(90_600), "25h 10m");
+    }
+
+    #[test]
     fn history_rows_read_short() {
         assert_eq!(super::history_ago(1_000, 990), "just now");
-        assert_eq!(super::history_ago(1_000, 940), "1m");
-        assert_eq!(super::history_ago(100_000, 90_000), "2h");
-        assert_eq!(super::history_ago(300_000, 100_000), "2d");
+        assert_eq!(super::history_ago(1_000, 940), "1m ago");
+        assert_eq!(super::history_ago(100_000, 90_000), "2h ago");
+        assert_eq!(super::history_ago(300_000, 100_000), "2d ago");
         assert_eq!(super::history_played(45), "45s");
         assert_eq!(super::history_played(240), "4m");
         assert_eq!(super::history_played(4_800), "1h 20m");
@@ -34809,23 +35319,18 @@ mod tests {
 
     #[test]
     fn live_seek_back_stops_at_the_dvr_edge() {
-        // A window that is still filling, and the start of a full one.
-        assert_eq!(super::live_seek_target(false, None, 0.0), None);
-        assert_eq!(super::live_seek_target(true, None, 120.0), Some(10.0));
-        assert_eq!(super::live_seek_target(true, Some(55.0), 120.0), Some(65.0));
-        // Each setting can use its whole window, not a fixed 60 seconds.
-        assert_eq!(super::live_seek_target(true, Some(60.0), 120.0), Some(70.0));
-        assert_eq!(
-            super::live_seek_target(true, Some(170.0), 180.0),
-            Some(180.0)
-        );
-        assert_eq!(
-            super::live_seek_target(true, Some(290.0), 300.0),
-            Some(300.0)
-        );
-        assert_eq!(super::live_seek_target(true, Some(120.0), 120.0), None);
-        // A proxy window shorter than the step caps the offset too.
-        assert_eq!(super::live_seek_target(true, Some(0.0), 6.0), Some(6.0));
+        use super::live_seek_target;
+        assert_eq!(live_seek_target(false, 4.0, 0.0), None);
+        assert_eq!(live_seek_target(true, 4.0, 120.0), Some((14.0, -10.0)));
+        assert_eq!(live_seek_target(true, 55.0, 60.0), Some((60.0, -5.0)));
+        assert_eq!(live_seek_target(true, 4.0, 6.0), Some((6.0, -2.0)));
+        for window in [60.0, 180.0, 300.0] {
+            assert_eq!(
+                live_seek_target(true, window - 10.0, window),
+                Some((window, -10.0))
+            );
+            assert_eq!(live_seek_target(true, window, window), None);
+        }
     }
 
     #[test]
@@ -35192,6 +35697,25 @@ mod tests {
         assert_eq!(super::drag_selection(8, 2, 8), (2, 8));
         assert_eq!(super::drag_selection(8, 8, 8), (8, 8));
         assert_eq!(super::drag_selection(9, 12, 8), (8, 8));
+    }
+
+    #[test]
+    fn playhead_eases_player_samples_and_live_window_steps() {
+        let frame = std::time::Duration::from_millis(16);
+        let step = |from, to, elapsed| super::smooth_playhead(from, to, 60.0, 1200.0, elapsed);
+        let forward = step(0.5, 0.504, frame);
+        assert!(forward > 0.5 && forward < 0.504);
+        let back = step(0.95, 0.92, frame);
+        assert!(back < 0.95 && back > 0.92);
+        assert!((step(back, 0.92, frame) - step(0.95, 0.92, frame * 2)).abs() < 1e-6);
+        let mut shown = back;
+        for _ in 0..60 {
+            shown = step(shown, 0.92, frame);
+        }
+        assert_eq!(shown, 0.92);
+        assert_eq!(step(0.9, 0.7, frame), 0.7);
+        assert_eq!(step(0.5, 0.51, frame * 100), 0.51);
+        assert_eq!(step(0.5, 0.50001, frame), 0.50001);
     }
 
     #[test]
@@ -35565,13 +36089,67 @@ mod tests {
         assert_eq!(super::ease_out_cubic(1.0), 1.0);
         assert!(super::ease_out_cubic(0.5) > 0.5);
 
-        let started = std::time::Instant::now();
         let duration = std::time::Duration::from_millis(200);
-        assert!(super::slide_amount(started, 0.0, 1.0, duration).0 < 0.0001);
-        let finished =
-            super::slide_amount(started.checked_sub(duration).unwrap(), 0.0, 1.0, duration);
+        let at = |ms| super::slide_amount(std::time::Duration::from_millis(ms), 0.0, 1.0, duration);
+        assert_eq!(at(0), (0.0, false));
+        assert!(at(16).0 < 0.02);
+        assert_eq!(at(100), (0.5, false));
+        assert!(at(184).0 > 0.98);
+        let finished = at(200);
         assert_eq!(finished.0, 1.0);
         assert!(finished.1);
+    }
+
+    #[test]
+    fn slide_host_stays_fixed_through_expansion_and_reversal() {
+        let start = [240., 40., 360., 90.];
+        let end = [48., 40., 0., 0.];
+        let host = super::slide_host(start, start, end);
+        assert_eq!(host, end);
+        for i in 0..=12 {
+            let frame = std::array::from_fn(|j| start[j] + (end[j] - start[j]) * (i as f32 / 12.));
+            assert_eq!(super::slide_host(host, frame, end), host);
+            assert_eq!(super::slide_host(host, frame, start), host);
+        }
+        assert_eq!(
+            super::slide_host(start, start, [300., 0., 280., 120.]),
+            [240., 0., 280., 90.]
+        );
+    }
+
+    #[test]
+    fn reversing_a_panel_starts_at_its_last_painted_position() {
+        let start = std::time::Instant::now();
+        let duration = super::CHAT_ANIMATION;
+        let mut anim = Some((start, 0.0));
+        let mut amount = 0.0;
+        let mid = start + duration / 2;
+        assert!(super::advance_slide(
+            mid,
+            &mut anim,
+            &mut amount,
+            true,
+            duration
+        ));
+        assert_eq!(amount, 0.5);
+        anim = Some((mid, amount));
+        assert!(super::advance_slide(
+            mid,
+            &mut anim,
+            &mut amount,
+            false,
+            duration
+        ));
+        assert_eq!(amount, 0.5);
+        assert!(!super::advance_slide(
+            mid + duration,
+            &mut anim,
+            &mut amount,
+            false,
+            duration
+        ));
+        assert_eq!(amount, 0.0);
+        assert!(anim.is_none());
     }
 
     #[test]
@@ -35603,19 +36181,16 @@ mod tests {
     fn the_settings_card_reaches_its_rest_state() {
         assert_eq!(super::settings_card_opacity(0.0), 0.0);
         assert_eq!(super::settings_card_opacity(1.0), 1.0);
-        assert!((super::settings_card_scale(0.0) - 0.96).abs() < 0.000_001);
-        assert_eq!(super::settings_card_scale(1.0), 1.0);
+        assert_eq!(
+            super::settings_card_bounds(1280., 720., 0.).size,
+            super::settings_card_bounds(1280., 720., 1.).size
+        );
         assert_eq!(super::settings_card_lift(0.0), 8.0);
         assert_eq!(super::settings_card_lift(1.0), 0.0);
 
-        // The frame clock hands over exactly 1.0 when the slide finishes, so a
-        // finished sheet cannot be left half faded or half grown.
         let duration = super::SETTINGS_OPEN_ANIMATION;
-        let started = std::time::Instant::now()
-            .checked_sub(duration)
-            .expect("a clock that can step back");
         for (from, to) in [(0.0, 1.0), (1.0, 0.0)] {
-            let (value, done) = super::slide_amount(started, from, to, duration);
+            let (value, done) = super::slide_amount(duration, from, to, duration);
             assert_eq!(value, to);
             assert!(done);
             assert_eq!(super::settings_card_opacity(value), to);
@@ -35663,16 +36238,10 @@ mod tests {
                     );
                 }
 
-                // The render and the hit test both use the animated bounds, so
-                // the strip a half-grown card has not reached is backdrop.
                 if amount < 1.0 {
                     let settled = super::settings_card_bounds(width, height, 1.0);
-                    let position = super::point(
-                        super::px(
-                            f32::from(settled.origin.x) + f32::from(settled.size.width) - 1.0,
-                        ),
-                        super::px(mid_y),
-                    );
+                    let position =
+                        super::point(super::px(mid_x), settled.origin.y + super::px(1.0));
                     assert!(!super::settings_click_hits_card(
                         position, width, height, amount
                     ));
@@ -35929,6 +36498,10 @@ mod tests {
                 "settings-auto-next",
                 "settings-record-history",
                 "settings-global-mute",
+                "settings-captions",
+                "settings-caption-position",
+                "settings-caption-alignment",
+                "settings-caption-size",
             ],
         );
         let playback_rows = [
@@ -35944,6 +36517,10 @@ mod tests {
             "settings-auto-next",
             "settings-record-history",
             "settings-global-mute",
+            "settings-captions",
+            "settings-caption-position",
+            "settings-caption-alignment",
+            "settings-caption-size",
         ];
         assert_tab_order_matches_paint(
             SettingsSection::Playback,
@@ -35953,13 +36530,13 @@ mod tests {
         );
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &settings, signed_in),
-            [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
         let mut hardware_off = settings.clone();
         hardware_off.hardware_decode = !spectate_store::DEFAULT_HARDWARE_DECODE;
         assert_eq!(
             settings_control_slots(SettingsSection::Playback, &hardware_off, signed_in),
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
         assert_tab_order_matches_paint(
             SettingsSection::Playback,
@@ -36308,6 +36885,52 @@ mod tests {
         assert!(super::login_failure_forgets_identity(false, true));
         assert!(!super::login_failure_forgets_identity(true, true));
         assert!(!super::login_failure_forgets_identity(false, false));
+    }
+
+    #[test]
+    fn the_profiles_activity_legend_has_five_distinct_colors() {
+        let colors = (0..=4)
+            .map(super::activity_color)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(colors.len(), 5);
+    }
+
+    #[test]
+    fn settings_pages_stop_at_the_first_and_last_row() {
+        let page = |key, offset| super::settings_page_offset(key, offset, 400.0, 500.0);
+        assert_eq!(page("pagedown", 0.0), 380.0);
+        assert_eq!(page("pagedown", 380.0), 500.0);
+        assert_eq!(page("pageup", 500.0), 120.0);
+        assert_eq!(page("pageup", 120.0), 0.0);
+        assert_eq!(page("home", 400.0), 0.0);
+        assert_eq!(page("end", 0.0), 500.0);
+        assert_eq!(
+            super::settings_page_offset("pagedown", 0.0, 400.0, 0.0),
+            0.0
+        );
+    }
+
+    #[test]
+    fn settings_arrows_step_through_playback_choices_without_wrapping() {
+        use spectate_store::{DVR_WINDOW_SECONDS, LiveDelay::*};
+        let delays = [Small, Normal, Large];
+        assert_eq!(super::playback_choice(delays, Normal, "left"), Small);
+        assert_eq!(super::playback_choice(delays, Small, "left"), Small);
+        assert_eq!(super::playback_choice(delays, Normal, "right"), Large);
+        assert_eq!(super::playback_choice(DVR_WINDOW_SECONDS, 60, "right"), 180);
+        assert_eq!(
+            super::playback_choice(DVR_WINDOW_SECONDS, 300, "right"),
+            300
+        );
+    }
+
+    #[test]
+    fn settings_wheel_accumulates_steps_and_reverses_from_the_visible_position() {
+        use super::settings_wheel_target;
+        assert_eq!(settings_wheel_target(-20., Some(-60.), -30., 100.), -90.);
+        assert_eq!(settings_wheel_target(-20., Some(-60.), 10., 100.), -10.);
+        assert_eq!(settings_wheel_target(-90., None, -30., 100.), -100.);
+        assert_eq!(settings_wheel_target(-10., None, 30., 100.), 0.);
     }
 
     #[test]
@@ -36889,7 +37512,7 @@ mod tests {
             }
         }
 
-        let tree = a11y::tree(&description);
+        let tree = a11y::tree(description);
         let stops = focus_order(&player, true, 3, true, &ShellControl::ALL);
         for stop in &stops {
             let key = focus_stop_key(*stop);
@@ -37611,7 +38234,7 @@ mod tests {
             super::MINI_EXIT_BAR_HEIGHT
         );
         assert_eq!(super::video_top_inset(false, 0.0), 0.0);
-        assert_eq!(super::video_top_inset(false, 40.4), 40.0);
+        assert_eq!(super::video_top_inset(false, 40.4), 40.4);
     }
 
     #[test]
@@ -37652,36 +38275,15 @@ mod tests {
     }
 
     #[test]
-    fn the_fill_poll_wakes_only_when_the_cursor_moves_inside() {
-        use super::fill_pointer_moved;
-
-        assert!(fill_pointer_moved(
-            true,
-            false,
-            Some((10, 10)),
-            Some((11, 10))
-        ));
-        assert!(fill_pointer_moved(true, false, None, Some((10, 10))));
-        assert!(!fill_pointer_moved(
-            true,
-            false,
-            Some((10, 10)),
-            Some((10, 10))
-        ));
-        assert!(!fill_pointer_moved(true, false, Some((10, 10)), None));
-        assert!(!fill_pointer_moved(true, false, None, None));
-        assert!(!fill_pointer_moved(
-            true,
-            true,
-            Some((10, 10)),
-            Some((11, 10))
-        ));
-        assert!(!fill_pointer_moved(
-            false,
-            false,
-            Some((10, 10)),
-            Some((11, 10))
-        ));
+    fn a_stationary_pointer_cannot_reopen_the_hiding_controls() {
+        let mut last = None;
+        assert!(super::fill_pointer_moved(&mut last, (10, 10)));
+        // Resize events and the poll alternate during the hide animation.
+        for _ in 0..60 {
+            assert!(!super::fill_pointer_moved(&mut last, (10, 10)));
+        }
+        assert!(super::fill_pointer_moved(&mut last, (11, 10)));
+        assert!(!super::fill_pointer_moved(&mut last, (11, 10)));
     }
 
     #[test]
@@ -37778,11 +38380,25 @@ mod tests {
 
     #[test]
     fn a_narrow_vod_channel_bar_uses_short_actions() {
-        assert!(super::channel_bar_is_compact(899.0));
+        assert!(super::channel_bar_is_compact(899.0, 320.0, false, false));
         assert!(!super::channel_bar_is_compact(
-            super::CHANNEL_BAR_COMPACT_WIDTH
+            super::CHANNEL_BAR_COMPACT_WIDTH,
+            320.0,
+            false,
+            false
         ));
-        assert!(!super::channel_bar_is_compact(1200.0));
+        assert!(!super::channel_bar_is_compact(1200.0, 320.0, false, false));
+    }
+
+    #[test]
+    fn channel_actions_use_the_full_column_width_through_both_slides() {
+        let compact = super::channel_bar_is_compact;
+        assert!(!compact(1100.0, 320.0, false, false));
+        for (open, sliding) in [(true, true), (true, false), (false, true)] {
+            assert!(compact(1100.0, 320.0, open, sliding));
+        }
+        assert!(!compact(1220.0, 320.0, true, true));
+        assert!(compact(1219.0, 320.0, true, true));
     }
 
     #[test]
@@ -39521,6 +40137,36 @@ mod tests {
         assert!(super::chat_copy_target(&std::collections::VecDeque::new(), None).is_none());
     }
 
+    #[test]
+    fn caption_controls_set_playback_options_and_stop_at_the_limits() {
+        use super::CaptionControl::*;
+        let mut settings = spectate_store::Settings::default();
+        assert_eq!(
+            super::caption_options(&settings),
+            super::CaptionOptions::default()
+        );
+        settings.captions = true;
+        for _ in 0..20 {
+            Position.step(&mut settings, "left");
+            Alignment.step(&mut settings, "right");
+            Size.step(&mut settings, "right");
+        }
+        let options = super::playback_options("mpv.exe".into(), 7, &settings);
+        assert_eq!(
+            options.captions,
+            super::CaptionOptions {
+                enabled: true,
+                position: 0,
+                alignment: 2,
+                size: 200
+            }
+        );
+        for _ in 0..20 {
+            Size.step(&mut settings, "left");
+        }
+        assert_eq!(settings.caption_size, 50);
+    }
+
     /// The Hardware decode row reaches the player through the options every
     /// start uses.
     #[test]
@@ -39660,23 +40306,46 @@ mod tests {
     #[test]
     fn the_second_host_waits_for_playback_restart() {
         assert_eq!(
-            super::second_pane_event(&super::Event::FileLoaded),
+            super::second_pane_event(&super::Event::FileLoaded, false),
             super::SecondPaneEvent::Loaded
         );
         assert_eq!(
-            super::second_pane_event(&super::Event::PlaybackRestart),
+            super::second_pane_event(&super::Event::PlaybackRestart, false),
             super::SecondPaneEvent::FirstFrame
         );
         assert_eq!(
-            super::second_pane_event(&super::Event::EndFile {
-                reason: "eof".to_string()
-            }),
+            super::second_pane_event(
+                &super::Event::EndFile {
+                    reason: "eof".to_string()
+                },
+                true
+            ),
             super::SecondPaneEvent::Ended
         );
         assert_eq!(
-            super::second_pane_event(&super::Event::Other("seek".to_string())),
+            super::second_pane_event(&super::Event::Other("seek".to_string()), true),
             super::SecondPaneEvent::Other
         );
+    }
+
+    #[test]
+    fn the_second_live_pane_recovers_from_keep_open_only_after_its_first_frame() {
+        use super::SecondPaneEvent::{Ended, Other};
+        let eof = |reached: bool| super::Event::PropertyChange {
+            name: "eof-reached".into(),
+            value: reached.into(),
+        };
+        assert_eq!(super::second_pane_event(&eof(true), true), Ended);
+        assert_eq!(super::second_pane_event(&eof(true), false), Other);
+        assert_eq!(super::second_pane_event(&eof(false), true), Other);
+    }
+
+    #[test]
+    fn only_the_primary_pane_can_seek_the_vod() {
+        assert!(super::Pane::Primary.is_vod(true));
+        assert!(!super::Pane::Primary.is_vod(false));
+        assert!(!super::Pane::Second.is_vod(true));
+        assert!(!super::Pane::Second.is_vod(false));
     }
 
     /// The Timestamps row is what puts a send time in front of a message, and
@@ -39804,7 +40473,7 @@ mod follow_row_layout_tests {
                     .px(px(8.0))
                     .py(px(4.0))
                     .child(div().flex_none().w(px(30.0)).h(px(30.0)))
-                    .child(follow_row_lines(name, detail, true))
+                    .child(follow_row_lines(name, Some(detail), true))
                     .child(
                         div()
                             .flex_none()

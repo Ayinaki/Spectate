@@ -116,55 +116,55 @@ pub(crate) struct Description {
     pub video: Option<Node>,
 }
 
-pub(crate) fn tree(description: &Description) -> Tree {
+pub(crate) fn tree(description: Description) -> Tree {
     let title = if description.title.is_empty() {
         "Spectate".to_string()
     } else {
-        description.title.clone()
+        description.title
     };
     let mut root = Node::new("window", Role::Window, title);
-    if let Some(field) = &description.channel_field {
-        root = root.child(field.clone());
+    if let Some(field) = description.channel_field {
+        root = root.child(field);
     }
     if !description.top_bar.is_empty() {
         let mut group = Node::new("top-bar", Role::Group, "Top bar");
-        for item in &description.top_bar {
-            group = group.child(item.clone());
+        for item in description.top_bar {
+            group = group.child(item);
         }
         root = root.child(group);
     }
     if !description.player.is_empty() {
         let mut group = Node::new("player", Role::Group, "Player");
-        for item in &description.player {
-            group = group.child(item.clone());
+        for item in description.player {
+            group = group.child(item);
         }
         root = root.child(group);
     }
     if !description.quality.is_empty() {
         let mut group = Node::new("quality", Role::Group, "Quality");
-        for item in &description.quality {
-            group = group.child(item.clone());
+        for item in description.quality {
+            group = group.child(item);
         }
         root = root.child(group);
     }
-    if let Some(followed) = &description.followed {
-        root = root.child(followed.clone());
+    if let Some(followed) = description.followed {
+        root = root.child(followed);
     }
-    if let Some(chat) = &description.chat {
-        root = root.child(chat.clone());
+    if let Some(chat) = description.chat {
+        root = root.child(chat);
     }
     if !description.composer.is_empty() {
         let mut group = Node::new("composer", Role::Group, "Message");
-        for item in &description.composer {
-            group = group.child(item.clone());
+        for item in description.composer {
+            group = group.child(item);
         }
         root = root.child(group);
     }
-    if let Some(status) = &description.status {
-        root = root.child(status.clone());
+    if let Some(status) = description.status {
+        root = root.child(status);
     }
-    if let Some(video) = &description.video {
-        root = root.child(video.clone());
+    if let Some(video) = description.video {
+        root = root.child(video);
     }
     Tree { root }
 }
@@ -252,7 +252,7 @@ mod tests {
 
     #[test]
     fn the_tree_keeps_the_ids_roles_names_and_values() {
-        let tree = tree(&description());
+        let tree = tree(description());
 
         assert_eq!(tree.root.id, "window");
         assert_eq!(tree.root.role, Role::Window);
@@ -285,7 +285,7 @@ mod tests {
 
     #[test]
     fn an_empty_description_is_still_a_window() {
-        let tree = tree(&Description::default());
+        let tree = tree(Description::default());
         assert_eq!(tree.root.name, "Spectate");
         assert_eq!(tree.nodes().len(), 1);
     }
@@ -294,14 +294,14 @@ mod tests {
     fn the_snapshot_version_rises_only_when_the_tree_changes() {
         let mut snapshot = Snapshot::default();
         assert_eq!(snapshot.version(), 0);
-        assert!(snapshot.publish(tree(&description())));
+        assert!(snapshot.publish(tree(description())));
         assert_eq!(snapshot.version(), 1);
-        assert!(!snapshot.publish(tree(&description())));
+        assert!(!snapshot.publish(tree(description())));
         assert_eq!(snapshot.version(), 1);
 
         let mut changed = description();
         changed.status = Some(Node::new("status", Role::Text, "Status").value("Reconnecting"));
-        assert!(snapshot.publish(tree(&changed)));
+        assert!(snapshot.publish(tree(changed)));
         assert_eq!(snapshot.version(), 2);
         assert_eq!(
             snapshot

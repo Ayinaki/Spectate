@@ -3,13 +3,11 @@
 //! Pure: the shell builds the location and the state signals from what is
 //! actually open, and paints the label, dot, and slots this module returns.
 
-/// Where the viewer is right now. Every page gets a short plain label, so the
-/// top bar says what the rest of the window shows.
+/// The title bar leaves playback details to the channel and player controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Location<'a> {
     Home,
-    Live { channel: &'a str },
-    Vod { channel: &'a str, title: &'a str },
+    Playback,
     Vods { channel: &'a str },
     History,
     Settings { section: &'a str },
@@ -26,14 +24,8 @@ impl<'a> Location<'a> {
         };
         match self {
             Location::Home => "Home".to_string(),
-            Location::Live { channel } => join("Live", channel),
-            Location::Vod { channel, title } => {
-                if !title.trim().is_empty() {
-                    join("VOD", title)
-                } else {
-                    join("VOD", channel)
-                }
-            }
+            // The channel bar already shows the focused channel and title.
+            Location::Playback => String::new(),
             Location::Vods { channel } => join("VODs", channel),
             Location::History => "History".to_string(),
             Location::Settings { section } => join("Settings", section),
@@ -175,29 +167,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_location_gets_a_short_plain_label() {
+    fn navigation_has_labels_and_playback_leaves_the_title_bar_clear() {
         assert_eq!(Location::Home.label(), "Home");
-        assert_eq!(
-            Location::Live { channel: "tarik" }.label(),
-            "Live \u{b7} tarik"
-        );
-        assert_eq!(Location::Live { channel: "" }.label(), "Live");
-        assert_eq!(
-            Location::Vod {
-                channel: "tarik",
-                title: "Ranked grind"
-            }
-            .label(),
-            "VOD \u{b7} Ranked grind"
-        );
-        assert_eq!(
-            Location::Vod {
-                channel: "tarik",
-                title: "  "
-            }
-            .label(),
-            "VOD \u{b7} tarik"
-        );
+        assert!(Location::Playback.label().is_empty());
         assert_eq!(
             Location::Vods { channel: "tarik" }.label(),
             "VODs \u{b7} tarik"
