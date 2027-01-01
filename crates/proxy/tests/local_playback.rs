@@ -59,7 +59,11 @@ impl Local {
 impl Upstream for Local {
     fn media_playlist(&self, url: &Url) -> Result<MediaPlaylist, Error> {
         let clean = url.path().contains("/clean/");
-        let live = self.live().min(self.segments - 1);
+        let mut live = self.live().min(self.segments - 1);
+        // The first ad-free polls trail the backup by two segments.
+        if !clean && (BREAK.end..BREAK.end + 4).contains(&live) {
+            live = live.saturating_sub(2).max(BREAK.end - 1);
+        }
         let start = live.saturating_sub(12);
         let mut text = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
         text.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{start}\n"));
@@ -326,6 +330,10 @@ fn mpv_plays_through_a_synthetic_break_and_seeks_back() {
         "mpv never reported a decoded frame size"
     );
     assert!(break_seen, "the synthetic break was never detected");
+    assert!(
+        !status.in_break,
+        "playback never returned to the main stream"
+    );
     assert!(
         break_ms.is_some_and(|ms| ms < 5_000),
         "clean playback did not follow the detection: {break_ms:?}"

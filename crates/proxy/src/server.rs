@@ -2426,11 +2426,12 @@ impl BreakState {
         self.normal_retry_at = None;
 
         if media.has_clean_tail() {
-            if self.in_break {
-                self.end_break(shared);
-            }
             let outcome = append(shared, Source::Normal, &media);
             if outcome.added > 0 {
+                // An ad-free playlist can still be behind the backup's last frame.
+                if self.in_break {
+                    self.end_break(shared);
+                }
                 self.note_progress(now, &media);
             }
         } else {
@@ -5098,6 +5099,39 @@ mod tests {
         assert!(status_of(&shared).preview);
         assert!(state.upgrade_at.is_some(), "the upgrade was not retried");
         assert!(fatal_reason(&shared).is_none());
+    }
+
+    #[test]
+    fn a_late_normal_stream_keeps_the_backup_until_it_can_continue() {
+        let shared = shared_for_test();
+        let mut state = BreakState {
+            in_break: true,
+            clean: Some(preview_session()),
+            clean_playing: true,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let mut backup = clean_media();
+        backup.segments[0].program_date_time = Some(100.0);
+        append(&shared, Source::Clean, &backup);
+        let mut normal = parsed(PLAYLIST);
+        normal.segments[0].program_date_time = Some(98.0);
+        normal.segments[1].program_date_time = Some(100.0);
+        state.apply_normal_media(&shared, normal.clone(), now);
+        assert!(state.in_break && state.clean.is_some());
+
+        backup.media_sequence += 1;
+        backup.segments[0].program_date_time = Some(102.0);
+        state.clean_fetch = Some(clean_fetch(&state, Ok(backup)));
+        state.apply_clean_playlist(&shared, now);
+        assert_eq!(status_of(&shared).segments, 2);
+
+        normal.media_sequence += 2;
+        normal.segments[0].program_date_time = Some(102.0);
+        normal.segments[1].program_date_time = Some(104.0);
+        state.apply_normal_media(&shared, normal, now);
+        assert!(!state.in_break && state.clean.is_none());
+        assert_eq!(status_of(&shared).segments, 3);
     }
 
     /// A clean list that answers after the break has ended belongs to a replaced

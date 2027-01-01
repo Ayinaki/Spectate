@@ -10,10 +10,6 @@ const MIN_ENTRIES: usize = 3;
 /// The tail join keeps this many segments when the sessions cannot be
 /// aligned by program date time.
 const TAIL_JOIN: usize = 4;
-/// A break return jumps to the newest normal segment only when it is further
-/// ahead than this. Twitch segments are about 2 s, so a gap of one segment or
-/// less is not worth a skip; the reported return gap is 2 to 3 s.
-const RETURN_JUMP_THRESHOLD: f64 = 2.0;
 /// The shortest DVR window the proxy will keep. A shorter window cannot
 /// cover a useful seek back.
 pub const WINDOW_MIN: Duration = Duration::from_secs(30);
@@ -218,38 +214,6 @@ pub struct Splicer {
     last_end: Option<f64>,
 }
 
-/// The newest content segment to jump to at a break return, and how far
-/// ahead of the listener it starts. `join` is the index continuation would
-/// use, so a jump never goes backwards and never names the segment the
-/// listener would already continue with.
-fn return_jump(
-    listener_end: Option<f64>,
-    playlist: &MediaPlaylist,
-    join: usize,
-    threshold: f64,
-) -> Option<(usize, f64)> {
-    let listener_end = listener_end?;
-    let (index, start) =
-        playlist
-            .segments
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, segment)| {
-                if segment.is_ad {
-                    return None;
-                }
-                segment.program_date_time.map(|start| (index, start))
-            })?;
-
-    if index <= join {
-        return None;
-    }
-    let gap = start - listener_end;
-
-    (gap.is_finite() && gap > threshold).then_some((index, gap))
-}
-
 impl Splicer {
     pub fn new(base: impl Into<String>, window: Duration) -> Self {
         Self {
@@ -379,8 +343,6 @@ impl Splicer {
             }
         }
         let restarting = self.switching_in_place == Some(source);
-        let mut jump_to_edge = false;
-
         let join = if restarting {
             self.join_index(playlist)
         } else {
@@ -397,11 +359,11 @@ impl Splicer {
                     .unwrap_or(usize::MAX),
                     None => 0,
                 },
-                Some(active) => {
+                Some(_) => {
                     let by_time = self.join_index(playlist);
                     // A new session must not replay a sequence the previous
                     // one already observed, ads included.
-                    let base = match cursor.seen {
+                    match cursor.seen {
                         Some(seen) => {
                             let by_sequence = usize::try_from(
                                 seen.saturating_add(1)
@@ -412,38 +374,13 @@ impl Splicer {
                         }
                         None => by_time,
                     }
-                    .min(playlist.segments.len());
-
-                    // The return from a break is the one switch that must not
-                    // keep the listener at the position the clean session has
-                    // already passed. Jump to the newest normal segment when
-                    // the normal stream has moved ahead of it.
-                    if active == Source::Clean && source == Source::Normal {
-                        match return_jump(self.last_end, playlist, base, RETURN_JUMP_THRESHOLD) {
-                            Some((index, gap)) => {
-                                tracing::info!(
-                                    from_seconds = self.last_end.unwrap_or(0.0),
-                                    to_seconds =
-                                        playlist.segments[index].program_date_time.unwrap_or(0.0),
-                                    skipped_seconds = gap,
-                                    "ad break return jumped to the live edge"
-                                );
-                                jump_to_edge = true;
-                                outcome.jumped = true;
-                                index
-                            }
-                            None => base,
-                        }
-                    } else {
-                        base
-                    }
                 }
             }
         }
         .min(playlist.segments.len());
 
         let mut seen = cursor.seen;
-        let mut discontinuity = switching || restarting || jump_to_edge;
+        let mut discontinuity = switching || restarting;
 
         for (index, segment) in playlist.segments.iter().enumerate().skip(join) {
             let sequence = playlist
@@ -571,28 +508,17 @@ impl Splicer {
         {
             return tail;
         }
-        let Some(index) = playlist.segments.iter().position(|segment| {
-            segment
-                .program_date_time
-                .is_some_and(|start| start >= target)
-        }) else {
-            // The target is not in this window yet. Wait for the next poll
-            // instead of jumping backwards into content already played.
-            return playlist.segments.len();
-        };
-
-        // Repeat the straddling segment when the target falls in its second
-        // half, so the splice loses less than one segment of audio.
-        if let Some(previous) = index
-            .checked_sub(1)
-            .and_then(|previous| playlist.segments.get(previous))
-            && let Some(start) = previous.program_date_time
-            && target - start < f64::from(previous.duration) / 2.0
-        {
-            return index - 1;
-        }
-
-        index
+        // Allow millisecond timestamp rounding without replaying part of a segment.
+        const ROUNDING_SECS: f64 = 0.002;
+        playlist
+            .segments
+            .iter()
+            .position(|segment| {
+                segment
+                    .program_date_time
+                    .is_some_and(|start| start >= target - ROUNDING_SECS)
+            })
+            .unwrap_or(playlist.segments.len())
     }
 
     fn prune(&mut self) {
@@ -746,10 +672,7 @@ mod tests {
     use spectate_twitch::{MediaPlaylist, Segment, parse_media};
     use url::Url;
 
-    use super::{
-        ByteRange, RETURN_JUMP_THRESHOLD, Rendered, Source, Splicer, WINDOW_MAX, WINDOW_MIN,
-        clamp_window, return_jump,
-    };
+    use super::{ByteRange, Rendered, Source, Splicer, WINDOW_MAX, WINDOW_MIN, clamp_window};
 
     const NORMAL_CONTENT: &str = include_str!("../tests/fixtures/normal-content.m3u8");
     const NORMAL_ADS: &str = include_str!("../tests/fixtures/normal-ads.m3u8");
@@ -1081,49 +1004,7 @@ https://video-edge.test/live/648.ts
     }
 
     #[test]
-    fn a_break_return_jumps_only_when_the_new_edge_is_far_enough() {
-        let playlist = media(
-            r"#EXTM3U
-#EXT-X-TARGETDURATION:2
-#EXT-X-MEDIA-SEQUENCE:0
-#EXT-X-PROGRAM-DATE-TIME:2026-11-29T10:00:00.000Z
-#EXTINF:2.000,live
-https://video-edge.test/live/0.ts
-#EXT-X-PROGRAM-DATE-TIME:2026-11-29T10:00:02.000Z
-#EXTINF:2.000,live
-https://video-edge.test/live/1.ts
-",
-        );
-        let start = playlist.segments[0].program_date_time.unwrap();
-        let newest = playlist.segments[1].program_date_time.unwrap();
-
-        // Above the threshold: jump to the newest segment.
-        let jumped = return_jump(Some(newest - 4.0), &playlist, 0, RETURN_JUMP_THRESHOLD)
-            .expect("a 4 s gap is worth a jump");
-        assert_eq!(jumped.0, 1);
-        assert!((jumped.1 - 4.0).abs() < 1e-6);
-
-        // Below it: keep the continuous join.
-        assert_eq!(
-            return_jump(Some(newest - 1.0), &playlist, 0, RETURN_JUMP_THRESHOLD),
-            None
-        );
-
-        // Nothing new: the newest segment starts at the listener.
-        assert_eq!(
-            return_jump(Some(newest), &playlist, 0, RETURN_JUMP_THRESHOLD),
-            None
-        );
-
-        // Already at the edge: the chosen join is the newest index.
-        assert_eq!(
-            return_jump(Some(start), &playlist, 1, RETURN_JUMP_THRESHOLD),
-            None
-        );
-    }
-
-    #[test]
-    fn the_break_return_jump_skips_to_the_newest_segment() {
+    fn a_break_return_keeps_the_first_available_segment() {
         let mut splicer = splicer(60);
         splicer.append(Source::Normal, &media(NORMAL_CONTENT));
         splicer.observe(Source::Normal, &media(NORMAL_ADS));
@@ -1132,22 +1013,33 @@ https://video-edge.test/live/1.ts
         let outcome = splicer.append(Source::Normal, &media(NORMAL_AFTER_BREAK_FAR));
         let rendered = splicer.render();
 
-        assert_eq!(outcome.added, 1, "only the newest normal segment is kept");
-        assert!(outcome.jumped, "the skipped content is a jump");
+        assert_eq!(outcome.added, 2);
+        assert!(has(&rendered, "647.ts"));
         assert!(has(&rendered, "648.ts"));
-        assert!(
-            !has(&rendered, "647.ts"),
-            "the old return segment is skipped"
-        );
 
         let body = &rendered.body;
         let before = body.find("/seg/3").expect("the clean tail");
         let jump = body.rfind("#EXT-X-DISCONTINUITY").expect("the jump");
-        let after = body.find("/seg/4").expect("the newest segment");
+        let after = body.find("/seg/4").expect("the first normal segment");
         assert!(
             before < jump && jump < after,
-            "the discontinuity comes right before the segment the jump keeps"
+            "the discontinuity belongs at the switch"
         );
+    }
+
+    #[test]
+    fn a_break_return_rejects_replay_but_allows_timestamp_rounding() {
+        let mut splicer = splicer(60);
+        splicer.append(Source::Clean, &media(CLEAN));
+        let mut normal = media(NORMAL_AFTER_BREAK);
+        normal.segments.truncate(1);
+        let start = normal.segments[0].program_date_time.unwrap();
+        normal.segments[0].duration = 4.0;
+        normal.segments[0].program_date_time = Some(start - 1.5);
+        assert_eq!(splicer.append(Source::Normal, &normal).added, 0);
+        normal.segments[0].program_date_time = Some(start - 0.001);
+        assert_eq!(splicer.append(Source::Normal, &normal).added, 1);
+        assert_eq!(splicer.append(Source::Normal, &normal).added, 0);
     }
 
     #[test]

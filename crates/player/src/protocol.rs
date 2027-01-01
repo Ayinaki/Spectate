@@ -11,6 +11,7 @@ pub enum Command {
     /// proxy window keeps recent segments, so a back step can use this.
     SeekRelative(f64),
     SetHardwareDecode(bool),
+    SetCaptionProperty(&'static str, String),
     /// Drop or restore video decoding for audio-only playback. Audio and the
     /// rest of the session keep running either way.
     SetAudioOnly(bool),
@@ -53,6 +54,7 @@ impl Command {
             | Self::SetVolume(_)
             | Self::SetSpeed(_)
             | Self::SetHardwareDecode(_)
+            | Self::SetCaptionProperty(_, _)
             | Self::SetAudioOnly(_) => "set_property",
             Self::Seek(_) | Self::SeekRelative(_) => "seek",
             Self::Stop => "stop",
@@ -70,6 +72,7 @@ impl Command {
             Self::SetPaused(paused) => json!(["set_property", "pause", paused]),
             Self::SetVolume(volume) => json!(["set_property", "volume", volume]),
             Self::SetSpeed(speed) => json!(["set_property", "speed", speed]),
+            Self::SetCaptionProperty(name, value) => json!(["set_property", name, value]),
             // A keyframe seek can land behind the target and leave playback
             // inside the muted range it was meant to skip. Exact keeps one
             // skip to one seek.

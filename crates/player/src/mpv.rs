@@ -50,7 +50,7 @@ const REPLY_LIMIT_MS: u64 = 2_000;
 /// The health clock's value when a pump has not reported that moment.
 const NEVER: u64 = u64::MAX;
 
-const OBSERVED: [(u64, &str); 17] = [
+const OBSERVED: [(u64, &str); 18] = [
     (1, "pause"),
     (2, "volume"),
     (3, "width"),
@@ -73,6 +73,7 @@ const OBSERVED: [(u64, &str); 17] = [
     // demuxer a timeline. A direct observe of `seekable-ranges` sends no data,
     // so the range comes out of this cache state's own array.
     (17, "demuxer-cache-state"),
+    (18, "paused-for-cache"),
 ];
 
 static NEXT_PIPE: AtomicU64 = AtomicU64::new(0);
@@ -80,6 +81,50 @@ static NEXT_PIPE: AtomicU64 = AtomicU64::new(0);
 pub fn default_pipe_name() -> String {
     let next = NEXT_PIPE.fetch_add(1, Ordering::Relaxed);
     format!("spectate-mpv-{}-{next}", std::process::id())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptionOptions {
+    pub enabled: bool,
+    pub position: u8,
+    pub alignment: u8,
+    pub size: u8,
+}
+
+impl Default for CaptionOptions {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            position: 2,
+            alignment: 1,
+            size: 100,
+        }
+    }
+}
+
+impl CaptionOptions {
+    fn properties(self) -> [(&'static str, String); 4] {
+        let x = match self.alignment {
+            0 => "left",
+            2 => "right",
+            _ => "center",
+        };
+        let y = match self.position {
+            0 => "top",
+            1 => "center",
+            _ => "bottom",
+        };
+        let scale = f64::from(self.size.clamp(50, 200)) / 100.0;
+        [
+            ("sub-align-x", x.into()),
+            ("sub-align-y", y.into()),
+            ("sub-scale", scale.to_string()),
+            (
+                "sub-visibility",
+                if self.enabled { "yes" } else { "no" }.into(),
+            ),
+        ]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +135,7 @@ pub struct MpvOptions {
     pub audio: bool,
     pub video: bool,
     pub hardware_decode: bool,
+    pub captions: CaptionOptions,
     /// The HLS segment a live load starts on, counted back from the newest
     /// one. The app maps its live delay choice to this number.
     pub live_start_index: i32,
@@ -119,6 +165,7 @@ impl MpvOptions {
             audio: true,
             video: true,
             hardware_decode: true,
+            captions: CaptionOptions::default(),
             live_start_index: -3,
             demuxer_max_bytes: 64 * 1024 * 1024,
             msg_level: msg_level_from_env(),
@@ -145,6 +192,9 @@ impl MpvOptions {
             "--focus-on=never".to_string(),
             "--idle=yes".to_string(),
             "--cache=yes".to_string(),
+            "--sub-ass-override=strip".to_string(),
+            // Select an available track even if the stream has no default.
+            "--subs-fallback=yes".to_string(),
             format!("--demuxer-max-bytes={}", self.demuxer_max_bytes),
             "--network-timeout=10".to_string(),
             // One dropped connection from the local proxy must not end the
@@ -175,6 +225,10 @@ impl MpvOptions {
             ),
             format!("--input-ipc-server={}", self.pipe_path()),
         ];
+
+        for (name, value) in self.captions.properties() {
+            args.push(format!("--{name}={value}"));
+        }
 
         // A file that ends should leave its last frame on screen. With the
         // default keep-open=no mpv unloads at eof, tears down its video output,
@@ -486,6 +540,13 @@ impl Mpv {
             format,
             data,
         })
+    }
+
+    pub fn set_captions(&mut self, captions: CaptionOptions) -> Result<()> {
+        for (name, value) in captions.properties() {
+            self.send(&Command::SetCaptionProperty(name, value))?;
+        }
+        Ok(())
     }
 
     fn send(&mut self, command: &Command) -> Result<()> {
@@ -821,6 +882,19 @@ fn apply_event(stats: &Mutex<BackendStats>, event: &Event) {
 
     match name.as_str() {
         "pause" => stats.paused = value.as_bool(),
+        "paused-for-cache" => {
+            if let Some(paused) = value.as_bool()
+                && paused != stats.paused_for_cache
+            {
+                stats.paused_for_cache = paused;
+                tracing::info!(
+                    paused_for_cache = paused,
+                    time_seconds = stats.time_pos,
+                    cache_seconds = stats.cache_duration,
+                    "mpv buffering state changed"
+                );
+            }
+        }
         "volume" => stats.volume = finite_f32(value),
         "width" => stats.width = as_u32(value),
         "height" => stats.height = as_u32(value),
@@ -989,6 +1063,57 @@ mod tests {
         assert_eq!(line["command"][0], "disable_event");
         assert_eq!(line["command"][1], "all");
         assert_eq!(line["request_id"], super::DISABLE_REQUEST_ID);
+    }
+
+    #[test]
+    fn captions_use_the_same_settings_at_startup_and_during_playback() {
+        let mut options = MpvOptions::new("mpv");
+        let args = options.args();
+        for expected in [
+            "--sub-visibility=no",
+            "--sub-align-x=center",
+            "--sub-align-y=bottom",
+            "--sub-scale=1",
+            "--sub-ass-override=strip",
+            "--subs-fallback=yes",
+        ] {
+            assert!(args.iter().any(|arg| arg == expected));
+        }
+
+        options.captions = super::CaptionOptions {
+            enabled: true,
+            position: 0,
+            alignment: 2,
+            size: 125,
+        };
+        let args = options.args();
+        for ((name, value), expected) in options
+            .captions
+            .properties()
+            .into_iter()
+            .zip(["right", "top", "1.25", "yes"])
+        {
+            assert!(args.contains(&format!("--{name}={expected}")));
+            let command = crate::Command::SetCaptionProperty(name, value);
+            let line: serde_json::Value = serde_json::from_str(&command.to_line()).unwrap();
+            assert_eq!(line["command"], json!(["set_property", name, expected]));
+        }
+    }
+
+    #[test]
+    fn caption_settings_clamp_size_and_default_invalid_positions() {
+        let mut captions = super::CaptionOptions {
+            position: 255,
+            alignment: 255,
+            size: 0,
+            ..Default::default()
+        };
+        let properties = captions.properties();
+        assert_eq!(properties[0].1, "center");
+        assert_eq!(properties[1].1, "bottom");
+        assert_eq!(properties[2].1, "0.5");
+        captions.size = 255;
+        assert_eq!(captions.properties()[2].1, "2");
     }
 
     #[test]
@@ -1588,6 +1713,29 @@ mod tests {
         );
         assert_eq!(written["command"][0], "set_property");
         assert!(!health.report().control_alive);
+    }
+
+    #[test]
+    fn cache_pauses_are_independent_of_viewer_pause() {
+        assert!(super::OBSERVED.contains(&(18, "paused-for-cache")));
+        let stats = std::sync::Mutex::new(BackendStats::default());
+        for (value, expected) in [
+            (json!(false), false),
+            (json!(true), true),
+            (json!(null), true),
+            (json!(false), false),
+        ] {
+            apply_event(
+                &stats,
+                &Event::PropertyChange {
+                    name: "paused-for-cache".into(),
+                    value,
+                },
+            );
+            let stats = stats.lock().unwrap();
+            assert_eq!(stats.paused_for_cache, expected);
+            assert_eq!(stats.paused, None);
+        }
     }
 
     #[test]
