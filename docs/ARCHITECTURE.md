@@ -64,7 +64,7 @@ socket thread -> ChatEvent channel -> app pump -> filter -> resolve -> row -> pa
 - `Settings::live_delay` is a `LiveDelay` of `Small`, `Normal` or `Large`, with `start_index` of -2, -3 or -5 and `edge_margin_seconds` of 2, 4 or 8, in the same file. The start index counts from the playlist tail, one segment past the margin, so a load lands the margin before the playable edge mpv reports. A jump to live settles on the same margin.
 - The window belongs to the proxy. `ProxyConfig.window` is fixed when the proxy starts, and `Splicer::append` prunes the playlist back to it. `Splicer::hold` (`crates/proxy/src/splice.rs`) stops the prune while a live pause is held, and the proxy clamps the value with `WINDOW_MIN` and `WINDOW_MAX`. `segment_cache_entries` and `segment_cache_bytes` (`crates/proxy/src/server.rs`) size the segment cache from the same window.
 - The position belongs to mpv. The app keeps no live playhead of its own: `VideoBackend::stats` returns `time_pos` and the seekable range mpv reports, and `live_edge::window` (`crates/app/src/live_edge.rs`) turns that into the usable range with the margin from the delay choice.
-- The controls read that one range: `live_edge::control_parts` splits `Live` and `12s`, and `jump_to_live`, `live_seek_to` and the rail drag all end in the same place.
+- The Live control and its accessibility label read the focused pane’s delay through `live_control_delay`. The control shows the connection state and reserves space for the gap behind live.
 - A pause calls `SpectateApp::note_live_pause`, which holds the proxy window and records the moment. `pause_hold::hold_outcome` (`crates/app/src/pause_hold.rs`) says whether to keep the hold or return to the edge, and `resume_past_window` says so in the status line.
 - `set_dvr_window` restarts live playback only when a proxy is running, because the window is fixed at proxy start. `set_live_delay` restarts any live session, because the value becomes the mpv argument `--demuxer-lavf-o=live_start_index`.
 - The user changes two rows in Settings, Playback, drawn by `settings_playback`: `DVR window` (Short, Normal, Long) and `Live delay` (Small, Normal, Large).
@@ -86,7 +86,7 @@ The UI thread runs one pump and a set of timers:
 - `SpectateApp::poll_background` runs from a `cx.spawn` loop with a 250 ms timer, and it drains the mpv events, the chat events and the video-window fit.
 - A second loop ticks every 500 ms for the uptime label and repaints only when the label changes.
 - Settings are flushed by `flush_settings_if_idle` after `SETTINGS_SAVE_DELAY`, 500 ms.
-- `start_follow_refresh` runs every 60 seconds and skips while the window is inactive or the sidebar is hidden.
+- `start_follow_refresh` runs every 60 seconds, including when the window is inactive or the sidebar is hidden.
 - `start_metadata_refresh` runs every 60 seconds and stops after `METADATA_IDLE_TICKS` idle ticks.
 - `PROBE_INTERVAL`, 3 seconds, paces the wake probe in `crates/app/src/wake.rs`.
 - `crates/app/src/adaptive.rs` sets its own clocks in `ASSESS`, `WARMUP`, `COOLDOWN` and `STEP_UP_STABLE`.

@@ -149,6 +149,30 @@ pub fn activity_grid(
     columns
 }
 
+/// Today and the last seven local dates, including days with no playback.
+pub fn recent_time(columns: &[[Cell; 7]]) -> (u64, u64) {
+    let mut days = columns.iter().flatten().rev().filter(|cell| !cell.empty);
+    let today = days.next().map_or(0, |cell| cell.seconds);
+    let week = days
+        .take(6)
+        .fold(today, |total, cell| total.saturating_add(cell.seconds));
+    (today, week)
+}
+
+/// Label the first Sunday in each month.
+pub fn month_label(column: &[Cell; 7]) -> &'static str {
+    let sunday = &column[0].key;
+    if let Some((_, date)) = sunday.split_once('-')
+        && let Some((month, day)) = date.split_once('-')
+        && matches!(day, "01" | "02" | "03" | "04" | "05" | "06" | "07")
+        && let Ok(month) = month.parse::<usize>()
+        && let Some(name) = month.checked_sub(1).and_then(|index| MONTHS.get(index))
+    {
+        return name;
+    }
+    ""
+}
+
 /// The hover text for a day cell. An empty slot has nothing to say.
 pub fn tooltip_text(cell: &Cell) -> String {
     if cell.empty {
@@ -249,6 +273,23 @@ mod tests {
         for column in &grid[..WEEKS - 1] {
             assert!(column.iter().all(|cell| !cell.empty));
         }
+    }
+
+    #[test]
+    fn recent_time_crosses_the_year_and_counts_unwatched_days() {
+        let recorded = stats(
+            &[("1969-12-25", 500), ("1969-12-26", 30), ("1970-01-01", 60)],
+            &[],
+        );
+        let grid = activity_grid(&recorded, 0, 0, WEEKS);
+        assert_eq!(recent_time(&grid), (60, 90));
+        assert_eq!(
+            recent_time(&activity_grid(&recorded, 0, -3600, WEEKS)),
+            (0, 530)
+        );
+        let sunday = activity_grid(&recorded, 3 * 86400, 0, 2);
+        assert_eq!(month_label(&sunday[0]), "");
+        assert_eq!(month_label(&sunday[1]), "Jan");
     }
 
     #[test]

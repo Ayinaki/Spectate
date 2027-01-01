@@ -157,21 +157,6 @@ pub(crate) fn row_name(channel: &FollowedChannel) -> &str {
     }
 }
 
-/// Tooltip for a collapsed rail avatar: the channel name and, when live, the
-/// viewer count. `viewers` is the formatted count text.
-pub(crate) fn rail_tooltip(channel: &FollowedChannel, viewers: &str) -> String {
-    let name = row_name(channel);
-    if channel.live {
-        if viewers.is_empty() {
-            name.to_string()
-        } else {
-            format!("{name} \u{b7} {viewers} viewers")
-        }
-    } else {
-        format!("{name} \u{b7} Offline")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,16 +347,5 @@ mod tests {
         assert_eq!(row_name(&unnamed), "tarik");
         assert_ne!(row_name(&unnamed), "...");
         assert_ne!(row_name(&unnamed), "\u{2026}");
-    }
-
-    #[test]
-    fn rail_tooltip_names_the_channel_and_viewers() {
-        let live = channel("tarik", "Tarik", true, 1234);
-        assert_eq!(rail_tooltip(&live, "1,234"), "Tarik \u{b7} 1,234 viewers");
-        assert_eq!(rail_tooltip(&live, ""), "Tarik");
-        let offline = channel("tarik", "Tarik", false, 0);
-        assert_eq!(rail_tooltip(&offline, "0"), "Tarik \u{b7} Offline");
-        let unnamed = channel("login", "", true, 1);
-        assert_eq!(rail_tooltip(&unnamed, "1"), "login \u{b7} 1 viewers");
     }
 }

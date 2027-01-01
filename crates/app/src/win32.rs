@@ -34,9 +34,7 @@ unsafe extern "system" {
     fn GetLocalTime(time: *mut SystemTime);
 }
 
-/// Local time minus UTC, in seconds, for a chat send time. Read once at
-/// launch: a daylight-saving change mid-session leaves labels an hour out
-/// until the next start instead of shifting them all at once.
+/// Local time minus UTC for watch activity and chat timestamps.
 #[cfg(windows)]
 pub fn local_utc_offset_seconds() -> i64 {
     let mut local = SystemTime::default();
@@ -50,13 +48,23 @@ pub fn local_utc_offset_seconds() -> i64 {
         .unwrap_or(0);
     let local_seconds =
         i64::from(local.hour) * 3_600 + i64::from(local.minute) * 60 + i64::from(local.second);
-    let mut offset = local_seconds - utc.rem_euclid(86_400);
-    if offset >= 43_200 {
-        offset -= 86_400;
-    } else if offset < -43_200 {
-        offset += 86_400;
-    }
-    offset
+    clock_offset(utc, i64::from(local.day_of_week), local_seconds)
+}
+
+#[cfg(any(windows, test))]
+fn clock_offset(utc: i64, weekday: i64, local_seconds: i64) -> i64 {
+    // The epoch was a Thursday. Windows numbers Sunday as zero.
+    let utc_weekday = (utc.div_euclid(86_400) + 4).rem_euclid(7);
+    let days = (weekday - utc_weekday + 1).rem_euclid(7) - 1;
+    days * 86_400 + local_seconds - utc.rem_euclid(86_400)
+}
+
+#[test]
+fn watch_days_follow_the_local_weekday_across_midnight() {
+    let saturday = 2 * 86_400 + 12 * 3_600;
+    assert_eq!(clock_offset(saturday, 0, 2 * 3_600), 14 * 3_600);
+    assert_eq!(clock_offset(saturday, 0, 0), 12 * 3_600);
+    assert_eq!(clock_offset(3 * 86_400, 6, 16 * 3_600), -8 * 3_600);
 }
 
 #[cfg(not(windows))]
@@ -1560,14 +1568,17 @@ pub fn window_dpi(_: isize) -> u32 {
 pub fn fit_video_window(
     owner: isize,
     video: isize,
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
+    view: [f32; 4],
+    host: Option<[f32; 4]>,
+    dimensions: Option<(u32, u32)>,
 ) -> Option<VideoRect> {
     use windows::Win32::Foundation::{HWND, POINT, RECT};
     use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::Graphics::Gdi::{
+        CreateRectRgn, DeleteObject, GetWindowRgnBox, HRGN, SetWindowRgn,
+    };
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
     use windows::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetClientRect, GetWindowLongPtrW, IsWindowVisible, SWP_NOACTIVATE,
         SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos, WS_EX_NOACTIVATE,
@@ -1582,29 +1593,70 @@ pub fn fit_video_window(
     let mut client = RECT::default();
     unsafe { GetClientRect(owner, &mut client).ok()? };
 
-    let left = (left * scale).round() as i32;
-    let top = (top * scale).round() as i32;
-    let right = (right * scale).round() as i32;
-    let bottom = (bottom * scale).round() as i32;
-    let width = (client.right - client.left - left - right).max(0);
-    let height = (client.bottom - client.top - top - bottom).max(0);
-
+    let physical = |edges: [f32; 4]| edges.map(|edge| (edge * scale).round() as i32);
+    let [left, top, right, bottom] = physical(view);
+    let width = (client.right - left - right).max(0);
+    let height = (client.bottom - top - bottom).max(0);
     let mut origin = POINT { x: left, y: top };
     if !unsafe { ClientToScreen(owner, &mut origin) }.as_bool() {
         return None;
     }
 
-    unsafe {
-        SetWindowPos(
-            video,
-            HWND(0),
-            origin.x,
-            origin.y,
-            width,
-            height,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-        )
-        .ok()?;
+    let mut current = RECT::default();
+    let known = unsafe { GetWindowRect(video, &mut current) }.is_ok();
+    let position = |x, y, w, h| {
+        let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        if known && current.right - current.left == w && current.bottom - current.top == h {
+            flags |= windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE;
+        }
+        if known
+            && current.left == x
+            && current.top == y
+            && current.right == x + w
+            && current.bottom == y + h
+        {
+            return Some(());
+        }
+        unsafe { SetWindowPos(video, HWND(0), x, y, w, h, flags) }.ok()
+    };
+    let clipped = host.is_some_and(|edges| {
+        let [l, t, r, b] = physical(edges);
+        let mut host_width = (client.right - l - r).max(width);
+        let mut host_height = (client.bottom - t - b).max(height);
+        // Match mpv's aspect fit throughout the slide. Only the limiting
+        // axis sets the picture scale. Clip the spare space on the other.
+        if let Some((w, h)) = dimensions.filter(|&(w, h)| w != 0 && h != 0) {
+            if i64::from(width) * i64::from(h) <= i64::from(height) * i64::from(w) {
+                host_width = width;
+            } else {
+                host_height = height;
+            }
+        }
+        if (host_width, host_height) == (width, height) {
+            return false;
+        }
+        let x = (host_width - width) / 2;
+        let y = (host_height - height) / 2;
+        // Windows takes ownership of the region only on success.
+        unsafe {
+            let region = CreateRectRgn(x, y, x + width, y + height);
+            if region.0 == 0 {
+                return false;
+            }
+            if SetWindowRgn(video, region, true) == 0 {
+                let _ = DeleteObject(region);
+                return false;
+            }
+        }
+        position(origin.x - x, origin.y - y, host_width, host_height).is_some()
+    });
+    if !clipped {
+        position(origin.x, origin.y, width, height)?;
+        unsafe {
+            if GetWindowRgnBox(video, &mut RECT::default()).0 != 0 {
+                SetWindowRgn(video, HRGN(0), true);
+            }
+        }
     }
 
     let visible = unsafe { IsWindowVisible(video) }.as_bool();
@@ -1622,7 +1674,13 @@ pub fn fit_video_window(
 }
 
 #[cfg(not(windows))]
-pub fn fit_video_window(_: isize, _: isize, _: f32, _: f32, _: f32, _: f32) -> Option<VideoRect> {
+pub fn fit_video_window(
+    _: isize,
+    _: isize,
+    _: [f32; 4],
+    _: Option<[f32; 4]>,
+    _: Option<(u32, u32)>,
+) -> Option<VideoRect> {
     None
 }
 
@@ -2772,6 +2830,88 @@ mod work_area_tests {
         // 0x000E0E10 is dark with a blue bias; a COLORREF names blue first.
         assert_eq!(super::colorref(0x000E_0E10), 0x0010_0E0E);
         assert_eq!(super::colorref(0x00FF_0000), 0x0000_00FF);
+    }
+
+    #[test]
+    fn video_slide_centres_the_picture_and_clips_only_spare_space() {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::Graphics::Gdi::GetWindowRgnBox;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+        };
+
+        let owner = super::create_video_window(0).unwrap();
+        let video = super::create_video_window(owner).unwrap();
+        let mut bounds = RECT::default();
+        let mut clip = RECT::default();
+        // Both test windows stay hidden.
+        unsafe {
+            SetWindowPos(
+                HWND(owner),
+                HWND(0),
+                0,
+                0,
+                800,
+                600,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+            .unwrap();
+        }
+        for (dimensions, horizontal) in [
+            ((4, 5), true),
+            ((16, 9), false),
+            ((16, 9), true),
+            ((4, 5), false),
+        ] {
+            for margin in [10., 40., 70., 20.] {
+                let insets = if horizontal {
+                    [margin, 0., 0., 0.]
+                } else {
+                    [0., 0., 0., margin]
+                };
+                let view =
+                    super::fit_video_window(owner, video, insets, Some([0.; 4]), Some(dimensions))
+                        .unwrap();
+                unsafe {
+                    GetWindowRect(HWND(video), &mut bounds).unwrap();
+                }
+                let expected = if dimensions == (16, 9) {
+                    (view.width, 600)
+                } else {
+                    (800, view.height)
+                };
+                assert_eq!(
+                    (bounds.right - bounds.left, bounds.bottom - bounds.top),
+                    expected
+                );
+                assert!((bounds.left + bounds.right - (2 * view.x + view.width)).abs() <= 1);
+                assert!((bounds.top + bounds.bottom - (2 * view.y + view.height)).abs() <= 1);
+                let clipped = unsafe { GetWindowRgnBox(HWND(video), &mut clip).0 != 0 };
+                assert_eq!(clipped, expected != (view.width, view.height));
+                if !clipped {
+                    continue;
+                }
+                assert_eq!(
+                    (clip.right - clip.left, clip.bottom - clip.top),
+                    (view.width, view.height)
+                );
+                assert_eq!(
+                    (bounds.left + clip.left, bounds.top + clip.top),
+                    (view.x, view.y)
+                );
+            }
+        }
+        let view = super::fit_video_window(owner, video, [20., 0., 0., 0.], None, None).unwrap();
+        unsafe {
+            GetWindowRect(HWND(video), &mut bounds).unwrap();
+            assert_eq!(GetWindowRgnBox(HWND(video), &mut clip).0, 0);
+        }
+        assert_eq!(
+            (bounds.right - bounds.left, bounds.bottom - bounds.top),
+            (view.width, view.height)
+        );
+        super::destroy_video_window(video);
+        super::destroy_video_window(owner);
     }
 
     #[test]
