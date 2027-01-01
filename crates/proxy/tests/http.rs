@@ -600,9 +600,8 @@ fn a_recorded_session_walks_clean_break_and_back() {
     wait_until(&media, |body| body.contains("#EXT-X-DISCONTINUITY"));
     assert!(proxy.status().in_break);
 
-    // The next recorded normal window is clean, so the break ends and the
-    // session returns to the normal source.
-    fake.set_normal(NORMAL_CONTENT);
+    // The normal stream resumes at the end of the backup's last segment.
+    fake.set_normal(include_str!("fixtures/normal-after-break.m3u8"));
     let deadline = Instant::now() + Duration::from_secs(5);
     while proxy.status().in_break {
         assert!(Instant::now() < deadline, "the break never ended");
@@ -613,7 +612,7 @@ fn a_recorded_session_walks_clean_break_and_back() {
     let (status, body) = http_get(&media);
     assert_eq!(status, 200);
     let body = String::from_utf8(body).unwrap();
-    assert!(body.matches("#EXTINF").count() >= 4);
+    assert_eq!(body.matches("#EXTINF").count(), 6);
     assert!(!body.contains("https://"));
 }
 

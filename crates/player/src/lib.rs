@@ -2,7 +2,7 @@ mod mpv;
 mod playback_speed;
 mod protocol;
 
-pub use mpv::{Error, Mpv, MpvOptions, default_pipe_name};
+pub use mpv::{CaptionOptions, Error, Mpv, MpvOptions, default_pipe_name};
 pub use playback_speed::{SPEEDS, compact_label, next_speed};
 pub use protocol::{Command, Event, parse_line};
 pub use url::Url;
@@ -24,6 +24,7 @@ pub struct BackendStats {
     pub audio_codec: Option<String>,
     pub fps: Option<f32>,
     pub cache_duration: Option<f64>,
+    pub paused_for_cache: bool,
     pub video_bitrate_kbps: Option<f64>,
     pub dropped_frames: Option<u64>,
     pub decoder_dropped_frames: Option<u64>,
