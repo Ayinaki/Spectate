@@ -1,5 +1,6 @@
 //! Read-only Twitch chat, IRC parsing, and 7TV, FFZ, and BTTV emote resolution.
 
+mod badges;
 mod bttv;
 mod client;
 mod compose;
@@ -12,12 +13,14 @@ mod irc;
 mod limit;
 mod links;
 mod mention;
+mod pins;
 mod replay;
 mod seven_tv;
 mod seven_tv_events;
 
 pub const USER_AGENT: &str = concat!("Spectate/", env!("CARGO_PKG_VERSION"));
 
+pub use badges::BadgeSet;
 /// BTTV channel and global emote sets. The app merges these with the 7TV
 /// and FFZ sets into one channel set and one global set, preferring 7TV,
 /// then BTTV, then FFZ on a name collision.
@@ -44,6 +47,7 @@ pub use limit::SendBudget;
 /// link and open it in the browser.
 pub use links::{LinkRun, split_links};
 pub use mention::mentions;
+pub use pins::PinnedMessage;
 pub use replay::{ChatReplay, ReplayMessage, ReplayPage, next_page_offset, probe_page_offset};
 pub use seven_tv::{
     ChannelSet, EmoteLookup, SevenTv, download_limited, parse_emote_owner, parse_global, parse_set,

@@ -5,7 +5,7 @@
 //! lookup: the badges and the name are what the viewer just saw, and a card
 //! that waited on the network would open empty on a slow connection.
 
-use spectate_chat::ChatMessage;
+use spectate_chat::{Badge, ChatMessage};
 
 pub(super) const CARD_WIDTH: f32 = 250.0;
 pub(super) const CARD_HEIGHT: f32 = 236.0;
@@ -22,9 +22,9 @@ pub(super) struct PersonCard {
     pub message_id: String,
     pub login: String,
     pub name: String,
-    /// Badge set names in row order, deduplicated case-insensitively, with
+    /// Badge sets and versions in row order, deduplicated case-insensitively, with
     /// empty names dropped.
-    pub badges: Vec<String>,
+    pub badges: Vec<Badge>,
     pub broadcaster: bool,
     pub moderator: bool,
     /// The row is a mention of the signed-in viewer, so opening the card must
@@ -52,7 +52,7 @@ pub(super) fn from_message(
         message.author.name.clone()
     };
 
-    let mut badges: Vec<String> = Vec::new();
+    let mut badges: Vec<Badge> = Vec::new();
     for badge in &message.author.badges {
         let badge_name = badge.name.trim();
         if badge_name.is_empty() {
@@ -60,22 +60,25 @@ pub(super) fn from_message(
         }
         if badges
             .iter()
-            .any(|seen| seen.eq_ignore_ascii_case(badge_name))
+            .any(|seen| seen.name.eq_ignore_ascii_case(badge_name))
         {
             continue;
         }
-        badges.push(badge_name.to_string());
+        badges.push(Badge {
+            name: badge_name.to_string(),
+            version: badge.version.clone(),
+        });
     }
 
     let broadcaster = badges
         .iter()
-        .any(|badge| badge.eq_ignore_ascii_case("broadcaster"));
+        .any(|badge| badge.name.eq_ignore_ascii_case("broadcaster"));
     // The room owner's lines carry the same authority as a mod's, so the card
     // says moderator for both.
     let moderator = broadcaster
         || badges
             .iter()
-            .any(|badge| badge.eq_ignore_ascii_case("moderator"));
+            .any(|badge| badge.name.eq_ignore_ascii_case("moderator"));
 
     PersonCard {
         message_id: message_id.to_string(),
@@ -178,7 +181,7 @@ mod tests {
         );
         let card = from_message(&row, "row-1", false, 10.0, 20.0, 3);
 
-        assert_eq!(card.badges, vec!["subscriber", "Moderator"]);
+        assert_eq!(card.badges, row.author.badges[..2]);
         assert_eq!(card.message_id, "row-1");
         assert_eq!(card.scroll_ix, 3);
     }
