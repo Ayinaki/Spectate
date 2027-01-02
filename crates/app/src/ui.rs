@@ -1552,6 +1552,12 @@ struct SpectateApp {
     settings_scroll_anim: Option<(Instant, f32, f32)>,
     chat: Option<ChatConnection>,
     chat_channel: Option<String>,
+    chat_badges: spectate_chat::BadgeSet,
+    badge_load: Option<gpui::Task<()>>,
+    chat_pin: Option<spectate_chat::PinnedMessage>,
+    pin_collapsed: bool,
+    pin_load: Option<gpui::Task<()>>,
+    pin_due: Instant,
     /// When a failed chat connect may be tried again.
     chat_retry_at: Option<Instant>,
     /// Queued sends lost by the last disconnect, reported by the following
@@ -4023,6 +4029,12 @@ impl SpectateApp {
             settings_scroll_anim: None,
             chat: None,
             chat_channel: None,
+            chat_badges: Default::default(),
+            badge_load: None,
+            chat_pin: None,
+            pin_collapsed: false,
+            pin_load: None,
+            pin_due: Instant::now(),
             chat_retry_at: None,
             chat_dropped: 0,
             chat_status: SharedString::from(crate::chat_notice::OFFLINE),
@@ -12580,24 +12592,7 @@ impl SpectateApp {
             .max_h(px(34.0))
             .overflow_hidden();
         for badge in &card.badges {
-            if (card.broadcaster && badge == "broadcaster")
-                || (!card.broadcaster && card.moderator && badge == "moderator")
-            {
-                continue;
-            }
-            badges = badges.child(
-                div()
-                    .px(px(4.0))
-                    .py(px(1.0))
-                    .rounded(px(3.0))
-                    .bg(rgb(SELECTED))
-                    .text_size(px(8.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(MUTED))
-                    .child(SharedString::from(
-                        badge_label(badge).unwrap_or(badge.as_str()).to_string(),
-                    )),
-            );
+            badges = badges.children(self.render_badge(badge, "person", 16.0));
         }
 
         let mut actions = div().flex().flex_col().gap(px(2.0));
@@ -16894,6 +16889,7 @@ impl SpectateApp {
         // load is pinned again here. A wheel scroll back to the bottom resumes
         // the follow; new messages on their own do not.
         if self.chat_visible_for(f32::from(self.window_bounds.size.width)) {
+            self.poll_chat_pin(cx);
             let at_bottom = self.chat_at_bottom();
             if self.chat_follow && !at_bottom {
                 self.chat_follow = false;
@@ -17282,11 +17278,25 @@ impl SpectateApp {
                 }
                 ChatEvent::ClearMessage(id) => {
                     if let Some(id) = id {
+                        if self
+                            .chat_pin
+                            .as_ref()
+                            .is_some_and(|pin| pin.message.id == id)
+                        {
+                            self.chat_pin = None;
+                        }
                         self.remove_chat_message(&id, cx);
                     }
                     notify = true;
                 }
                 ChatEvent::ClearChat(target) => {
+                    if self.chat_pin.as_ref().is_some_and(|pin| {
+                        target.as_ref().is_none_or(|login| {
+                            pin.message.author.login.eq_ignore_ascii_case(login)
+                        })
+                    }) {
+                        self.chat_pin = None;
+                    }
                     match target {
                         // A timeout clears that viewer's retained lines.
                         Some(login) => {
@@ -17696,6 +17706,64 @@ impl SpectateApp {
         }
     }
 
+    fn load_badges(&mut self, channel: String, cx: &mut Context<Self>) {
+        self.badge_load = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { spectate_chat::BadgeSet::fetch(&channel) })
+                .await;
+            if let Ok(badges) = result {
+                this.update(cx, |this, cx| {
+                    this.chat_badges = badges;
+                    cx.notify();
+                })
+                .ok();
+            }
+        }));
+    }
+
+    fn poll_chat_pin(&mut self, cx: &mut Context<Self>) {
+        let Some(channel) = &self.chat_channel else {
+            return;
+        };
+        if self
+            .chat_pin
+            .as_ref()
+            .is_some_and(|pin| pin.is_expired(unix_now().unwrap_or_default() * 1000))
+        {
+            self.chat_pin = None;
+            cx.notify();
+        }
+        if self.pin_load.is_some() || Instant::now() < self.pin_due {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if crate::fixture::chat_active() {
+            return;
+        }
+        let channel = channel.clone();
+        let client = self.replay_client.clone();
+        self.pin_load = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.pinned_message(&channel) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.pin_load = None;
+                this.pin_due =
+                    Instant::now() + Duration::from_secs(if result.is_ok() { 10 } else { 30 });
+                if let Ok(pin) = result
+                    && this.chat_pin != pin
+                {
+                    this.pin_collapsed &= same_pin(this.chat_pin.as_ref(), pin.as_ref());
+                    this.chat_pin = pin;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
     fn start_chat(&mut self, channel: &str, cx: &mut Context<Self>) {
         if self.chat_channel.as_deref() == Some(channel) && self.chat.is_some() {
             return;
@@ -17747,6 +17815,9 @@ impl SpectateApp {
             self.seed_fixture_chat();
         }
 
+        if fixture_url.is_none() && self.badge_load.is_none() {
+            self.load_badges(channel.to_owned(), cx);
+        }
         let result = match fixture_url.as_deref() {
             Some(url) => {
                 tracing::info!(url = %url, channel = %channel, "fixture chat connecting");
@@ -17834,6 +17905,11 @@ impl SpectateApp {
         }
         self.chat = None;
         self.chat_channel = None;
+        self.badge_load = None;
+        self.chat_badges = Default::default();
+        self.chat_pin = None;
+        self.pin_load = None;
+        self.pin_due = Instant::now();
         self.chat_retry_at = None;
         self.chat_dropped = 0;
         self.chat_status = SharedString::from(crate::chat_notice::OFFLINE);
@@ -18900,6 +18976,9 @@ impl SpectateApp {
             .as_ref()
             .map_or(0.0, |vod| vod.length_seconds as f64);
 
+        if let Some(channel) = self.current_channel() {
+            self.load_badges(channel, cx);
+        }
         // A VOD token carries no channel id. The first replay page carries
         // the channel, so it starts the sets; this cached id only avoids
         // another lookup when the replay is toggled back on.
@@ -20229,6 +20308,109 @@ impl SpectateApp {
         }
     }
 
+    fn render_badge(
+        &self,
+        badge: &spectate_chat::Badge,
+        row: &str,
+        size: f32,
+    ) -> Option<AnyElement> {
+        if let Some(art) = self.chat_badges.get(badge) {
+            self.images.protect(&art.url);
+            if let Some(image) = self.images.peek(&art.url) {
+                let text = SharedString::from(art.title.clone());
+                return Some(
+                    div()
+                        .id(SharedString::from(format!("badge:{row}:{}", badge.name)))
+                        .flex_none()
+                        .size(px(size))
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| TitleTooltip { text: text.clone() }).into()
+                        })
+                        .child(img(ImageSource::Render(image.clone())).size(px(size)))
+                        .into_any_element(),
+                );
+            }
+            self.request_chat_image(art.url.clone(), art.url.clone());
+        }
+        badge_label(&badge.name).map(|label| {
+            div()
+                .px(px(3.0))
+                .py(px(1.0))
+                .rounded(px(2.0))
+                .bg(rgb(RAISED))
+                .text_size(px(8.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(MUTED))
+                .child(label)
+                .into_any_element()
+        })
+    }
+
+    fn render_chat_pin(&self, chat_width: f32, cx: &mut Context<Self>) -> Option<Div> {
+        let pin = self.chat_pin.as_ref()?;
+        let message = &pin.message;
+        let viewer = self.auth.as_ref().map(|auth| auth.login.as_str());
+        if crate::chat_filters::hide_reason(message, &self.settings, viewer).is_some() {
+            return None;
+        }
+        let collapsed = self.pin_collapsed;
+        let header = div()
+            .id("chat-pin-toggle")
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .text_size(px(11.0))
+            .text_color(rgb(ACCENT_ON_DARK))
+            .font_weight(FontWeight::BOLD)
+            .hover(|style| style.text_color(rgb(TEXT)))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.pin_collapsed = !this.pin_collapsed;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .child(format!("Pinned message from {}", message.author.name)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .child(if collapsed { "Expand" } else { "Collapse" }),
+            );
+        let card = div()
+            .flex_none()
+            .bg(rgb(RAISED))
+            .border_l_2()
+            .border_color(rgb(ACCENT))
+            .px(px(8.0))
+            .py(px(if collapsed { 3.0 } else { 6.0 }))
+            .child(header);
+        if collapsed {
+            return Some(card);
+        }
+        let density = self.chat_density;
+        Some(
+            card.child(append_chat_text(
+                div()
+                    .id(SharedString::from(format!("chat-pin:{}", message.id)))
+                    .flex()
+                    .flex_wrap()
+                    .max_h(px(density.line_height() * 4.0))
+                    .overflow_y_scroll()
+                    .text_size(px(density.font_size()))
+                    .line_height(px(density.line_height())),
+                &message.text,
+                "pin",
+                &mut 0,
+                px((chat_width - 20.0).max(1.0)),
+                None,
+            )),
+        )
+    }
+
     /// One retained chat row. The list calls this only for visible rows and
     /// the overdraw, so offscreen messages have no layout, paint, or animation
     /// work.
@@ -20332,19 +20514,7 @@ impl SpectateApp {
         }
 
         for badge in &message.author.badges {
-            if let Some(label) = badge_label(&badge.name) {
-                row = row.child(
-                    div()
-                        .px(px(3.0))
-                        .py(px(1.0))
-                        .rounded(px(2.0))
-                        .bg(rgb(RAISED))
-                        .text_size(px(8.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(MUTED))
-                        .child(label),
-                );
-            }
+            row = row.children(self.render_badge(badge, &row_id, density.line_height().round()));
         }
 
         // The send time is the server's, not the arrival time: a slow paint
@@ -20421,76 +20591,12 @@ impl SpectateApp {
         // gets a definite width to wrap inside, so a URL or a long word breaks
         // in the column instead of running under the panel border.
         let text_max = px((chat_width - 34.0).max(1.0));
-        let text_span = |text: &str, color: u32| {
-            div()
-                .flex_shrink()
-                .min_w(px(0.0))
-                .max_w(text_max)
-                .text_color(rgb(color))
-                .child(SharedString::from(text.to_string()))
-        };
         for part in parts {
             match part {
                 ChatPart::Text(text) => {
                     previous_emote = false;
-                    for run in split_links(text) {
-                        match run {
-                            LinkRun::Text(text) => {
-                                // Another user naming the viewer gets the name
-                                // in the accent colour. The rest of the line
-                                // keeps the normal text colour.
-                                let login = viewer
-                                    .filter(|_| !own_row)
-                                    .map(|auth| auth.login.as_str())
-                                    .filter(|login| !login.is_empty());
-                                let ranges = login
-                                    .map(|login| mention_ranges(text, login))
-                                    .unwrap_or_default();
-                                if ranges.is_empty() {
-                                    row = row.child(text_span(text, TEXT));
-                                } else {
-                                    let mut cursor = 0;
-                                    for range in ranges {
-                                        if cursor < range.start {
-                                            row = row
-                                                .child(text_span(&text[cursor..range.start], TEXT));
-                                        }
-                                        row = row.child(text_span(
-                                            &text[range.start..range.end],
-                                            ACCENT,
-                                        ));
-                                        cursor = range.end;
-                                    }
-                                    if cursor < text.len() {
-                                        row = row.child(text_span(&text[cursor..], TEXT));
-                                    }
-                                }
-                            }
-                            LinkRun::Link(url) => {
-                                // A click opens the link and stops there: the
-                                // row has no selection of its own, and the
-                                // channel stays as it is.
-                                let ordinal = link_ordinal;
-                                link_ordinal += 1;
-                                let opened = url.to_string();
-                                row = row.child(
-                                    text_span(url, LINK)
-                                        .id(SharedString::from(format!(
-                                            "chat-link:{row_id}:{ordinal}"
-                                        )))
-                                        .cursor_pointer()
-                                        .underline()
-                                        .hover(|style| style.text_color(rgb(TEXT)))
-                                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            if !win32::open_url(&opened) {
-                                                tracing::warn!("could not open a chat link");
-                                            }
-                                        })),
-                                );
-                            }
-                        }
-                    }
+                    let login = viewer.filter(|_| !own_row).map(|auth| auth.login.as_str());
+                    row = append_chat_text(row, text, &row_id, &mut link_ordinal, text_max, login);
                 }
                 ChatPart::Emote { emote, key } => {
                     let key: &str = key;
@@ -28477,6 +28583,7 @@ impl Render for SpectateApp {
             .border_1()
             .border_color(rgb(BORDER))
             .child(chat_header)
+            .children(self.render_chat_pin(chat_width, cx))
             .children(search_panel)
             .children(notes_card)
             .child(chat_body);
@@ -33890,6 +33997,82 @@ fn variant_label(variant: &Variant) -> String {
     label
 }
 
+fn same_pin(
+    previous: Option<&spectate_chat::PinnedMessage>,
+    next: Option<&spectate_chat::PinnedMessage>,
+) -> bool {
+    matches!((previous, next), (Some(a), Some(b)) if a.message.id == b.message.id)
+}
+
+fn append_chat_text(
+    mut row: Stateful<Div>,
+    text: &str,
+    row_id: &str,
+    link_ordinal: &mut usize,
+    text_max: Pixels,
+    login: Option<&str>,
+) -> Stateful<Div> {
+    let text_span = |text: &str, color: u32| {
+        div()
+            .flex_shrink()
+            .min_w(px(0.0))
+            .max_w(text_max)
+            .text_color(rgb(color))
+            .child(SharedString::from(text.to_string()))
+    };
+
+    for run in split_links(text) {
+        match run {
+            LinkRun::Text(text) => {
+                // Another user naming the viewer gets the name
+                // in the accent colour. The rest of the line
+                // keeps the normal text colour.
+                let ranges = login
+                    .filter(|login| !login.is_empty())
+                    .map(|login| mention_ranges(text, login))
+                    .unwrap_or_default();
+                if ranges.is_empty() {
+                    row = row.child(text_span(text, TEXT));
+                } else {
+                    let mut cursor = 0;
+                    for range in ranges {
+                        if cursor < range.start {
+                            row = row.child(text_span(&text[cursor..range.start], TEXT));
+                        }
+                        row = row.child(text_span(&text[range.start..range.end], ACCENT));
+                        cursor = range.end;
+                    }
+                    if cursor < text.len() {
+                        row = row.child(text_span(&text[cursor..], TEXT));
+                    }
+                }
+            }
+            LinkRun::Link(url) => {
+                // A click opens the link and stops there: the
+                // row has no selection of its own, and the
+                // channel stays as it is.
+                let ordinal = *link_ordinal;
+                *link_ordinal += 1;
+                let opened = url.to_string();
+                row = row.child(
+                    text_span(url, LINK)
+                        .id(SharedString::from(format!("chat-link:{row_id}:{ordinal}")))
+                        .cursor_pointer()
+                        .underline()
+                        .hover(|style| style.text_color(rgb(TEXT)))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            if !win32::open_url(&opened) {
+                                tracing::warn!("could not open a chat link");
+                            }
+                        }),
+                );
+            }
+        }
+    }
+    row
+}
+
 fn badge_label(name: &str) -> Option<&'static str> {
     match name {
         "broadcaster" => Some("HOST"),
@@ -35810,6 +35993,36 @@ mod tests {
             super::channel_from_clipboard("  shroud \n"),
             ("shroud".to_string(), false)
         );
+    }
+
+    #[test]
+    fn only_the_same_pinned_message_keeps_its_collapsed_state() {
+        let pin = spectate_chat::PinnedMessage {
+            message: measured_message(1).0,
+            ends_at: None,
+        };
+        let mut update = pin.clone();
+        update.ends_at = Some(1000);
+        assert!(super::same_pin(Some(&pin), Some(&update)));
+        update.message.id.push('2');
+        assert!(!super::same_pin(Some(&pin), Some(&update)));
+        assert!(!super::same_pin(Some(&pin), None));
+        assert!(!super::same_pin(None, Some(&pin)));
+    }
+
+    #[test]
+    fn pinned_text_renders_links_and_skips_other_schemes() {
+        use gpui::prelude::*;
+        let mut links = 0;
+        let _ = super::append_chat_text(
+            gpui::div().id("pin"),
+            "STATS OF EVENT: https://dima.ftk.li/live and ftp://example.org",
+            "pin",
+            &mut links,
+            gpui::px(280.0),
+            None,
+        );
+        assert_eq!(links, 1);
     }
 
     #[test]

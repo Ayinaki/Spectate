@@ -77,7 +77,7 @@ impl ChatReplay {
         parse_page(&text)
     }
 
-    fn post(&self, body: &str) -> Result<String, Error> {
+    pub(crate) fn post(&self, body: &str) -> Result<String, Error> {
         // A page has no cancel flag of its own; it is dropped with the
         // playback that asked for it.
         http::retry(
@@ -255,7 +255,7 @@ fn to_replay(node: RawComment) -> Option<ReplayMessage> {
 /// replay row shows the clock the message was sent at, the same as a live row,
 /// so this returns Unix epoch milliseconds and leaves the local offset to the
 /// renderer. A missing or malformed value leaves the row without a clock.
-fn parse_created_at(text: &str) -> Option<u64> {
+pub(crate) fn parse_created_at(text: &str) -> Option<u64> {
     let bytes = text.as_bytes();
     if bytes.len() < 19
         || bytes[4] != b'-'
